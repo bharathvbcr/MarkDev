@@ -112,6 +112,10 @@ final class HTMLFlowTests: XCTestCase {
             "<p><canvas id=\"c\"></canvas></p>",
             "<p align=\"center\"><iframe src=\"x\"></iframe></p>",
             "<form><input type=\"text\"></form>",
+            // A self-closing anchor draws nothing. Swallowing it would hide
+            // the tag and leave the words on either side welded together.
+            "<p>before <a/> after</p>",
+            "<p>before <a href=\"https://example.com/\"/> after</p>",
         ] {
             XCTAssertNil(HTMLFlow.parse(markup), markup)
         }

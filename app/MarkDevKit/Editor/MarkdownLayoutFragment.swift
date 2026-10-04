@@ -159,12 +159,7 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
             case .image(let alt):
                 return alt.isEmpty ? "Image: \(rendered.source)" : alt
             case .htmlFlow(let flow):
-                let alts = flow.images.map(\.alt).filter { !$0.isEmpty }
-                if !alts.isEmpty { return alts.joined(separator: ", ") }
-                let text = flow.items.compactMap { item -> String? in
-                    if case .run(let run) = item { return run.text }
-                    return nil
-                }.joined(separator: " ")
+                let text = flow.plainText
                 return text.isEmpty ? "HTML content" : text
             case .htmlComment:
                 return nil
@@ -1452,6 +1447,17 @@ extension MarkdownLayoutFragment {
             at: CGPoint(
                 x: point.x + Metrics.blockPadding,
                 y: point.y + contentTop))
+    }
+
+    /// The href under `point`, in the same fragment-local space as ``control(at:)``.
+    ///
+    /// The layout's rects are measured from where ``drawHTMLFlow`` paints, which
+    /// is `blockPadding` in and `contentTop` down — the collapsed source sits
+    /// above the grid. Subtracting anything else hits the row above the link.
+    func htmlFlowLink(at point: CGPoint) -> String? {
+        guard let htmlFlow else { return nil }
+        return htmlFlow.link(
+            at: CGPoint(x: point.x - Metrics.blockPadding, y: point.y - contentTop))
     }
 
     /// Draws YAML/TOML frontmatter as a key/value card in place of its fence.

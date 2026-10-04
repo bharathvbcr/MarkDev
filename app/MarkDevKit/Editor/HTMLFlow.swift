@@ -14,9 +14,11 @@ import Foundation
 /// The editor is not an HTML renderer. Recognising a fragment means hiding
 /// it, so this admits only the constructs a README uses to *present* a note
 /// — a centred heading, a badge row, a `<details>` block, an all-contributors
-/// table of linked avatars — and refuses everything else. Unknown tags,
-/// scripts, and leftover text after a closer keep their source. HTML comments
-/// are hidden separately: GitHub draws nothing for them.
+/// table of linked avatars, a project table whose section rows span the grid
+/// — and refuses everything else. Unknown tags, scripts, and leftover text
+/// after a closer keep their source. HTML comments are hidden separately, and
+/// a comment inside a table is skipped rather than drawn: GitHub draws
+/// nothing for them.
 ///
 /// The grammar of each tag is CommonMark's, via ``HTMLTagScanner``. A
 /// looser reader would hide lines the core still calls text.
@@ -25,6 +27,17 @@ public struct HTMLFlow: Equatable, Sendable, Hashable {
         case leading
         case center
         case trailing
+    }
+
+    /// How a table cell sits in a row taller than it is.
+    ///
+    /// The browser's table row is `vertical-align: middle` unless `valign`
+    /// says otherwise. Only ``HTMLFlowLayout``'s table pass reads this; a
+    /// paragraph keeps the default and lays out from the top of its own line.
+    public enum VerticalAlignment: Equatable, Sendable, Hashable {
+        case top
+        case middle
+        case bottom
     }
 
     public struct Image: Equatable, Sendable, Hashable {
@@ -56,6 +69,19 @@ public struct HTMLFlow: Equatable, Sendable, Hashable {
     public let headingLevel: Int?
     /// An HTML table of cells, each itself a fragment. `nil` is not a table.
     public let rows: [[HTMLFlow]]?
+    /// How many columns a table cell occupies. `1` everywhere else.
+    ///
+    /// A section row in a README is one `<td colspan="3">`. Without this the
+    /// cell is laid out in the first column only, and the heading it carries
+    /// sits in a third of the table.
+    public let columnSpan: Int
+    /// A `width` on a `<td>` or `<th>`, in points. `nil` shares the remainder.
+    ///
+    /// The icon column of a project table is `width="72"` on the header cell.
+    /// That is a statement about the column, not about the picture inside it.
+    public let columnWidth: CGFloat?
+    /// `valign` on a `<td>` or `<th>`. Absent is middle, matching the row.
+    public let verticalAlignment: VerticalAlignment
 
     /// The most a fragment may measure before it is refused.
     ///
@@ -72,6 +98,13 @@ public struct HTMLFlow: Equatable, Sendable, Hashable {
     public static let maximumColumns = 12
 
     public static let maximumRows = 32
+
+    /// How many HTML blocks a table split by blank lines may be stitched from.
+    ///
+    /// CommonMark ends an HTML block at a blank line, so a README that leaves
+    /// a blank line between `<tr>`s arrives as one block per row. The row cap
+    /// is the grid; a few more covers `thead`, `tbody`, and the closer.
+    public static let maximumStitchedBlocks = maximumRows + 8
 
     public var images: [Image] {
         if let rows {
@@ -96,16 +129,70 @@ public struct HTMLFlow: Equatable, Sendable, Hashable {
         }
     }
 
+    /// The words a reader would hear, in source order. Images contribute their
+    /// alt text. An empty fragment stays empty — a table with no words must
+    /// not grow a label that claims it has some.
+    public var plainText: String {
+        if let rows {
+            return rows.map { row in
+                row.map(\.plainText).filter { !$0.isEmpty }.joined(separator: " ")
+            }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+        }
+        return Self.spoken(items)
+    }
+
+    /// The words, in source order, without inventing a space the runs do not
+    /// carry. An image's alt is not a run, so it gets a space at the junction
+    /// only when neither side already has one. Two runs stay concatenated:
+    /// `<b>A</b><b>B</b>` is "AB", and the space in `A <b>B</b>` already lives
+    /// on one of the runs.
+    private static func spoken(_ items: [Item]) -> String {
+        var result = ""
+        var previousWasImage = false
+        func needsSpace(before next: String) -> Bool {
+            guard let last = result.last, let first = next.first else { return false }
+            return !HTMLTagScanner.isWhitespace(last) && last != "\n"
+                && !HTMLTagScanner.isWhitespace(first) && first != "\n"
+        }
+        for item in items {
+            switch item {
+            case .image(let image):
+                let alt = image.alt.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !alt.isEmpty else { continue }
+                if needsSpace(before: alt) { result.append(" ") }
+                result.append(alt)
+                previousWasImage = true
+            case .run(let run):
+                guard !run.text.isEmpty else { continue }
+                if previousWasImage, needsSpace(before: run.text) { result.append(" ") }
+                result.append(run.text)
+                previousWasImage = false
+            case .lineBreak:
+                if !result.isEmpty, !result.hasSuffix("\n") { result.append("\n") }
+                previousWasImage = false
+            }
+        }
+        return result
+    }
+
     public init(
         alignment: Alignment,
         items: [Item],
         headingLevel: Int? = nil,
-        rows: [[HTMLFlow]]? = nil
+        rows: [[HTMLFlow]]? = nil,
+        columnSpan: Int = 1,
+        columnWidth: CGFloat? = nil,
+        verticalAlignment: VerticalAlignment = .middle
     ) {
         self.alignment = alignment
         self.items = items
         self.headingLevel = headingLevel
         self.rows = rows
+        self.columnSpan = columnSpan
+        self.columnWidth = columnWidth
+        self.verticalAlignment = verticalAlignment
     }
 
     /// Parses `text` as a README HTML fragment, or `nil` if it is anything
@@ -182,6 +269,10 @@ public struct HTMLFlow: Equatable, Sendable, Hashable {
         var items: [Item] = []
         while !scanner.isAtEnd {
             if let closer, scanner.closeTag(closer) { return items }
+            // A comment is markup with nothing drawn. Skipping it keeps a
+            // table that marks a row with `<!-- -->`; refusing the comment
+            // would put the whole table back as source.
+            if HTMLComment.consume(&scanner) { continue }
 
             if let breakItem = takeBreak(&scanner) {
                 items.append(breakItem)
@@ -191,9 +282,16 @@ public struct HTMLFlow: Equatable, Sendable, Hashable {
                 items.append(.image(Self.image(from: image, href: href)))
                 continue
             }
-            if href == nil, let nested = takeAnchor(&scanner) {
-                items.append(contentsOf: nested)
-                continue
+            if href == nil {
+                switch takeAnchor(&scanner) {
+                case .hit(let nested):
+                    items.append(contentsOf: nested)
+                    continue
+                case .refuse:
+                    return nil
+                case .miss:
+                    break
+                }
             }
             if let phrase = takePhrase(&scanner, href: href) {
                 items.append(contentsOf: phrase)
@@ -255,6 +353,7 @@ public struct HTMLFlow: Equatable, Sendable, Hashable {
         while !scanner.isAtEnd {
             scanner.skipWhitespace()
             if scanner.closeTag(closer) { return rows }
+            if HTMLComment.consume(&scanner) { continue }
             let saved = scanner.cursor
             guard let (name, _, selfClosing) = scanner.openTag(), !selfClosing else {
                 return nil
@@ -278,22 +377,69 @@ public struct HTMLFlow: Equatable, Sendable, Hashable {
 
     private static func parseTableRow(_ scanner: inout HTMLTagScanner) -> [HTMLFlow]? {
         var cells: [HTMLFlow] = []
+        var spanSum = 0
         while !scanner.isAtEnd {
             scanner.skipWhitespace()
             if scanner.closeTag("tr") { return cells }
+            if HTMLComment.consume(&scanner) { continue }
             guard let (name, attributes, selfClosing) = scanner.openTag(),
                 (name == "td" || name == "th"), !selfClosing
             else { return nil }
+            // `rowspan` other than 1 would occupy a cell in the row below.
+            // Drawing it as an ordinary cell claims that space twice. Refuse
+            // the table — its source stays on the page — rather than invent
+            // a grid the markup did not ask for.
+            guard isUnitSpan(attributes["rowspan"]) else { return nil }
+            guard let span = columnSpan(from: attributes["colspan"]) else { return nil }
             guard let items = parseItems(
                 &scanner, href: nil, until: name, closerRequired: true)
             else { return nil }
+            spanSum += span
+            if spanSum > maximumColumns || cells.count > maximumColumns { return nil }
+            var cellItems = trimming(items)
+            if name == "th" {
+                // A header is bold in the browser even when the author did
+                // not write `<b>`. The words are the same; only the weight
+                // changes, and an empty header stays empty.
+                cellItems = cellItems.map { item in
+                    guard case .run(let run) = item else { return item }
+                    return .run(
+                        Run(
+                            text: run.text, bold: true, italic: run.italic,
+                            mono: run.mono, href: run.href))
+                }
+            }
+            let dimension = HTMLImageTag.dimension(from: attributes["width"] ?? "")
             cells.append(
                 HTMLFlow(
                     alignment: alignment(from: attributes["align"]),
-                    items: trimming(items)))
-            if cells.count > maximumColumns { return nil }
+                    items: cellItems,
+                    columnSpan: span,
+                    columnWidth: dimension.width,
+                    verticalAlignment: verticalAlignment(from: attributes["valign"])))
         }
         return nil
+    }
+
+    /// `colspan` is a positive integer no wider than the grid, or absent.
+    ///
+    /// `0` means "the rest of the row" in a browser and nothing we can size
+    /// before the row is finished. An unreadable value is a refusal: hiding
+    /// the table and then guessing its columns would draw a different grid
+    /// from the one the author wrote.
+    private static func columnSpan(from value: String?) -> Int? {
+        guard let value else { return 1 }
+        let text = value.trimmingCharacters(in: .whitespaces)
+        if text.isEmpty { return 1 }
+        guard let number = Int(text), (1...maximumColumns).contains(number) else { return nil }
+        return number
+    }
+
+    /// `rowspan` may only be absent or `1`. See ``parseTableRow(_:)``.
+    private static func isUnitSpan(_ value: String?) -> Bool {
+        guard let value else { return true }
+        let text = value.trimmingCharacters(in: .whitespaces)
+        return text.isEmpty || text == "1"
     }
 
     private static func image(from tag: HTMLImageTag, href: String?) -> Image {
@@ -311,15 +457,29 @@ public struct HTMLFlow: Equatable, Sendable, Hashable {
         return .lineBreak
     }
 
-    private static func takeAnchor(_ scanner: inout HTMLTagScanner) -> [Item]? {
+    /// An anchor, or a miss when the next tag is not `<a>`.
+    ///
+    /// `.refuse` is a tag this will not draw — a self-closing `<a/>`, or one
+    /// that never closes. The cursor stays past it and the caller stops, so
+    /// the fragment keeps its source. Returning a miss after consuming the
+    /// tag would hide `<a/>` and leave the words on either side.
+    private enum AnchorTake {
+        case miss
+        case hit([Item])
+        case refuse
+    }
+
+    private static func takeAnchor(_ scanner: inout HTMLTagScanner) -> AnchorTake {
         let saved = scanner.cursor
         guard let (name, attributes, selfClosing) = scanner.openTag(), name == "a" else {
             scanner.cursor = saved
-            return nil
+            return .miss
         }
-        guard !selfClosing else { return nil }
-        return parseItems(
+        guard !selfClosing else { return .refuse }
+        guard let items = parseItems(
             &scanner, href: attributes["href"], until: "a", closerRequired: true)
+        else { return .refuse }
+        return .hit(items)
     }
 
     private static func takePhrase(_ scanner: inout HTMLTagScanner, href: String?) -> [Item]? {
@@ -368,24 +528,29 @@ public struct HTMLFlow: Equatable, Sendable, Hashable {
         return Run(text: collapsed, bold: false, italic: false, mono: false, href: href)
     }
 
-    /// HTML phrasing whitespace: newlines become spaces, and a run of spaces
-    /// is one space. A leading space after a previous run is kept so
-    /// `foo <strong>bar</strong>` does not weld the words; ``trimming(_:)``
-    /// drops runs that collapse to nothing.
+    /// HTML phrasing whitespace: a run of spaces is one space, and one space
+    /// is kept at each end of the node when the source had one there.
+    ///
+    /// The space in `foo <strong>bar</strong>` belongs to the text node, not
+    /// to the tags. Dropping it welds the words on the page while
+    /// ``plainText`` — which used to insert a space of its own — still reads
+    /// them apart. ``trimming(_:)`` removes the space that is only indentation
+    /// around a break, and squeezes `A ` + ` B` back to one space.
     private static func collapseWhitespace(_ text: String) -> String {
         var result = ""
-        var space = false
+        var pending = false
         for character in text {
             if HTMLTagScanner.isWhitespace(character) {
-                space = true
+                pending = true
                 continue
             }
-            if space {
-                if !result.isEmpty { result.append(" ") }
-                space = false
+            if pending {
+                result.append(" ")
+                pending = false
             }
             result.append(character)
         }
+        if pending { result.append(" ") }
         return result
     }
 
@@ -394,9 +559,84 @@ public struct HTMLFlow: Equatable, Sendable, Hashable {
             if case .run(let run) = item { return !run.text.isEmpty }
             return true
         }
-        while let first = result.first, case .lineBreak = first { result.removeFirst() }
-        while let last = result.last, case .lineBreak = last { result.removeLast() }
-        return result
+        while result.first.map(isLineBreak) == true { result.removeFirst() }
+        while result.last.map(isLineBreak) == true { result.removeLast() }
+
+        for index in result.indices {
+            guard case .run(let run) = result[index] else { continue }
+            let atLead = index == result.startIndex
+                || isLineBreak(result[result.index(before: index)])
+            let atTail = index == result.index(before: result.endIndex)
+                || isLineBreak(result[result.index(after: index)])
+            var text = run.text
+            if atLead {
+                while text.first == " " { text.removeFirst() }
+            }
+            if atTail {
+                while text.last == " " { text.removeLast() }
+            }
+            result[index] = replacing(run, text: text)
+        }
+        result.removeAll { item in
+            if case .run(let run) = item { return run.text.isEmpty }
+            return false
+        }
+        // A whitespace-only node beside a picture is the newline a README
+        // uses to indent the next badge. The row already separates pictures
+        // by imageGap; drawing that node is a blank text piece between chips.
+        // A space that belongs to a word (`sparsl · `) is not whitespace-only
+        // and stays, including when the next item is an image.
+        result = result.enumerated().compactMap { index, item in
+            guard case .run(let run) = item, run.text.allSatisfy({ $0 == " " }) else {
+                return item
+            }
+            let before = index > result.startIndex ? result[result.index(before: index)] : nil
+            let afterIndex = result.index(after: index)
+            let after = afterIndex < result.endIndex ? result[afterIndex] : nil
+            if isImage(before) || isImage(after) { return nil }
+            return item
+        }
+
+        var squeezed: [Item] = []
+        for item in result {
+            guard case .run(let run) = item, run.text.hasPrefix(" "),
+                case .run(let previous) = squeezed.last, previous.text.hasSuffix(" ")
+            else {
+                squeezed.append(item)
+                continue
+            }
+            let text = String(run.text.dropFirst())
+            if text.isEmpty { continue }
+            squeezed.append(replacing(run, text: text))
+        }
+        return squeezed
+    }
+
+    private static func isLineBreak(_ item: Item) -> Bool {
+        if case .lineBreak = item { return true }
+        return false
+    }
+
+    private static func isImage(_ item: Item?) -> Bool {
+        guard let item else { return false }
+        if case .image = item { return true }
+        return false
+    }
+
+    private static func replacing(_ run: Run, text: String) -> Item {
+        .run(Run(text: text, bold: run.bold, italic: run.italic, mono: run.mono, href: run.href))
+    }
+
+    /// `top` and `baseline` share the top of the row. `baseline` would track
+    /// the first line's baseline across cells; the row has no shared baseline
+    /// once a cell holds a picture, and the top is the nearest one-line answer.
+    private static func verticalAlignment(from value: String?) -> VerticalAlignment {
+        switch value?.trimmingCharacters(in: .whitespaces).lowercased() {
+        case "top", "baseline": return .top
+        case "bottom": return .bottom
+        case "middle", "center": return .middle
+        default: return .middle
+        }
     }
 
     private static func alignment(from value: String?) -> Alignment {

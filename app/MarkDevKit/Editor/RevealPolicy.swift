@@ -219,9 +219,14 @@ extension HiddenRanges {
         } else {
             folded = []
         }
+        // The caret is passed only while reveal follows it. Reading mode
+        // keeps a table drawn with the caret sitting in it; the blank lines
+        // between its rows are not a block, so the range check is the only
+        // thing that sees a caret parked on one of them.
+        let caret = RevealPolicy.revealFollowsCaret(effectiveMode) ? selection : nil
         let replaced =
-            rendered.collapsedRanges(revealed: revealed) + tableRows + frontmatter + comments
-            + folded
+            rendered.collapsedRanges(revealed: revealed, selection: caret)
+            + tableRows + frontmatter + comments + folded
 
         let hideable = document.markers.lazy
             .filter { !revealed.contains($0.block) }

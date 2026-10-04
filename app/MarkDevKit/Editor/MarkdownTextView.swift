@@ -382,6 +382,19 @@ public final class MarkdownTextView: ScrollingTextView {
     /// dropped takes its entry with it, so this never holds a fragment the
     /// layout has finished with, and never needs sweeping.
     let controlFragments = NSHashTable<MarkdownLayoutFragment>.weakObjects()
+
+    /// Fragments drawing an HTML flow that has at least one href.
+    ///
+    /// Separate from ``controlFragments``: that set is chips, and a project
+    /// table has no zoom chip — its picture is one cell of many, so
+    /// `primaryImage` stays nil and the fragment would never be registered.
+    /// Hit-testing still cannot ask `textLayoutFragment(for:)`: the usage
+    /// bounds lag after an edit, and a link below that edge would be drawn
+    /// and dead.
+    let htmlFlowFragments = NSHashTable<MarkdownLayoutFragment>.weakObjects()
+
+    /// Set while the pointer is over an HTML href the current mode would open.
+    var hoveredHTMLFlowLink = false
     #endif
 
     /// Guards against reentrant styling.
@@ -1663,7 +1676,54 @@ public final class MarkdownTextView: ScrollingTextView {
             toggleTask(at: marker.range.location)
             return
         }
+        // After the chips. A zoom chip sits on the same fragment as a link,
+        // and the chip is the control that was drawn on top.
+        if openHTMLFlowLink(at: point, flags: event.modifierFlags) { return }
         super.mouseDown(with: event)
+    }
+
+    /// Opens the HTML href under `point` when this mode treats the click as
+    /// navigation. Returns whether it did.
+    ///
+    /// Reading mode follows a plain click. Live preview keeps the plain click
+    /// for the caret — that is what reveals the source — and follows a
+    /// command-click. Anything other than http, https, mailto, or tel is
+    /// left alone: `javascript:` and `file:` are not this panel's to open.
+    @discardableResult
+    func openHTMLFlowLink(at point: CGPoint, flags: NSEvent.ModifierFlags) -> Bool {
+        guard let href = htmlFlowHref(at: point),
+            let url = HTMLFlowLink.openableURL(href),
+            htmlFlowClickOpens(flags: flags)
+        else { return false }
+        NSWorkspace.shared.open(url)
+        return true
+    }
+
+    private func htmlFlowClickOpens(flags: NSEvent.ModifierFlags) -> Bool {
+        switch mode {
+        case .reading: return true
+        case .livePreview: return flags.contains(.command)
+        case .source: return false
+        }
+    }
+
+    /// The href under `point`, in view coordinates. Nil when the point misses
+    /// every registered fragment.
+    func htmlFlowHref(at point: CGPoint) -> String? {
+        guard htmlFlowFragments.count > 0 else { return nil }
+        let origin = textContainerOrigin
+        let target = CGPoint(x: point.x - origin.x, y: point.y - origin.y)
+        var found: [(href: String, location: Int)] = []
+        for fragment in htmlFlowFragments.allObjects {
+            let frame = fragment.layoutFragmentFrame
+            let painted = fragment.renderingSurfaceBounds.offsetBy(dx: frame.minX, dy: frame.minY)
+            guard painted.contains(target), isInCurrentLayout(fragment) else { continue }
+            let local = CGPoint(x: target.x - frame.minX, y: target.y - frame.minY)
+            guard let href = fragment.htmlFlowLink(at: local) else { continue }
+            let location = characterRange(of: fragment)?.location ?? 0
+            found.append((href, location))
+        }
+        return found.min { $0.location < $1.location }?.href
     }
 
     /// Flips the fold of the foldable callout whose collapsed title line is
@@ -2799,6 +2859,8 @@ extension MarkdownTextView {
     public override func cursorUpdate(with event: NSEvent) {
         if hoveredControl != nil {
             NSCursor.arrow.set()
+        } else if hoveredHTMLFlowLink {
+            NSCursor.pointingHand.set()
         } else {
             super.cursorUpdate(with: event)
         }
@@ -2806,7 +2868,12 @@ extension MarkdownTextView {
 
     /// Lights the chip under the pointer, and puts out the one that was.
     func updateHover(at point: CGPoint?) {
-        if let point, let storage = textStorage, storage.length > 0 {
+        let flowHref = point.flatMap { htmlFlowHref(at: $0) }
+        let flowOpens = flowHref.flatMap(HTMLFlowLink.openableURL) != nil
+            && htmlFlowClickOpens(flags: NSEvent.modifierFlags)
+        if let flowHref, flowOpens {
+            onHoveredLinkChanged?(flowHref)
+        } else if let point, let storage = textStorage, storage.length > 0 {
             let charIndex = characterIndexForInsertion(at: point)
             if charIndex >= 0 && charIndex < storage.length {
                 if let linkAttr = storage.attribute(.link, at: charIndex, effectiveRange: nil) {
@@ -2828,8 +2895,12 @@ extension MarkdownTextView {
         } else {
             onHoveredLinkChanged?(nil)
         }
+        hoveredHTMLFlowLink = flowOpens && point != nil
 
         let hit = point.flatMap { blockControl(at: $0) }
+        if hoveredHTMLFlowLink, hit == nil {
+            NSCursor.pointingHand.set()
+        }
         guard hit?.control != hoveredControl || hit?.fragment !== hoveredControlFragment else {
             return
         }
@@ -3128,6 +3199,9 @@ extension MarkdownTextView {
     /// metrics from anywhere.
     func resolveRenderedContent(for fragment: MarkdownLayoutFragment) {
         fragment.htmlFlow = nil
+        #if !MARKDEV_QUICKLOOK
+        htmlFlowFragments.remove(fragment)
+        #endif
         guard let block = fragment.decoration.rendered else {
             fragment.renderedContent = nil
             fragment.renderFailure = nil
@@ -3151,6 +3225,9 @@ extension MarkdownTextView {
                 ink: resolvedInk)
             fragment.htmlFlow = layout
             fragment.renderedContent = layout.primaryImage
+            #if !MARKDEV_QUICKLOOK
+            if !layout.links.isEmpty { htmlFlowFragments.add(fragment) }
+            #endif
             return
         }
 

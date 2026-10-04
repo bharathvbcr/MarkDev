@@ -42,11 +42,24 @@ enum HTMLComment {
             scanner.cursor = saved
             return false
         }
+        // The closer is searched, not parsed: a comment may contain `</td>`
+        // and must not end the cell it sits in. Bounded by the scanner's own
+        // text, which ``HTMLFlow`` has already capped.
         while !scanner.isAtEnd {
             if scanner.take("-->") { return true }
             scanner.cursor += 1
         }
         scanner.cursor = saved
         return false
+    }
+
+    /// Consumes one comment, or leaves the scanner where it was.
+    ///
+    /// ``HTMLFlow`` skips comments inside a table the way GitHub does: they
+    /// are markup, not a cell, and an all-contributors marker between rows
+    /// must not refuse the table around it. An unterminated comment restores
+    /// the cursor so the caller fails closed instead of eating the rest.
+    static func consume(_ scanner: inout HTMLTagScanner) -> Bool {
+        consumeComment(&scanner)
     }
 }

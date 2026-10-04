@@ -17,7 +17,7 @@ public struct RenderedBlock: Sendable, Equatable, Hashable {
         /// Alt text, shown if the file cannot be loaded.
         case image(alt: String)
         /// A GitHub-README HTML fragment: badges, a centred tagline, a hero
-        /// image. Drawn by the fragment, not rasterised as one bitmap.
+        /// image, or a table. Drawn by the fragment, not rasterised as one bitmap.
         case htmlFlow(HTMLFlow)
         /// An HTML comment. GitHub draws nothing for it; the source collapses
         /// and nothing stands in its place.
@@ -97,11 +97,26 @@ public struct RenderedBlock: Sendable, Equatable, Hashable {
 public struct RenderedBlocks: Sendable, Equatable {
     /// One block that draws content in place of its text.
     public struct Entry: Sendable, Equatable {
-        /// Index into `document.blocks`, for testing against the reveal set.
+        /// Index into `document.blocks` of the first block this draws.
         public let block: Int
+        /// Every block index this draws.
+        ///
+        /// A table CommonMark split on blank lines covers each of those
+        /// blocks, so a caret in a later row reveals the whole table. Anything
+        /// that is one block is `[block]`.
+        public let blocks: [Int]
         /// The block's whole range, clamped to the text it was parsed from.
+        /// A stitched table includes the blank lines between its rows.
         public let range: NSRange
         public let content: RenderedBlock
+
+        public init(block: Int, blocks: [Int]? = nil, range: NSRange, content: RenderedBlock) {
+            self.block = block
+            let covered = blocks ?? [block]
+            self.blocks = covered.isEmpty ? [block] : covered
+            self.range = range
+            self.content = content
+        }
     }
 
     /// Ascending by `range.location`, and disjoint.
@@ -130,25 +145,42 @@ public struct RenderedBlocks: Sendable, Equatable {
         // when nothing more specific already claims its text.
         var found: [Entry] = []
         var paragraphs: [(index: Int, block: BlockDescriptor)] = []
-        for (index, block) in document.blocks.enumerated() {
-            let content: RenderedBlock?
+        var index = 0
+        while index < document.blocks.count {
+            let block = document.blocks[index]
             switch block.kind {
-            case .mathBlock:
-                content = Self.math(block, in: document, text: text)
-            case .mermaidBlock:
-                content = Self.diagram(block, in: document, text: text)
-            case .htmlBlock:
-                content = Self.htmlContent(block.range, in: text)
             case .paragraph:
                 paragraphs.append((index, block))
+                index += 1
                 continue
+            case .htmlBlock:
+                if let content = Self.htmlContent(block.range, in: text),
+                    let range = Self.clamp(block.range, to: text.length)
+                {
+                    found.append(Entry(block: index, range: range, content: content))
+                    index += 1
+                    continue
+                }
+                // A complete table parses above and must not swallow the next
+                // one. What fails is an opener CommonMark cut at a blank line.
+                if let stitched = Self.stitchedTable(from: index, in: document, text: text) {
+                    found.append(stitched.entry)
+                    index = stitched.next
+                    continue
+                }
+                index += 1
+            case .mathBlock, .mermaidBlock:
+                let content =
+                    block.kind == .mathBlock
+                    ? Self.math(block, in: document, text: text)
+                    : Self.diagram(block, in: document, text: text)
+                if let content, let range = Self.clamp(block.range, to: text.length) {
+                    found.append(Entry(block: index, range: range, content: content))
+                }
+                index += 1
             default:
-                continue
+                index += 1
             }
-            guard let content, let range = Self.clamp(block.range, to: text.length) else {
-                continue
-            }
-            found.append(Entry(block: index, range: range, content: content))
         }
 
         // Both lists arrive in block open order, which is ascending by start
@@ -288,9 +320,29 @@ public struct RenderedBlocks: Sendable, Equatable {
     /// and it is the *only* way the source of a diagram is ever reachable.
     ///
     /// - Parameter revealed: block indices whose syntax is on screen, from
-    ///   ``RevealPolicy/revealedBlocks(in:selection:mode:)``.
-    public func collapsedRanges(revealed: Set<Int>) -> [NSRange] {
-        entries.lazy.filter { !revealed.contains($0.block) }.map(\.range)
+    ///   ``RevealPolicy/revealedBlocks(in:selection:mode:)``. A stitched table
+    ///   stays source if any of its blocks is in the set.
+    /// - Parameter selection: the caret, when the mode reveals per caret.
+    ///   Blank lines between the rows of a stitched table belong to no block,
+    ///   so a caret sitting on one would otherwise leave the grid drawn.
+    ///   Reading mode passes `nil`: a caret there is not a request to edit.
+    public func collapsedRanges(revealed: Set<Int>, selection: NSRange? = nil) -> [NSRange] {
+        entries.lazy.filter { entry in
+            if entry.blocks.contains(where: revealed.contains) { return false }
+            if let selection, Self.intersects(entry.range, selection) { return false }
+            return true
+        }.map(\.range)
+    }
+
+    /// Same boundary rule as ``RevealPolicy``: a caret on the range's end
+    /// still counts as inside it.
+    private static func intersects(_ range: NSRange, _ selection: NSRange) -> Bool {
+        let end = range.location + range.length
+        if selection.length == 0 {
+            return selection.location >= range.location && selection.location <= end
+        }
+        let selectionEnd = selection.location + selection.length
+        return selection.location < end && selectionEnd > range.location
     }
 
     // MARK: - Reading a block's source
@@ -348,6 +400,102 @@ public struct RenderedBlocks: Sendable, Equatable {
             && text.character(at: first + 2) == 0x5B  // [
             && text.character(at: last) == 0x5D  // ]
             && text.character(at: last - 1) == 0x5D  // ]
+    }
+
+    /// One HTML table that CommonMark delivered as several blocks.
+    ///
+    /// A type-6 HTML block ends at the first blank line, so a README that
+    /// leaves a blank line between `<tr>`s arrives as one block per row. The
+    /// browser joins those tags; the blocks stay separate here, and joining
+    /// them in the Rust model would break the pre-order block invariant.
+    /// Concatenating only HTML blocks, and only across whitespace, is the
+    /// stitch: the first concatenation ``HTMLFlow/parse(_:)`` accepts as a
+    /// table is one entry, and the walk stops there so a second table is not
+    /// swallowed. A paragraph or a heading in between stops the walk, and a
+    /// join that never parses leaves every block as source.
+    private struct StitchedTable {
+        var entry: Entry
+        var next: Int
+    }
+
+    private static func stitchedTable(
+        from start: Int, in document: ParsedDocument, text: NSString
+    ) -> StitchedTable? {
+        guard document.blocks.indices.contains(start),
+            opensHTMLTable(document.blocks[start].range, in: text)
+        else { return nil }
+
+        var joined = ""
+        var covered: [Int] = []
+        var cursor = start
+        var previousEnd: Int?
+
+        while cursor < document.blocks.count, covered.count < HTMLFlow.maximumStitchedBlocks {
+            let block = document.blocks[cursor]
+            guard block.kind == .htmlBlock else { break }
+            guard let body = clamp(block.range, to: text.length) else { break }
+
+            if let previousEnd {
+                guard body.location >= previousEnd else { break }
+                let gap = NSRange(location: previousEnd, length: body.location - previousEnd)
+                guard isOnlyCommonMarkWhitespace(gap, of: text) else { break }
+                let gapText = text.substring(with: gap)
+                if joined.utf8.count + gapText.utf8.count > HTMLFlow.maximumLength { break }
+                joined += gapText
+            }
+
+            let chunk = text.substring(with: body)
+            if joined.utf8.count + chunk.utf8.count > HTMLFlow.maximumLength { break }
+            joined += chunk
+            covered.append(cursor)
+            previousEnd = NSMaxRange(body)
+
+            if let flow = HTMLFlow.parse(joined), flow.rows != nil,
+                let first = clamp(document.blocks[start].range, to: text.length)
+            {
+                let range = NSRange(
+                    location: first.location, length: NSMaxRange(body) - first.location)
+                let entry = Entry(
+                    block: start, blocks: covered, range: range,
+                    content: RenderedBlock(
+                        kind: .htmlFlow(flow), source: flow.images.first?.source ?? ""))
+                return StitchedTable(entry: entry, next: cursor + 1)
+            }
+            cursor += 1
+        }
+        return nil
+    }
+
+    /// Whether `range` opens a `<table` tag, and not `<tablet` or `<tr>`.
+    private static func opensHTMLTable(_ range: NSRange, in text: NSString) -> Bool {
+        guard let body = clamp(range, to: text.length), body.length >= 6 else { return false }
+        var first = body.location
+        let end = NSMaxRange(body)
+        while first < end, isWhitespace(text.character(at: first)) { first += 1 }
+        guard first + 6 <= end else { return false }
+        // `<` stays `<`. The letters fold ASCII case.
+        let expected: [unichar] = [0x3C, 0x74, 0x61, 0x62, 0x6C, 0x65]
+        for offset in 0..<6 {
+            var character = text.character(at: first + offset)
+            if offset > 0 { character |= 0x20 }
+            if character != expected[offset] { return false }
+        }
+        guard first + 6 < end else { return true }
+        let next = text.character(at: first + 6)
+        return next == 0x3E || next == 0x2F || isWhitespace(next)
+    }
+
+    /// The six CommonMark whitespace characters, and nothing else.
+    ///
+    /// The same set ``PictureStressTests`` treats as blank inside a collapsed
+    /// HTML range. A Unicode space in the gap is text, and stitching across
+    /// it would hide that text.
+    private static func isOnlyCommonMarkWhitespace(_ range: NSRange, of text: NSString) -> Bool {
+        guard range.location >= 0, NSMaxRange(range) <= text.length else { return false }
+        for offset in range.location..<NSMaxRange(range) {
+            if !isWhitespace(text.character(at: offset)) { return false }
+        }
+        return true
     }
 
     /// A block that is one `<img>` tag, a GitHub-README HTML fragment, or an

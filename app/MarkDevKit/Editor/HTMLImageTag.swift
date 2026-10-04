@@ -148,7 +148,9 @@ public struct HTMLImageTag: Equatable, Sendable {
     ///
     /// HTML measures these in CSS pixels, which are points here — the editor
     /// lays out in points and the display's scale is TextKit's business.
-    private static func dimension(from value: String) -> (width: CGFloat?, fillsColumn: Bool) {
+    /// ``HTMLFlow`` uses the same reading for a cell's `width`, so a `72` on
+    /// a `<th>` and a `72` on an `<img>` cannot come to mean two things.
+    static func dimension(from value: String) -> (width: CGFloat?, fillsColumn: Bool) {
         let text = value.trimmingCharacters(in: .whitespaces)
         guard !text.isEmpty else { return (nil, false) }
         if text.hasSuffix("%") {
