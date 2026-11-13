@@ -268,7 +268,7 @@ class ProjectVersionTests(unittest.TestCase):
         self.assertEqual(
             override,
             "[toolchain]\n"
-            'channel = "1.98.0"\n'
+            'channel = "1.100.0"\n'
             'profile = "minimal"\n'
             'components = ["rustfmt", "clippy"]\n'
             'targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]\n',

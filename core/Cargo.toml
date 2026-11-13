@@ -28,6 +28,7 @@ resolver = "2"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
+rust-version = "1.100"
 
 [workspace.dependencies]
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html", "simd"] }
@@ -40,6 +41,7 @@ version.workspace = true
 edition.workspace = true
 description = "Native Markdown core for MarkDev — parsing, indexing, and search"
 license.workspace = true
+rust-version.workspace = true
 
 [lib]
 name = "markdev"

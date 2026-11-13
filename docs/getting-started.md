@@ -12,10 +12,10 @@ Before building MarkDev, ensure your development machine has the following tools
 
 1. **macOS**: macOS 26.0 or later (Liquid Glass APIs are required for the full theme stack).
 2. **Xcode**: Xcode 27.0, build 27A266a (full installation from the Mac App Store or Apple Developer portal, not just Command Line Tools).
-3. **Rust Toolchain**: Rust 1.98.0 (managed via `rustup`):
+3. **Rust Toolchain**: Rust 1.100.0 (managed via `rustup`):
    ```bash
    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-   rustup toolchain install 1.98.0 --profile minimal \
+   rustup toolchain install 1.100.0 --profile minimal \
      --component rustfmt --component clippy \
      --target aarch64-apple-darwin --target x86_64-apple-darwin
    rustup show active-toolchain
@@ -110,7 +110,7 @@ not a validation command.
 ### CI and release toolchain lock
 
 CI actions are referenced by reviewed commit SHA rather than mutable major or
-branch labels. CI selects Rust 1.98.0 explicitly, and `just
+branch labels. CI selects Rust 1.100.0 explicitly, and `just
 verify-core-toolchain` checks the exact Rust, Cargo, and Just builds. `just
 verify-toolchain` additionally checks XcodeGen 2.45.4 and Xcode 27.0 build
 27A266a. Release builds depend on that complete verifier, so a check that could

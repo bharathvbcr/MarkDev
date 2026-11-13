@@ -298,8 +298,8 @@ ci-core: verify-core-toolchain check-site test-release fmt-check lint-core test-
 verify-core-toolchain:
     #!/usr/bin/env zsh
     set -euo pipefail
-    expected_rust='rustc 1.98.0 (88d9e12ae 2026-08-18)'
-    expected_cargo='cargo 1.98.0 (797e8a9bc 2026-08-05)'
+    expected_rust='rustc 1.100.0 (0ef1bc386 2026-11-09)'
+    expected_cargo='cargo 1.100.0 (3acc79c0c 2026-11-05)'
     expected_just='just 1.58.0'
     actual_rust=$(rustc --version)
     actual_cargo=$(cargo --version)

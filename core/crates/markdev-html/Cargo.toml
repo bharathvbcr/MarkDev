@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 description = "Safe HTML rendering of MarkDev's Markdown dialect: browser-ready export, vault sites, and embeddable fragments"
 license.workspace = true
+rust-version.workspace = true
 
 [features]
 default = ["mathml"]
