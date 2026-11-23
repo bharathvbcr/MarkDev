@@ -33,17 +33,21 @@ EXPECTED_PRIVACY_MANIFEST = {
 RELEASE_ARCHITECTURES = ("arm64", "x86_64")
 RELEASE_DERIVED_DATA = "build/DerivedData/Release"
 RELEASE_MINIMUM_MACOS = "26.0"
-RELEASE_SDK_VERSION = "27.0"
+RELEASE_XCODE_MAJOR = "27"
+RELEASE_SDK_MAJOR = "27"
 AUTOMATED_DISTRIBUTION = MappingProxyType({
     "signature": "ad-hoc",
     "hardened_runtime": False,
     "notarized": False,
 })
 RELEASE_TOOLCHAIN = MappingProxyType({
-    "xcode": "2700",
-    "xcode_build": "27A266a",
-    "sdk_build": "26A425",
+    "xcode_major": RELEASE_XCODE_MAJOR,
+    "sdk_major": RELEASE_SDK_MAJOR,
 })
+_XCODE_CODE_RE = re.compile(rf"^{RELEASE_XCODE_MAJOR}[0-9]{{2}}$")
+_XCODE_BUILD_RE = re.compile(rf"^{RELEASE_XCODE_MAJOR}[A-Za-z0-9]+$")
+_SDK_VERSION_RE = re.compile(rf"^{RELEASE_SDK_MAJOR}(?:\.[0-9]+)*$")
+_SDK_BUILD_RE = re.compile(r"^[0-9]{2}[A-Za-z][0-9A-Za-z]+$")
 EXPECTED_MAIN_FINDER_METADATA = {
     "CFBundleName": "MarkDev",
     "CFBundleDisplayName": "MarkDev",
@@ -90,25 +94,19 @@ EXPECTED_MAIN_FINDER_METADATA = {
         },
     ],
 }
-RESOURCE_BUNDLE_TOOLCHAIN_METADATA = {
+RESOURCE_BUNDLE_STATIC_METADATA = {
     "CFBundlePackageType": "BNDL",
     "CFBundleSupportedPlatforms": ["MacOSX"],
-    "DTPlatformBuild": "26A425",
     "DTPlatformName": "macosx",
-    "DTPlatformVersion": "27.0",
-    "DTSDKBuild": "26A425",
-    "DTSDKName": "macosx27.0",
-    "DTXcode": "2700",
-    "DTXcodeBuild": "27A266a",
 }
 SWIFTMATH_RESOURCE_METADATA = {
-    **RESOURCE_BUNDLE_TOOLCHAIN_METADATA,
+    **RESOURCE_BUNDLE_STATIC_METADATA,
     "CFBundleIdentifier": "swiftmath.SwiftMath.resources",
     "CFBundleName": "SwiftMath_SwiftMath",
     "LSMinimumSystemVersion": "12.0",
 }
 SWIFTTERM_RESOURCE_METADATA = {
-    **RESOURCE_BUNDLE_TOOLCHAIN_METADATA,
+    **RESOURCE_BUNDLE_STATIC_METADATA,
     "CFBundleIdentifier": "swiftterm.SwiftTerm.resources",
     "CFBundleName": "SwiftTerm_SwiftTerm",
     "LSMinimumSystemVersion": "12.0",
@@ -258,12 +256,32 @@ def verify_quicklook_link_surface(executable):
                 f"Quick Look executable retains forbidden process authority: {symbol}")
 
 
+def _validate_toolchain_provenance(xcode_code, xcode_build, sdk_build, path):
+    if not isinstance(xcode_code, str) or _XCODE_CODE_RE.fullmatch(xcode_code) is None:
+        raise ReleaseError(
+            f"{path}: DTXcode is {xcode_code!r}; expected Xcode {RELEASE_XCODE_MAJOR}.x (27xx)"
+        )
+    if not isinstance(xcode_build, str) or _XCODE_BUILD_RE.fullmatch(xcode_build) is None:
+        raise ReleaseError(
+            f"{path}: DTXcodeBuild is {xcode_build!r}; expected Xcode {RELEASE_XCODE_MAJOR}.x build ({RELEASE_XCODE_MAJOR}*)"
+        )
+    if not isinstance(sdk_build, str) or _SDK_BUILD_RE.fullmatch(sdk_build) is None:
+        raise ReleaseError(
+            f"{path}: DTSDKBuild is {sdk_build!r}; expected a valid macOS SDK build identifier"
+        )
+    return {
+        "xcode": xcode_code,
+        "xcode_build": xcode_build,
+        "sdk_build": sdk_build,
+    }
+
+
 def verify_macho_build_version(executable):
     expected = {
         "platform": "MACOS",
         "minos": RELEASE_MINIMUM_MACOS,
-        "sdk": RELEASE_SDK_VERSION,
     }
+    observed_sdks = set()
     for architecture in RELEASE_ARCHITECTURES:
         output = run(
             "vtool", "-show-build", "-arch", architecture, str(executable)
@@ -288,6 +306,18 @@ def verify_macho_build_version(executable):
                     f"{executable}: {architecture} {field} is {observed}; "
                     f"expected {[value]}"
                 )
+        sdks = re.findall(r"(?m)^\s*sdk\s+(\S+)\s*$", block)
+        if len(sdks) != 1 or _SDK_VERSION_RE.fullmatch(sdks[0]) is None:
+            raise ReleaseError(
+                f"{executable}: {architecture} sdk is {sdks}; "
+                f"expected macOS {RELEASE_SDK_MAJOR}.x SDK"
+            )
+        observed_sdks.add(sdks[0])
+    if len(observed_sdks) != 1:
+        raise ReleaseError(
+            f"{executable}: architecture slices disagree on SDK version: {sorted(observed_sdks)}"
+        )
+    return next(iter(observed_sdks))
 
 
 def verify_privacy_manifest(path):
@@ -352,13 +382,39 @@ def verify_plist_metadata(path, expected, owner):
             raise ReleaseError(
                 f"{path}: {key} is {info.get(key)!r}; expected {value!r}"
             )
+    toolchain = _validate_toolchain_provenance(
+        info.get("DTXcode"),
+        info.get("DTXcodeBuild"),
+        info.get("DTSDKBuild"),
+        path,
+    )
+    platform_version = info.get("DTPlatformVersion")
+    if (
+        not isinstance(platform_version, str)
+        or _SDK_VERSION_RE.fullmatch(platform_version) is None
+    ):
+        raise ReleaseError(
+            f"{path}: DTPlatformVersion is {platform_version!r}; "
+            f"expected macOS {RELEASE_SDK_MAJOR}.x"
+        )
+    if info.get("DTPlatformBuild") != toolchain["sdk_build"]:
+        raise ReleaseError(
+            f"{path}: DTPlatformBuild {info.get('DTPlatformBuild')!r} does not match "
+            f"DTSDKBuild {toolchain['sdk_build']!r}"
+        )
+    expected_sdk_name = f"macosx{platform_version}"
+    if info.get("DTSDKName") != expected_sdk_name:
+        raise ReleaseError(
+            f"{path}: DTSDKName is {info.get('DTSDKName')!r}; expected {expected_sdk_name!r}"
+        )
+    return toolchain, platform_version
 
 
 def verify_math_resource_bundle(path, owner):
     require_children(path, {"Contents"}, owner)
     contents = path / "Contents"
     require_children(contents, {"Info.plist", "Resources"}, f"{owner}/Contents")
-    verify_plist_metadata(
+    provenance = verify_plist_metadata(
         contents / "Info.plist", SWIFTMATH_RESOURCE_METADATA, owner
     )
     resources = contents / "Resources"
@@ -367,6 +423,7 @@ def verify_math_resource_bundle(path, owner):
     require_children(fonts, MATH_FONT_PAYLOAD, f"{owner} math font payload")
     for name in MATH_FONT_PAYLOAD:
         require_regular_file(fonts / name, f"{owner} math font payload")
+    return provenance
 
 
 def verify_swiftterm_resource_bundle(path):
@@ -374,12 +431,13 @@ def verify_swiftterm_resource_bundle(path):
     require_children(path, {"Contents"}, owner)
     contents = path / "Contents"
     require_children(contents, {"Info.plist", "Resources"}, f"{owner}/Contents")
-    verify_plist_metadata(
+    provenance = verify_plist_metadata(
         contents / "Info.plist", SWIFTTERM_RESOURCE_METADATA, owner
     )
     resources = contents / "Resources"
     require_children(resources, {"default.metallib"}, f"{owner}/Contents/Resources")
     require_regular_file(resources / "default.metallib", f"{owner} Metal library")
+    return provenance
 
 
 def verify_automated_signature(bundle):
@@ -437,11 +495,19 @@ def verify_bundle(app, expected, signature_verifier=verify_automated_signature):
         contents / "_CodeSignature", {"CodeResources"}, "MarkDev.app code signature")
     require_regular_file(
         contents / "_CodeSignature/CodeResources", "MarkDev.app code signature")
-    verify_math_resource_bundle(
-        contents / "Resources/SwiftMath_SwiftMath.bundle",
-        "MarkDev SwiftMath_SwiftMath.bundle",
-    )
-    verify_swiftterm_resource_bundle(contents / "Resources/SwiftTerm_SwiftTerm.bundle")
+    resource_provenance = [
+        (
+            "MarkDev SwiftMath_SwiftMath.bundle",
+            verify_math_resource_bundle(
+                contents / "Resources/SwiftMath_SwiftMath.bundle",
+                "MarkDev SwiftMath_SwiftMath.bundle",
+            ),
+        ),
+        (
+            "SwiftTerm_SwiftTerm.bundle",
+            verify_swiftterm_resource_bundle(contents / "Resources/SwiftTerm_SwiftTerm.bundle"),
+        ),
+    ]
     for architecture in RELEASE_ARCHITECTURES:
         main_entitlements = signed_entitlements(app, architecture)
         if main_entitlements:
@@ -479,10 +545,13 @@ def verify_bundle(app, expected, signature_verifier=verify_automated_signature):
         quicklook / "Contents/_CodeSignature/CodeResources",
         "MarkDevQuickLook code signature",
     )
-    verify_math_resource_bundle(
-        quicklook / "Contents/Resources/SwiftMath_SwiftMath.bundle",
+    resource_provenance.append((
         "MarkDevQuickLook SwiftMath_SwiftMath.bundle",
-    )
+        verify_math_resource_bundle(
+            quicklook / "Contents/Resources/SwiftMath_SwiftMath.bundle",
+            "MarkDevQuickLook SwiftMath_SwiftMath.bundle",
+        ),
+    ))
     required_quicklook = {
         "com.apple.security.app-sandbox": True,
         "com.apple.security.files.user-selected.read-only": True,
@@ -551,6 +620,8 @@ def verify_bundle(app, expected, signature_verifier=verify_automated_signature):
          "MarkDevKit", "FMWK",
          app / "Contents/Frameworks/MarkDevKit.framework/Versions/A/Resources/PrivacyInfo.xcprivacy"),
     ]
+    active_toolchain = None
+    active_sdk = None
     for path, executable, identifier, executable_name, package_type, privacy_manifest in bundles:
         require_regular_file(path, f"{identifier} Info.plist")
         with path.open("rb") as stream:
@@ -569,18 +640,43 @@ def verify_bundle(app, expected, signature_verifier=verify_automated_signature):
                            "CFBundleIdentifier": identifier,
                            "CFBundleExecutable": executable_name,
                            "CFBundlePackageType": package_type,
-                           "DTXcode": RELEASE_TOOLCHAIN["xcode"],
-                           "DTXcodeBuild": RELEASE_TOOLCHAIN["xcode_build"],
-                           "DTSDKBuild": RELEASE_TOOLCHAIN["sdk_build"],
-                           "LSMinimumSystemVersion": "26.0"}.items():
+                           "LSMinimumSystemVersion": RELEASE_MINIMUM_MACOS}.items():
             if info.get(key) != value:
                 raise ReleaseError(f"{path}: {key} is {info.get(key)!r}; expected {value!r}")
+        bundle_toolchain = _validate_toolchain_provenance(
+            info.get("DTXcode"),
+            info.get("DTXcodeBuild"),
+            info.get("DTSDKBuild"),
+            path,
+        )
+        if active_toolchain is None:
+            active_toolchain = bundle_toolchain
+        elif bundle_toolchain != active_toolchain:
+            raise ReleaseError(
+                f"{path}: toolchain {bundle_toolchain} does not match main app {active_toolchain}"
+            )
         require_regular_file(executable, f"{identifier} executable")
         require_exact_release_architectures(
             run("lipo", "-archs", str(executable)).stdout.split(),
             executable,
         )
-        verify_macho_build_version(executable)
+        executable_sdk = verify_macho_build_version(executable)
+        if active_sdk is None:
+            active_sdk = executable_sdk
+        elif executable_sdk != active_sdk:
+            raise ReleaseError(
+                f"{executable}: SDK {executable_sdk!r} does not match {active_sdk!r}"
+            )
+
+    for resource_owner, (resource_toolchain, resource_sdk) in resource_provenance:
+        if resource_toolchain != active_toolchain:
+            raise ReleaseError(
+                f"{resource_owner}: toolchain {resource_toolchain} does not match main app {active_toolchain}"
+            )
+        if resource_sdk != active_sdk:
+            raise ReleaseError(
+                f"{resource_owner}: SDK {resource_sdk!r} does not match main executable SDK {active_sdk!r}"
+            )
 
     with (quicklook / "Contents/Info.plist").open("rb") as stream:
         quicklook_info = plistlib.load(stream)
@@ -597,6 +693,7 @@ def verify_bundle(app, expected, signature_verifier=verify_automated_signature):
     }
     if quicklook_info.get("NSExtension") != expected_extension:
         raise ReleaseError("Quick Look extension registration metadata does not match the release contract")
+    return active_toolchain
 
 
 def _file_state(info):
@@ -880,9 +977,9 @@ def _verified_archive(archive, expected):
             if app.is_symlink() or not app.is_dir():
                 raise ReleaseError(
                     "release archive does not contain a regular MarkDev.app bundle")
-            verify_bundle(app, expected)
+            toolchain = verify_bundle(app, expected)
 
-        yield sha, archive_size
+        yield sha, archive_size, toolchain
         _require_open_file_unchanged(
             archive,
             descriptor,
@@ -895,8 +992,8 @@ def _verified_archive(archive, expected):
 
 
 def verify_archive(archive, expected):
-    with _verified_archive(archive, expected) as result:
-        return result
+    with _verified_archive(archive, expected) as (sha, archive_size, _toolchain):
+        return sha, archive_size
 
 
 def asset_directory(tag):
@@ -1085,13 +1182,13 @@ def _remove_stale_generation(path):
     return True
 
 
-def _required_manifest(expected, archive, sha):
+def _required_manifest(expected, archive, sha, toolchain):
     return {
         **expected,
         "architectures": list(RELEASE_ARCHITECTURES),
         "minimum_macos": RELEASE_MINIMUM_MACOS,
         "distribution": dict(AUTOMATED_DISTRIBUTION),
-        "toolchain": dict(RELEASE_TOOLCHAIN),
+        "toolchain": dict(toolchain),
         "archive": archive.name,
         "sha256": sha,
     }
@@ -1164,7 +1261,7 @@ def _verify_generation(directory, tag, expected):
         (manifest, "release manifest"),
     ):
         _require_private_regular_file(path, label)
-    with _verified_archive(archive, expected) as (sha, archive_size):
+    with _verified_archive(archive, expected) as (sha, archive_size, toolchain):
         if archive_size <= 0 or archive_size > MAX_RELEASE_ARCHIVE_BYTES:
             raise ReleaseError(
                 f"release archive size is outside the allowed range: {archive_size}"
@@ -1180,7 +1277,7 @@ def _verify_generation(directory, tag, expected):
             "release manifest",
         )
         recorded = _load_release_manifest(manifest_contents)
-        required = _required_manifest(expected, archive, sha)
+        required = _required_manifest(expected, archive, sha, toolchain)
         try:
             recorded_checksum = checksum_contents.decode("utf-8")
         except UnicodeDecodeError as error:
@@ -1359,7 +1456,7 @@ def _stage_locked(tag):
     if not products or not Path(products).is_absolute():
         raise ReleaseError("BUILT_PRODUCTS_DIR must be an absolute directory")
     app = Path(products) / "MarkDev.app"
-    verify_bundle(app, expected)
+    toolchain = verify_bundle(app, expected)
     dist = Path("dist")
     _ensure_real_directory(dist)
     directory = tempfile.mkdtemp(prefix=f".stage-{asset_stem(tag)}.", dir=dist)
@@ -1380,7 +1477,7 @@ def _stage_locked(tag):
     checksum.write_text(f"{sha}  {archive.name}\n")
     _publication_checkpoint("checksum-ready")
     manifest.write_text(
-        json.dumps(_required_manifest(expected, archive, sha), indent=2) + "\n"
+        json.dumps(_required_manifest(expected, archive, sha, toolchain), indent=2) + "\n"
     )
     _publication_checkpoint("manifest-ready")
     _verify_generation(staging, tag, expected)

@@ -452,7 +452,7 @@ class ProjectVersionTests(unittest.TestCase):
         self.assertIn("runs-on: ${{ matrix.runner }}", body)
 
     def test_app_jobs_run_on_an_image_that_ships_the_pinned_xcode(self):
-        # `just verify-toolchain` pins Xcode 27.0 (27A266a). The `macos-26`
+        # `just verify-toolchain` pins Xcode 27.x. The `macos-26`
         # images top out at Xcode 26.x, so an app job there fails at Xcode
         # selection and never builds or tests anything. `xcode-27` is arm64
         # only: no hosted Intel image carries Xcode 27, so the app suite has

@@ -11,7 +11,7 @@ Looking to use the app? Start with the [user guide](user-guide.md). For versions
 Before building MarkDev, ensure your development machine has the following tools installed:
 
 1. **macOS**: macOS 26.0 or later (Liquid Glass APIs are required for the full theme stack).
-2. **Xcode**: Xcode 27.0, build 27A266a (full installation from the Mac App Store or Apple Developer portal, not just Command Line Tools).
+2. **Xcode**: Xcode 27.x (full installation from the Mac App Store or Apple Developer portal, not just Command Line Tools).
 3. **Rust Toolchain**: Rust 1.100.0 (managed via `rustup`):
    ```bash
    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
@@ -24,7 +24,7 @@ Before building MarkDev, ensure your development machine has the following tools
    `rust-toolchain.toml` selects the repository toolchain without mutating your
    global Rust default.
 4. **Build Tools**: CI and release validation require `just` 1.58.0 and
-   XcodeGen 2.45.4. Release publication additionally requires `gh 2.95.0`.
+   XcodeGen >= 2.45.4 (CI installs pinned 2.45.4). Release publication additionally requires `gh 2.95.0`.
 
 Install XcodeGen from its official
 [2.45.4 release archive](https://github.com/yonaskolb/XcodeGen/releases/download/2.45.4/xcodegen.zip).
@@ -112,9 +112,9 @@ not a validation command.
 CI actions are referenced by reviewed commit SHA rather than mutable major or
 branch labels. CI selects Rust 1.100.0 explicitly, and `just
 verify-core-toolchain` checks the exact Rust, Cargo, and Just builds. `just
-verify-toolchain` additionally checks XcodeGen 2.45.4 and Xcode 27.0 build
-27A266a. Release builds depend on that complete verifier, so a check that could
-not run cannot look like an approved release input.
+verify-toolchain` additionally checks XcodeGen >= 2.45.4 and Xcode 27.x. Release
+builds depend on that complete verifier, so a check that could not run cannot
+look like an approved release input.
 
 CI downloads checksum-pinned Just and XcodeGen binaries through the canonical
 `tools/ci/install-pinned-tools.sh` helper. Local package managers may install
