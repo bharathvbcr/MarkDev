@@ -10,6 +10,7 @@ members = [
     "crates/markdev-highlight",
     "crates/markdev-html",
     "crates/markdev-vault",
+    "crates/markdev-sync",
 ]
 # Every member, so a bare `cargo test` / `cargo clippy` in core/ — what the
 # justfile and CI run — still covers the module crates' own unit tests. With a
@@ -21,6 +22,7 @@ default-members = [
     "crates/markdev-highlight",
     "crates/markdev-html",
     "crates/markdev-vault",
+    "crates/markdev-sync",
 ]
 resolver = "2"
 
