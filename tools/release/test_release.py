@@ -1087,7 +1087,7 @@ release.stage("v0.1.4")
     def test_manifest_contract_constants_are_immutable(self):
         cases = (
             (release_module.AUTOMATED_DISTRIBUTION, "signature", "ad-hoc"),
-            (release_module.RELEASE_TOOLCHAIN, "xcode", "2700"),
+            (release_module.RELEASE_TOOLCHAIN, "xcode_major", "27"),
         )
         for values, key, expected in cases:
             with self.subTest(key=key):
@@ -1579,6 +1579,118 @@ release.stage("v0.1.4")
         self.state(api_fail=True)
         self.assertNotEqual(self.attach().returncode, 0)
         self.assertFalse(any(command[:3] == ["gh", "release", "create"] for command in self.commands()))
+
+    def _set_all_bundles_toolchain(self, xcode_code, xcode_build, sdk_build, sdk_version):
+        for plist_path in self.plists:
+            info = plistlib.loads(plist_path.read_bytes())
+            info["DTXcode"] = xcode_code
+            info["DTXcodeBuild"] = xcode_build
+            info["DTSDKBuild"] = sdk_build
+            plist_path.write_bytes(plistlib.dumps(info))
+        resource_plists = (
+            self.app / "Contents/Resources/SwiftMath_SwiftMath.bundle/Contents/Info.plist",
+            self.app / "Contents/PlugIns/MarkDevQuickLook.appex/Contents/Resources/SwiftMath_SwiftMath.bundle/Contents/Info.plist",
+            self.app / "Contents/Resources/SwiftTerm_SwiftTerm.bundle/Contents/Info.plist",
+        )
+        for plist_path in resource_plists:
+            info = plistlib.loads(plist_path.read_bytes())
+            info["DTXcode"] = xcode_code
+            info["DTXcodeBuild"] = xcode_build
+            info["DTSDKBuild"] = sdk_build
+            info["DTPlatformBuild"] = sdk_build
+            info["DTPlatformVersion"] = sdk_version
+            info["DTSDKName"] = f"macosx{sdk_version}"
+            plist_path.write_bytes(plistlib.dumps(info))
+        self.state(sdk=sdk_version)
+
+    def test_xcode_27_minor_releases_pass_and_record_active_toolchain(self):
+        for xcode_code, xcode_build, sdk_build, sdk_version in (
+            ("2710", "27A9275", "26A999", "27.1"),
+            ("2720", "27B52", "26B118", "27.2"),
+        ):
+            with self.subTest(xcode_build=xcode_build):
+                self._set_all_bundles_toolchain(xcode_code, xcode_build, sdk_build, sdk_version)
+                stage = self.run_recipe("release-stage")
+                self.assertEqual(stage.returncode, 0, stage.stderr)
+                verify = self.run_recipe("release-verify")
+                self.assertEqual(verify.returncode, 0, verify.stderr)
+                manifest = json.loads(self.staged_asset(".json").read_text())
+                self.assertEqual(manifest["toolchain"], {
+                    "xcode": xcode_code,
+                    "xcode_build": xcode_build,
+                    "sdk_build": sdk_build,
+                })
+
+    def test_xcode_outside_27_family_is_rejected(self):
+        for xcode_code, xcode_build, sdk_build, sdk_version in (
+            ("2640", "26C10", "26A425", "26.4"),
+            ("2800", "28A10", "28A100", "28.0"),
+        ):
+            with self.subTest(xcode_build=xcode_build):
+                self._set_all_bundles_toolchain(xcode_code, xcode_build, sdk_build, sdk_version)
+                self.assertNotEqual(self.run_recipe("release-stage").returncode, 0)
+
+    def test_cross_bundle_toolchain_mismatch_between_valid_27x_builds_is_rejected(self):
+        for index in (1, 2):
+            with self.subTest(bundle_index=index):
+                original = self.plists[index].read_bytes()
+                self.change_plist(index, "DTXcodeBuild", "27B52")
+                self.change_plist(index, "DTXcode", "2720")
+                try:
+                    self.assertNotEqual(self.run_recipe("release-stage").returncode, 0)
+                finally:
+                    self.plists[index].write_bytes(original)
+        resource = self.app / "Contents/Resources/SwiftTerm_SwiftTerm.bundle/Contents/Info.plist"
+        original_resource = resource.read_bytes()
+        changed = plistlib.loads(original_resource)
+        changed["DTXcode"] = "2720"
+        changed["DTXcodeBuild"] = "27B52"
+        resource.write_bytes(plistlib.dumps(changed))
+        try:
+            self.assertNotEqual(self.run_recipe("release-stage").returncode, 0)
+        finally:
+            resource.write_bytes(original_resource)
+
+    def test_verify_toolchain_recipe_accepts_27x_and_newer_xcodegen(self):
+        script_lines = []
+        in_recipe = False
+        for line in (REPO / "justfile").read_text().splitlines():
+            if line.startswith("verify-toolchain:"):
+                in_recipe = True
+                continue
+            if in_recipe:
+                if line and not line.startswith("    "):
+                    break
+                if line.startswith("    #!/usr/bin/env zsh"):
+                    continue
+                script_lines.append(line[4:])
+        recipe_script = "\n".join(script_lines) + "\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir()
+            for name in ("xcodegen", "xcodebuild"):
+                stub = bin_dir / name
+                stub.write_text(
+                    "#!/usr/bin/env python3\nimport os, sys\nprint(os.environ['FAKE_' + os.path.basename(sys.argv[0]).upper()])\n"
+                )
+                stub.chmod(0o755)
+            base_env = {"PATH": f"{bin_dir}:/usr/bin:/bin:/usr/sbin:/sbin"}
+            for xg, xc, want in (
+                ("Version: 2.45.4", "Xcode 27.0\nBuild version 27A266a", 0),
+                ("Version: 2.45.4", "Xcode 27.1\nBuild version 27A9275", 0),
+                ("Version: 2.47.0", "Xcode 27.2\nBuild version 27B52", 0),
+                ("Version: 2.45.3", "Xcode 27.2\nBuild version 27B52", 1),
+                ("Version: 2.47.0", "Xcode 26.6\nBuild version 26C10", 1),
+                ("Version: 2.47.0", "Xcode 28.0\nBuild version 28A1", 1),
+            ):
+                with self.subTest(xg=xg, xc=xc):
+                    res = subprocess.run(
+                        ["zsh", "-c", recipe_script],
+                        env={**base_env, "FAKE_XCODEGEN": xg, "FAKE_XCODEBUILD": xc},
+                        text=True,
+                        capture_output=True,
+                    )
+                    self.assertEqual(res.returncode, want, res.stderr or res.stdout)
 
 
 if __name__ == "__main__":

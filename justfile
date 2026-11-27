@@ -343,17 +343,24 @@ verify-release-toolchain: verify-toolchain verify-github-cli
 verify-toolchain: verify-core-toolchain
     #!/usr/bin/env zsh
     set -euo pipefail
-    expected_xcodegen='Version: 2.45.4'
+    min_xcodegen='2.45.4'
     actual_xcodegen=$(xcodegen --version)
-    if [[ "$actual_xcodegen" != "$expected_xcodegen" ]]; then
-        echo "XcodeGen mismatch: expected $expected_xcodegen, got $actual_xcodegen" >&2
+    if [[ ! "$actual_xcodegen" =~ '^Version: ([0-9]+\.[0-9]+\.[0-9]+)$' ]]; then
+        echo "XcodeGen mismatch: expected Version: >= $min_xcodegen, got $actual_xcodegen" >&2
+        exit 1
+    fi
+    xcodegen_semver="${match[1]}"
+    IFS=. read -r xg_major xg_minor xg_patch <<< "$xcodegen_semver"
+    if (( 10#$xg_major < 2 || (10#$xg_major == 2 && (10#$xg_minor < 45 || (10#$xg_minor == 45 && 10#$xg_patch < 4))) )); then
+        echo "XcodeGen mismatch: expected Version: >= $min_xcodegen, got $actual_xcodegen" >&2
         exit 1
     fi
     version=$(xcodebuild -version)
-    expected_version=$'Xcode 27.0\nBuild version 27A266a'
-    if [[ "$version" != "$expected_version" ]]; then
-        echo "Xcode toolchain mismatch; expected:" >&2
-        echo "$expected_version" >&2
+    xcode_line=$(print -r -- "$version" | sed -n '1p')
+    build_line=$(print -r -- "$version" | sed -n '2p')
+    expected_xcode_major='27'
+    if [[ ! "$xcode_line" =~ "^Xcode ${expected_xcode_major}(\.[0-9]+)*$" ]] || [[ ! "$build_line" =~ "^Build version ${expected_xcode_major}[A-Za-z0-9]+$" ]]; then
+        echo "Xcode toolchain mismatch; expected: Xcode ${expected_xcode_major}.x / Build version ${expected_xcode_major}*" >&2
         echo "selected toolchain reports:" >&2
         echo "$version" >&2
         exit 1
