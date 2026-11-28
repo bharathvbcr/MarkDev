@@ -289,7 +289,7 @@ clean:
     cd core && cargo clean
     rm -rf build/ app/MarkDev/Assets.xcassets app/MarkDev/Resources
 
-check: check-site test-release fmt-check lint-core test
+check: check-site check-specs test-release fmt-check lint-core test
 
 # Run full CI suite locally (matches GitHub Actions CI workflow)
 ci-core: verify-core-toolchain check-site test-release fmt-check lint-core test-core test-core-features build-core
@@ -368,7 +368,7 @@ verify-toolchain: verify-core-toolchain
     echo "$actual_xcodegen"
     echo "$version"
 
-ci-local: verify-toolchain ci-core test-app build-release
+ci-local: verify-toolchain check-specs ci-core test-app build-release
 
 ci: ci-local
 
@@ -376,6 +376,12 @@ ci: ci-local
 
 check-site:
     python3 tools/docs/check_site.py
+
+# Validate every DevCouncil 7-layer specification under specs/. Needs the
+# `devcouncil` binary on PATH and fails loudly without it; local only, since
+# CI runners do not carry the binary.
+check-specs:
+    devcouncil spec validate --all --strict
 
 check-docs: check-site
     cd core && cargo test --locked --test docs_contract

@@ -1,0 +1,49 @@
+# Contract: MarkDev host surfaces and persisted-state bounds
+#
+# Not an OpenAPI document: MarkDev exposes no network service. This lists the
+# host-facing contracts of the Swift side: what the Quick Look extension is
+# allowed to contain, which files MarkDev persists and with what bounds, and
+# the subprocess it may spawn. Sources: project.yml, app/MarkDevQuickLook/,
+# app/MarkDevKit/{Workspace,Splits,Harness,Diagnostics}/.
+quicklook_extension:
+  bundle_id: dev.markdev.MarkDev.QuickLook
+  point: com.apple.quicklook.preview
+  content_types: [net.daringfireball.markdown, dev.markdev.markdown-extended]
+  sandbox: true
+  entitlements: [com.apple.security.app-sandbox, com.apple.security.files.user-selected.read-only]
+  compilation_condition: MARKDEV_QUICKLOOK
+  links: [libmarkdev, SwiftMath, BeautifulMermaid]
+  does_not_link: [MarkDevKit, SwiftTerm]
+  source_roots: [app/MarkDevKit/Core, app/MarkDevKit/Editor, app/MarkDevKit/Render, app/MarkDevQuickLook]
+  reader: app/MarkDevQuickLook/QuickLookFileReader.swift   # refuses symlinks, FIFOs, directories; limit+1 refused
+persisted_state:
+  session:
+    owner: app/MarkDevKit/Workspace/SessionState.swift
+    max_documents_per_pane: 32
+    max_documents: 256
+    max_url_bytes: 16384
+    max_encoded_bytes: 1048576
+    max_json_nesting_depth: 128
+  split_layout:
+    owner: app/MarkDevKit/Splits/SplitLayout.swift
+    max_panes: 16
+    max_depth: 15
+    max_children_per_split: 12
+  recovery_journal:
+    owner: app/MarkDevKit/Workspace/RecoveryJournal.swift
+    max_entries: 256
+    phases: [preparing, staged, publishing, committed, indeterminate]
+    integrity: sha256 corruption check only; not authentication against a same-user attacker
+harness_subprocess:
+  executable: manvi            # located from a GUI by app/MarkDevKit/Harness/HarnessLocator.swift
+  mode: "manvi run --json"     # NDJSON events on stdout
+  max_input_bytes: 1048576
+  max_transcript_bytes: 4194304
+  max_buffered_stdout_bytes: 524288
+  max_buffered_stderr_bytes: 131072
+  max_events: 20000
+  exit_statuses:
+    0: finished
+    1: failed
+    2: step ceiling ended the turn
+    3: output cap cut the answer off
