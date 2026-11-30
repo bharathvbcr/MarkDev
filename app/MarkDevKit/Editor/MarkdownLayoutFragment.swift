@@ -209,6 +209,24 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
     /// ``refreshRenderedContentIfStale(using:)`` close that gap.
     var renderedContent: RenderedContent?
 
+    /// True while `renderedContent` is a size reservation and the bitmap is
+    /// still being rasterised off the main actor.
+    var renderPending = false
+
+    /// Ticket of the raster this fragment is waiting on. A newer resolve
+    /// replaces it, and the older completion then does nothing.
+    var rasterTicket: UInt64 = 0
+
+    /// Character range this fragment was built for, so a finished raster can
+    /// invalidate that range and re-offer its zoom chip.
+    var sourceCharacterRange: NSRange?
+
+    /// A reserved band with no bitmap yet. Drawing paints a filled panel here
+    /// so the wait is not an empty gap.
+    var reservesPendingBand: Bool {
+        renderPending && renderedContent?.cgImage == nil && (renderedContent?.size.height ?? 0) > 0
+    }
+
     /// The ``BlockDecorationPaletteStore`` generation this fragment's rendered
     /// content was resolved under.
     ///
@@ -280,7 +298,7 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
     var copyConfirmed = false
 
     /// Height the rendered content needs, including its own padding.
-    private var contentHeight: CGFloat {
+    var contentHeight: CGFloat {
         // A drawn table row stands in for text that has been collapsed to
         // nothing, so the row's whole height is the fragment's to add.
         if let tableRow { return tableRow.height }
@@ -1201,6 +1219,17 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
 
     /// Draws a formula, diagram, or image where the source text would be.
     private func drawRenderedContent(in context: CGContext, at point: CGPoint) {
+        if reservesPendingBand, let rendered = renderedContent {
+            drawPendingBand(
+                CGRect(
+                    x: point.x + Metrics.blockPadding,
+                    y: point.y + contentTop,
+                    width: rendered.size.width,
+                    height: rendered.size.height),
+                in: context)
+            return
+        }
+
         if let rendered = renderedContent, let image = rendered.cgImage,
             let local = renderedContentRect
         {
@@ -1231,6 +1260,32 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
             drawFailure(
                 failure.reason, in: context, at: CGPoint(x: point.x, y: point.y + contentTop))
         }
+    }
+
+    /// Filled panel standing in for a bitmap that is still rasterising.
+    ///
+    /// The height is the placeholder's, so a vector whose header size matches
+    /// the draw does not move when the pixels arrive. A diagram's cropped
+    /// size is not known yet; this band is short on purpose, and the fragment
+    /// is relaid out — that fragment only — when the real picture lands.
+    private func drawPendingBand(_ rect: CGRect, in context: CGContext) {
+        guard let palette else { return }
+        context.saveGState()
+        defer { context.restoreGState() }
+        context.addPath(
+            CGPath(
+                roundedRect: rect, cornerWidth: Metrics.cornerRadius,
+                cornerHeight: Metrics.cornerRadius, transform: nil))
+        context.setFillColor(palette.codeBackground)
+        context.fillPath()
+        let inset = rect.insetBy(dx: 0.5, dy: 0.5)
+        context.addPath(
+            CGPath(
+                roundedRect: inset, cornerWidth: Metrics.cornerRadius,
+                cornerHeight: Metrics.cornerRadius, transform: nil))
+        context.setStrokeColor(palette.codeBorder)
+        context.setLineWidth(1)
+        context.strokePath()
     }
 
     /// Names the kind of content that failed, so a library's own error message

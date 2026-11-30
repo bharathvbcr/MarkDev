@@ -18,11 +18,12 @@ import AppKit
 /// scrolling onto it*, which is the one moment it is most visible. A Mermaid
 /// graph is tens of milliseconds; several in a row is a stutter.
 ///
-/// Nothing here renders differently from the on-demand path. It calls
-/// ``RichContentRenderer/render(_:)``, the same entry point the layout
-/// fragment uses, and fills the same shared cache — so a warmed block is not
-/// "prefetched content" that has to be kept in step with anything, it is
-/// simply a cache hit when the fragment asks.
+/// Nothing here renders differently from the on-demand path. The running
+/// warmer awaits ``RichContentRenderer/renderDeferred(_:)``, which is
+/// ``render(_:)`` for a cache hit and an off-main raster for a vector or a
+/// diagram, and fills the same shared cache — so a warmed block is a cache
+/// hit when the fragment asks. ``step()`` still calls ``render(_:)`` so a
+/// test can drive a warm to completion without a clock.
 ///
 /// # What bounds it
 ///
@@ -297,20 +298,15 @@ public final class ContentPrefetcher {
 
     // MARK: - Doing the work
 
-    /// Renders at most one block, and reports whether work remains.
+    /// Picks the next block to render, or reports that this turn is over.
     ///
-    /// One item per call, because every render here happens on the main actor
-    /// and a loop would hold it for as long as the queue is long. Non-image
-    /// items that are already cached, or that are declined, cost less than a
-    /// render, but still count toward ``maximumInspectionsPerStep``. Most of a
-    /// re-warm after a keystroke is exactly those probes, and an unbounded run
-    /// of them can stall the main actor too. An image cache probe opens a file
-    /// to identify its generation, so it ends the turn even on a hit.
-    ///
-    /// Internal rather than private so a test can drive a warm to completion
-    /// without waiting on a clock.
-    @discardableResult
-    func step() -> Bool {
+    /// One render per call. Non-image items that are already cached, or that
+    /// are declined, cost less than a render, but still count toward
+    /// ``maximumInspectionsPerStep``. Most of a re-warm after a keystroke is
+    /// exactly those probes, and an unbounded run of them can stall the main
+    /// actor too. An image cache probe opens a file to identify its
+    /// generation, so it ends the turn even on a hit.
+    private func nextConsumption() -> Consumption {
         var inspections = 0
         while inspections < Self.maximumInspectionsPerStep,
             let (priority, request) = takeNext()
@@ -327,12 +323,12 @@ public final class ContentPrefetcher {
             // descriptor, and an already-refused source must perform no I/O.
             guard Self.sourceIsAdmitted(request.block.source) else {
                 declined += 1
-                if isImageRequest { return hasWork }
+                if isImageRequest { return .done(hasWork) }
                 continue
             }
 
             if renderer.isCached(request) {
-                if isImageRequest { return hasWork }
+                if isImageRequest { return .done(hasWork) }
                 continue
             }
 
@@ -343,15 +339,47 @@ public final class ContentPrefetcher {
                 // on-demand path still renders these when the reader arrives.
                 declined += queuedCount(for: priority) + 1
                 removeAllQueues(for: priority)
-                if isImageRequest { return hasWork }
+                if isImageRequest { return .done(hasWork) }
                 continue
             }
 
+            return .render(request)
+        }
+        return .done(hasWork)
+    }
+
+    private enum Consumption {
+        case done(Bool)
+        case render(RenderRequest)
+    }
+
+    /// Renders at most one block on the caller, and reports whether work remains.
+    ///
+    /// Tests drive this to completion without waiting on a clock. The running
+    /// warmer uses ``stepYielding()``, which awaits the same cache entry
+    /// without holding the main actor across a vector or diagram raster.
+    @discardableResult
+    func step() -> Bool {
+        switch nextConsumption() {
+        case .done(let more):
+            return more
+        case .render(let request):
             _ = renderer.render(request)
             warmed += 1
             return hasWork
         }
-        return hasWork
+    }
+
+    /// One block, with vector and diagram rasters off the main actor.
+    func stepYielding() async -> Bool {
+        switch nextConsumption() {
+        case .done(let more):
+            return more
+        case .render(let request):
+            _ = await renderer.renderDeferred(request)
+            warmed += 1
+            return hasWork
+        }
     }
 
     /// Pops the next request, highest priority first and round-robin within a
@@ -464,7 +492,7 @@ public final class ContentPrefetcher {
             } catch {
                 return
             }
-            while !Task.isCancelled, let prefetcher = self, prefetcher.step() {
+            while !Task.isCancelled, let prefetcher = self, await prefetcher.stepYielding() {
                 do {
                     try await Task.sleep(for: Self.stepPause)
                 } catch {

@@ -2288,6 +2288,7 @@ extension MarkdownTextView: @preconcurrency NSTextLayoutManagerDelegate {
         guard start >= 0, end >= start else { return fragment }
 
         let range = NSRange(location: start, length: end - start)
+        fragment.sourceCharacterRange = range
         fragment.decoration = BlockDecoration.decoration(
             for: range, in: parsed, rendered: renderedBlocks, hidden: hiddenRanges)
         resolveRenderedContent(for: fragment)
@@ -3193,10 +3194,11 @@ extension MarkdownTextView {
 
     /// Renders a fragment's replacement content, if it has any.
     ///
-    /// Done here, on the main actor, rather than inside the fragment:
-    /// typesetting a formula, laying out a graph, and reading an image file
-    /// all need main-actor state, while TextKit may ask a fragment for its
-    /// metrics from anywhere.
+    /// Formulas and raster images are resolved here, on the main actor.
+    /// A vector or a diagram that is not cached reserves its band and finishes
+    /// on ``RichContentRenderer``'s raster lane; the fragment paints that band
+    /// until the bitmap arrives. TextKit may ask a fragment for metrics from
+    /// anywhere, so the fragment only ever holds the finished values.
     func resolveRenderedContent(for fragment: MarkdownLayoutFragment) {
         fragment.htmlFlow = nil
         #if !MARKDEV_QUICKLOOK
@@ -3205,6 +3207,8 @@ extension MarkdownTextView {
         guard let block = fragment.decoration.rendered else {
             fragment.renderedContent = nil
             fragment.renderFailure = nil
+            fragment.renderPending = false
+            fragment.rasterTicket = 0
             return
         }
 
@@ -3231,16 +3235,59 @@ extension MarkdownTextView {
             return
         }
 
-        switch RichContentRenderer.shared.render(renderRequest(for: block)) {
+        #if MARKDEV_QUICKLOOK
+        fragment.renderPending = false
+        fragment.rasterTicket = 0
+        applyRasterResult(
+            RichContentRenderer.shared.render(renderRequest(for: block)), to: fragment)
+        #else
+        switch RichContentRenderer.shared.scheduleRaster(renderRequest(for: block)) {
+        case .immediate(let result):
+            fragment.renderPending = false
+            fragment.rasterTicket = 0
+            applyRasterResult(result, to: fragment)
+        case .pending(let ticket):
+            fragment.renderPending = true
+            fragment.rasterTicket = ticket.id
+            fragment.renderedContent = ticket.placeholder
+            fragment.renderFailure = nil
+            let token = ticket.id
+            Task { @MainActor [weak self, weak fragment] in
+                let result = await RichContentRenderer.shared.finish(ticket)
+                guard let self, let fragment else { return }
+                guard fragment.rasterTicket == token else { return }
+                guard self.isInCurrentLayout(fragment) else { return }
+                let heightBefore = fragment.contentHeight
+                fragment.renderPending = false
+                self.applyRasterResult(result, to: fragment)
+                if let range = fragment.sourceCharacterRange {
+                    self.resolveControls(for: fragment, at: range)
+                }
+                if abs(fragment.contentHeight - heightBefore) > 0.5 {
+                    self.textLayoutManager?.invalidateLayout(for: fragment.rangeInElement)
+                } else {
+                    self.needsDisplay = true
+                }
+            }
+        }
+        #endif
+    }
+
+    /// Writes a finished render onto `fragment`. Alt text, when the block
+    /// has any, is how this surface presents a failure — the cache holds the
+    /// failure itself.
+    private func applyRasterResult(
+        _ result: Result<RenderedContent, RenderFailure>,
+        to fragment: MarkdownLayoutFragment
+    ) {
+        switch result {
         case .success(let content):
             fragment.renderedContent = content
+            fragment.renderFailure = nil
         case .failure(let failure):
-            // Alt text is the author's own description; showing it beats a
-            // bare file name the reader cannot place. Applied here rather than
-            // inside the renderer because it is how this surface *presents* a
-            // failure — the cache holds the failure itself, so the prefetcher
-            // and the fragment still share one answer.
-            if case .image(let alt) = block.kind, !alt.isEmpty {
+            fragment.renderedContent = nil
+            fragment.renderPending = false
+            if case .image(let alt) = fragment.decoration.rendered?.kind, !alt.isEmpty {
                 fragment.renderFailure = RenderFailure(reason: "\(alt) — \(failure.reason)")
             } else {
                 fragment.renderFailure = failure
