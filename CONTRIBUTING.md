@@ -25,7 +25,7 @@ Before proposing or implementing changes, you must understand MarkDev's core des
 5. **Pure Value-Type Layouts**: Geometries such as `SplitLayout` are pure value types with deterministic unit tests. Clamping and divider logic lives in the model, never scattered inside SwiftUI view gestures.
 6. **Rebuild Over Patching for Vault Graph**: Vault link updates rebuild the local graph rather than applying partial delta patches. Rebuilding derived indexes prevents separately maintained edge state from drifting; do not state a fixed rebuild duration without a reproducible measurement.
 7. **No Remote Image Loads**: Opening a note must never trigger arbitrary network requests. All image resolution is strictly local to the vault filesystem.
-8. **Code-Defined Brand Geometry**: The app and document icons are rendered directly from `MarkDevLogo.swift` via `tools/icongen`. Never check in manual PNG or `.imageset` files.
+8. **Code-Defined Brand Geometry**: The mark is drawn in `MarkDevLogo.swift`. `just icons` renders the app and document icons, which stay generated and are not checked in. `just brand` regenerates the tracked README, docs, and website assets (`docs/assets/logo.png`, `docs/assets/logo.svg`, `docs/assets/logo-mark.svg`, `website/favicon.svg`). Never hand-author a PNG, SVG, or `.imageset` for the mark.
 9. **Bounded and typed diagnostics first**: emit only through `DiagnosticsEmitter`, with bounded queues and typed event metadata. Do not use diagnostics as control flow.
 10. **Assisted edit safety**: any model-assisted replacement must validate source identity and document generation before mutating text.
 
@@ -60,6 +60,10 @@ just run
 
 # Re-generate Xcode project from project.yml
 just generate
+
+# After a logo change: app/document icons, then tracked brand files
+just icons
+just brand
 ```
 
 > [!WARNING]

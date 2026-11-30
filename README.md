@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/logo.png" alt="MarkDev Logo" width="128" height="128" />
+</p>
+
 # MarkDev
 
 [![Website](https://img.shields.io/badge/website-markdev.vbcr.dev-B91C1C?style=flat&logo=safari&logoColor=white)](https://markdev.vbcr.dev/)
@@ -47,6 +51,8 @@ just run
 | `just check` | Release contracts, Rust formatting/lints, and both test suites |
 | `just ci-local` | Pinned toolchain, core/feature/performance checks, Swift tests, and universal Release build |
 | `just generate` | Regenerate Xcode project and plist inputs from `project.yml` |
+| `just icons` | Render the app icon and Markdown document icon from `MarkDevLogo.swift` |
+| `just brand` | Regenerate tracked docs and website marks from `MarkDevLogo.swift` |
 | `just check-docs` | Documentation contracts and static website link checks |
 | `just website` | Serve the product site locally on port 8000 |
 

@@ -517,6 +517,31 @@ class IconGenerationContractTests(unittest.TestCase):
             "the fast path may report success only after full catalogue validation",
         )
 
+    def test_tracked_brand_logo_png_and_svg_are_valid(self) -> None:
+        sys.path.insert(0, str(VALIDATOR.parent))
+        try:
+            import validate as icon_validator
+        finally:
+            sys.path.pop(0)
+
+        logo_png = REPO / "docs" / "assets" / "logo.png"
+        logo_svg = REPO / "docs" / "assets" / "logo.svg"
+        logo_mark_svg = REPO / "docs" / "assets" / "logo-mark.svg"
+        favicon_svg = REPO / "website" / "favicon.svg"
+
+        icon_validator.validate_png(logo_png, 1024, 1024)
+        for svg_path in (logo_svg, logo_mark_svg, favicon_svg):
+            self.assertTrue(svg_path.is_file(), f"missing tracked SVG: {svg_path}")
+            body = svg_path.read_text(encoding="utf-8")
+            self.assertTrue(body.startswith("<svg "), f"invalid SVG root in {svg_path}")
+            self.assertIn("</svg>", body)
+            self.assertNotIn("<script", body.lower())
+        self.assertEqual(
+            logo_svg.read_text(encoding="utf-8"),
+            favicon_svg.read_text(encoding="utf-8"),
+        )
+        self.assertNotIn("markdev-plate", logo_mark_svg.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -133,17 +133,11 @@ h1,h2,h3,h4,p {
   letter-spacing:-1px;
 }
 .brand-symbol {
-  display:grid;
-  place-items:center;
-  margin-right:8px;
-  background:linear-gradient(160deg,#39406e,#171a33);
-  color:#6febd6;
-  border-radius:9px;
-  width:27px;
-  height:27px;
-  font-size:23px;
-  line-height:1;
-  padding-bottom:0;
+  display:block;
+  flex:none;
+  margin-right:7px;
+  width:30px;
+  height:30px;
 }
 .brand-period {
   color:var(--accent);
@@ -979,9 +973,8 @@ summary { cursor:pointer; }
     display:none;
   }
   .brand-symbol {
-    width:24px;
-    height:24px;
-    font-size:21px;
+    width:26px;
+    height:26px;
   }
   .hero {
     padding-top:57px;

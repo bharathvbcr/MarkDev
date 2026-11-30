@@ -65,7 +65,7 @@ The main application links `MarkDevKit`, which owns the editable workspace, term
 | **`Intelligence/`** | AI-powered writing/proofreading panel and services with guarded source validation before edits. |
 | **`Harness/`** | Optional MANVI subprocess, executable/provider settings, bounded run lifecycle. |
 | **`Workspace/`** | Documents, save transactions, session restoration, commands, and close review. |
-| **`Brand/`** | Vector geometry for the MarkDev mark and icon generation logic. |
+| **`Brand/`** | The folded `M↓` mark, drawn once in `MarkDevLogo.swift`. `tools/icongen` renders it: `just icons` for the app and document icons, `just brand` for the tracked docs and website assets. |
 
 ---
 

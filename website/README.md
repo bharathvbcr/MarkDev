@@ -1,6 +1,7 @@
 # MarkDev product website
 
-A standalone static product site: `index.html`, `styles.css`, and `site.js`.
+A standalone static product site: `index.html`, `styles.css`, `site.js`, and
+`favicon.svg`.
 It is separate from MarkDev.app and requires no framework, package install,
 external fonts, analytics, or build step.
 
@@ -52,8 +53,9 @@ writing surfaces and adaptive light/dark colors. Radius values (8/12/18) and
 motion durations (220/340 ms) come from
 [`GlassTheme.swift`](../app/MarkDevKit/Design/GlassTheme.swift). Browser colors
 and easing approximate the native semantic colors and springs; they do not
-read a visitor's macOS accent or app preferences. The chevron uses the navy and
-turquoise palette of `MarkDevLogo.swift`.
+read a visitor's macOS accent or app preferences. The header mark and favicon
+use the midnight, mint-cyan, and sky-cobalt Folded `M↓` geometry emitted from
+`MarkDevLogo.swift`.
 
 Glass is confined to navigation chrome. Reduced motion, increased contrast,
 and reduced transparency preferences have CSS fallbacks. Review both system
@@ -75,8 +77,9 @@ When a release is published, update the download note alongside the root README
 and `docs/releases/README.md`. Confirm the artifact's CPU requirements and
 signing status. Do not describe a source version as a downloadable release.
 
-The brand is a text wordmark with a typographic chevron, not a replacement app
-icon. Native app/document icon geometry remains owned by `MarkDevLogo.swift`.
+The header pairs the Folded `M↓` mark (`favicon.svg`, generated via `just brand`)
+with the MarkDev wordmark. Native app, document, and standalone brand geometry
+remains owned by `MarkDevLogo.swift`.
 
 ## Publishing
 

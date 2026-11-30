@@ -85,6 +85,15 @@ header:
 
 # --- Brand -----------------------------------------------------------------
 
+# Regenerate the tracked standalone PNG/SVG brand assets and website favicon
+# from MarkDevLogo.swift so docs, web, and native app never drift.
+brand:
+    #!/usr/bin/env zsh
+    set -euo pipefail
+    mkdir -p build/tools docs/assets
+    xcrun swiftc -O tools/icongen/main.swift app/MarkDevKit/Brand/MarkDevLogo.swift -o build/tools/icongen
+    build/tools/icongen --brand docs/assets website/favicon.svg
+
 # Render the app icon and the Markdown document icon from MarkDevLogo.
 #
 # Neither is checked in: both are compiled from the same geometry the app

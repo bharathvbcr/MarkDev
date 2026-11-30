@@ -12,7 +12,7 @@ MarkDev is a native macOS workspace for Markdown and connected notes. These guid
 
 | Guide | What it covers |
 | --- | --- |
-| [Getting started](getting-started.md) | Exact toolchain, build/test commands, generated inputs, and package lock |
+| [Getting started](getting-started.md) | Exact toolchain, build/test commands, generated inputs, brand assets, and package lock |
 | [Architecture](architecture.md) | Runtime owners, Swift/Rust contracts, I/O, and extension boundaries |
 | [Editor engine](editor-engine.md) | Source preservation, reveal policy, fragment rendering, and rich content |
 | [Vault and graph](vault-and-graph.md) | Saved roots, link resolution, indexing, deterministic graph layout |
