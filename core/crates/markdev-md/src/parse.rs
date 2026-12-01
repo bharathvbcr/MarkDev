@@ -2581,4 +2581,38 @@ mod sweep_tests {
             "only {nonempty} documents had occupied ranges"
         );
     }
+
+    /// RUSTSEC-2026-0433: with `ENABLE_WIKILINKS`, pulldown-cmark before 0.13.6
+    /// re-scanned nested `![[ … ]]` wikilinks quadratically. The bound is relative to
+    /// the same input at a quarter of the size (linear parse: ~4x, quadratic:
+    /// ~16x) so it holds on slow or loaded machines; the 5 ms floor stops a
+    /// sub-millisecond small run from making the ratio meaningless.
+    #[test]
+    fn nested_wikilinks_parse_in_linear_time() {
+        use std::time::{Duration, Instant};
+
+        fn best_of_three(source: &str) -> Duration {
+            (0..3)
+                .map(|_| {
+                    let start = Instant::now();
+                    let events = pulldown_cmark::Parser::new_ext(source, options()).count();
+                    std::hint::black_box(events);
+                    start.elapsed()
+                })
+                .min()
+                .expect("three runs")
+        }
+
+        let nested = |n: usize| format!("{}{}", "![[".repeat(n), "]]".repeat(n));
+        let small = nested(5_000);
+        let large = nested(20_000);
+        let small_time = best_of_three(&small).max(Duration::from_millis(5));
+        let large_time = best_of_three(&large);
+        assert!(
+            large_time < small_time * 10,
+            "4x input took {large_time:?} against {small_time:?}: parse is no longer linear"
+        );
+        // The production entry point must also finish (Ok or a cap error).
+        let _ = parse_checked(&large);
+    }
 }
