@@ -172,7 +172,8 @@ extension HiddenRanges {
         isEditing: Bool = true,
         rendered: RenderedBlocks = .none,
         text: NSString? = nil,
-        calloutToggles: Set<Int> = []
+        calloutToggles: Set<Int> = [],
+        failedBlockToggles: Set<Int> = []
     ) {
         guard mode != .source else {
             self.init(merging: [])
@@ -225,7 +226,8 @@ extension HiddenRanges {
         // thing that sees a caret parked on one of them.
         let caret = RevealPolicy.revealFollowsCaret(effectiveMode) ? selection : nil
         let replaced =
-            rendered.collapsedRanges(revealed: revealed, selection: caret)
+            rendered.collapsedRanges(
+                revealed: revealed, selection: caret, excludingLocations: failedBlockToggles)
             + tableRows + frontmatter + comments + folded
 
         let hideable = document.markers.lazy

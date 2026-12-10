@@ -21,6 +21,7 @@
 //
 
 import AppKit
+import CoreText
 import XCTest
 
 @testable import MarkDevKit
@@ -180,13 +181,72 @@ final class RenderedBlockTests: XCTestCase {
         }
     }
 
-    func testAFailedDiagramExplainsItselfExactlyOnce() {
+    func testAFailedDiagramExplainsItselfExactlyOnce() throws {
         let view = view("```mermaid\nthis is not any kind of diagram\n```\n\nafter\n")
         let explained = fragments(view).filter { $0.renderFailure != nil }
         XCTAssertEqual(
             explained.count, 1,
             "a fence that cannot render should say so once, not once per line")
-        XCTAssertFalse(explained.first?.renderFailure?.reason.isEmpty ?? true)
+        let failure = try XCTUnwrap(explained.first)
+        let reason = try XCTUnwrap(failure.renderFailure?.reason)
+        XCTAssertFalse(reason.isEmpty)
+        XCTAssertFalse(
+            reason.contains("invalidHeader("),
+            "failure banner should format Mermaid errors in plain language, not raw Swift enum syntax")
+        XCTAssertTrue(
+            failure.offersSourceToggle && !failure.sourceToggleShowingSource,
+            "a collapsed failed diagram in reading mode should offer a Show source chip")
+    }
+
+    func testLongFailureBannerWrapsAcrossMultipleLinesAndGrowsHeight() throws {
+        let font =
+            CTFontCreateUIFontForLanguage(.smallSystem, 11, nil)
+            ?? CTFontCreateWithName("Helvetica" as CFString, 11, nil)
+        let shortText = "Diagram: Unsupported diagram type"
+        let longText =
+            "Diagram: Unrecognized diagram header: this diagram declaration is much longer than a "
+            + "single narrow column can fit without wrapping across several lines of diagnostic text"
+
+        let shortBanner = MarkdownLayoutFragment.measureFailureBanner(
+            text: shortText, font: font, panelWidth: 260, reservedChipWidth: 76)
+        let longBanner = MarkdownLayoutFragment.measureFailureBanner(
+            text: longText, font: font, panelWidth: 260, reservedChipWidth: 76)
+
+        XCTAssertGreaterThan(
+            longBanner.lineCount, 1,
+            "long failure text must wrap onto multiple lines rather than clipping on one line")
+        XCTAssertGreaterThan(
+            longBanner.panelHeight, shortBanner.panelHeight,
+            "wrapped multi-line failure banner must grow taller than a single-line banner")
+
+        // Also verify a live view with a narrow column wraps a long error cleanly.
+        let narrow = view(
+            "```mermaid\nthis is a deliberately long invalid mermaid header that cannot fit on a single narrow banner line\n```\n",
+            mode: .reading,
+            width: 240)
+        let failed = try XCTUnwrap(fragments(narrow).first { $0.renderFailure != nil })
+        let panel = try XCTUnwrap(failed.failurePanelRect)
+        XCTAssertGreaterThan(failed.failureLineCount, 1)
+        XCTAssertGreaterThan(panel.height, MarkdownLayoutFragment.Metrics.minimumFailurePanelHeight)
+    }
+
+    func testMermaidErrorFormattingProducesPlainLanguageWithoutTruncation() {
+        let headerError = RichContentRenderer.formatDiagramErrorDescription(
+            #"MermaidError.invalidHeader("unknown directive on line 1")"#)
+        XCTAssertEqual(headerError, "Unrecognized diagram header: unknown directive on line 1")
+
+        let unsupported = RichContentRenderer.formatDiagramErrorDescription(
+            #"unsupportedDiagramType("gantt")"#)
+        XCTAssertEqual(unsupported, "Unsupported diagram type: gantt")
+
+        let longDetail = String(repeating: "unexpected token in subgraph declaration ", count: 5)
+        let formattedLong = RichContentRenderer.formatDiagramErrorDescription(
+            "parseError(\"\(longDetail)\")")
+        XCTAssertTrue(formattedLong.hasPrefix("Diagram syntax error: "))
+        XCTAssertFalse(
+            formattedLong.hasSuffix("…"),
+            "plain-language Mermaid errors must not be truncated at 120 characters")
+        XCTAssertGreaterThan(formattedLong.count, 120)
     }
 
     // MARK: - Source and rendering are never both on screen
@@ -407,8 +467,9 @@ final class RenderedBlockTests: XCTestCase {
             "an xy-chart is a native-supported type and must draw, not sit as code")
     }
 
-    func testUnsupportedMermaidExplainsRatherThanBlanking() {
-        let view = view("```mermaid\ngantt\n    title A gantt\n```\n")
+    func testUnsupportedMermaidExplainsRatherThanBlanking() throws {
+        let source = "```mermaid\ngantt\n    title A gantt\n```\n"
+        let view = view(source)
         let failures = fragments(view).compactMap(\.renderFailure)
         XCTAssertFalse(
             failures.isEmpty,
@@ -416,6 +477,93 @@ final class RenderedBlockTests: XCTestCase {
         XCTAssertTrue(
             fragments(view).allSatisfy { $0.renderedContent == nil || $0.renderFailure != nil },
             "an unsupported diagram must not paint an empty picture")
+        let failed = try XCTUnwrap(fragments(view).first { $0.renderFailure != nil })
+        XCTAssertTrue(failed.offersSourceToggle)
+        XCTAssertFalse(failed.sourceToggleShowingSource)
+    }
+
+    func testClickingShowAndHideSourceTogglesFailedDiagramInReadingModeWithoutMutatingText() throws {
+        let source = "```mermaid\ngantt\n    title A gantt\n```\n\nafter\n"
+        let view = view(source, mode: .reading)
+        view.layoutSubtreeIfNeeded()
+
+        // Initially collapsed to the wrapped error banner with a Show source chip.
+        let collapsed = try XCTUnwrap(fragments(view).first { $0.renderFailure != nil })
+        let showChip = try XCTUnwrap(
+            collapsed.controlRects.first { $0.control == .toggleSource }?.rect,
+            "failed diagram banner must expose a toggleSource chip")
+        let showPoint = CGPoint(
+            x: showChip.midX + collapsed.layoutFragmentFrame.minX + view.textContainerOrigin.x,
+            y: showChip.midY + collapsed.layoutFragmentFrame.minY + view.textContainerOrigin.y)
+
+        XCTAssertTrue(view.handleControlClick(at: showPoint))
+        XCTAssertEqual(view.markdown, source, "toggling source must never mutate the document")
+        XCTAssertEqual(view.toggledFailedBlocks.count, 1)
+
+        view.textLayoutManager?.ensureLayout(for: view.textLayoutManager!.documentRange)
+        view.layoutSubtreeIfNeeded()
+
+        // Now expanded as a native .code panel with a Hide source chip.
+        XCTAssertTrue(
+            fragments(view).allSatisfy { $0.renderFailure == nil },
+            "expanded failed diagram should render as its native code panel, not a failure banner")
+        let expandedHead = try XCTUnwrap(
+            fragments(view).first { $0.offersSourceToggle && $0.sourceToggleShowingSource },
+            "expanded failed diagram code panel must offer a Hide source chip")
+        if case .code = expandedHead.decoration {
+            // Expected native code panel decoration.
+        } else {
+            XCTFail("expected .code decoration when toggled open, got \(expandedHead.decoration)")
+        }
+
+        let hideChip = try XCTUnwrap(
+            expandedHead.controlRects.first { $0.control == .toggleSource }?.rect)
+        let hidePoint = CGPoint(
+            x: hideChip.midX + expandedHead.layoutFragmentFrame.minX + view.textContainerOrigin.x,
+            y: hideChip.midY + expandedHead.layoutFragmentFrame.minY + view.textContainerOrigin.y)
+
+        XCTAssertTrue(view.handleControlClick(at: hidePoint))
+        XCTAssertEqual(view.markdown, source, "hiding source must never mutate the document")
+        XCTAssertTrue(view.toggledFailedBlocks.isEmpty)
+
+        view.textLayoutManager?.ensureLayout(for: view.textLayoutManager!.documentRange)
+        XCTAssertEqual(
+            fragments(view).filter { $0.renderFailure != nil }.count, 1,
+            "clicking Hide source must collapse the block back to its wrapped failure banner")
+    }
+
+    func testFailedBlockTogglesOnlyAffectToggledBlocksNotSuccessfulDiagrams() throws {
+        let source = """
+            ```mermaid
+            graph TD;
+            A-->B;
+            ```
+
+            ```mermaid
+            gantt
+                title A gantt
+            ```
+            """
+        let parsed = ParsedDocument.parse(source)
+        let rendered = RenderedBlocks(document: parsed, text: source as NSString)
+        XCTAssertEqual(rendered.entries.count, 2)
+
+        let good = rendered.entries[0]
+        let broken = rendered.entries[1]
+        let hidden = HiddenRanges(
+            document: parsed,
+            selection: NSRange(location: 0, length: 0),
+            mode: .reading,
+            rendered: rendered,
+            text: source as NSString,
+            failedBlockToggles: [broken.range.location])
+
+        XCTAssertTrue(
+            hidden.covers(good.range),
+            "successfully rendered diagrams must remain collapsed when another block is toggled")
+        XCTAssertFalse(
+            hidden.covers(broken.range),
+            "the toggled failed block must be excluded from collapsed ranges")
     }
 
     // MARK: - The index itself

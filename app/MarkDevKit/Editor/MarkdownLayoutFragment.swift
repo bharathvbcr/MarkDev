@@ -269,6 +269,14 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
     /// Whether this fragment draws the chip that opens its content large.
     var offersZoom = false
 
+    /// Whether this fragment draws the `Show source` / `Hide source` chip for
+    /// a failed rendered block.
+    var offersSourceToggle = false
+
+    /// Whether the source-toggle chip currently represents an expanded code
+    /// panel (`Hide source`) rather than a collapsed failure banner (`Show source`).
+    var sourceToggleShowingSource = false
+
     /// The chip under the pointer, drawn brighter than the others.
     var hoveredControl: BlockControl?
 
@@ -291,7 +299,10 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
         if let renderedContent {
             return renderedContent.size.height + Metrics.blockPadding * 2
         }
-        return renderFailure == nil ? 0 : Metrics.failureHeight
+        if let failure = failureLayout {
+            return failure.panelHeight + Metrics.blockPadding * 2
+        }
+        return 0
     }
 
     // MARK: - Metrics
@@ -317,7 +328,7 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
     /// labelled, and whether or not the caret is inside it, so moving the caret
     /// through a fence no longer reflows the page around it.
     private var topStrip: CGFloat {
-        blockLabel == nil && !offersCopy ? 0 : Metrics.labelHeight
+        blockLabel == nil && !offersCopy && !offersSourceToggle ? 0 : Metrics.labelHeight
     }
 
     /// Vertical band the strip's contents are centred in — the strip itself
@@ -362,6 +373,7 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
     override var renderingSurfaceBounds: CGRect {
         var bounds = super.renderingSurfaceBounds
         if decoration != .none { bounds = bounds.union(decorationRect) }
+        if let failure = failurePanelRect { bounds = bounds.union(failure) }
         for (_, rect) in inlineMathRects { bounds = bounds.union(rect) }
         // Claimed explicitly rather than left to the panel: an item whose text
         // is *only* its marker reports no indent for the panel to be measured
@@ -411,6 +423,24 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
         if offersZoom, let content = renderedContentRect {
             found.append(
                 (.zoom, BlockControlLayout.zoomRect(forContent: content, inPanel: decorationRect)))
+        }
+        if offersSourceToggle {
+            let chipWidth = sourceToggleChipWidth
+            if sourceToggleShowingSource {
+                found.append((
+                    .toggleSource,
+                    BlockControlLayout.sourceToggleRect(
+                        inCodePanel: decorationRect,
+                        stripHeight: stripBand,
+                        width: chipWidth,
+                        hasCopyChip: offersCopy)))
+            } else if let panel = failurePanelRect {
+                found.append((
+                    .toggleSource,
+                    BlockControlLayout.sourceToggleRect(
+                        inFailurePanel: panel,
+                        width: chipWidth)))
+            }
         }
         return found
     }
@@ -520,11 +550,11 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
     /// fallback before layout has settled.
     private var containerWidth: CGFloat {
         guard let container = textLayoutManager?.textContainer else {
-            return layoutFragmentFrame.width
+            return super.layoutFragmentFrame.width
         }
         let width = container.size.width - container.lineFragmentPadding * 2
         guard width > 0, width < CGFloat.greatestFiniteMagnitude else {
-            return layoutFragmentFrame.width
+            return super.layoutFragmentFrame.width
         }
         return width
     }
@@ -922,6 +952,15 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
                 }
             case .zoom:
                 drawZoomGlyph(in: glyph, context: context, colour: palette.secondaryColor)
+            case .toggleSource:
+                let measured = measuredLine(
+                    text: sourceToggleTitle, font: palette.labelFont, kern: 0)
+                context.setFillColor(palette.secondaryColor)
+                context.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
+                context.textPosition = CGPoint(
+                    x: placed.midX - measured.width / 2,
+                    y: placed.midY + (measured.ascent - measured.descent) / 2)
+                CTLineDraw(measured.line, context)
             }
             context.restoreGState()
         }
@@ -1250,17 +1289,192 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
         }
     }
 
-    /// Draws an explanation where content could not be rendered.
+    /// Label drawn inside the source-toggle disclosure chip.
+    private var sourceToggleTitle: String {
+        sourceToggleShowingSource ? "Hide source" : "Show source"
+    }
+
+    private static var fallbackFailureFont: CTFont {
+        CTFontCreateUIFontForLanguage(.smallSystem, 11, nil)
+            ?? CTFontCreateWithName("Helvetica" as CFString, 11, nil)
+    }
+
+    private static var fallbackLabelFont: CTFont {
+        CTFontCreateUIFontForLanguage(.smallSystem, 9, nil)
+            ?? CTFontCreateWithName("Helvetica" as CFString, 9, nil)
+    }
+
+    /// Measured width of the `Show source` / `Hide source` chip.
     ///
-    /// Clipped to its own panel: a library error can be long, and Core Text
-    /// draws a line wherever it is told to, straight off the edge of the column
-    /// and over the margin.
+    /// Pure Core Text measurement without touching `measuredLines`, because
+    /// layout metrics (`contentHeight`, `controlRects`) consult this outside
+    /// draw time.
+    private var sourceToggleChipWidth: CGFloat {
+        let font = palette?.labelFont ?? Self.fallbackLabelFont
+        let attributes: [CFString: Any] = [kCTFontAttributeName: font]
+        let textWidth: CGFloat
+        if let attributed = CFAttributedStringCreate(
+            nil, sourceToggleTitle as CFString, attributes as CFDictionary)
+        {
+            let line = CTLineCreateWithAttributedString(attributed)
+            textWidth = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+        } else {
+            textWidth = 64
+        }
+        return ceil(textWidth) + BlockControlLayout.toggleHorizontalPadding * 2
+    }
+
+    /// The full diagnostic text shown in a failure banner.
+    private var failureText: String? {
+        guard let reason = renderFailure?.reason else { return nil }
+        return failureSubject.map { "\($0): \(reason)" } ?? reason
+    }
+
+    /// Measured geometry for a wrapped Core Text failure banner.
+    struct FailureBannerLayout {
+        let panelWidth: CGFloat
+        let panelHeight: CGFloat
+        let textOrigin: CGPoint
+        let textWidth: CGFloat
+        let textHeight: CGFloat
+        let lineCount: Int
+        let text: String
+    }
+
+    private var failureLayout: FailureBannerLayout? {
+        guard let text = failureText else { return nil }
+        let font = palette?.failureFont ?? Self.fallbackFailureFont
+        let panelWidth = max(containerWidth - Metrics.blockPadding, 80)
+        let reservedChipWidth: CGFloat = offersSourceToggle ? sourceToggleChipWidth : 0
+        return Self.measureFailureBanner(
+            text: text,
+            font: font,
+            panelWidth: panelWidth,
+            reservedChipWidth: reservedChipWidth)
+    }
+
+    /// Fragment-local rectangle of the failure banner panel, if this fragment
+    /// is showing a render failure.
+    var failurePanelRect: CGRect? {
+        guard let layout = failureLayout else { return nil }
+        return CGRect(
+            x: 0,
+            y: contentTop,
+            width: layout.panelWidth,
+            height: layout.panelHeight)
+    }
+
+    /// Number of wrapped lines laid out in the failure banner, or 0 if none.
+    var failureLineCount: Int {
+        failureLayout?.lineCount ?? 0
+    }
+
+    private static func makeFailureAttributedString(
+        text: String, font: CTFont, color: CGColor?
+    ) -> CFAttributedString? {
+        var lineBreak = CTLineBreakMode.byWordWrapping
+        var lineSpacing = Metrics.failureLineSpacing
+        let paragraphStyle = withUnsafePointer(to: &lineBreak) { breakPtr in
+            withUnsafePointer(to: &lineSpacing) { spacingPtr in
+                var settings = [
+                    CTParagraphStyleSetting(
+                        spec: .lineBreakMode,
+                        valueSize: MemoryLayout<CTLineBreakMode>.size,
+                        value: breakPtr),
+                    CTParagraphStyleSetting(
+                        spec: .lineSpacingAdjustment,
+                        valueSize: MemoryLayout<CGFloat>.size,
+                        value: spacingPtr),
+                ]
+                return CTParagraphStyleCreate(&settings, settings.count)
+            }
+        }
+        var attributes: [CFString: Any] = [
+            kCTFontAttributeName: font,
+            kCTParagraphStyleAttributeName: paragraphStyle,
+        ]
+        if let color {
+            attributes[kCTForegroundColorAttributeName] = color
+        }
+        return CFAttributedStringCreate(nil, text as CFString, attributes as CFDictionary)
+    }
+
+    /// Measures a wrapped failure banner using Core Text (`CTFramesetter`),
+    /// reserving trailing room for the `Show source` chip when offered.
+    static func measureFailureBanner(
+        text: String,
+        font: CTFont,
+        panelWidth: CGFloat,
+        reservedChipWidth: CGFloat
+    ) -> FailureBannerLayout {
+        let clampedPanelWidth = max(panelWidth, 80)
+        let horizontalInset = Metrics.panelInset
+        let verticalInset = Metrics.blockPadding
+
+        let textOrigin: CGPoint
+        let textWidth: CGFloat
+        if reservedChipWidth > 0 {
+            let inlineWidth =
+                clampedPanelWidth - horizontalInset * 2 - reservedChipWidth - Metrics.blockPadding
+            if inlineWidth >= Metrics.minimumInlineFailureTextWidth {
+                textWidth = inlineWidth
+                textOrigin = CGPoint(x: horizontalInset, y: verticalInset)
+            } else {
+                textWidth = max(clampedPanelWidth - horizontalInset * 2, 40)
+                textOrigin = CGPoint(
+                    x: horizontalInset,
+                    y: BlockControlLayout.inset + BlockControlLayout.height + Metrics.blockPadding)
+            }
+        } else {
+            textWidth = max(clampedPanelWidth - horizontalInset * 2, 40)
+            textOrigin = CGPoint(x: horizontalInset, y: verticalInset)
+        }
+
+        let textHeight: CGFloat
+        let lineCount: Int
+        if let attributed = makeFailureAttributedString(text: text, font: font, color: nil) {
+            let framesetter = CTFramesetterCreateWithAttributedString(attributed)
+            let constraints = CGSize(width: textWidth, height: CGFloat.greatestFiniteMagnitude)
+            let suggested = CTFramesetterSuggestFrameSizeWithConstraints(
+                framesetter, CFRange(location: 0, length: 0), nil, constraints, nil)
+            textHeight = max(ceil(suggested.height), Metrics.minimumFailureTextHeight)
+            let framePath = CGPath(
+                rect: CGRect(x: 0, y: 0, width: textWidth, height: textHeight + 2),
+                transform: nil)
+            let frame = CTFramesetterCreateFrame(
+                framesetter, CFRange(location: 0, length: 0), framePath, nil)
+            lineCount = max(CFArrayGetCount(CTFrameGetLines(frame)), 1)
+        } else {
+            textHeight = Metrics.minimumFailureTextHeight
+            lineCount = 1
+        }
+
+        let chipFloor: CGFloat = reservedChipWidth > 0
+            ? BlockControlLayout.inset * 2 + BlockControlLayout.height
+            : 0
+        let panelHeight = max(
+            textOrigin.y + textHeight + verticalInset,
+            chipFloor,
+            Metrics.minimumFailurePanelHeight)
+
+        return FailureBannerLayout(
+            panelWidth: clampedPanelWidth,
+            panelHeight: panelHeight,
+            textOrigin: textOrigin,
+            textWidth: textWidth,
+            textHeight: textHeight,
+            lineCount: lineCount,
+            text: text)
+    }
+
+    /// Draws a wrapped plain-language explanation where content could not be
+    /// rendered, using Core Text (`CTFramesetter`) for off-main-actor safety.
     private func drawFailure(_ reason: String, in context: CGContext, at point: CGPoint) {
-        guard let palette else { return }
+        guard let palette, let layout = failureLayout else { return }
         let rect = CGRect(
             x: point.x, y: point.y,
-            width: max(containerWidth - Metrics.blockPadding, 80),
-            height: Metrics.failureHeight - Metrics.blockPadding)
+            width: layout.panelWidth,
+            height: layout.panelHeight)
 
         context.saveGState()
         defer { context.restoreGState() }
@@ -1283,11 +1497,27 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
         context.setLineWidth(1)
         context.strokePath()
 
-        context.clip(to: rect.insetBy(dx: Metrics.blockPadding / 2, dy: 0))
-        let text = failureSubject.map { "\($0): \(reason)" } ?? reason
-        drawLabel(
-            text, font: palette.failureFont, color: palette.secondaryColor,
-            at: CGPoint(x: rect.minX + Metrics.blockPadding, y: rect.midY - 6), in: context)
+        guard
+            let attributed = Self.makeFailureAttributedString(
+                text: layout.text, font: palette.failureFont, color: palette.secondaryColor)
+        else { return }
+
+        let textRect = CGRect(
+            x: rect.minX + layout.textOrigin.x,
+            y: rect.minY + layout.textOrigin.y,
+            width: layout.textWidth,
+            height: layout.textHeight + 2)
+        let framesetter = CTFramesetterCreateWithAttributedString(attributed)
+        let framePath = CGPath(
+            rect: CGRect(x: 0, y: 0, width: textRect.width, height: textRect.height),
+            transform: nil)
+        let frame = CTFramesetterCreateFrame(
+            framesetter, CFRange(location: 0, length: 0), framePath, nil)
+
+        context.textMatrix = .identity
+        context.translateBy(x: textRect.minX, y: textRect.maxY)
+        context.scaleBy(x: 1, y: -1)
+        CTFrameDraw(frame, context)
     }
 
     /// Draws a checkbox where the `- [ ]` used to be.
@@ -1497,8 +1727,15 @@ extension MarkdownLayoutFragment {
         static let cornerRadius: CGFloat = 6
         static let barWidth: CGFloat = 3
         static let rulePadding: CGFloat = 6
-        /// Height reserved for an explanation when rendering fails.
-        static let failureHeight: CGFloat = 34
+        /// Minimum height for a single-line failure banner panel.
+        static let minimumFailurePanelHeight: CGFloat = 28
+        /// Floor for wrapped failure diagnostic text height.
+        static let minimumFailureTextHeight: CGFloat = 14
+        /// Minimum width before failure text wraps below the `Show source` chip
+        /// instead of sitting beside it.
+        static let minimumInlineFailureTextWidth: CGFloat = 100
+        /// Inter-line spacing for wrapped failure diagnostic text.
+        static let failureLineSpacing: CGFloat = 2
         static let checkboxSide: CGFloat = 13
         /// Leading gutter the checkbox sits in.
         static let checkboxInset: CGFloat = 2

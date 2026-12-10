@@ -1458,13 +1458,218 @@ public final class RichContentRenderer {
         return RenderedContent(cgImage: cropped, size: croppedSize)
     }
 
-    /// A readable explanation for a diagram error.
+    /// A readable, plain-language explanation for a diagram error.
     private func describe(_ error: Error) -> String {
-        let text = "\(error)"
-        if text.lowercased().contains("unsupported") {
+        Self.describeDiagramError(error)
+    }
+
+    /// Formats a Mermaid layout or parse error into a plain-language message
+    /// without raw Swift enum debug syntax or arbitrary truncation.
+    static func describeDiagramError(_ error: Error) -> String {
+        if let localized = (error as? LocalizedError)?.errorDescription {
+            let trimmed = normalizeWhitespace(localized)
+            if !trimmed.isEmpty && !looksLikeRawSwiftEnum(trimmed) {
+                return trimmed
+            }
+        }
+        return formatDiagramErrorDescription(String(describing: error))
+    }
+
+    /// Translates raw Swift error descriptions (such as `invalidHeader("…")` or
+    /// `unsupportedDiagramType("gantt")`) into plain-language sentences.
+    static func formatDiagramErrorDescription(_ raw: String) -> String {
+        let normalized = normalizeWhitespace(raw)
+        guard !normalized.isEmpty else {
+            return "Could not render diagram"
+        }
+
+        if let parsed = parseSwiftEnumError(normalized) {
+            let key = parsed.name.lowercased()
+            let detail = parsed.detail
+            if key.contains("unsupported") {
+                if let detail, !detail.isEmpty {
+                    return "Unsupported diagram type: \(detail)"
+                }
+                return "Unsupported diagram type"
+            }
+            if key.contains("empty") {
+                return "Empty diagram source"
+            }
+            if key.contains("invalidheader") || key.contains("unknownheader") {
+                if let detail, !detail.isEmpty {
+                    return "Unrecognized diagram header: \(detail)"
+                }
+                return "Unrecognized diagram header"
+            }
+            if key.contains("invaliddirection") {
+                if let detail, !detail.isEmpty {
+                    return "Invalid diagram direction: \(detail)"
+                }
+                return "Invalid diagram direction"
+            }
+            if key.contains("parse") || key.contains("syntax") {
+                if let detail, !detail.isEmpty {
+                    return "Diagram syntax error: \(detail)"
+                }
+                return "Diagram syntax error"
+            }
+            if key.contains("layout") {
+                if let detail, !detail.isEmpty {
+                    return "Could not lay out diagram: \(detail)"
+                }
+                return "Could not lay out diagram"
+            }
+
+            let label = humanizeIdentifier(parsed.name)
+            if let detail, !detail.isEmpty {
+                return "\(label): \(detail)"
+            }
+            return label
+        }
+
+        if normalized.lowercased().contains("unsupported") {
             return "Unsupported diagram type"
         }
-        return text.count > 120 ? String(text.prefix(120)) + "…" : text
+        return normalized
+    }
+
+    private static func normalizeWhitespace(_ text: String) -> String {
+        text.components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
+
+    private static func looksLikeRawSwiftEnum(_ text: String) -> Bool {
+        parseSwiftEnumError(text) != nil
+    }
+
+    /// Parses Swift enum debug output such as `invalidHeader("foo")` or
+    /// `parseError(line: 3, message: "unexpected token")` into its case name
+    /// and cleaned detail text.
+    private static func parseSwiftEnumError(_ text: String) -> (name: String, detail: String?)? {
+        // Optional module/type prefix (e.g. `MermaidError.invalidHeader("…")`)
+        let candidate: Substring
+        if let open = text.firstIndex(of: "("),
+            let dot = text[..<open].lastIndex(of: ".")
+        {
+            candidate = text[text.index(after: dot)...]
+        } else if !text.contains(" "), let dot = text.lastIndex(of: ".") {
+            candidate = text[text.index(after: dot)...]
+        } else {
+            candidate = text[...]
+        }
+
+        guard let open = candidate.firstIndex(of: "(") else {
+            // Bare camelCase enum case with no associated value (e.g. `emptyInput`).
+            guard !candidate.isEmpty,
+                let first = candidate.first, first.isLowercase,
+                candidate.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" }),
+                candidate.contains(where: \.isUppercase)
+            else { return nil }
+            return (String(candidate), nil)
+        }
+
+        guard candidate.last == ")" else { return nil }
+        let name = String(candidate[..<open])
+        guard !name.isEmpty,
+            let first = name.first, first.isLetter,
+            name.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" })
+        else { return nil }
+
+        let innerStart = candidate.index(after: open)
+        let innerEnd = candidate.index(before: candidate.endIndex)
+        let inner = candidate[innerStart..<innerEnd].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !inner.isEmpty else { return (name, nil) }
+
+        let detail = extractErrorDetail(from: inner)
+        return (name, detail.isEmpty ? nil : detail)
+    }
+
+    /// Extracts readable text from Swift enum associated values, unquoting
+    /// string literals while keeping any numeric context like `line: 3`.
+    private static func extractErrorDetail(from inner: String) -> String {
+        // Pull out quoted segments or strip label wrappers like `message: "…"`.
+        var parts: [String] = []
+        var index = inner.startIndex
+        while index < inner.endIndex {
+            if inner[index] == "\"" {
+                var end = inner.index(after: index)
+                var escaped = false
+                while end < inner.endIndex {
+                    let ch = inner[end]
+                    if escaped {
+                        escaped = false
+                    } else if ch == "\\" {
+                        escaped = true
+                    } else if ch == "\"" {
+                        break
+                    }
+                    end = inner.index(after: end)
+                }
+                if end < inner.endIndex {
+                    let content = unescapeSwiftString(
+                        String(inner[inner.index(after: index)..<end]))
+                    if !content.isEmpty { parts.append(content) }
+                    index = inner.index(after: end)
+                    continue
+                }
+            }
+            index = inner.index(after: index)
+        }
+        if !parts.isEmpty {
+            return parts.joined(separator: " — ")
+        }
+        return normalizeWhitespace(inner)
+    }
+
+    private static func unescapeSwiftString(_ text: String) -> String {
+        var result = ""
+        result.reserveCapacity(text.count)
+        var index = text.startIndex
+        while index < text.endIndex {
+            let ch = text[index]
+            if ch == "\\", let next = text.index(index, offsetBy: 1, limitedBy: text.endIndex),
+                next < text.endIndex
+            {
+                switch text[next] {
+                case "n", "r", "t":
+                    result.append(" ")
+                case "\"":
+                    result.append("\"")
+                case "\\":
+                    result.append("\\")
+                default:
+                    result.append(text[next])
+                }
+                index = text.index(after: next)
+            } else {
+                result.append(ch)
+                index = text.index(after: index)
+            }
+        }
+        return normalizeWhitespace(result)
+    }
+
+    private static func humanizeIdentifier(_ identifier: String) -> String {
+        var words: [String] = []
+        var current = ""
+        for ch in identifier {
+            if ch == "_" {
+                if !current.isEmpty {
+                    words.append(current.lowercased())
+                    current = ""
+                }
+            } else if ch.isUppercase, !current.isEmpty {
+                words.append(current.lowercased())
+                current = String(ch)
+            } else {
+                current.append(ch)
+            }
+        }
+        if !current.isEmpty { words.append(current.lowercased()) }
+        guard let first = words.first else { return identifier }
+        let capitalized = first.prefix(1).uppercased() + first.dropFirst()
+        return ([capitalized] + words.dropFirst()).joined(separator: " ")
     }
 
     // MARK: - Images

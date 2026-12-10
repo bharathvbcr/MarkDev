@@ -93,6 +93,29 @@ final class BlockControlGeometryTests: XCTestCase {
         XCTAssertTrue(hit.contains(chip), "a click on the chip itself has to count")
         XCTAssertGreaterThan(hit.width, chip.width)
     }
+
+    func testTheSourceToggleChipSitsInsideTheFailurePanelsTrailingTopCorner() {
+        let panel = CGRect(x: 0, y: 16, width: 420, height: 48)
+        let chip = BlockControlLayout.sourceToggleRect(inFailurePanel: panel, width: 72)
+
+        XCTAssertEqual(chip.maxX, panel.maxX - inset, accuracy: 0.001)
+        XCTAssertEqual(chip.minY, panel.minY + inset, accuracy: 0.001)
+        XCTAssertEqual(chip.width, 72, accuracy: 0.001)
+        XCTAssertEqual(chip.height, height, accuracy: 0.001)
+    }
+
+    func testTheHideSourceChipSitsLeftOfTheCopyChipInACodePanelStrip() {
+        let panel = CGRect(x: 0, y: 0, width: 480, height: 90)
+        let strip: CGFloat = 19
+        let copy = BlockControlLayout.copyRect(inPanel: panel, stripHeight: strip)
+        let toggle = BlockControlLayout.sourceToggleRect(
+            inCodePanel: panel, stripHeight: strip, width: 70, hasCopyChip: true)
+
+        XCTAssertEqual(toggle.maxX, copy.minX - inset, accuracy: 0.001)
+        XCTAssertEqual(toggle.minY, copy.minY, accuracy: 0.001)
+        XCTAssertEqual(toggle.height, height, accuracy: 0.001)
+        XCTAssertFalse(toggle.intersects(copy))
+    }
 }
 
 // MARK: - What copying yields

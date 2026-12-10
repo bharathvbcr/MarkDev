@@ -21,6 +21,9 @@ public enum BlockControl: Sendable, Equatable, CaseIterable {
     /// Opens rendered content — a diagram, a picture, a formula — in the
     /// zoom viewer.
     case zoom
+    /// Toggles a failed rendered block between its wrapped error banner and
+    /// its native code panel.
+    case toggleSource
 }
 
 /// Where a block's controls sit, as pure functions of the block's geometry.
@@ -33,6 +36,8 @@ public enum BlockControlLayout {
     public static let width: CGFloat = 20
     public static let height: CGFloat = 14
     public static let radius: CGFloat = 4
+    /// Horizontal padding inside a text-labelled chip such as `Show source`.
+    public static let toggleHorizontalPadding: CGFloat = 6
     /// Gap between a chip and the edge it is tucked against.
     public static let inset: CGFloat = 6
     /// Grown around the drawn chip for hit-testing. A 20×14 target is small
@@ -75,6 +80,37 @@ public enum BlockControlLayout {
             x: max(panel.minX, panel.maxX - inset - width),
             y: content.minY + inset,
             width: width,
+            height: height)
+    }
+
+    /// The `Show source` disclosure chip tucked into the top-trailing corner
+    /// of a collapsed failure banner.
+    public static func sourceToggleRect(inFailurePanel panel: CGRect, width: CGFloat) -> CGRect {
+        let chipWidth = min(max(width, 0), max(panel.width - inset * 2, 0))
+        return CGRect(
+            x: max(panel.minX + inset, panel.maxX - inset - chipWidth),
+            y: panel.minY + inset,
+            width: chipWidth,
+            height: height)
+    }
+
+    /// The `Hide source` disclosure chip in the top strip of an expanded code
+    /// panel, placed to the left of the copy chip when one is present.
+    public static func sourceToggleRect(
+        inCodePanel panel: CGRect,
+        stripHeight: CGFloat,
+        width: CGFloat,
+        hasCopyChip: Bool
+    ) -> CGRect {
+        let trailingEdge = hasCopyChip
+            ? copyRect(inPanel: panel, stripHeight: stripHeight).minX - inset
+            : panel.maxX - inset
+        let available = max(trailingEdge - (panel.minX + inset), 0)
+        let chipWidth = min(max(width, 0), available)
+        return CGRect(
+            x: max(panel.minX + inset, trailingEdge - chipWidth),
+            y: panel.minY + max(0, (stripHeight - height) / 2),
+            width: chipWidth,
             height: height)
     }
 
