@@ -55,7 +55,7 @@ default = ["ffi", "highlight", "mathml"]
 # crates directly and never need either.
 ffi = ["dep:cbindgen"]
 # Gates tree-sitter highlighting, which lives in `markdev-highlight`.
-highlight = ["dep:markdev-highlight"]
+highlight = ["dep:markdev-highlight", "markdev-html/highlight"]
 # Typesets `$…$` / `$$…$$` as MathML in HTML export, so browsers draw real
 # math without script. Forwarded to `markdev-html`.
 mathml = ["markdev-html/mathml"]

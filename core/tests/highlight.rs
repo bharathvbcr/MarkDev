@@ -4,7 +4,7 @@
 //! span counts: a grammar update legitimately changes how many spans a file
 //! produces, but `fn` must never stop being a keyword.
 
-use markdev::highlight::{highlight, languages, supports, HighlightKind};
+use markdev::highlight::{highlight, highlight_bytes_checked, languages, supports, HighlightKind};
 
 /// The kind covering the first occurrence of `token` in `code`.
 fn kind_of(language: &str, code: &str, token: &str) -> Option<HighlightKind> {
@@ -33,7 +33,20 @@ fn kind_of(language: &str, code: &str, token: &str) -> Option<HighlightKind> {
 
 #[test]
 fn the_expected_languages_are_available() {
-    for language in ["rust", "swift", "javascript", "python", "json", "bash"] {
+    for language in [
+        "rust",
+        "swift",
+        "javascript",
+        "typescript",
+        "tsx",
+        "python",
+        "go",
+        "json",
+        "html",
+        "css",
+        "yaml",
+        "bash",
+    ] {
         assert!(supports(language), "{language} should have a grammar");
     }
     assert!(!languages().is_empty());
@@ -138,4 +151,64 @@ fn adjacent_runs_of_one_kind_are_merged() {
             "adjacent same-kind spans should have been merged"
         );
     }
+}
+
+#[test]
+fn typescript_and_tsx_highlight_native_syntax() {
+    let ts = "interface User {\n  readonly id: number;\n}\nconst name: string = \"ada\";\n";
+    assert_eq!(
+        kind_of("typescript", ts, "interface"),
+        Some(HighlightKind::Keyword)
+    );
+    assert_eq!(kind_of("ts", ts, "User"), Some(HighlightKind::Type));
+    assert_eq!(kind_of("ts", ts, "number"), Some(HighlightKind::Type));
+    assert_eq!(kind_of("ts", ts, "\"ada\""), Some(HighlightKind::String));
+
+    let tsx = "interface Props { label: string }\nexport function Button({ label }: Props) { return <button>{label}</button>; }\n";
+    assert_eq!(
+        kind_of("tsx", tsx, "interface"),
+        Some(HighlightKind::Keyword)
+    );
+    assert_eq!(kind_of("tsx", tsx, "Props"), Some(HighlightKind::Type));
+    assert_eq!(
+        kind_of("tsx", tsx, "function"),
+        Some(HighlightKind::Keyword)
+    );
+}
+
+#[test]
+fn go_html_css_and_yaml_are_highlighted() {
+    let go = "package main\nfunc add(a int, b int) int { return a + b }\n";
+    assert_eq!(kind_of("go", go, "package"), Some(HighlightKind::Keyword));
+    assert_eq!(kind_of("golang", go, "func"), Some(HighlightKind::Keyword));
+
+    let html = "<div class=\"card\">hello</div>\n";
+    assert_eq!(kind_of("html", html, "div"), Some(HighlightKind::Type));
+    assert_eq!(
+        kind_of("html", html, "class"),
+        Some(HighlightKind::Attribute)
+    );
+    assert_eq!(kind_of("html", html, "card"), Some(HighlightKind::String));
+
+    let css = "/* rule */\n.card { color: red; }\n";
+    assert_eq!(
+        kind_of("css", css, "/* rule */"),
+        Some(HighlightKind::Comment)
+    );
+    assert!(!highlight("css", css).is_empty());
+
+    let yaml = "name: markdev\nenabled: true\ncount: 3\n";
+    assert_eq!(kind_of("yaml", yaml, "true"), Some(HighlightKind::Constant));
+    assert_eq!(kind_of("yml", yaml, "3"), Some(HighlightKind::Number));
+}
+
+#[test]
+fn byte_spans_slice_utf8_directly_across_non_ascii() {
+    let code = "// 🎉 party\nfn after() {}\n";
+    let spans = highlight_bytes_checked("rust", code).expect("valid utf-8 spans");
+    let kw = spans
+        .iter()
+        .find(|span| span.kind == HighlightKind::Keyword)
+        .expect("keyword span");
+    assert_eq!(&code[kw.start..kw.end], "fn");
 }

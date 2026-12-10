@@ -525,8 +525,23 @@ fn frontmatter_is_returned_not_rendered() {
 
 #[test]
 fn code_keeps_its_language_and_drops_fence_and_indent() {
+    let rust = html("```rust\nfn main() {}\n```");
+    #[cfg(feature = "highlight")]
+    {
+        assert!(
+            rust.starts_with("<pre><code class=\"language-rust\">"),
+            "{rust}"
+        );
+        assert!(rust.ends_with("\n</code></pre>\n"), "{rust}");
+        assert!(
+            rust.contains("<span class=\"hl-keyword\">fn</span>"),
+            "{rust}"
+        );
+        assert!(!rust.contains("```"), "{rust}");
+    }
+    #[cfg(not(feature = "highlight"))]
     assert_eq!(
-        html("```rust\nfn main() {}\n```"),
+        rust,
         "<pre><code class=\"language-rust\">fn main() {}\n</code></pre>\n"
     );
     assert_eq!(html("    indented"), "<pre><code>indented</code></pre>\n");
