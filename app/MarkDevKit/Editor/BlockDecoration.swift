@@ -103,7 +103,8 @@ public enum BlockDecoration: Sendable, Equatable {
     case code(edge: BlockEdge, language: String?)
     /// A GFM alert, tinted by kind.
     case callout(kind: CalloutKind, edge: BlockEdge)
-    case quote(edge: BlockEdge)
+    /// A blockquote, with its nesting level among enclosing blockquotes (1-based).
+    case quote(edge: BlockEdge, depth: Int)
     /// A thematic break, drawn as a line in place of its `---`.
     case rule
     /// A block replaced by rendered content: a formula, a diagram, an image.
@@ -221,12 +222,30 @@ extension BlockDecoration {
         case .callout:
             return .callout(kind: block.calloutKind ?? .note, edge: edge)
         case .blockQuote:
-            return .quote(edge: edge)
+            return .quote(edge: edge, depth: quoteDepth(of: block, in: document.blocks))
         case .rule:
             return .rule
         default:
             return .none
         }
+    }
+
+    /// Number of enclosing `.blockQuote` blocks for `block` (including itself).
+    ///
+    /// Counts only `.blockQuote` ancestors so a quote nested inside a list item
+    /// or callout starts at depth 1 rather than inheriting the outer container's
+    /// parser depth.
+    static func quoteDepth(of block: BlockDescriptor, in blocks: [BlockDescriptor]) -> Int {
+        let blockEnd = NSMaxRange(block.range)
+        var depth = 0
+        for candidate in blocks where candidate.kind == .blockQuote {
+            if candidate.range.location <= block.range.location
+                && NSMaxRange(candidate.range) >= blockEnd
+            {
+                depth += 1
+            }
+        }
+        return max(depth, 1)
     }
 
     private static func decorates(_ kind: BlockKind) -> Bool {

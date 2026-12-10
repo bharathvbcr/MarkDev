@@ -588,10 +588,8 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
                 in: context, at: point, edge: edge,
                 fill: accent?.copy(alpha: 0.12), border: nil, bar: accent)
             drawBlockLabel(in: context, at: point, colour: accent, alignment: .leading)
-        case .quote(let edge):
-            drawPanel(
-                in: context, at: point, edge: edge, fill: nil, border: nil,
-                bar: palette?.quoteColor)
+        case .quote(_, let depth):
+            drawQuoteBars(in: context, at: point, depth: depth)
         case .rule:
             drawRule(in: context, at: point)
         case .rendered:
@@ -655,6 +653,34 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
                 x: rect.minX, y: rect.minY,
                 width: Metrics.barWidth, height: rect.height)
             context.setFillColor(bar)
+            context.fill(barRect)
+        }
+    }
+
+    /// Bar frames for a blockquote nested `depth` levels deep, clamped inside `rect`.
+    static func quoteBarRects(in rect: CGRect, depth: Int) -> [CGRect] {
+        let levels = max(depth, 1)
+        var bars: [CGRect] = []
+        bars.reserveCapacity(levels)
+        for level in 0..<levels {
+            let x = rect.minX + CGFloat(level) * Metrics.quoteIndentStep
+            let available = rect.maxX - x
+            guard available > 0 else { break }
+            let width = min(Metrics.barWidth, available)
+            bars.append(CGRect(x: x, y: rect.minY, width: width, height: rect.height))
+        }
+        return bars
+    }
+
+    private func drawQuoteBars(in context: CGContext, at point: CGPoint, depth: Int) {
+        guard let barColor = palette?.quoteColor else { return }
+        let rect = decorationRect.offsetBy(dx: point.x, dy: point.y)
+        let bars = Self.quoteBarRects(in: rect, depth: depth)
+        guard !bars.isEmpty else { return }
+        context.saveGState()
+        defer { context.restoreGState() }
+        context.setFillColor(barColor)
+        for barRect in bars {
             context.fill(barRect)
         }
     }
@@ -1496,6 +1522,8 @@ extension MarkdownLayoutFragment {
         static let panelInset: CGFloat = 12
         static let cornerRadius: CGFloat = 6
         static let barWidth: CGFloat = 3
+        /// Horizontal indent added per blockquote nesting level.
+        static let quoteIndentStep: CGFloat = 16
         static let rulePadding: CGFloat = 6
         /// Height reserved for an explanation when rendering fails.
         static let failureHeight: CGFloat = 34
