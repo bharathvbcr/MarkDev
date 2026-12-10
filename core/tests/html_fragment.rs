@@ -663,6 +663,63 @@ fn a_withheld_remote_embed_says_so_and_a_refused_one_does_not() {
     assert!(!on.contains("data-withheld-src"), "{on}");
 }
 
+#[test]
+fn local_audio_and_video_are_inert_under_vault_and_none_file_access() {
+    let source = "![[song.mp3]] ![[clip.mp4|640]] ![bad](javascript:evil.mp4)";
+
+    for access in [FileAccess::Vault, FileAccess::None] {
+        let out = render_fragment(
+            source,
+            &ExportOptions {
+                file_access: access,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .html;
+        assert!(
+            out.contains("<audio class=\"media-embed\" controls src=\"#\" data-local-media-src=\"song.mp3\"></audio>"),
+            "{access:?}: {out}"
+        );
+        assert!(
+            out.contains("<video class=\"media-embed\" controls src=\"#\" data-local-media-src=\"clip.mp4\" width=\"640\"></video>"),
+            "{access:?}: {out}"
+        );
+        // Refused schemes stay inert without data-local-media-src.
+        assert!(
+            out.contains("<video class=\"media-embed\" controls src=\"#\"></video>"),
+            "{access:?}: {out}"
+        );
+        assert!(!out.contains(" src=\"song.mp3\""), "{access:?}: {out}");
+        assert!(!out.contains(" src=\"clip.mp4\""), "{access:?}: {out}");
+    }
+
+    // Unrestricted access keeps direct src paths for standalone exports.
+    let unrestricted = render_fragment(
+        "![[song.mp3]] ![[clip.mp4|640]]",
+        &ExportOptions {
+            file_access: FileAccess::Unrestricted,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .html;
+    assert!(
+        unrestricted.contains("<audio class=\"media-embed\" controls src=\"song.mp3\"></audio>"),
+        "{unrestricted}"
+    );
+    assert!(
+        unrestricted.contains(
+            "<video class=\"media-embed\" controls src=\"clip.mp4\" width=\"640\"></video>"
+        ),
+        "{unrestricted}"
+    );
+    assert!(
+        !unrestricted.contains("data-local-media-src"),
+        "{unrestricted}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // File access.
 // ---------------------------------------------------------------------------
