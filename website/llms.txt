@@ -1,0 +1,26 @@
+# MarkDev
+
+> MarkDev is a native macOS Markdown workspace built with SwiftUI, AppKit, TextKit 2, and a Rust core. Write in a single document or open a folder as a vault while keeping your notes as ordinary local files.
+
+- Canonical website: https://markdev.vbcr.dev/
+- Source repository: https://github.com/bharathvbcr/MarkDev
+- Platform: macOS 26 or later (open source, MIT / Apache-2.0 licensed)
+
+## Key capabilities
+
+- Source, Live Preview, and Reading modes backed by the same plain-text Markdown file.
+- Native rendering for tables, task lists, LaTeX math, supported Mermaid diagrams, local images, and Obsidian-compatible syntax (callouts, highlights, embeds, block references, inline footnotes).
+- Folder-based vaults with wikilinks, backlinks, unlinked mentions, and a filtered link graph.
+- Multi-pane split layouts, command palette, in-app peek, and an integrated terminal.
+- Optional writing assistance via on-device Apple Intelligence or a separately configured MANVI harness.
+
+## Documentation
+
+- [User Guide](https://github.com/bharathvbcr/MarkDev/blob/main/docs/user-guide.md): Opening notes, saving vaults, and daily workflows.
+- [Markdown Support](https://github.com/bharathvbcr/MarkDev/blob/main/docs/markdown-support.md): Supported CommonMark extensions, Obsidian syntax, math, and Mermaid diagrams.
+- [Vaults and Link Graph](https://github.com/bharathvbcr/MarkDev/blob/main/docs/vault-and-graph.md): Folder vaults, wikilinks, backlinks, and graph filtering.
+- [Getting Started](https://github.com/bharathvbcr/MarkDev/blob/main/docs/getting-started.md): Toolchain setup, architecture, and building from source.
+- [Troubleshooting](https://github.com/bharathvbcr/MarkDev/blob/main/docs/troubleshooting.md): Common issues, Quick Look checks, and diagnostics.
+- [Documentation Index](https://github.com/bharathvbcr/MarkDev/blob/main/docs/README.md): Complete repository documentation map.
+- [Releases and Signing Notes](https://github.com/bharathvbcr/MarkDev/blob/main/docs/releases/README.md): Published release artifacts, CPU requirements, and signing status.
+- [Security Policy](https://github.com/bharathvbcr/MarkDev/blob/main/SECURITY.md): Security boundaries and vulnerability reporting.

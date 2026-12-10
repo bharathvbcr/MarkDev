@@ -80,9 +80,78 @@ icon. Native app/document icon geometry remains owned by `MarkDevLogo.swift`.
 
 ## Publishing
 
-No hosting provider or production domain is configured. Deploy the contents of
-`website/` to an authorized static host; preserve relative asset paths so both
-root and subdirectory hosting work. Publish the linked documentation first.
-Once a real URL is selected, add its canonical/Open Graph URL metadata and
-verify live assets, links, HTTPS, and mobile layout. Local preview does not
-establish a deployed website.
+The production site is configured for static edge hosting on **Cloudflare Pages**
+at `https://markdev.vbcr.dev/` with `website` as the publish directory and no
+build step.
+
+### Edge project and DNS isolation
+
+1. Create a dedicated Cloudflare Pages project (default name `markdev`, or set
+   the `CLOUDFLARE_PAGES_PROJECT` repository variable) connected to
+   `bharathvbcr/MarkDev` with:
+   - **Build command**: *(empty — no build step)*
+   - **Build output directory**: `website`
+2. Bind the custom domain `markdev.vbcr.dev` directly to the dedicated MarkDev
+   Cloudflare Pages project.
+3. Remove any DNS record, Worker route, or proxy rule that forwards
+   `markdev.vbcr.dev` to `bharath.vbcr.dev` so personal portfolio deployments
+   cannot overwrite MarkDev routes.
+4. Store `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` only in protected
+   GitHub Actions repository secrets (never in repository files).
+
+### Preview deployments and production releases
+
+`.github/workflows/website.yml` automates validation, previews, and production
+deployment whenever `website/` or the site verification scripts change:
+
+- **Pull requests**: runs `tools/docs/check_site.py` and unit tests, deploys an
+  isolated Cloudflare Pages preview URL without affecting `markdev.vbcr.dev`,
+  and runs `tools/docs/smoke_test_site.py` against the preview URL.
+- **Merges to `main`**: deploys `website/` to production and runs post-deploy
+  live verification against `https://markdev.vbcr.dev`.
+
+### Security headers, crawler files, and 404 routing
+
+- `website/_headers` enforces `Strict-Transport-Security`, a strict
+  `Content-Security-Policy` (`default-src 'none'; script-src 'self'; style-src 'self'`),
+  `X-Content-Type-Options: nosniff`, `Referrer-Policy`, `Permissions-Policy`,
+  `X-Frame-Options: DENY`, and explicit `Cache-Control` / `X-Robots-Tag: noindex`
+  rules on 404 responses.
+- `website/_redirects` canonicalizes `/index.html` to `/` (`301`) and
+  deliberately omits any SPA fallback rewrite (`/* /index.html 200`), so unknown
+  paths (including `/markdev` and `/waylode`) return HTTP 404 with
+  `website/404.html`.
+- `website/robots.txt`, `website/sitemap.xml`, and `website/llms.txt` are
+  scoped exclusively to `https://markdev.vbcr.dev/` and official
+  `bharathvbcr/MarkDev` repository links.
+
+### Live smoke-test procedure
+
+Run the live verification script locally or via the `Website Deploy and Verify`
+workflow (`workflow_dispatch`):
+
+```sh
+just smoke-test-site
+# Or against a preview deployment:
+python3 tools/docs/smoke_test_site.py --base-url https://<preview>.markdev.pages.dev
+```
+
+The smoke test confirms:
+
+- HTTP 200 on `/`, `/robots.txt`, `/sitemap.xml`, and `/llms.txt` with
+  canonical `https://markdev.vbcr.dev/` URLs and zero `bharath.vbcr.dev`
+  references.
+- HTTP 404 on `/markdev` and `/waylode` serving `website/404.html` with
+  explicit `Cache-Control` and security headers.
+- Required `Strict-Transport-Security`, `Content-Security-Policy`, and
+  `X-Content-Type-Options: nosniff` headers on responses.
+
+### Rollback
+
+- **Immediate edge rollback**: in the Cloudflare Pages dashboard for the
+  `markdev` project, select the last known-good production deployment and
+  choose **Rollback to this deployment**, then re-run `just smoke-test-site`.
+- **Source rollback**: revert the offending commit on `main`; pushing the revert
+  triggers `.github/workflows/website.yml` to redeploy `website/` and re-verify
+  the live routes.
+

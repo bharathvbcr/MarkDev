@@ -1,0 +1,6 @@
+# Explicit routing rules for Cloudflare Pages (publish directory: website).
+# Do NOT add a catch-all SPA rewrite (such as `/* /index.html 200`).
+# Without an SPA fallback, Cloudflare Pages serves website/404.html with
+# HTTP 404 for unknown paths (including /markdev and /waylode).
+
+/index.html / 301

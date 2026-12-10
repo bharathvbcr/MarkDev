@@ -377,6 +377,9 @@ ci: ci-local
 check-site:
     python3 tools/docs/check_site.py
 
+smoke-test-site $BASE_URL="https://markdev.vbcr.dev":
+    python3 tools/docs/smoke_test_site.py --base-url "$BASE_URL"
+
 # Validate every DevCouncil 7-layer specification under specs/. Needs the
 # `devcouncil` binary on PATH and fails loudly without it; local only, since
 # CI runners do not carry the binary.
