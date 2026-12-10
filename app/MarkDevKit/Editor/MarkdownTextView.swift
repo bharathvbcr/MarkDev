@@ -179,6 +179,10 @@ public final class MarkdownTextView: ScrollingTextView {
     /// does not make replacement or cancellation global: a second split must
     /// keep warming when this view changes documents or is dismantled.
     private(set) var contentPrefetchOwner = ContentPrefetcher.Owner()
+
+    /// Pending off-main-actor Mermaid renders keyed by layout fragment identity
+    /// so edits, document replacements, or re-resolutions cancel stale work.
+    private var pendingDiagramTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
     #endif
 
     /// The parse's list items, in document order.
@@ -928,6 +932,7 @@ public final class MarkdownTextView: ScrollingTextView {
             return false
         }
         #if !MARKDEV_QUICKLOOK
+        cancelPendingDiagramTasks()
         invalidateAssetIngestion()
         pendingAssetInsertion = nil
         isReplacingDocument = true
@@ -3199,8 +3204,11 @@ extension MarkdownTextView {
     /// metrics from anywhere.
     func resolveRenderedContent(for fragment: MarkdownLayoutFragment) {
         fragment.htmlFlow = nil
+        fragment.isRenderingDiagram = false
         #if !MARKDEV_QUICKLOOK
         htmlFlowFragments.remove(fragment)
+        let fragmentID = ObjectIdentifier(fragment)
+        pendingDiagramTasks.removeValue(forKey: fragmentID)?.cancel()
         #endif
         guard let block = fragment.decoration.rendered else {
             fragment.renderedContent = nil
@@ -3231,10 +3239,68 @@ extension MarkdownTextView {
             return
         }
 
-        switch RichContentRenderer.shared.render(renderRequest(for: block)) {
+        let request = renderRequest(for: block)
+
+        #if !MARKDEV_QUICKLOOK
+        if case .diagram = block.kind {
+            if let cached = RichContentRenderer.shared.cachedResult(for: request) {
+                switch cached {
+                case .success(let content):
+                    fragment.renderedContent = content
+                    fragment.renderFailure = nil
+                case .failure(let failure):
+                    fragment.renderedContent = nil
+                    fragment.renderFailure = failure
+                }
+                return
+            }
+
+            fragment.renderedContent = nil
+            fragment.renderFailure = nil
+            fragment.isRenderingDiagram = true
+            let expectedContext = request.context
+            pendingDiagramTasks[fragmentID] = Task { @MainActor [weak self, weak fragment] in
+                let result = await RichContentRenderer.shared.renderAsync(request)
+                guard !Task.isCancelled, let self else { return }
+                self.pendingDiagramTasks.removeValue(forKey: fragmentID)
+                guard let fragment,
+                    fragment.decoration.rendered == block,
+                    self.renderContext == expectedContext
+                else { return }
+                fragment.isRenderingDiagram = false
+                switch result {
+                case .success(let content):
+                    fragment.renderedContent = content
+                    fragment.renderFailure = nil
+                case .failure(let failure):
+                    fragment.renderedContent = nil
+                    fragment.renderFailure = failure
+                }
+                if let manager = self.textLayoutManager,
+                    let elementRange = fragment.textElement?.elementRange
+                {
+                    let docStart = manager.documentRange.location
+                    let start = manager.offset(from: docStart, to: elementRange.location)
+                    let end = manager.offset(from: docStart, to: elementRange.endLocation)
+                    if start >= 0, end >= start {
+                        self.resolveControls(
+                            for: fragment, at: NSRange(location: start, length: end - start))
+                    }
+                    manager.invalidateLayout(for: elementRange)
+                }
+                self.needsLayout = true
+                self.needsDisplay = true
+            }
+            return
+        }
+        #endif
+
+        switch RichContentRenderer.shared.render(request) {
         case .success(let content):
             fragment.renderedContent = content
+            fragment.renderFailure = nil
         case .failure(let failure):
+            fragment.renderedContent = nil
             // Alt text is the author's own description; showing it beats a
             // bare file name the reader cannot place. Applied here rather than
             // inside the renderer because it is how this surface *presents* a
@@ -3365,9 +3431,17 @@ extension MarkdownTextView {
 
     /// Retires only this view's speculative work during dismantle.
     func cancelContentPrefetching() {
+        cancelPendingDiagramTasks()
         contentPrefetcher.cancel(owner: contentPrefetchOwner)
         warmedGeometry = nil
         warmedContents = []
+    }
+
+    private func cancelPendingDiagramTasks() {
+        for task in pendingDiagramTasks.values {
+            task.cancel()
+        }
+        pendingDiagramTasks.removeAll()
     }
 
     /// Whether this parse's pictures are the ones already queued.

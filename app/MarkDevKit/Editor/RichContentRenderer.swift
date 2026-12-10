@@ -123,13 +123,13 @@ public final class RichContentRenderer {
     /// at different sizes. Non-finite inputs are canonical because every render
     /// path rejects or replaces them before drawing; negative zero is likewise
     /// canonicalised to the zero actually used by arithmetic.
-    private enum ScalarKey: Hashable {
+    private enum ScalarKey: Hashable, Sendable {
         case absent
         case invalid
         case finite(UInt64)
     }
 
-    private struct Key: Hashable {
+    private struct Key: Hashable, Sendable {
         let kind: String
         let source: String
         let scale: ScalarKey
@@ -175,6 +175,28 @@ public final class RichContentRenderer {
 
     private var cache: [Key: RenderedContent] = [:]
     private var failures: [Key: RenderFailure] = [:]
+    /// Incremented on every ``invalidate()`` so in-flight async diagram
+    /// renders from a superseded theme or appearance cannot repopulate the cache.
+    private var invalidationGeneration: UInt64 = 0
+    /// Active async diagram renders keyed by their full cache identity.
+    ///
+    /// Multiple callers asking for the same diagram share one render task, and
+    /// cancelling one caller only cancels the underlying render once every
+    /// waiter for that key has gone away.
+    private final class InFlightDiagram {
+        let id: UUID
+        let task: Task<Result<RenderedContent, RenderFailure>, Never>
+        var waiters: Set<UUID> = []
+
+        init(id: UUID = UUID(), task: Task<Result<RenderedContent, RenderFailure>, Never>) {
+            self.id = id
+            self.task = task
+        }
+    }
+    private var inFlightDiagrams: [Key: InFlightDiagram] = [:]
+    #if !MARKDEV_QUICKLOOK
+    private let mermaidWebRenderer: any MermaidWebRendering
+    #endif
     /// SwiftMath's package-global manager is mutable and nonisolated. Keep the
     /// font cache owned by this renderer instead: the renderer is MainActor-
     /// isolated, so every lookup and mutation has one enforced executor.
@@ -288,6 +310,7 @@ public final class RichContentRenderer {
             })
     }
 
+    #if MARKDEV_QUICKLOOK
     init(
         pixelBudget: Int = 64_000_000,
         expensiveRasterBudget: Duration = .milliseconds(250),
@@ -301,9 +324,36 @@ public final class RichContentRenderer {
         self.retainedSourceByteBudget = max(0, retainedSourceByteBudget)
         self.imageFileOpener = imageFileOpener
     }
+    #else
+    init(
+        pixelBudget: Int = 64_000_000,
+        expensiveRasterBudget: Duration = .milliseconds(250),
+        decodedRasterByteBudget: Int = RichContentRenderer.maxDecodedRasterBytes,
+        retainedSourceByteBudget: Int = RichContentRenderer.maxRetainedSourceBytes,
+        mermaidWebRenderer: any MermaidWebRendering = MermaidWebRenderer.shared,
+        imageFileOpener: @escaping ImageFileOpener = { url, maximumBytes in
+            try BoundedRegularFileReader.open(
+                url,
+                maximumBytes: maximumBytes,
+                cancellationCheck: { false })
+        }
+    ) {
+        self.pixelBudget = pixelBudget
+        self.expensiveRasterBudget = expensiveRasterBudget
+        self.decodedRasterByteBudget = decodedRasterByteBudget
+        self.retainedSourceByteBudget = max(0, retainedSourceByteBudget)
+        self.mermaidWebRenderer = mermaidWebRenderer
+        self.imageFileOpener = imageFileOpener
+    }
+    #endif
 
     /// Discards everything, for a theme or appearance change.
     public func invalidate() {
+        invalidationGeneration &+= 1
+        for entry in inFlightDiagrams.values {
+            entry.task.cancel()
+        }
+        inFlightDiagrams.removeAll()
         cache.removeAll()
         failures.removeAll()
         order.removeAll()
@@ -367,6 +417,42 @@ public final class RichContentRenderer {
                 request.block.source, title: title, relativeTo: request.directory,
                 maxWidth: request.context.width, textColor: request.context.textColor,
                 dark: request.context.dark)
+        }
+    }
+
+    /// Returns a previously cached success or failure for `request` without
+    /// triggering any new rendering work.
+    public func cachedResult(for request: RenderRequest) -> Result<RenderedContent, RenderFailure>? {
+        switch request.block.kind {
+        case .diagram:
+            return cachedDiagram(
+                request.block.source,
+                maxWidth: request.context.width,
+                dark: request.context.dark,
+                scale: request.context.scale)
+        case .math:
+            guard let key = key(for: request) else { return nil }
+            if let cached = cache[key] { return .success(cached) }
+            if let failed = failures[key] { return .failure(failed) }
+            return nil
+        default:
+            return nil
+        }
+    }
+
+    /// Renders `request` asynchronously. Diagrams run off the main actor via
+    /// the offline WebKit engine (in the app) with request deduplication and
+    /// cooperative cancellation; other block kinds delegate to `render(_:)`.
+    public func renderAsync(_ request: RenderRequest) async -> Result<RenderedContent, RenderFailure> {
+        switch request.block.kind {
+        case .diagram:
+            return await diagramAsync(
+                request.block.source,
+                maxWidth: request.context.width,
+                dark: request.context.dark,
+                scale: request.context.scale)
+        default:
+            return render(request)
         }
     }
 
@@ -778,7 +864,7 @@ public final class RichContentRenderer {
     /// Tests whether a string fits without traversing past the admitted UTF-8
     /// prefix. This ordering matters for attacker-sized inputs: counting the
     /// whole string before refusing it would make the guard itself unbounded.
-    private static func sourceFits(_ source: String, byteLimit: Int) -> Bool {
+    nonisolated static func sourceFits(_ source: String, byteLimit: Int) -> Bool {
         let bytes = source.utf8
         return bytes.index(
             bytes.startIndex,
@@ -1119,16 +1205,114 @@ public final class RichContentRenderer {
     /// pre-layout work bound available here.
     private static let maxDiagramBytes = 64 * 1_024
 
-    /// Renders a Mermaid diagram.
+    /// Returns a cached diagram bitmap or failure without triggering layout.
+    public func cachedDiagram(
+        _ source: String,
+        maxWidth: CGFloat,
+        dark: Bool,
+        scale: CGFloat = RichContentRenderer.rasterScale
+    ) -> Result<RenderedContent, RenderFailure>? {
+        guard Self.sourceFits(source, byteLimit: Self.maxDiagramBytes) else {
+            return .failure(RenderFailure(reason: "Diagram too long (limit 64.0 KB)"))
+        }
+        let key = key(forDiagram: source, maxWidth: maxWidth, dark: dark, scale: scale)
+        if let cached = cache[key] { return .success(cached) }
+        if let failed = failures[key] { return .failure(failed) }
+        return nil
+    }
+
+    /// Renders a Mermaid diagram asynchronously without blocking `@MainActor`.
     ///
-    /// Unsupported diagram types come back as a failure carrying the reason,
-    /// so the editor can show the source with an explanation instead of an
-    /// empty space.
-    /// - Parameter scale: bitmap pixels per point. The default is enough for a
-    ///   Retina display at reading size; the zoom viewer asks for more, because
-    ///   a diagram opened large is one the reader is looking *at* rather than
-    ///   past. The pixel cap below still applies, so this cannot be used to
-    ///   allocate an unbounded bitmap.
+    /// Concurrent callers requesting the same `(source, maxWidth, dark, scale)`
+    /// coalesce onto a single in-flight render. Cancelling a caller detaches
+    /// its waiter and cancels the underlying WebKit render once no waiters
+    /// remain. Quick Look builds fall back cleanly to the native
+    /// `BeautifulMermaid` path without instantiating `WKWebView`.
+    public func diagramAsync(
+        _ source: String,
+        maxWidth: CGFloat,
+        dark: Bool,
+        scale: CGFloat = RichContentRenderer.rasterScale
+    ) async -> Result<RenderedContent, RenderFailure> {
+        guard Self.sourceFits(source, byteLimit: Self.maxDiagramBytes) else {
+            return .failure(RenderFailure(reason: "Diagram too long (limit 64.0 KB)"))
+        }
+        let key = key(forDiagram: source, maxWidth: maxWidth, dark: dark, scale: scale)
+        if let cached = cache[key] { return .success(cached) }
+        if let failed = failures[key] { return .failure(failed) }
+
+        guard Self.isDrawable(maxWidth) else {
+            let failure = RenderFailure(reason: "No room to draw a diagram")
+            store(failure, for: key)
+            return .failure(failure)
+        }
+
+        #if MARKDEV_QUICKLOOK
+        return diagram(source, maxWidth: maxWidth, dark: dark, scale: scale)
+        #else
+        if Task.isCancelled {
+            return .failure(RenderFailure(reason: "Diagram render cancelled"))
+        }
+
+        let generation = invalidationGeneration
+        let waiterID = UUID()
+        let entry: InFlightDiagram
+        if let existing = inFlightDiagrams[key] {
+            entry = existing
+        } else {
+            let webRenderer = mermaidWebRenderer
+            let entryID = UUID()
+            let task = Task<Result<RenderedContent, RenderFailure>, Never> { @MainActor [weak self] in
+                let result = await webRenderer.renderDiagram(
+                    source, maxWidth: maxWidth, dark: dark, scale: scale)
+                guard let self else { return result }
+                guard self.inFlightDiagrams[key]?.id == entryID else {
+                    return result
+                }
+                self.inFlightDiagrams.removeValue(forKey: key)
+                guard !Task.isCancelled, self.invalidationGeneration == generation else {
+                    return result
+                }
+                switch result {
+                case .success(let rendered):
+                    self.store(rendered, for: key)
+                case .failure(let failure):
+                    self.store(failure, for: key)
+                }
+                return result
+            }
+            entry = InFlightDiagram(id: entryID, task: task)
+            inFlightDiagrams[key] = entry
+        }
+        let entryID = entry.id
+        entry.waiters.insert(waiterID)
+
+        return await withTaskCancellationHandler {
+            let result = await entry.task.value
+            entry.waiters.remove(waiterID)
+            if Task.isCancelled {
+                return .failure(RenderFailure(reason: "Diagram render cancelled"))
+            }
+            return result
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self, let current = self.inFlightDiagrams[key], current.id == entryID else {
+                    return
+                }
+                current.waiters.remove(waiterID)
+                if current.waiters.isEmpty {
+                    self.inFlightDiagrams.removeValue(forKey: key)
+                    current.task.cancel()
+                }
+            }
+        }
+        #endif
+    }
+
+    /// Renders a Mermaid diagram synchronously via the native `BeautifulMermaid` path.
+    ///
+    /// Used by the Quick Look extension (which must not instantiate `WKWebView`)
+    /// and synchronous callers.
     public func diagram(
         _ source: String,
         maxWidth: CGFloat,
@@ -1180,7 +1364,7 @@ public final class RichContentRenderer {
 
     /// Rasterised at twice the drawn size, so a diagram is sharp on a Retina
     /// display without the layout fragment having to resample it.
-    public static let rasterScale: CGFloat = 2
+    public nonisolated static let rasterScale: CGFloat = 2
 
     /// An upper bound on a diagram's bitmap, in pixels.
     ///
@@ -1189,12 +1373,12 @@ public final class RichContentRenderer {
     /// rasterising that at full size would allocate hundreds of megabytes for
     /// a picture that is then drawn 600 points wide. Rendering at the size it
     /// will be drawn at costs nothing in quality and bounds the allocation.
-    private static let maxRasterPixels: CGFloat = 16_000_000
+    private nonisolated static let maxRasterPixels: CGFloat = 16_000_000
 
     /// Highest useful caller-selected density. Production callers use 1–4x;
     /// 8x leaves headroom for export while preventing a hostile finite scale
     /// from forcing every small render up to the full 16-megapixel ceiling.
-    private static let maximumRasterScale: CGFloat = 8
+    private nonisolated static let maximumRasterScale: CGFloat = 8
 
     /// Decoded raster storage is bounded as well as pixel count. A high-depth
     /// decoder result can consume more than four bytes per pixel, and row
@@ -1209,13 +1393,13 @@ public final class RichContentRenderer {
     /// rasterise whatever their layout happens to measure. A nonsense scale
     /// falls back to ``rasterScale`` rather than failing — it reaches this
     /// from a caller-supplied number, and a picture is owed to the reader.
-    private static func canonicalRasterScale(_ requested: CGFloat) -> CGFloat {
+    private nonisolated static func canonicalRasterScale(_ requested: CGFloat) -> CGFloat {
         guard requested.isFinite, requested >= 1 else { return rasterScale }
         // Canonically clamp both rendering and key identity at this ceiling.
         return min(requested, maximumRasterScale)
     }
 
-    private static func fittedScale(_ requested: CGFloat, for size: CGSize) -> CGFloat {
+    private nonisolated static func fittedScale(_ requested: CGFloat, for size: CGSize) -> CGFloat {
         guard size.width.isFinite, size.height.isFinite,
             size.width > 0, size.height > 0
         else { return 0 }
@@ -1232,7 +1416,7 @@ public final class RichContentRenderer {
     /// Converts fitted point geometry to safe integer bitmap dimensions.
     /// Rounding may put a mathematically capped area a few pixels over its
     /// ceiling, so the larger side is tightened once using integer arithmetic.
-    private static func fittedPixelDimensions(
+    nonisolated static func fittedPixelDimensions(
         for size: CGSize,
         scale requested: CGFloat
     ) -> (width: Int, height: Int)? {
@@ -1345,6 +1529,43 @@ public final class RichContentRenderer {
             originalSize: size, originalFit: columnFit, maxWidth: maxWidth)
     }
 
+    /// Normalizes a snapshot `CGImage` into a premultiplied RGBA bitmap at
+    /// `pixelWidth` × `pixelHeight` and crops its canvas off `@MainActor`.
+    nonisolated static func cropDiagramImage(
+        _ image: CGImage,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        background: CGColor,
+        originalSize: CGSize,
+        originalFit: CGFloat,
+        maxWidth: CGFloat
+    ) -> RenderedContent? {
+        guard pixelWidth > 0, pixelHeight > 0 else { return nil }
+        guard let context = CGContext(
+            data: nil, width: pixelWidth, height: pixelHeight,
+            bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                | CGBitmapInfo.byteOrder32Big.rawValue)
+        else { return nil }
+
+        let canvasRect = CGRect(
+            x: 0, y: 0, width: CGFloat(pixelWidth), height: CGFloat(pixelHeight))
+        context.setFillColor(background)
+        context.fill(canvasRect)
+        context.interpolationQuality = .high
+        context.draw(image, in: canvasRect)
+
+        guard let normalized = context.makeImage() else { return nil }
+        return cropDiagramCanvas(
+            normalized,
+            context: context,
+            background: background,
+            originalSize: originalSize,
+            originalFit: originalFit,
+            maxWidth: maxWidth)
+    }
+
     /// Removes the layout engine's minimum canvas while retaining a deliberate
     /// 2pt antialiasing guard around the diagram.
     ///
@@ -1354,7 +1575,7 @@ public final class RichContentRenderer {
     /// bands even after every source line has collapsed correctly. Cropping
     /// the finished raster is authoritative because it includes labels,
     /// strokes, arrowheads, and shadows—the layout model alone does not.
-    private static func cropDiagramCanvas(
+    nonisolated static func cropDiagramCanvas(
         _ image: CGImage,
         context: CGContext,
         background: CGColor,
@@ -2050,7 +2271,7 @@ public final class RichContentRenderer {
     /// that measurement is handed to TextKit as a fragment's height. The cap
     /// is far past any real picture: a 900x20,000 pixel screenshot drawn in a
     /// 600-point column comes to 13,333 points and is untouched.
-    private static let maxDrawnLength: CGFloat = 20_000
+    nonisolated static let maxDrawnLength: CGFloat = 20_000
 
     /// `size` brought back to something that can actually be drawn: never
     /// longer than ``maxDrawnLength`` on a side, and never thinner than a

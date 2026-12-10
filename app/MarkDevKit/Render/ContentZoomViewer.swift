@@ -57,6 +57,40 @@ public enum ZoomedContent {
     /// graph's own, so detail is all there is to add there.
     public static let vectorWidth: CGFloat = 2000
 
+    /// Returns a previously cached viewing-size render for `block`, if present.
+    public static func cachedRender(
+        _ block: RenderedBlock,
+        documentDirectory: URL?,
+        textColor: NSColor,
+        dark: Bool
+    ) -> Result<RenderedContent, RenderFailure>? {
+        switch block.kind {
+        case .diagram:
+            return RichContentRenderer.shared.cachedDiagram(
+                block.source, maxWidth: diagramWidth, dark: dark, scale: diagramScale)
+        default:
+            return nil
+        }
+    }
+
+    /// Renders `block` at viewing size asynchronously. Diagrams execute via
+    /// the off-main-actor WebKit engine; other kinds delegate to `render(...)`.
+    public static func renderAsync(
+        _ block: RenderedBlock,
+        documentDirectory: URL?,
+        textColor: NSColor,
+        dark: Bool
+    ) async -> Result<RenderedContent, RenderFailure> {
+        switch block.kind {
+        case .diagram:
+            return await RichContentRenderer.shared.diagramAsync(
+                block.source, maxWidth: diagramWidth, dark: dark, scale: diagramScale)
+        default:
+            return render(
+                block, documentDirectory: documentDirectory, textColor: textColor, dark: dark)
+        }
+    }
+
     /// Renders `block` at viewing size.
     public static func render(
         _ block: RenderedBlock,
@@ -167,6 +201,8 @@ public final class ContentZoomViewer {
     private var window: NSWindow?
     private var scrollView: ZoomScrollView?
     private let imageView = NSImageView()
+    private var renderTask: Task<Void, Never>?
+    private var renderGeneration: UInt64 = 0
     /// Shown in place of the picture when it cannot be rendered. A label rather
     /// than something drawn in the scroll view: the clip view fills the scroll
     /// view's bounds and paints its background over anything the scroll view
@@ -213,9 +249,46 @@ public final class ContentZoomViewer {
         documentDirectory: URL?,
         ink: @escaping InkProvider
     ) -> Bool {
+        renderTask?.cancel()
+        renderTask = nil
+        renderGeneration &+= 1
+        let generation = renderGeneration
         current = (block, documentDirectory, ink)
         let title = ZoomedContent.title(for: block)
         let (textColor, dark) = ink()
+
+        if case .diagram = block.kind {
+            if let cached = ZoomedContent.cachedRender(
+                block, documentDirectory: documentDirectory, textColor: textColor, dark: dark)
+            {
+                switch cached {
+                case .success(let content):
+                    show(content, title: title)
+                    return true
+                case .failure(let failure):
+                    show(failure: failure, title: title)
+                    return false
+                }
+            }
+
+            showLoading(title: title)
+            renderTask = Task { @MainActor [weak self] in
+                let result = await ZoomedContent.renderAsync(
+                    block, documentDirectory: documentDirectory, textColor: textColor, dark: dark)
+                guard !Task.isCancelled, let self, self.renderGeneration == generation else {
+                    return
+                }
+                self.renderTask = nil
+                switch result {
+                case .success(let content):
+                    self.show(content, title: title)
+                case .failure(let failure):
+                    self.show(failure: failure, title: title)
+                }
+            }
+            return true
+        }
+
         switch ZoomedContent.render(
             block, documentDirectory: documentDirectory, textColor: textColor, dark: dark)
         {
@@ -245,6 +318,36 @@ public final class ContentZoomViewer {
     private func rerenderForCurrentAppearance() {
         guard isPresented, let current else { return }
         let (textColor, dark) = current.ink()
+        if case .diagram = current.block.kind {
+            if let cached = ZoomedContent.cachedRender(
+                current.block, documentDirectory: current.directory,
+                textColor: textColor, dark: dark)
+            {
+                if case .success(let content) = cached, content.cgImage != nil {
+                    swapImage(to: content)
+                }
+                return
+            }
+
+            renderTask?.cancel()
+            renderGeneration &+= 1
+            let generation = renderGeneration
+            let block = current.block
+            let directory = current.directory
+            renderTask = Task { @MainActor [weak self] in
+                let result = await ZoomedContent.renderAsync(
+                    block, documentDirectory: directory, textColor: textColor, dark: dark)
+                guard !Task.isCancelled, let self, self.renderGeneration == generation,
+                    self.isPresented
+                else { return }
+                self.renderTask = nil
+                if case .success(let content) = result, content.cgImage != nil {
+                    self.swapImage(to: content)
+                }
+            }
+            return
+        }
+
         switch ZoomedContent.render(
             current.block, documentDirectory: current.directory,
             textColor: textColor, dark: dark)
@@ -282,6 +385,9 @@ public final class ContentZoomViewer {
 
     /// Closes the viewer, if it is open.
     public func dismiss() {
+        renderTask?.cancel()
+        renderTask = nil
+        renderGeneration &+= 1
         window?.close()
     }
 
@@ -309,6 +415,18 @@ public final class ContentZoomViewer {
         host.setContentSize(Self.windowSize(for: content.size, on: host.screen))
         host.center()
         fitToWindow()
+        present(host)
+    }
+
+    private func showLoading(title: String) {
+        let host = prepareWindow(titled: title)
+        contentSize = .zero
+        failureLabel.stringValue = "Rendering diagram…"
+        failureLabel.frame = CGRect(x: 0, y: 0, width: 380, height: 120)
+        scrollView?.magnification = 1
+        scrollView?.documentView = failureLabel
+        host.setContentSize(CGSize(width: 420, height: 160))
+        host.center()
         present(host)
     }
 

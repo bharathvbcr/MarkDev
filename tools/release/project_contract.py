@@ -783,6 +783,8 @@ class ProjectVersionTests(unittest.TestCase):
             "app/MarkDevKit/Diagnostics/",
             "app/MarkDevKit/Editor/ContentPrefetcher.swift",
             "app/MarkDevKit/Editor/MarkdownEditorView.swift",
+            "app/MarkDevKit/Editor/MermaidWebRenderer.swift",
+            "app/MarkDevKit/Resources/Mermaid/",
             "app/MarkDevKit/Render/ContentZoomViewer.swift",
             "app/MarkDevKit/Terminal/",
             "app/MarkDevKit/Workspace/",

@@ -220,6 +220,8 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
     var stampedGeneration: Int = 0
     /// Why rendering failed, when it did.
     var renderFailure: RenderFailure?
+    /// True while an asynchronous diagram render is in flight for this fragment.
+    var isRenderingDiagram = false
 
     /// A word drawn in the block's top strip in place of the line of syntax
     /// that named it — a fence's language, an alert's flavour.
@@ -290,6 +292,9 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
         }
         if let renderedContent {
             return renderedContent.size.height + Metrics.blockPadding * 2
+        }
+        if isRenderingDiagram {
+            return Metrics.failureHeight
         }
         return renderFailure == nil ? 0 : Metrics.failureHeight
     }
@@ -1230,6 +1235,9 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
         if let failure = renderFailure {
             drawFailure(
                 failure.reason, in: context, at: CGPoint(x: point.x, y: point.y + contentTop))
+        } else if isRenderingDiagram {
+            drawFailure(
+                "Rendering…", in: context, at: CGPoint(x: point.x, y: point.y + contentTop))
         }
     }
 

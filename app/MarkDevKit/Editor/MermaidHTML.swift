@@ -18,16 +18,20 @@ import Foundation
 /// (and turning `<br>` into a mermaid `\n`) is the honest native answer:
 /// the words remain, the markup does not.
 enum MermaidHTML {
-    /// `source` with HTML inside quoted labels rewritten for the native
-    /// renderer. Diagrams that never used HTML are returned unchanged.
+    /// `source` with HTML inside both quoted and unquoted labels rewritten for
+    /// the native renderer. Diagrams that never used HTML are returned unchanged.
     static func sanitized(_ source: String) -> String {
         guard source.contains("<") else { return source }
-        return rewriteQuotedStrings(source) { sanitizeLabel($0) }
+        return rewriteQuotedAndUnquoted(
+            source,
+            quoted: { sanitizeLabel($0) },
+            unquoted: { sanitizeUnquotedSegment($0) })
     }
 
     /// One label, as the native renderer should see it.
     static func sanitizeLabel(_ text: String) -> String {
         var result = text
+        result = replace(result, #"<script\b[^>]*>[\s\S]*?</script\s*>"#, with: "")
         // A real newline inside a `[...]` label would split the mermaid line
         // and break the parse. The replacement template needs four backslashes
         // so the regex engine emits the two-character `\n` sequence that
@@ -42,19 +46,43 @@ enum MermaidHTML {
         return result
     }
 
-    /// Rewrites the interior of every `"…"` string. Mermaid node labels,
-    /// subgraph titles, and edge labels that carry HTML all arrive quoted
-    /// in README diagrams; leaving unquoted tokens alone keeps `flowchart LR`
-    /// and node ids untouched.
-    private static func rewriteQuotedStrings(_ source: String, _ rewrite: (String) -> String)
-        -> String
-    {
+    /// Sanitizes HTML tags appearing in unquoted Mermaid labels (for example
+    /// `A[<b>Work</b> <code>work</code><br/>Line 2]`) while leaving Mermaid
+    /// arrows (`<-->`, `<|--`, `<--`, `-->`), class-diagram stereotypes
+    /// (`<<interface>>`), and plain comparisons (`x < y`) intact.
+    private static func sanitizeUnquotedSegment(_ text: String) -> String {
+        guard text.contains("<") else { return text }
+        var result = text
+        result = replace(result, #"<script\b[^>]*>[\s\S]*?</script\s*>"#, with: "")
+        result = replace(result, #"(?<!<)<br\s*/?>(?!>)"#, with: "\\\\n")
+        result = replace(result, #"(?<!<)</?code\s*>(?!>)"#, with: "")
+        result = replace(
+            result,
+            #"(?<!<)</?(?:b|strong|i|em|u|s|del|span|font|small|mark|sub|sup)(?:\s[^<>]*)?>(?!>)"#,
+            with: "")
+        result = replace(
+            result,
+            #"(?<!<)</?[A-Za-z][A-Za-z0-9]*(?:\s[^<>]*)?/?>(?!>)"#,
+            with: "")
+        return result
+    }
+
+    /// Walks `source`, rewriting the interior of every `"…"` string with
+    /// `quoted` and every segment outside quotes with `unquoted`.
+    private static func rewriteQuotedAndUnquoted(
+        _ source: String,
+        quoted: (String) -> String,
+        unquoted: (String) -> String
+    ) -> String {
         var result = ""
         result.reserveCapacity(source.count)
         var index = source.startIndex
+        var plainStart = index
         while index < source.endIndex {
-            let character = source[index]
-            if character == "\"" {
+            if source[index] == "\"" {
+                if plainStart < index {
+                    result.append(unquoted(String(source[plainStart..<index])))
+                }
                 let start = source.index(after: index)
                 var cursor = start
                 while cursor < source.endIndex, source[cursor] != "\"" {
@@ -62,7 +90,7 @@ enum MermaidHTML {
                 }
                 result.append("\"")
                 if start < cursor {
-                    result.append(rewrite(String(source[start..<cursor])))
+                    result.append(quoted(String(source[start..<cursor])))
                 }
                 if cursor < source.endIndex {
                     result.append("\"")
@@ -70,10 +98,13 @@ enum MermaidHTML {
                 } else {
                     index = cursor
                 }
+                plainStart = index
                 continue
             }
-            result.append(character)
             index = source.index(after: index)
+        }
+        if plainStart < source.endIndex {
+            result.append(unquoted(String(source[plainStart..<source.endIndex])))
         }
         return result
     }

@@ -93,6 +93,12 @@ targets:
     platform: macOS
     sources:
       - path: app/MarkDevKit
+        excludes:
+          - Resources/Mermaid/**
+      - path: app/MarkDevKit/Resources/Mermaid/mermaid.min.js
+        buildPhase: resources
+      - path: app/MarkDevKit/Resources/Mermaid/LICENSE-mermaid
+        buildPhase: resources
       - path: app/PrivacyInfo.xcprivacy
         buildPhase: resources
     dependencies:

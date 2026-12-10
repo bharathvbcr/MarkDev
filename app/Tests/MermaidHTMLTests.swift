@@ -305,4 +305,46 @@ final class MermaidHTMLTests: XCTestCase {
         else { return XCTFail("expected a node in each graph") }
         XCTAssertEqual(taggedNode.width, plainNode.width, accuracy: 2)
     }
+
+    func testUnquotedHTMLLabelsAreSanitizedForNativeFallback() {
+        let source = """
+            flowchart LR
+              A[<b>Start</b> <code>init</code><br/>Ready] --> B(<em>Done</em>)
+            """
+        let cleaned = MermaidHTML.sanitized(source)
+        XCTAssertFalse(cleaned.contains("<b>"), cleaned)
+        XCTAssertFalse(cleaned.contains("<code>"), cleaned)
+        XCTAssertFalse(cleaned.contains("<br/>"), cleaned)
+        XCTAssertFalse(cleaned.contains("<em>"), cleaned)
+        XCTAssertTrue(cleaned.contains("Start"), cleaned)
+        XCTAssertTrue(cleaned.contains("init"), cleaned)
+        XCTAssertTrue(cleaned.contains("\\n"), cleaned)
+        XCTAssertTrue(cleaned.contains("Done"), cleaned)
+    }
+
+    func testUnquotedScriptTagsAreNeutralized() {
+        let source = "flowchart LR\n  A[<script>alert(1)</script>Safe] --> B[Ok]"
+        let cleaned = MermaidHTML.sanitized(source)
+        XCTAssertFalse(cleaned.contains("<script"), cleaned)
+        XCTAssertFalse(cleaned.contains("alert(1)"), cleaned)
+        XCTAssertTrue(cleaned.contains("Safe"), cleaned)
+    }
+
+    func testArrowsStereotypesAndComparisonsArePreservedOutsideQuotes() {
+        let source = """
+            classDiagram
+              class Service {
+                <<interface>>
+                +run()
+              }
+              Service <|-- Impl
+              A <--> B
+              C[x < y] --> D
+            """
+        let cleaned = MermaidHTML.sanitized(source)
+        XCTAssertTrue(cleaned.contains("<<interface>>"), cleaned)
+        XCTAssertTrue(cleaned.contains("<|--"), cleaned)
+        XCTAssertTrue(cleaned.contains("<-->"), cleaned)
+        XCTAssertTrue(cleaned.contains("x < y"), cleaned)
+    }
 }
