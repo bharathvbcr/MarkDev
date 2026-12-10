@@ -93,6 +93,19 @@ final class BlockControlGeometryTests: XCTestCase {
         XCTAssertTrue(hit.contains(chip), "a click on the chip itself has to count")
         XCTAssertGreaterThan(hit.width, chip.width)
     }
+
+    func testCardControlsPlaceAdjacentChipsWithoutOverlappingHitAreas() {
+        let card = CGRect(x: 0, y: 12, width: 480, height: 120)
+        let copy = BlockControlLayout.cardControlRect(inCard: card, trailingIndex: 0)
+        let edit = BlockControlLayout.cardControlRect(inCard: card, trailingIndex: 1)
+
+        XCTAssertEqual(copy.maxX, card.maxX - inset, accuracy: 0.001)
+        XCTAssertEqual(copy.minY, card.minY + inset, accuracy: 0.001)
+        XCTAssertLessThan(edit.maxX, copy.minX)
+        XCTAssertFalse(
+            BlockControlLayout.hitArea(of: edit).intersects(BlockControlLayout.hitArea(of: copy)),
+            "adjacent failure-card chips must have disjoint hit targets")
+    }
 }
 
 // MARK: - What copying yields
@@ -499,6 +512,48 @@ final class BlockControlViewTests: XCTestCase {
         let revealed = try XCTUnwrap(fragments(view).first { $0.offersCopy }).topMargin
 
         XCTAssertEqual(collapsed, revealed, accuracy: 0.001)
+    }
+
+    func testAFailedMermaidBlockOffersCopyInReadingModeAndCopiesFullSource() throws {
+        let source = "gantt\n    title Release\n    section Build\n    Ship :a1, 2026-01-01, 3d"
+        let view = view("```mermaid\n\(source)\n```\n", mode: .reading)
+        let failed = try XCTUnwrap(fragments(view).first { $0.renderFailure != nil })
+
+        XCTAssertTrue(failed.offersCopy, "reading mode failure card should offer a copy chip")
+        XCTAssertFalse(failed.offersEdit, "reading mode is read-only and must not offer an edit chip")
+        XCTAssertFalse(failed.offersZoom, "a failed diagram has no rendered bitmap to zoom")
+
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString("something else", forType: .string)
+
+        let handled = view.handleControlClick(at: try onScreen(.copy, of: failed, in: view))
+        XCTAssertTrue(handled, "clicking the failure card copy chip should be handled")
+        XCTAssertEqual(pasteboard.string(forType: .string), source)
+        XCTAssertTrue(failed.copyConfirmed)
+    }
+
+    func testAFailedMermaidBlockOffersCopyAndEditInLivePreviewMode() throws {
+        let source = "gantt\n    title Release"
+        let view = view("Intro.\n\n```mermaid\n\(source)\n```\n", mode: .livePreview)
+        view.setSelectedRange(NSRange(location: 0, length: 0))
+        view.textLayoutManager?.ensureLayout(for: view.textLayoutManager!.documentRange)
+
+        let failed = try XCTUnwrap(fragments(view).first { $0.renderFailure != nil })
+        XCTAssertTrue(failed.offersCopy, "live preview failure card should offer a copy chip")
+        XCTAssertTrue(failed.offersEdit, "live preview failure card should offer an edit chip")
+
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString("before", forType: .string)
+        XCTAssertTrue(view.handleControlClick(at: try onScreen(.copy, of: failed, in: view)))
+        XCTAssertEqual(pasteboard.string(forType: .string), source)
+
+        XCTAssertTrue(view.handleControlClick(at: try onScreen(.edit, of: failed, in: view)))
+        view.textLayoutManager?.ensureLayout(for: view.textLayoutManager!.documentRange)
+        XCTAssertTrue(
+            fragments(view).allSatisfy { $0.renderFailure == nil },
+            "clicking the edit chip should expand the fenced Mermaid block into editable source")
     }
 }
 

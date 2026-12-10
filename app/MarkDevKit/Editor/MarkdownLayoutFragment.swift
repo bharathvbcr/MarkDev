@@ -19,12 +19,15 @@ struct BlockDecorationPalette: Sendable {
     let tableHeader: CGColor
     let tableBorder: CGColor
     let quoteColor: CGColor
+    let textColor: CGColor
     let secondaryColor: CGColor
     let labelFont: CTFont
     /// Font for the explanation shown where content could not be rendered.
     /// Larger than ``labelFont``: this is a sentence the reader has to read and
     /// act on, not a word naming a block.
     let failureFont: CTFont
+    /// Monospaced font for the inline source preview inside a failure card.
+    let failureCodeFont: CTFont
     /// Font for a drawn list bullet or number. Sized from the body font, so a
     /// bullet keeps its place beside the text at any type size.
     let listMarkerFont: CTFont
@@ -47,11 +50,15 @@ struct BlockDecorationPalette: Sendable {
         tableHeader = theme.tableHeaderBackground.cgColor
         tableBorder = theme.tableBorder.cgColor
         quoteColor = theme.quoteColor.cgColor
+        textColor = theme.textColor.cgColor
         secondaryColor = theme.secondaryColor.cgColor
         labelFont = CTFontCreateUIFontForLanguage(.smallSystem, 9, nil)
             ?? CTFontCreateWithName("Helvetica" as CFString, 9, nil)
         failureFont = CTFontCreateUIFontForLanguage(.smallSystem, 11, nil)
             ?? CTFontCreateWithName("Helvetica" as CFString, 11, nil)
+        let failureCodeSize = max(theme.monoFont.pointSize - 1.5, 10)
+        failureCodeFont = CTFontCreateCopyWithAttributes(
+            theme.monoFont as CTFont, failureCodeSize, nil, nil)
         listMarkerFont = CTFontCreateUIFontForLanguage(
             .system, theme.bodyFont.pointSize * 0.85, nil)
             ?? CTFontCreateWithName("Helvetica" as CFString, theme.bodyFont.pointSize * 0.85, nil)
@@ -269,6 +276,21 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
     /// Whether this fragment draws the chip that opens its content large.
     var offersZoom = false
 
+    /// Whether this fragment draws the chip that reveals editable source for a
+    /// failed rendered block in `.livePreview`.
+    var offersEdit = false
+
+    /// Configurable maximum number of source lines shown inside a failure card
+    /// before truncating with a notice.
+    var failureSourcePreviewMaxLines: Int = FailureCardLayout.defaultMaxPreviewLines
+
+    /// Cached Core Text measurement for this fragment's failure card, keyed by
+    /// width, text, fonts, controls, and palette generation so scrolling and
+    /// redraws do not re-measure text on every frame.
+    private let failureCardCache = OSAllocatedUnfairLock<
+        (key: FailureCardKey, layout: FailureCardLayout)?
+    >(initialState: nil)
+
     /// The chip under the pointer, drawn brighter than the others.
     var hoveredControl: BlockControl?
 
@@ -291,7 +313,10 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
         if let renderedContent {
             return renderedContent.size.height + Metrics.blockPadding * 2
         }
-        return renderFailure == nil ? 0 : Metrics.failureHeight
+        if let failureCard = resolvedFailureCardLayout() {
+            return failureCard.cardHeight + Metrics.blockPadding * 2
+        }
+        return 0
     }
 
     // MARK: - Metrics
@@ -404,6 +429,27 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
     /// another — which is a control that looks like nothing at all.
     var controlRects: [(control: BlockControl, rect: CGRect)] {
         var found: [(BlockControl, CGRect)] = []
+        if case .rendered = decoration, let card = failureCardRect {
+            var trailingIndex = 0
+            if offersCopy {
+                found.append(
+                    (
+                        .copy,
+                        BlockControlLayout.cardControlRect(
+                            inCard: card, trailingIndex: trailingIndex)
+                    ))
+                trailingIndex += 1
+            }
+            if offersEdit {
+                found.append(
+                    (
+                        .edit,
+                        BlockControlLayout.cardControlRect(
+                            inCard: card, trailingIndex: trailingIndex)
+                    ))
+            }
+            return found
+        }
         if offersCopy {
             found.append(
                 (.copy, BlockControlLayout.copyRect(inPanel: decorationRect, stripHeight: stripBand)))
@@ -922,6 +968,8 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
                 }
             case .zoom:
                 drawZoomGlyph(in: glyph, context: context, colour: palette.secondaryColor)
+            case .edit:
+                drawEditGlyph(in: glyph, context: context, colour: palette.secondaryColor)
             }
             context.restoreGState()
         }
@@ -968,6 +1016,24 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
             context.addLine(to: CGPoint(x: x, y: y))
             context.addLine(to: CGPoint(x: x, y: y + dy))
         }
+        context.strokePath()
+    }
+
+    /// Two angle brackets (`< >`) signalling "reveal editable source".
+    private func drawEditGlyph(in glyph: CGRect, context: CGContext, colour: CGColor) {
+        let insetX = glyph.width * 0.12
+        let insetY = glyph.height * 0.2
+        let midXLeft = glyph.minX + glyph.width * 0.42
+        let midXRight = glyph.maxX - glyph.width * 0.42
+        context.setStrokeColor(colour)
+        // Left `<`
+        context.move(to: CGPoint(x: midXLeft, y: glyph.minY + insetY))
+        context.addLine(to: CGPoint(x: glyph.minX + insetX, y: glyph.midY))
+        context.addLine(to: CGPoint(x: midXLeft, y: glyph.maxY - insetY))
+        // Right `>`
+        context.move(to: CGPoint(x: midXRight, y: glyph.minY + insetY))
+        context.addLine(to: CGPoint(x: glyph.maxX - insetX, y: glyph.midY))
+        context.addLine(to: CGPoint(x: midXRight, y: glyph.maxY - insetY))
         context.strokePath()
     }
 
@@ -1227,18 +1293,105 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
 
         // Never a silent blank: an empty space where a diagram should be is
         // indistinguishable from one the app cannot render.
-        if let failure = renderFailure {
-            drawFailure(
-                failure.reason, in: context, at: CGPoint(x: point.x, y: point.y + contentTop))
+        if renderFailure != nil {
+            drawFailure(in: context, at: point)
         }
+    }
+
+    /// Where the failure card is drawn, in fragment-local coordinates.
+    var failureCardRect: CGRect? {
+        guard let layout = resolvedFailureCardLayout() else { return nil }
+        return CGRect(x: 0, y: contentTop, width: layout.width, height: layout.cardHeight)
+    }
+
+    /// Usable width for a failure card, measured without touching
+    /// `self.layoutFragmentFrame` so `contentHeight` never recurses.
+    private var failureCardWidth: CGFloat {
+        let available: CGFloat
+        if let container = textLayoutManager?.textContainer {
+            let width = container.size.width - container.lineFragmentPadding * 2
+            if width.isFinite, width > 0, width < CGFloat.greatestFiniteMagnitude {
+                available = width
+            } else {
+                available = super.layoutFragmentFrame.width
+            }
+        } else {
+            available = super.layoutFragmentFrame.width
+        }
+        return max(available - Metrics.blockPadding, 80)
+    }
+
+    /// The source code previewed inside a failure card, when the failed block
+    /// is source-based (Mermaid or display math).
+    private var failureSourceText: String {
+        guard let rendered = decoration.rendered else { return "" }
+        switch rendered.kind {
+        case .diagram, .math:
+            return rendered.source
+        case .image, .htmlFlow, .htmlComment, .noteEmbed:
+            return ""
+        }
+    }
+
+    /// Resolves and caches the Core Text layout for this fragment's failure
+    /// card. Safe to call from `layoutFragmentFrame` and `draw(at:in:)`.
+    func resolvedFailureCardLayout() -> FailureCardLayout? {
+        guard let failure = renderFailure else { return nil }
+        let headerText = failureSubject.map { "\($0): \(failure.reason)" } ?? failure.reason
+        let sourceText = failureSourceText
+        let width = failureCardWidth
+        let trailingControlCount = (offersCopy ? 1 : 0) + (offersEdit ? 1 : 0)
+        let maxLines = max(1, failureSourcePreviewMaxLines)
+
+        let currentPalette = palette
+        let generation = paletteStore?.generation ?? 0
+        let headerFont =
+            currentPalette?.failureFont
+            ?? CTFontCreateUIFontForLanguage(.smallSystem, 11, nil)
+            ?? CTFontCreateWithName("Helvetica" as CFString, 11, nil)
+        let codeFont =
+            currentPalette?.failureCodeFont
+            ?? CTFontCreateUIFontForLanguage(.userFixedPitch, 12, nil)
+            ?? CTFontCreateWithName("Menlo" as CFString, 12, nil)
+        let headerColor = currentPalette?.secondaryColor ?? CGColor(gray: 0.45, alpha: 1)
+        let codeColor = currentPalette?.textColor ?? CGColor(gray: 0.15, alpha: 1)
+
+        let key = FailureCardKey(
+            headerText: headerText,
+            sourceText: sourceText,
+            width: width.rounded(.toNearestOrAwayFromZero),
+            headerFontName: CTFontCopyPostScriptName(headerFont) as String,
+            headerFontSize: CTFontGetSize(headerFont),
+            codeFontName: CTFontCopyPostScriptName(codeFont) as String,
+            codeFontSize: CTFontGetSize(codeFont),
+            trailingControlCount: trailingControlCount,
+            maxPreviewLines: maxLines,
+            paletteGeneration: generation)
+
+        if let cached = failureCardCache.withLock({ $0 }), cached.key == key {
+            return cached.layout
+        }
+
+        let built = FailureCardLayout.make(
+            headerText: headerText,
+            sourceText: sourceText,
+            width: width,
+            headerFont: headerFont,
+            headerColor: headerColor,
+            codeFont: codeFont,
+            codeColor: codeColor,
+            trailingControlCount: trailingControlCount,
+            maxPreviewLines: maxLines)
+        failureCardCache.withLock { $0 = (key, built) }
+        return built
     }
 
     /// Names the kind of content that failed, so a library's own error message
     /// arrives attached to something the reader can act on.
     ///
     /// A bare `invalidHeader("…")` says nothing about *which* block of a note
-    /// is wrong, and the source it belongs to is collapsed behind this strip —
-    /// putting the caret in the block is what brings it back.
+    /// is wrong, and the source it belongs to is collapsed behind this card —
+    /// putting the caret in the block or clicking the edit chip brings it back.
     private var failureSubject: String? {
         switch decoration.rendered?.kind {
         case .math: "Formula"
@@ -1250,24 +1403,22 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
         }
     }
 
-    /// Draws an explanation where content could not be rendered.
-    ///
-    /// Clipped to its own panel: a library error can be long, and Core Text
-    /// draws a line wherever it is told to, straight off the edge of the column
-    /// and over the margin.
-    private func drawFailure(_ reason: String, in context: CGContext, at point: CGPoint) {
-        guard let palette else { return }
-        let rect = CGRect(
-            x: point.x, y: point.y,
-            width: max(containerWidth - Metrics.blockPadding, 80),
-            height: Metrics.failureHeight - Metrics.blockPadding)
+    /// Draws a rounded failure card containing a wrapped Core Text diagnostic
+    /// header, an optional hairline divider, and a bounded monospaced Core Text
+    /// preview of `block.source`.
+    private func drawFailure(in context: CGContext, at point: CGPoint) {
+        guard let palette, let layout = resolvedFailureCardLayout(),
+            let localRect = failureCardRect
+        else { return }
+        let rect = localRect.offsetBy(dx: point.x, dy: point.y)
 
         context.saveGState()
         defer { context.restoreGState() }
-        context.addPath(
-            CGPath(
-                roundedRect: rect, cornerWidth: Metrics.cornerRadius,
-                cornerHeight: Metrics.cornerRadius, transform: nil))
+
+        let cardPath = CGPath(
+            roundedRect: rect, cornerWidth: Metrics.cornerRadius,
+            cornerHeight: Metrics.cornerRadius, transform: nil)
+        context.addPath(cardPath)
         context.setFillColor(palette.codeBackground)
         context.fillPath()
 
@@ -1283,11 +1434,37 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
         context.setLineWidth(1)
         context.strokePath()
 
-        context.clip(to: rect.insetBy(dx: Metrics.blockPadding / 2, dy: 0))
-        let text = failureSubject.map { "\($0): \(reason)" } ?? reason
-        drawLabel(
-            text, font: palette.failureFont, color: palette.secondaryColor,
-            at: CGPoint(x: rect.minX + Metrics.blockPadding, y: rect.midY - 6), in: context)
+        // Clip interior content to the card's rounded bounds.
+        context.addPath(cardPath)
+        context.clip()
+
+        FailureCardLayout.drawFrame(
+            layout.headerFrame,
+            in: layout.headerRect.offsetBy(dx: rect.minX, dy: rect.minY),
+            context: context)
+
+        if let dividerY = layout.dividerY {
+            let y = rect.minY + dividerY + 0.5
+            context.setStrokeColor(palette.codeBorder)
+            context.setLineWidth(1)
+            context.move(to: CGPoint(x: rect.minX + 0.5, y: y))
+            context.addLine(to: CGPoint(x: rect.maxX - 0.5, y: y))
+            context.strokePath()
+        }
+
+        if let sourceFrame = layout.sourceFrame, let sourceRect = layout.sourceRect {
+            FailureCardLayout.drawFrame(
+                sourceFrame,
+                in: sourceRect.offsetBy(dx: rect.minX, dy: rect.minY),
+                context: context)
+        }
+
+        if let noticeFrame = layout.noticeFrame, let noticeRect = layout.noticeRect {
+            FailureCardLayout.drawFrame(
+                noticeFrame,
+                in: noticeRect.offsetBy(dx: rect.minX, dy: rect.minY),
+                context: context)
+        }
     }
 
     /// Draws a checkbox where the `- [ ]` used to be.
@@ -1497,8 +1674,8 @@ extension MarkdownLayoutFragment {
         static let cornerRadius: CGFloat = 6
         static let barWidth: CGFloat = 3
         static let rulePadding: CGFloat = 6
-        /// Height reserved for an explanation when rendering fails.
-        static let failureHeight: CGFloat = 34
+        /// Minimum single-line height reserved for a failure explanation card.
+        static let minimumFailureHeight: CGFloat = 34
         static let checkboxSide: CGFloat = 13
         /// Leading gutter the checkbox sits in.
         static let checkboxInset: CGFloat = 2
@@ -1526,6 +1703,299 @@ extension MarkdownLayoutFragment {
         static func inlineCodeHeight(for font: NSFont?) -> CGFloat {
             guard let font else { return 0 }
             return (font.ascender - font.descender).rounded() + inlineCodePadding * 2
+        }
+    }
+}
+
+/// Cache key for a fragment's measured Core Text failure card.
+struct FailureCardKey: Hashable, Sendable {
+    let headerText: String
+    let sourceText: String
+    let width: CGFloat
+    let headerFontName: String
+    let headerFontSize: CGFloat
+    let codeFontName: String
+    let codeFontSize: CGFloat
+    let trailingControlCount: Int
+    let maxPreviewLines: Int
+    let paletteGeneration: Int
+}
+
+/// Measured Core Text frames and geometry for a rendered-block failure card.
+///
+/// Immutable once built (`CTFrame` is thread-safe to draw once created), so
+/// `MarkdownLayoutFragment` can cache and paint it safely even when TextKit
+/// invokes `layoutFragmentFrame` or `draw(at:in:)` off the main actor.
+struct FailureCardLayout: @unchecked Sendable {
+    static let defaultMaxPreviewLines = 16
+    static let maxPreviewCharacters = 2_048
+    static let maxHeaderHeight: CGFloat = 240
+    static let maxSourcePreviewHeight: CGFloat = 360
+    static let verticalPadding: CGFloat = 10
+    static let sectionGap: CGFloat = 8
+    static let noticeGap: CGFloat = 4
+    static let lineSpacing: CGFloat = 2
+
+    let width: CGFloat
+    let cardHeight: CGFloat
+    let headerFrame: CTFrame
+    let headerRect: CGRect
+    let dividerY: CGFloat?
+    let sourceFrame: CTFrame?
+    let sourceRect: CGRect?
+    let noticeFrame: CTFrame?
+    let noticeRect: CGRect?
+    let truncationNotice: String?
+
+    /// Bounds `source` to at most `maxLines` lines and `maxCharacters`
+    /// characters, returning the preview text and any truncation notice.
+    static func previewSource(
+        for source: String,
+        maxLines: Int = defaultMaxPreviewLines,
+        maxCharacters: Int = maxPreviewCharacters
+    ) -> (text: String, notice: String?) {
+        let normalized = source
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        var lines = normalized.components(separatedBy: "\n")
+        if lines.count > 1, lines.last?.isEmpty == true {
+            lines.removeLast()
+        }
+
+        let lineLimit = max(1, maxLines)
+        let charLimit = max(64, maxCharacters)
+        let omittedLines = max(0, lines.count - lineLimit)
+        let candidateLines = lines.prefix(lineLimit)
+
+        var kept: [String] = []
+        var usedCharacters = 0
+        var charTruncated = false
+
+        for line in candidateLines {
+            let separatorCost = kept.isEmpty ? 0 : 1
+            if usedCharacters + separatorCost + line.count <= charLimit {
+                kept.append(line)
+                usedCharacters += separatorCost + line.count
+            } else {
+                let remaining = max(0, charLimit - usedCharacters - separatorCost)
+                if remaining > 0 {
+                    kept.append(String(line.prefix(remaining)) + "…")
+                } else if kept.isEmpty {
+                    kept.append(String(line.prefix(charLimit)) + "…")
+                }
+                charTruncated = true
+                break
+            }
+        }
+
+        let text = kept.joined(separator: "\n")
+        if omittedLines > 0 {
+            let noun = omittedLines == 1 ? "line" : "lines"
+            return (text, "… \(omittedLines) more \(noun)")
+        }
+        if charTruncated {
+            return (text, "… preview truncated")
+        }
+        return (text, nil)
+    }
+
+    static func make(
+        headerText: String,
+        sourceText: String,
+        width: CGFloat,
+        headerFont: CTFont,
+        headerColor: CGColor,
+        codeFont: CTFont,
+        codeColor: CGColor,
+        trailingControlCount: Int,
+        maxPreviewLines: Int = defaultMaxPreviewLines
+    ) -> FailureCardLayout {
+        let cardWidth = max(width, 80)
+        let inset = MarkdownLayoutFragment.Metrics.panelInset
+        let innerWidth = max(cardWidth - inset * 2, 40)
+
+        let controlsWidth: CGFloat
+        if trailingControlCount > 0 {
+            controlsWidth =
+                CGFloat(trailingControlCount) * BlockControlLayout.width
+                + CGFloat(max(trailingControlCount - 1, 0)) * BlockControlLayout.spacing
+                + BlockControlLayout.inset + 4
+        } else {
+            controlsWidth = 0
+        }
+        let headerTextWidth = max(innerWidth - controlsWidth, 40)
+
+        let headerMeasured = makeFrame(
+            text: headerText,
+            font: headerFont,
+            color: headerColor,
+            width: headerTextWidth,
+            maxHeight: maxHeaderHeight,
+            lineBreak: .byWordWrapping,
+            lineSpacing: lineSpacing)
+        let headerBandHeight = max(
+            headerMeasured.height,
+            trailingControlCount > 0 ? BlockControlLayout.height : 0)
+        let headerRect = CGRect(
+            x: inset,
+            y: verticalPadding,
+            width: headerTextWidth,
+            height: headerMeasured.height)
+
+        guard !sourceText.isEmpty else {
+            let height = max(
+                verticalPadding + headerBandHeight + verticalPadding,
+                MarkdownLayoutFragment.Metrics.minimumFailureHeight)
+            return FailureCardLayout(
+                width: cardWidth,
+                cardHeight: height,
+                headerFrame: headerMeasured.frame,
+                headerRect: headerRect,
+                dividerY: nil,
+                sourceFrame: nil,
+                sourceRect: nil,
+                noticeFrame: nil,
+                noticeRect: nil,
+                truncationNotice: nil)
+        }
+
+        let preview = previewSource(
+            for: sourceText,
+            maxLines: maxPreviewLines,
+            maxCharacters: maxPreviewCharacters)
+        let dividerY = verticalPadding + headerBandHeight + sectionGap
+        let sourceTop = dividerY + 1 + sectionGap
+
+        let sourceMeasured = makeFrame(
+            text: preview.text,
+            font: codeFont,
+            color: codeColor,
+            width: innerWidth,
+            maxHeight: maxSourcePreviewHeight,
+            lineBreak: .byWordWrapping,
+            lineSpacing: lineSpacing)
+        let sourceRect = CGRect(
+            x: inset,
+            y: sourceTop,
+            width: innerWidth,
+            height: sourceMeasured.height)
+
+        let finalNotice: String? =
+            preview.notice ?? (sourceMeasured.truncated ? "… preview truncated" : nil)
+
+        let noticeFrame: CTFrame?
+        let noticeRect: CGRect?
+        let contentBottom: CGFloat
+        if let finalNotice {
+            let noticeMeasured = makeFrame(
+                text: finalNotice,
+                font: headerFont,
+                color: headerColor,
+                width: innerWidth,
+                maxHeight: 40,
+                lineBreak: .byWordWrapping,
+                lineSpacing: lineSpacing)
+            let rect = CGRect(
+                x: inset,
+                y: sourceRect.maxY + noticeGap,
+                width: innerWidth,
+                height: noticeMeasured.height)
+            noticeFrame = noticeMeasured.frame
+            noticeRect = rect
+            contentBottom = rect.maxY
+        } else {
+            noticeFrame = nil
+            noticeRect = nil
+            contentBottom = sourceRect.maxY
+        }
+
+        let cardHeight = max(
+            contentBottom + verticalPadding,
+            MarkdownLayoutFragment.Metrics.minimumFailureHeight)
+        return FailureCardLayout(
+            width: cardWidth,
+            cardHeight: cardHeight,
+            headerFrame: headerMeasured.frame,
+            headerRect: headerRect,
+            dividerY: dividerY,
+            sourceFrame: sourceMeasured.frame,
+            sourceRect: sourceRect,
+            noticeFrame: noticeFrame,
+            noticeRect: noticeRect,
+            truncationNotice: finalNotice)
+    }
+
+    /// Paints a `CTFrame` right-side up inside a flipped AppKit `CGContext`.
+    static func drawFrame(_ frame: CTFrame, in rect: CGRect, context: CGContext) {
+        guard rect.width > 0, rect.height > 0 else { return }
+        context.saveGState()
+        defer { context.restoreGState() }
+        context.textMatrix = .identity
+        context.translateBy(x: rect.minX, y: rect.maxY)
+        context.scaleBy(x: 1, y: -1)
+        CTFrameDraw(frame, context)
+    }
+
+    private static func makeFrame(
+        text: String,
+        font: CTFont,
+        color: CGColor,
+        width: CGFloat,
+        maxHeight: CGFloat,
+        lineBreak: CTLineBreakMode,
+        lineSpacing: CGFloat
+    ) -> (frame: CTFrame, height: CGFloat, truncated: Bool) {
+        let style = paragraphStyle(lineBreak: lineBreak, lineSpacing: lineSpacing)
+        let attributes: [CFString: Any] = [
+            kCTFontAttributeName: font,
+            kCTForegroundColorAttributeName: color,
+            kCTParagraphStyleAttributeName: style,
+        ]
+        let attributed =
+            CFAttributedStringCreate(nil, text as CFString, attributes as CFDictionary)
+            ?? CFAttributedStringCreate(nil, "" as CFString, nil)!
+        let framesetter = CTFramesetterCreateWithAttributedString(attributed)
+        var fitRange = CFRange(location: 0, length: 0)
+        let suggested = CTFramesetterSuggestFrameSizeWithConstraints(
+            framesetter,
+            CFRange(location: 0, length: 0),
+            nil,
+            CGSize(width: width, height: maxHeight),
+            &fitRange)
+        let totalLength = CFAttributedStringGetLength(attributed)
+        let truncated = (fitRange.location + fitRange.length) < totalLength
+        let height = max(ceil(suggested.height) + 1, 14)
+        let path = CGPath(
+            rect: CGRect(x: 0, y: 0, width: width, height: height),
+            transform: nil)
+        let frame = CTFramesetterCreateFrame(
+            framesetter,
+            CFRange(location: 0, length: 0),
+            path,
+            nil)
+        return (frame, height, truncated)
+    }
+
+    private static func paragraphStyle(
+        lineBreak: CTLineBreakMode,
+        lineSpacing: CGFloat
+    ) -> CTParagraphStyle {
+        var mode = lineBreak
+        var spacing = lineSpacing
+        return withUnsafePointer(to: &mode) { modePtr in
+            withUnsafePointer(to: &spacing) { spacingPtr in
+                let settings = [
+                    CTParagraphStyleSetting(
+                        spec: .lineBreakMode,
+                        valueSize: MemoryLayout<CTLineBreakMode>.size,
+                        value: modePtr),
+                    CTParagraphStyleSetting(
+                        spec: .lineSpacingAdjustment,
+                        valueSize: MemoryLayout<CGFloat>.size,
+                        value: spacingPtr),
+                ]
+                return CTParagraphStyleCreate(settings, settings.count)
+            }
         }
     }
 }

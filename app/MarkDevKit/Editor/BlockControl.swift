@@ -21,6 +21,8 @@ public enum BlockControl: Sendable, Equatable, CaseIterable {
     /// Opens rendered content — a diagram, a picture, a formula — in the
     /// zoom viewer.
     case zoom
+    /// Reveals a collapsed rendered block's editable Markdown source.
+    case edit
 }
 
 /// Where a block's controls sit, as pure functions of the block's geometry.
@@ -35,6 +37,10 @@ public enum BlockControlLayout {
     public static let radius: CGFloat = 4
     /// Gap between a chip and the edge it is tucked against.
     public static let inset: CGFloat = 6
+    /// Gap between adjacent chips in a multi-control header. Wide enough that
+    /// two neighbouring hit areas (each expanded by ``hitPadding``) meet
+    /// cleanly without overlapping.
+    public static let spacing: CGFloat = 8
     /// Grown around the drawn chip for hit-testing. A 20×14 target is small
     /// for a pointer; the padding costs nothing, because the space around a
     /// chip is a panel's own margin rather than anything else's target.
@@ -74,6 +80,18 @@ public enum BlockControlLayout {
         CGRect(
             x: max(panel.minX, panel.maxX - inset - width),
             y: content.minY + inset,
+            width: width,
+            height: height)
+    }
+
+    /// A control tucked into the top-right corner of a failure card, ordered
+    /// inward from the trailing edge (`trailingIndex == 0` is rightmost).
+    public static func cardControlRect(inCard card: CGRect, trailingIndex: Int = 0) -> CGRect {
+        let index = max(trailingIndex, 0)
+        let offset = CGFloat(index) * (width + spacing)
+        return CGRect(
+            x: max(card.minX, card.maxX - inset - width - offset),
+            y: card.minY + inset,
             width: width,
             height: height)
     }

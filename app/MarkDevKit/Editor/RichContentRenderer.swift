@@ -1172,7 +1172,7 @@ public final class RichContentRenderer {
             store(rendered, for: key)
             return .success(rendered)
         } catch {
-            let failure = RenderFailure(reason: describe(error))
+            let failure = RenderFailure(reason: Self.describeMermaidError(error, source: source))
             store(failure, for: key)
             return .failure(failure)
         }
@@ -1458,13 +1458,201 @@ public final class RichContentRenderer {
         return RenderedContent(cgImage: cropped, size: croppedSize)
     }
 
-    /// A readable explanation for a diagram error.
-    private func describe(_ error: Error) -> String {
-        let text = "\(error)"
-        if text.lowercased().contains("unsupported") {
-            return "Unsupported diagram type"
+    /// Supported diagram families named in user-facing Mermaid diagnostics.
+    private static let supportedMermaidSummary =
+        "Supported types: flowchart, sequence, class, state, ER, and XY chart."
+
+    /// Known Mermaid diagram headers that the native renderer does not yet draw.
+    private static let knownUnsupportedMermaidHeaders: Set<String> = [
+        "gantt", "pie", "mindmap", "timeline", "gitgraph", "journey",
+        "quadrantchart", "requirementdiagram", "sankey", "sankey-beta",
+        "block", "block-beta", "packet", "packet-beta", "kanban",
+        "architecture", "architecture-beta", "c4context", "c4container",
+        "c4component", "c4dynamic", "c4deployment", "zenuml", "radar",
+        "radar-beta", "treemap", "treemap-beta",
+    ]
+
+    /// Formats a Mermaid parser or layout error as a plain-language diagnostic
+    /// without truncating long explanations.
+    static func describeMermaidError(_ error: Error, source: String) -> String {
+        let raw = rawMermaidErrorText(error)
+        let lower = raw.lowercased()
+        let headerToken = firstMermaidHeaderToken(in: source)
+
+        if lower.contains("unsupported") || lower.contains("unknowndiagram") {
+            let kind = extractQuotedDetail(from: raw) ?? headerToken
+            if let kind, !kind.isEmpty {
+                return "Unsupported Mermaid diagram type \"\(kind)\". \(supportedMermaidSummary)"
+            }
+            return "Unsupported Mermaid diagram type. \(supportedMermaidSummary)"
         }
-        return text.count > 120 ? String(text.prefix(120)) + "…" : text
+
+        if let headerToken, knownUnsupportedMermaidHeaders.contains(headerToken.lowercased()),
+            lower.contains("invalidheader") || lower.contains("invalid header")
+        {
+            return "Unsupported Mermaid diagram type \"\(headerToken)\". \(supportedMermaidSummary)"
+        }
+
+        if lower.hasPrefix("invalidheader") || lower.contains("invalid header") {
+            let detail = extractMermaidErrorDetail(from: raw)
+            if !detail.isEmpty {
+                return "Invalid Mermaid diagram header: \(detail). \(supportedMermaidSummary)"
+            }
+            return "Invalid Mermaid diagram header. \(supportedMermaidSummary)"
+        }
+
+        if lower == "emptyinput" || lower == "emptydiagram" || lower.contains("empty input")
+            || lower.contains("empty diagram")
+        {
+            return "Mermaid diagram is empty."
+        }
+
+        if lower.hasPrefix("parseerror") || lower.hasPrefix("syntaxerror")
+            || lower.hasPrefix("invalidsyntax") || lower.hasPrefix("unexpectedtoken")
+            || lower.contains("syntax error") || lower.contains("parse error")
+        {
+            let detail = extractMermaidErrorDetail(from: raw)
+            if !detail.isEmpty {
+                return "Mermaid syntax error: \(detail)"
+            }
+            return "Mermaid syntax error."
+        }
+
+        if lower.hasPrefix("layouterror") || lower.hasPrefix("layoutfailed")
+            || lower.contains("layout error") || lower.contains("layout failed")
+        {
+            let detail = extractMermaidErrorDetail(from: raw)
+            if !detail.isEmpty {
+                return "Could not lay out Mermaid diagram: \(detail)"
+            }
+            return "Could not lay out Mermaid diagram."
+        }
+
+        if let formatted = formatStructuredSwiftError(raw) {
+            return formatted
+        }
+        return raw.isEmpty ? "Could not render Mermaid diagram." : raw
+    }
+
+    private static func rawMermaidErrorText(_ error: Error) -> String {
+        if let localized = (error as? LocalizedError)?.errorDescription?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            !localized.isEmpty
+        {
+            return localized
+        }
+        return String(describing: error).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Returns the leading keyword of the first non-empty, non-comment line of
+    /// Mermaid source, so unsupported types can be named clearly.
+    private static func firstMermaidHeaderToken(in source: String) -> String? {
+        for rawLine in source.split(whereSeparator: \.isNewline) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("%%") { continue }
+            let token = trimmed.prefix { !$0.isWhitespace && $0 != ":" && $0 != ";" }
+            return token.isEmpty ? nil : String(token)
+        }
+        return nil
+    }
+
+    /// Extracts the first double-quoted payload from a Swift error string,
+    /// unescaping basic quote and newline escapes.
+    private static func extractQuotedDetail(from raw: String) -> String? {
+        guard let firstQuote = raw.firstIndex(of: "\"") else { return nil }
+        var index = raw.index(after: firstQuote)
+        var result = ""
+        var escaped = false
+        while index < raw.endIndex {
+            let ch = raw[index]
+            if escaped {
+                switch ch {
+                case "n": result.append(" ")
+                case "t": result.append(" ")
+                default: result.append(ch)
+                }
+                escaped = false
+            } else if ch == "\\" {
+                escaped = true
+            } else if ch == "\"" {
+                let cleaned = result.trimmingCharacters(in: .whitespacesAndNewlines)
+                return cleaned.isEmpty ? nil : cleaned
+            } else {
+                result.append(ch)
+            }
+            index = raw.index(after: index)
+        }
+        return nil
+    }
+
+    /// Extracts human-readable detail from either a Swift enum case
+    /// (`caseName(line: 3, message: "...")` or `caseName("...")`) or a
+    /// colon-separated message.
+    private static func extractMermaidErrorDetail(from raw: String) -> String {
+        if let open = raw.firstIndex(of: "("), raw.hasSuffix(")") {
+            let inner = String(raw[raw.index(after: open)..<raw.index(before: raw.endIndex)])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if inner.isEmpty { return "" }
+            if inner.hasPrefix("\""), inner.hasSuffix("\""), let quoted = extractQuotedDetail(from: inner) {
+                return quoted
+            }
+            return formatEnumPayload(inner)
+        }
+        if let colon = raw.firstIndex(of: ":") {
+            let after = raw[raw.index(after: colon)...]
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !after.isEmpty { return after }
+        }
+        return ""
+    }
+
+    /// Converts a raw Swift enum dump such as `unexpectedEdge("A ->")` into
+    /// plain-language text (`Unexpected edge: A ->`).
+    private static func formatStructuredSwiftError(_ raw: String) -> String? {
+        guard let open = raw.firstIndex(of: "("), raw.hasSuffix(")") else {
+            guard !raw.contains(" "), raw.contains(where: \.isUppercase) else { return nil }
+            return sentenceCaseIdentifier(raw)
+        }
+        let head = String(raw[..<open]).trimmingCharacters(in: .whitespaces)
+        guard !head.isEmpty, head.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" }) else {
+            return nil
+        }
+        let title = sentenceCaseIdentifier(head)
+        let detail = extractMermaidErrorDetail(from: raw)
+        return detail.isEmpty ? title : "\(title): \(detail)"
+    }
+
+    private static func formatEnumPayload(_ payload: String) -> String {
+        var cleaned = payload
+            .replacingOccurrences(of: "\\\"", with: "\"")
+            .replacingOccurrences(of: "\\n", with: " ")
+            .replacingOccurrences(of: "\\t", with: " ")
+        cleaned = cleaned.replacingOccurrences(of: "\"", with: "")
+        return cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func sentenceCaseIdentifier(_ identifier: String) -> String {
+        var words: [String] = []
+        var current = ""
+        for ch in identifier {
+            if ch == "_" {
+                if !current.isEmpty {
+                    words.append(current)
+                    current = ""
+                }
+                continue
+            }
+            if ch.isUppercase, !current.isEmpty, current.last?.isLowercase == true {
+                words.append(current)
+                current = String(ch)
+            } else {
+                current.append(ch)
+            }
+        }
+        if !current.isEmpty { words.append(current) }
+        guard !words.isEmpty else { return identifier }
+        let joined = words.map { $0.lowercased() }.joined(separator: " ")
+        return joined.prefix(1).uppercased() + joined.dropFirst()
     }
 
     // MARK: - Images

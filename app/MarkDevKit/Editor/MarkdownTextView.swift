@@ -1826,8 +1826,7 @@ public final class MarkdownTextView: ScrollingTextView {
                 documentStart, offsetBy: entry.range.location),
                 let fragment = manager.textLayoutFragment(for: location)
                     as? MarkdownLayoutFragment,
-                fragment.renderedContent != nil,
-                let content = fragment.renderedContentRect
+                let content = fragment.renderedContentRect ?? fragment.failureCardRect
             else { continue }
             let frame = fragment.layoutFragmentFrame
             let painted = content.offsetBy(dx: frame.minX, dy: frame.minY)
@@ -2500,20 +2499,34 @@ extension MarkdownTextView {
     func resolveControls(for fragment: MarkdownLayoutFragment, at range: NSRange) {
         #if MARKDEV_QUICKLOOK
         // Controls are app authority, not renderer output. Keep the canonical
-        // fragment type but compile no copy/zoom offer or action into Quick Look.
+        // fragment type but compile no copy/zoom/edit offer or action into Quick Look.
         fragment.offersCopy = false
         fragment.offersZoom = false
+        fragment.offersEdit = false
         fragment.copyConfirmed = false
         fragment.hoveredControl = nil
         #else
+        fragment.offersCopy = false
+        fragment.offersZoom = false
+        fragment.offersEdit = false
         switch fragment.decoration {
         case .code(let edge, _):
             // The head of the block only: the chip belongs to the panel, and
             // one per line of a fence would be a column of them.
             fragment.offersCopy = edge.roundsTop && hasCopyableCode(at: range)
-        case .rendered:
-            fragment.offersZoom =
-                ContentZoomViewer.isAvailable && fragment.renderedContentRect != nil
+        case .rendered(let block):
+            if fragment.renderFailure != nil {
+                switch block.kind {
+                case .diagram, .math:
+                    fragment.offersCopy = hasCopyableCode(at: range)
+                    fragment.offersEdit = mode == .livePreview
+                default:
+                    break
+                }
+            } else {
+                fragment.offersZoom =
+                    ContentZoomViewer.isAvailable && fragment.renderedContentRect != nil
+            }
         default:
             break
         }
@@ -2526,7 +2539,7 @@ extension MarkdownTextView {
         // Registered here because this is the one place that decides a fragment
         // offers a control, so the set hit-testing searches cannot fall out of
         // step with the set that draws.
-        if fragment.offersCopy || fragment.offersZoom {
+        if fragment.offersCopy || fragment.offersZoom || fragment.offersEdit {
             controlFragments.add(fragment)
         } else {
             controlFragments.remove(fragment)
@@ -2701,7 +2714,19 @@ extension MarkdownTextView {
                     self.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
                 )
             }
+        case .edit:
+            revealSource(at: range)
         }
+    }
+
+    /// Places the caret inside a collapsed rendered block so `.livePreview`
+    /// reveals its editable Markdown source.
+    private func revealSource(at range: NSRange) {
+        guard mode == .livePreview, let storage = textStorage, storage.length > 0 else { return }
+        let blockRange = renderedBlocks.entry(overlapping: range)?.range ?? range
+        let offset = min(blockRange.location + 1, NSMaxRange(blockRange), storage.length)
+        window?.makeFirstResponder(self)
+        setSelectedRange(NSRange(location: offset, length: 0))
     }
 
     /// Puts the code of the block containing `offset` on the pasteboard.
@@ -3234,7 +3259,9 @@ extension MarkdownTextView {
         switch RichContentRenderer.shared.render(renderRequest(for: block)) {
         case .success(let content):
             fragment.renderedContent = content
+            fragment.renderFailure = nil
         case .failure(let failure):
+            fragment.renderedContent = nil
             // Alt text is the author's own description; showing it beats a
             // bare file name the reader cannot place. Applied here rather than
             // inside the renderer because it is how this surface *presents* a

@@ -180,13 +180,21 @@ final class RenderedBlockTests: XCTestCase {
         }
     }
 
-    func testAFailedDiagramExplainsItselfExactlyOnce() {
-        let view = view("```mermaid\nthis is not any kind of diagram\n```\n\nafter\n")
+    func testAFailedDiagramExplainsItselfExactlyOnce() throws {
+        let view = view("```mermaid\nthis is not any kind of diagram\nline two\n```\n\nafter\n")
         let explained = fragments(view).filter { $0.renderFailure != nil }
         XCTAssertEqual(
             explained.count, 1,
             "a fence that cannot render should say so once, not once per line")
-        XCTAssertFalse(explained.first?.renderFailure?.reason.isEmpty ?? true)
+        let fragment = try XCTUnwrap(explained.first)
+        XCTAssertFalse(fragment.renderFailure?.reason.isEmpty ?? true)
+        XCTAssertGreaterThan(
+            fragment.layoutFragmentFrame.height,
+            MarkdownLayoutFragment.Metrics.minimumFailureHeight,
+            "a multi-line failure card with inline source preview must grow past the legacy 34pt banner")
+        let layout = try XCTUnwrap(fragment.resolvedFailureCardLayout())
+        XCTAssertNotNil(layout.sourceFrame, "failed Mermaid card should include a source preview")
+        XCTAssertNotNil(layout.dividerY, "failed Mermaid card should separate header and source")
     }
 
     // MARK: - Source and rendering are never both on screen
@@ -407,15 +415,95 @@ final class RenderedBlockTests: XCTestCase {
             "an xy-chart is a native-supported type and must draw, not sit as code")
     }
 
-    func testUnsupportedMermaidExplainsRatherThanBlanking() {
-        let view = view("```mermaid\ngantt\n    title A gantt\n```\n")
-        let failures = fragments(view).compactMap(\.renderFailure)
-        XCTAssertFalse(
-            failures.isEmpty,
-            "a mermaid type the native renderer cannot draw must fail visibly")
+    func testUnsupportedMermaidExplainsRatherThanBlanking() throws {
+        // Park the caret on a leading paragraph so the block stays collapsed in
+        // `.livePreview` as well as in `.reading`.
+        let markdown =
+            "Intro.\n\n```mermaid\ngantt\n    title A gantt\n    section One\n    Task A :a1, 2026-01-01, 5d\n```\n"
+        for mode in [EditorMode.livePreview, EditorMode.reading] {
+            let view = view(markdown, mode: mode)
+            if mode == .livePreview {
+                view.setSelectedRange(NSRange(location: 0, length: 0))
+                view.textLayoutManager?.ensureLayout(for: view.textLayoutManager!.documentRange)
+            }
+            let explained = fragments(view).filter { $0.renderFailure != nil }
+            let failures = explained.compactMap(\.renderFailure)
+            XCTAssertFalse(
+                failures.isEmpty,
+                "\(mode): a mermaid type the native renderer cannot draw must fail visibly")
+            XCTAssertTrue(
+                fragments(view).allSatisfy { $0.renderedContent == nil || $0.renderFailure != nil },
+                "\(mode): an unsupported diagram must not paint an empty picture")
+            let fragment = try XCTUnwrap(explained.first)
+            XCTAssertGreaterThan(
+                fragment.layoutFragmentFrame.height,
+                MarkdownLayoutFragment.Metrics.minimumFailureHeight,
+                "\(mode): wrapped error and source preview must exceed the legacy 34pt height")
+            let reason = try XCTUnwrap(fragment.renderFailure?.reason)
+            XCTAssertTrue(
+                reason.localizedCaseInsensitiveContains("unsupported"),
+                "\(mode): unsupported Mermaid header should produce a plain-language diagnostic, got: \(reason)")
+        }
+    }
+
+    func testMermaidErrorDiagnosticsAvoidRawSwiftDumpsAnd120CharTruncation() {
+        enum MockMermaidError: Error, CustomStringConvertible {
+            case invalidHeader(String)
+            case parseError(String)
+
+            var description: String {
+                switch self {
+                case .invalidHeader(let detail): return "invalidHeader(\"\(detail)\")"
+                case .parseError(let detail): return "parseError(\"\(detail)\")"
+                }
+            }
+        }
+
+        let longDetail = String(repeating: "unexpected token near subgraph edge ", count: 6)
+        XCTAssertGreaterThan(longDetail.count, 160)
+
+        let parseDiagnostic = RichContentRenderer.describeMermaidError(
+            MockMermaidError.parseError(longDetail),
+            source: "flowchart TD\nA -->")
+        XCTAssertTrue(parseDiagnostic.contains("Mermaid syntax error:"))
         XCTAssertTrue(
-            fragments(view).allSatisfy { $0.renderedContent == nil || $0.renderFailure != nil },
-            "an unsupported diagram must not paint an empty picture")
+            parseDiagnostic.contains(longDetail.trimmingCharacters(in: .whitespaces)),
+            "long Mermaid diagnostics must not be truncated at 120 characters")
+
+        let ganttDiagnostic = RichContentRenderer.describeMermaidError(
+            MockMermaidError.invalidHeader("gantt"),
+            source: "gantt\n  title Roadmap")
+        XCTAssertTrue(ganttDiagnostic.contains("Unsupported Mermaid diagram type \"gantt\""))
+        XCTAssertTrue(ganttDiagnostic.contains("Supported types:"))
+    }
+
+    func testFailureCardWrapsAtNarrowWidthsAndCapsLargeSourcePreviews() throws {
+        let preview = FailureCardLayout.previewSource(
+            for: (1...30).map { "  node\($0) --> node\($0 + 1)" }.joined(separator: "\n"),
+            maxLines: 16)
+        XCTAssertEqual(preview.notice, "… 14 more lines")
+        XCTAssertEqual(preview.text.components(separatedBy: "\n").count, 16)
+
+        let hugeLines = (1...600).map { "  step_\($0)_with_extra_padding --> step_\($0 + 1)_with_extra_padding" }
+            .joined(separator: "\n")
+        let wideView = view("```mermaid\ngantt\n\(hugeLines)\n```\n", mode: .reading)
+        let wideFragment = try XCTUnwrap(fragments(wideView).first { $0.renderFailure != nil })
+        let wideLayout = try XCTUnwrap(wideFragment.resolvedFailureCardLayout())
+        XCTAssertNotNil(wideLayout.truncationNotice)
+        XCTAssertLessThan(
+            wideFragment.layoutFragmentFrame.height, 700,
+            "large broken Mermaid blocks must be height-bounded")
+
+        let narrowView = MarkdownTextView.make()
+        narrowView.mode = .reading
+        narrowView.frame = NSRect(x: 0, y: 0, width: 220, height: 800)
+        narrowView.setMarkdown("```mermaid\ngantt\n    title A long timeline title\n```\n")
+        narrowView.textLayoutManager?.ensureLayout(for: narrowView.textLayoutManager!.documentRange)
+        narrowView.layoutSubtreeIfNeeded()
+        let narrowFragment = try XCTUnwrap(fragments(narrowView).first { $0.renderFailure != nil })
+        XCTAssertGreaterThan(
+            narrowFragment.layoutFragmentFrame.height,
+            MarkdownLayoutFragment.Metrics.minimumFailureHeight)
     }
 
     // MARK: - The index itself
