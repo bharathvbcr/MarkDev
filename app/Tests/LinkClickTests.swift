@@ -29,6 +29,56 @@ final class LinkClickTests: XCTestCase {
             .external)
     }
 
+    func testAllowlistedExternalSchemesClassifyAsExternal() {
+        for raw in [
+            "http://example.com/note",
+            "https://example.com/note",
+            "mailto:user@example.com",
+            "tel:+15551212",
+        ] {
+            XCTAssertEqual(
+                LinkClick.classify(URL(string: raw)!),
+                .external,
+                raw)
+        }
+    }
+
+    func testDisallowedSchemesClassifyAsBlocked() {
+        for raw in [
+            "javascript:alert(1)",
+            "JAVASCRIPT:alert(1)",
+            "data:text/html,%3Cscript%3Ealert(1)%3C/script%3E",
+            "applescript://com.apple.scripteditor?action=new",
+            "x-unknown-scheme:payload",
+        ] {
+            XCTAssertEqual(
+                LinkClick.classify(URL(string: raw)!),
+                .blocked,
+                raw)
+        }
+    }
+
+    func testClickedBlockedSchemeDropsWithoutInvokingHandlers() {
+        let view = MarkdownTextView.make(theme: .standard)
+        var documentCalls = 0
+        var wikiCalls = 0
+        view.onFollowDocumentLink = { _ in documentCalls += 1 }
+        view.onFollowWikiLink = { _ in wikiCalls += 1 }
+
+        for raw in [
+            "javascript:alert(1)",
+            "data:text/html,hello",
+            "applescript://com.apple.scripteditor?action=new",
+            "custom-evil:run",
+        ] {
+            view.clicked(onLink: URL(string: raw)!, at: 0)
+            view.clicked(onLink: raw, at: 0)
+        }
+
+        XCTAssertEqual(documentCalls, 0)
+        XCTAssertEqual(wikiCalls, 0)
+    }
+
     func testProtocolRelativeIsExternal() {
         XCTAssertEqual(
             LinkClick.classify(URL(string: "//example.com/x")!),

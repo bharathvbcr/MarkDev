@@ -2,8 +2,9 @@ use std::path::PathBuf;
 
 use markdev::ffi::{md_html_bytes, md_html_free, md_html_render, md_html_render_with_base};
 use markdev::html::{
-    render_document, render_document_with_options, slugify, sniff_image, ExportOptions,
-    HTMLExportError, LinkBase, MAX_EMBEDDED_IMAGE_BYTES, MAX_SOURCE_BYTES, MAX_TITLE_BYTES,
+    render_document, render_document_with_options, slugify, sniff_image, validate_svg,
+    ExportOptions, HTMLExportError, LinkBase, MAX_EMBEDDED_IMAGE_BYTES, MAX_SOURCE_BYTES,
+    MAX_SVG_ATTRIBUTES, MAX_SVG_BYTES, MAX_SVG_DEPTH, MAX_SVG_ELEMENTS, MAX_TITLE_BYTES,
 };
 
 #[test]
@@ -219,7 +220,7 @@ fn wikilinks_point_at_notes_and_in_page_anchors() {
     assert!(html.contains("href=\"Project%20Plan.md\""));
     assert!(html.contains("href=\"Plan.md#next-steps\""));
     assert!(html.contains("href=\"#local-heading\""));
-    assert!(html.contains("href=\"diagram.svg\""));
+    assert!(!html.contains("href=\"diagram.svg\""));
     assert!(!html.to_ascii_lowercase().contains("href=\"javascript"));
 }
 
@@ -264,7 +265,8 @@ fn embedding_identifies_images_by_content_not_by_extension() {
     assert!(html.contains("src=\"data:image/png;base64,"));
     assert!(html.contains("src=\"secret.png\""));
     assert!(!html.contains("aHVudGVyMg"));
-    assert!(html.contains("src=\"page.svg\""));
+    assert!(!html.contains("src=\"page.svg\""));
+    assert!(html.contains("src=\"#\" alt=\"c\""));
     assert!(html.contains("src=\"missing.png\""));
 }
 
@@ -312,8 +314,12 @@ fn image_sniffing_covers_browser_formats() {
         Some("image/avif")
     );
     assert_eq!(
-        sniff_image("\u{FEFF}<!DOCTYPE svg><svg:svg xmlns:svg=\"x\"/>".as_bytes()),
+        sniff_image("\u{FEFF}<svg:svg xmlns:svg=\"http://www.w3.org/2000/svg\"/>".as_bytes()),
         Some("image/svg+xml")
+    );
+    assert_eq!(
+        sniff_image("\u{FEFF}<!DOCTYPE svg><svg:svg xmlns:svg=\"x\"/>".as_bytes()),
+        None
     );
     assert_eq!(sniff_image(b"%PDF-1.7"), None);
     assert_eq!(sniff_image(b"<svgfoo/>"), None);
@@ -821,5 +827,192 @@ fn obsidians_attachment_folder_setting_is_honoured() {
         )
         .unwrap();
         assert!(html.contains("src=\"data:image/png;base64,"), "{setting}");
+    }
+}
+
+#[test]
+fn hostile_svgs_fail_embedding_and_bounds_are_enforced() {
+    let scratch = Scratch::new("svg-hostile");
+    let cases = [
+        (
+            "script.svg",
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#,
+        ),
+        (
+            "onload.svg",
+            r#"<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><rect width="4" height="4"/></svg>"#,
+        ),
+        (
+            "foreign.svg",
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><foreignObject><body>hi</body></foreignObject></svg>"#,
+        ),
+        (
+            "doctype.svg",
+            r#"<!DOCTYPE svg [<!ENTITY x "y">]><svg xmlns="http://www.w3.org/2000/svg"><text>&x;</text></svg>"#,
+        ),
+        (
+            "style.svg",
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><rect style="fill:red"/></svg>"#,
+        ),
+        (
+            "ext-href.svg",
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><image href="https://example.invalid/x.png"/></svg>"#,
+        ),
+        (
+            "entity-href.svg",
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><image href="&#104;ttps://example.invalid/x.png"/></svg>"#,
+        ),
+        (
+            "pi.svg",
+            r#"<?xml-stylesheet href="https://example.invalid/x.css"?><svg xmlns="http://www.w3.org/2000/svg"/>"#,
+        ),
+    ];
+
+    let mut markdown = String::new();
+    for (name, content) in cases {
+        scratch.write(name, content.as_bytes());
+        markdown.push_str(&format!("![{name}]({name})\n\n"));
+    }
+    scratch.write(
+        "safe.svg",
+        br#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><rect width="4" height="4"/></svg>"#,
+    );
+    markdown.push_str("![safe](safe.svg)\n");
+
+    let html = export_with_base(&markdown, &scratch);
+    assert_eq!(
+        html.matches("src=\"data:image/svg+xml;base64,").count(),
+        1,
+        "only the valid SVG should embed: {html}"
+    );
+    for (name, _) in cases {
+        assert!(
+            !html.contains(&format!("src=\"{name}\"")),
+            "hostile SVG {name} must not remain directly linked: {html}"
+        );
+    }
+
+    // Structural bounds aligned with BoundedSVGValidator.swift.
+    let ns = r#" xmlns="http://www.w3.org/2000/svg""#;
+    let too_deep = format!(
+        "<svg{ns}>{}{}</svg>",
+        "<g>".repeat(MAX_SVG_DEPTH),
+        "</g>".repeat(MAX_SVG_DEPTH)
+    );
+    assert!(!validate_svg(too_deep.as_bytes()));
+
+    let too_many_elements = format!("<svg{ns}>{}</svg>", "<g/>".repeat(MAX_SVG_ELEMENTS));
+    assert!(!validate_svg(too_many_elements.as_bytes()));
+
+    let eight_attrs = "<g a='1' b='2' c='3' d='4' e='5' f='6' g='7' h='8'/>";
+    let too_many_attributes = format!(
+        "<svg{ns}>{}<g a='1'/></svg>",
+        eight_attrs.repeat(MAX_SVG_ATTRIBUTES / 8)
+    );
+    assert!(!validate_svg(too_many_attributes.as_bytes()));
+
+    let oversized = format!("<svg{ns}><!--{}--></svg>", "a".repeat(MAX_SVG_BYTES));
+    assert!(oversized.len() > MAX_SVG_BYTES);
+    assert!(!validate_svg(oversized.as_bytes()));
+
+    // Encoding parity: UTF-16LE/BE with BOM accepted; UTF-32 rejected.
+    let xml = r#"<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1"/></svg>"#;
+    let mut utf16_le = vec![0xFF, 0xFE];
+    let mut utf16_be = vec![0xFE, 0xFF];
+    for unit in xml.encode_utf16() {
+        utf16_le.extend_from_slice(&unit.to_le_bytes());
+        utf16_be.extend_from_slice(&unit.to_be_bytes());
+    }
+    assert!(validate_svg(&utf16_le));
+    assert!(validate_svg(&utf16_be));
+
+    let mut utf32_le = vec![0xFF, 0xFE, 0x00, 0x00];
+    for ch in xml.chars() {
+        utf32_le.extend_from_slice(&(ch as u32).to_le_bytes());
+    }
+    assert!(!validate_svg(&utf32_le));
+}
+
+#[test]
+fn direct_links_to_local_svg_files_are_neutralized() {
+    let scratch = Scratch::new("svg-links");
+    let svg_path = scratch.write(
+        "diagrams/chart.svg",
+        br#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#,
+    );
+    scratch.write("Guide.md", b"# Guide");
+    let file_url = format!("file://{}", svg_path.display());
+    let markdown = format!(
+        "[rel](diagrams/chart.svg)\n\n\
+         [upper](diagrams/CHART.SVG?raw=1#frag)\n\n\
+         [encoded](diagrams/chart.%73vg)\n\n\
+         [file]({file_url})\n\n\
+         [[diagrams/chart.svg]]\n\n\
+         [[diagrams/chart.svg#top|Chart]]\n\n\
+         [guide](Guide.md)\n\n\
+         [remote](https://example.com/chart.svg)\n"
+    );
+
+    let html = render_document_with_options(
+        &markdown,
+        "SVG Links",
+        &ExportOptions {
+            asset_base: Some(&scratch.0),
+            vault_root: Some(&scratch.0),
+            link_base: LinkBase::Directory(&scratch.0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let body = main_of(&html);
+    assert!(body.contains("<a href=\"#\">rel</a>"), "{body}");
+    assert!(body.contains("<a href=\"#\">upper</a>"), "{body}");
+    assert!(body.contains("<a href=\"#\">encoded</a>"), "{body}");
+    assert!(body.contains("<a href=\"#\">file</a>"), "{body}");
+    assert!(
+        body.contains("<a href=\"#\">diagrams/chart.svg</a>"),
+        "{body}"
+    );
+    assert!(body.contains("<a href=\"#\">Chart</a>"), "{body}");
+    assert!(body.contains("href=\"Guide.md\""), "{body}");
+    assert!(
+        body.contains("href=\"https://example.com/chart.svg\""),
+        "{body}"
+    );
+    assert!(!body.contains("href=\"diagrams/chart.svg\""), "{body}");
+    assert!(!body.contains("href=\"file://"), "{body}");
+}
+
+#[test]
+fn shared_svg_security_corpus_matches_validator() {
+    #[derive(serde::Deserialize)]
+    struct Fixture {
+        name: String,
+        accept: bool,
+        svg: String,
+    }
+
+    let corpus_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/svg_security_corpus.json");
+    let raw = std::fs::read_to_string(&corpus_path).expect("read svg security corpus");
+    let fixtures: Vec<Fixture> = serde_json::from_str(&raw).expect("parse svg security corpus");
+    assert!(!fixtures.is_empty());
+
+    for fixture in fixtures {
+        let bytes = fixture.svg.as_bytes();
+        assert_eq!(
+            validate_svg(bytes),
+            fixture.accept,
+            "validate_svg mismatch on fixture `{}`",
+            fixture.name
+        );
+        let expected_mime = fixture.accept.then_some("image/svg+xml");
+        assert_eq!(
+            sniff_image(bytes),
+            expected_mime,
+            "sniff_image mismatch on fixture `{}`",
+            fixture.name
+        );
     }
 }

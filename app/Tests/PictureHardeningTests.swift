@@ -387,9 +387,9 @@ final class PictureHardeningTests: XCTestCase {
             </svg>
             """, "phones-home.svg", to: directory)
 
-        guard case .success = RichContentRenderer().image(
+        guard case .failure = RichContentRenderer().image(
             at: "phones-home.svg", relativeTo: directory, maxWidth: 600, width: 600)
-        else { return XCTFail("the SVG itself should still draw") }
+        else { return XCTFail("SVG with DTD and external image references must fail closed") }
 
         // Rasterising is synchronous and has finished; a fetch it started
         // would have connected by now. The wait is for one it started and did

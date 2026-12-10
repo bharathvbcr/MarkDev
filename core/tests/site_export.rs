@@ -235,3 +235,42 @@ fn site_export_confines_reads_to_vault_root_and_does_not_embed_outside_files() {
         );
     }
 }
+
+#[test]
+fn site_export_rejects_hostile_svgs_and_neutralizes_local_svg_links() {
+    let vault = Scratch::new("svg-site-security");
+    vault.write(
+        "assets/safe.svg",
+        br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8"/></svg>"#,
+    );
+    vault.write(
+        "assets/evil.svg",
+        br#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#,
+    );
+    vault.write(
+        "Note.md",
+        b"# Security\n\n\
+          ![safe](assets/safe.svg)\n\n\
+          ![evil](assets/evil.svg)\n\n\
+          [direct](assets/evil.svg)\n\n\
+          [[assets/evil.svg]]\n\n\
+          [[assets/evil.svg|Evil Link]]\n",
+    );
+
+    let out = vault.0.join("_site");
+    let report = export_site(&vault.0, &out).unwrap();
+    assert_eq!(report.pages, 1);
+
+    let html = read(&out.join("Note.html"));
+    assert_eq!(
+        html.matches("src=\"data:image/svg+xml;base64,").count(),
+        1,
+        "only safe.svg should be embedded: {html}"
+    );
+    assert!(html.contains("<a href=\"#\">direct</a>"), "{html}");
+    assert!(html.contains("<a href=\"#\">assets/evil.svg</a>"), "{html}");
+    assert!(html.contains("<a href=\"#\">Evil Link</a>"), "{html}");
+    assert!(!html.contains("href=\"../assets/evil.svg\""), "{html}");
+    assert!(!html.contains("href=\"assets/evil.svg\""), "{html}");
+    assert!(!html.contains("src=\"../assets/evil.svg\""), "{html}");
+}

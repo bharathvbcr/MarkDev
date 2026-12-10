@@ -1,0 +1,172 @@
+[
+  {
+    "name": "minimal_valid",
+    "accept": true,
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"><rect width=\"16\" height=\"16\" fill=\"#1f2328\"/></svg>"
+  },
+  {
+    "name": "xml_decl_and_comment",
+    "accept": true,
+    "svg": "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!-- safe diagram --><svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><circle cx=\"5\" cy=\"5\" r=\"4\"/></svg>"
+  },
+  {
+    "name": "prefixed_svg_namespace",
+    "accept": true,
+    "svg": "<svg:svg xmlns:svg=\"http://www.w3.org/2000/svg\" width=\"4\" height=\"4\"><svg:rect width=\"4\" height=\"4\"/></svg:svg>"
+  },
+  {
+    "name": "fragment_gradient_and_use",
+    "accept": true,
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><defs><linearGradient id=\"g\"><stop offset=\"0%\" stop-color=\"#000\"/><stop offset=\"100%\" stop-color=\"#fff\"/></linearGradient><rect id=\"r\" width=\"10\" height=\"10\"/></defs><use href=\"#r\" fill=\"url(#g)\"/></svg>"
+  },
+  {
+    "name": "empty_style_and_href",
+    "accept": true,
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\"><g style=\"  \"><a href=\"\"><rect width=\"2\" height=\"2\"/></a></g></svg>"
+  },
+  {
+    "name": "predefined_entities_in_text",
+    "accept": true,
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\"><text>A &amp; B &lt; C</text></svg>"
+  },
+  {
+    "name": "safe_cdata_in_desc",
+    "accept": true,
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\"><desc><![CDATA[Safe description text]]></desc></svg>"
+  },
+  {
+    "name": "script_element",
+    "accept": false,
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>"
+  },
+  {
+    "name": "prefixed_script_element",
+    "accept": false,
+    "svg": "<svg:svg xmlns:svg=\"http://www.w3.org/2000/svg\"><svg:script>alert(1)</svg:script></svg:svg>"
+  },
+  {
+    "name": "onload_handler",
+    "accept": false,
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" onload=\"alert(1)\"><rect width=\"1\" height=\"1\"/></svg>"
+  },
+  {
+    "name": "onclick_handler_uppercase",
+    "accept": false,
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\"><rect ONCLICK=\"alert(1)\" width=\"1\" height=\"1\"/></svg>"
+  },
+  {
+    "name": "foreign_object",
+    "accept": false,
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\"><foreignObject><div xmlns=\"http://www.w3.org/1999/xhtml\">x</div></foreignObject></svg>"
+  },
+  {
+    "name": "doctype_decl",
+    "accept": false,
+    "svg": "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\"><svg xmlns=\"http://www.w3.org/2000/svg\"/>"
+  },
+  {
+    "name": "entity_expansion",
+    "accept": false,
+    "svg": "<!DOCTYPE svg [<!ENTITY payload \"expanded\">]><svg xmlns=\"http://www.w3.org/2000/svg\"><text>&payload;</text></svg>"
+  },
+  {
+    "name": "external_entity",
+    "accept": false,
+    "svg": "<!DOCTYPE svg [<!ENTITY x SYSTEM \"https://example.invalid/e\">]><svg xmlns=\"http://www.w3.org/2000/svg\"><text>&x;</text></svg>"
+  },
+  {
+    "name": "xml_stylesheet_pi",
+    "accept": false,
+    "svg": "<?xml-stylesheet type=\"text/css\" href=\"https://example.invalid/x.css\"?><svg xmlns=\"http://www.w3.org/2000/svg\"/>"
+  },
+  {
+    "name": "style_element",
+    "accept": false,
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\"><style>rect{fill:red}</style><rect width=\"1\" height=\"1\"/></svg>"
+  },
+  {
+    "name": "inline_style_attr",
+    "accept": false,
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\"><rect style=\"fill:red\" width=\"1\" height=\"1\"/></svg>"
+  },
+  {
+    "name": "inline_style_escaped_url",
+    "accept": false,
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\"><rect style=\"fill:u\\72 l(https://example.invalid/x.png)\"/></svg>"
+  },
+  {
+    "name": "external_href",
+    "accept": false,
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\"><image href=\"https://example.invalid/x.png\" width=\"1\" height=\"1\"/></svg>"
+  },
+  {
+    "name": "external_xlink_href",
+    "accept": false,
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\"><image xlink:href=\"https://example.invalid/x.png\" width=\"1\" height=\"1\"/></svg>"
+  },
+  {
+    "name": "javascript_href",
+    "accept": false,
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\"><a href=\"javascript:alert(1)\"><rect width=\"1\" height=\"1\"/></a></svg>"
+  },
+  {
+    "name": "entity_encoded_external_href",
+    "accept": false,
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\"><image href=\"&#104;ttps://example.invalid/x.png\" width=\"1\" height=\"1\"/></svg>"
+  },
+  {
+    "name": "external_url_in_fill",
+    "accept": false,
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\"><rect fill=\"url(https://example.invalid/x.png)\"/></svg>"
+  },
+  {
+    "name": "xml_base_attr",
+    "accept": false,
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" xml:base=\"https://example.invalid/\"><use href=\"#mark\"/></svg>"
+  },
+  {
+    "name": "base_attr",
+    "accept": false,
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" base=\"file:///private/\"><use href=\"#mark\"/></svg>"
+  },
+  {
+    "name": "animate_element",
+    "accept": false,
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\"><animate attributeName=\"href\" to=\"https://example.invalid/x\"/></svg>"
+  },
+  {
+    "name": "set_element",
+    "accept": false,
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\"><set attributeName=\"href\" to=\"https://example.invalid/x\"/></svg>"
+  },
+  {
+    "name": "iframe_element",
+    "accept": false,
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\"><iframe src=\"https://example.invalid/\"/></svg>"
+  },
+  {
+    "name": "css_import_in_text",
+    "accept": false,
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\"><text>@import url('https://example.invalid/x.css');</text></svg>"
+  },
+  {
+    "name": "css_import_in_cdata",
+    "accept": false,
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\"><desc><![CDATA[@IMPORT 'https://example.invalid/x.css']]></desc></svg>"
+  },
+  {
+    "name": "wrong_root_namespace",
+    "accept": false,
+    "svg": "<svg xmlns=\"http://example.invalid/not-svg\"><rect width=\"1\" height=\"1\"/></svg>"
+  },
+  {
+    "name": "html_not_svg",
+    "accept": false,
+    "svg": "<html><body><svg xmlns=\"http://www.w3.org/2000/svg\"/></body></html>"
+  },
+  {
+    "name": "unclosed_tag",
+    "accept": false,
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\"><rect/>"
+  }
+]

@@ -40,6 +40,14 @@ const MAX_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 /// The largest single local picture copied into an export. Matches the order
 /// of magnitude the native renderer accepts for raster input.
 pub const MAX_EMBEDDED_IMAGE_BYTES: usize = 8 * 1_048_576;
+/// Byte ceiling for validated SVG images, aligned with `BoundedVectorImageFormat.maximumBytes`.
+pub const MAX_SVG_BYTES: usize = 1_048_576;
+/// Element count ceiling for validated SVG images, aligned with `BoundedSVGValidator.maximumElements`.
+pub const MAX_SVG_ELEMENTS: usize = 16_384;
+/// Attribute count ceiling for validated SVG images, aligned with `BoundedSVGValidator.maximumAttributes`.
+pub const MAX_SVG_ATTRIBUTES: usize = 65_536;
+/// Nesting depth ceiling for validated SVG images, aligned with `BoundedSVGValidator.maximumDepth`.
+pub const MAX_SVG_DEPTH: usize = 128;
 /// Total raw picture bytes one export may copy. Base64 grows this by a third,
 /// which still leaves the text of the note well inside the output ceiling.
 pub const MAX_EMBEDDED_TOTAL_BYTES: usize = 32 * 1_048_576;
@@ -923,8 +931,11 @@ impl ExportContext {
     /// How the page refers to a note: its page in the site when rendering a
     /// vault site, else the note's own file.
     fn note_href(&self, path: &Path) -> String {
+        let absolute = absolute_path(path);
+        if is_svg_path(&absolute) {
+            return "#".to_owned();
+        }
         if let Some((vault, output)) = &self.site {
-            let absolute = absolute_path(path);
             let is_note = absolute
                 .extension()
                 .map(|e| e.to_string_lossy().to_ascii_lowercase())
@@ -939,6 +950,9 @@ impl ExportContext {
     /// How the page refers to a local file it does not embed.
     fn href_for(&self, path: &Path) -> String {
         let path = absolute_path(path);
+        if is_svg_path(&path) {
+            return "#".to_owned();
+        }
         if self.file_urls {
             return file_url(&path);
         }
@@ -1700,6 +1714,9 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
         }
         let decoded = percent_decode(path)?;
         let mut href = self.context.note_href(&base.join(decoded));
+        if href == "#" {
+            return Some(href);
+        }
         if path.ends_with('/') && !href.ends_with('/') {
             href.push('/');
         }
@@ -1726,8 +1743,8 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
         if !page.is_empty() {
             let lower = page.to_ascii_lowercase();
             // A wikilink is always a note in the vault; never let it smuggle
-            // in a scheme or a protocol-relative host.
-            if lower.contains(':') || page.starts_with("//") {
+            // in a scheme, a protocol-relative host, or a direct local SVG link.
+            if lower.contains(':') || page.starts_with("//") || is_local_svg_destination(page) {
                 return "#".to_owned();
             }
             let resolved = self.base.clone().and_then(|base| {
@@ -1756,6 +1773,7 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                     .map(|base| self.context.note_href(&base.join(unresolved())))
             });
             match resolved {
+                Some(relative) if relative == "#" => return "#".to_owned(),
                 Some(relative) => href.push_str(&relative),
                 None => {
                     for part in page.split('/') {
@@ -1842,7 +1860,7 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
         } else {
             alt_text
         };
-        let safe = sanitize_destination(
+        let safe = sanitize_embed_destination(
             CowStr::Borrowed(destination),
             self.context.remote_media,
             link_type,
@@ -1868,14 +1886,25 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
             (None, Some(base)) if wiki && safe.as_ref() != "#" => {
                 self.context.href_for(&base.join(destination))
             }
-            _ if wiki && safe.as_ref() != "#" => destination
-                .split('/')
-                .map(encode_path_component)
-                .collect::<Vec<_>>()
-                .join("/"),
-            _ => self
-                .rebase_relative(safe.as_ref())
-                .unwrap_or_else(|| safe.to_string()),
+            _ if wiki && safe.as_ref() != "#" => {
+                if is_local_svg_destination(destination) {
+                    "#".to_owned()
+                } else {
+                    destination
+                        .split('/')
+                        .map(encode_path_component)
+                        .collect::<Vec<_>>()
+                        .join("/")
+                }
+            }
+            _ => {
+                if is_local_svg_destination(safe.as_ref()) {
+                    "#".to_owned()
+                } else {
+                    self.rebase_relative(safe.as_ref())
+                        .unwrap_or_else(|| safe.to_string())
+                }
+            }
         };
         let href = escape_html(&href);
         let size_attrs = match size {
@@ -2469,6 +2498,23 @@ fn sanitize_destination<'a>(
     allow_remote: bool,
     link_type: LinkType,
 ) -> CowStr<'a> {
+    sanitize_destination_inner(destination, allow_remote, link_type, false)
+}
+
+fn sanitize_embed_destination<'a>(
+    destination: CowStr<'a>,
+    allow_remote: bool,
+    link_type: LinkType,
+) -> CowStr<'a> {
+    sanitize_destination_inner(destination, allow_remote, link_type, true)
+}
+
+fn sanitize_destination_inner<'a>(
+    destination: CowStr<'a>,
+    allow_remote: bool,
+    link_type: LinkType,
+    allow_local_svg: bool,
+) -> CowStr<'a> {
     if link_type == LinkType::Email {
         return destination;
     }
@@ -2482,9 +2528,10 @@ fn sanitize_destination<'a>(
     }
 
     let allowed = match scheme_of(&lower) {
-        None => true,
+        None => allow_local_svg || !is_local_svg_destination(&destination),
         Some("http" | "https") => allow_remote,
-        Some("mailto" | "file") => true,
+        Some("mailto") => true,
+        Some("file") => allow_local_svg || !is_local_svg_destination(&destination),
         _ => false,
     };
     if allowed {
@@ -2492,6 +2539,32 @@ fn sanitize_destination<'a>(
     } else {
         CowStr::Borrowed("#")
     }
+}
+
+/// Whether `path` has a `.svg` or `.svgz` extension (case-insensitive).
+fn is_svg_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg") || ext.eq_ignore_ascii_case("svgz"))
+}
+
+/// Whether `destination` refers to a local `.svg` or `.svgz` file (relative,
+/// absolute, or `file:` URL), including percent-encoded extensions and trailing
+/// query/fragment components.
+fn is_local_svg_destination(destination: &str) -> bool {
+    let lower = compact_lower(destination);
+    if lower.starts_with("//") {
+        return false;
+    }
+    if !matches!(scheme_of(&lower), None | Some("file")) {
+        return false;
+    }
+    let path_part = destination.trim().split(['#', '?']).next().unwrap_or("");
+    let decoded = percent_decode(path_part).unwrap_or_else(|| path_part.to_owned());
+    let cleaned = decoded
+        .trim_end_matches(|c: char| c.is_ascii_control() || c.is_ascii_whitespace())
+        .to_ascii_lowercase();
+    cleaned.ends_with(".svg") || cleaned.ends_with(".svgz")
 }
 
 /// Whether `destination` is a network address — `http(s):` or a
@@ -2524,9 +2597,10 @@ fn scheme_of(lower: &str) -> Option<&str> {
 /// Copies local pictures into the export as `data:` URIs.
 ///
 /// Only bytes that identify as a format browsers draw in `<img>` are copied,
-/// and the MIME type comes from those bytes, never from the file name. An SVG
-/// inside `<img>` cannot run script or load subresources, and the document's
-/// Content-Security-Policy forbids both anyway.
+/// and the MIME type comes from those bytes, never from the file name. SVG
+/// bytes must pass [`validate_svg`] (rejecting DTDs, entities, processing
+/// instructions, active elements, event handlers, inline styles, and external
+/// URLs within bounded byte/element/attribute/depth limits) before embedding.
 struct ImageEmbedder {
     remaining: usize,
     cache: HashMap<PathBuf, Option<String>>,
@@ -2664,49 +2738,682 @@ pub fn sniff_image(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0, 0, 1, 0]) && bytes.len() >= 22 {
         return Some("image/x-icon");
     }
-    if looks_like_svg(bytes) {
+    if validate_svg(bytes) {
         return Some("image/svg+xml");
     }
     None
 }
 
-/// An SVG document is UTF-8 XML whose root element is `svg`. Skip the prolog
-/// (BOM, XML declaration, comments, doctype) and require that root.
-fn looks_like_svg(bytes: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(bytes) else {
+/// Validates SVG bytes fail-closed within bounded byte, element, attribute,
+/// and nesting depth limits aligned with `BoundedSVGValidator.swift`.
+///
+/// Rejects DTDs, entities, processing instructions (other than a leading XML
+/// declaration), active elements, `on*` event handlers, nonempty `base`/`style`
+/// attributes, non-fragment `href`/`src`/`url(...)` references, CSS `@import`
+/// in character data or CDATA, wrong root namespaces, and malformed XML.
+pub fn validate_svg(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > MAX_SVG_BYTES {
+        return false;
+    }
+    let Some(decoded) = decode_svg_xml(bytes) else {
         return false;
     };
-    let mut rest = text.trim_prefix('\u{FEFF}');
-    loop {
-        rest = rest.trim_start();
-        if let Some(after) = rest.strip_prefix("<?") {
-            let Some(end) = after.find("?>") else {
+    if decoded.contains('\0') {
+        return false;
+    }
+    if contains_ascii_case_insensitive(&decoded, "<!doctype")
+        || contains_ascii_case_insensitive(&decoded, "<!entity")
+    {
+        return false;
+    }
+    let text = decoded.strip_prefix('\u{FEFF}').unwrap_or(&decoded);
+    SvgXmlValidator::new(text).validate()
+}
+
+fn decode_svg_xml(bytes: &[u8]) -> Option<Cow<'_, str>> {
+    // Reject UTF-32 BOMs and leading ASCII '<' in UTF-32, matching
+    // `BoundedSVGValidator.decodedXML`.
+    if bytes.starts_with(&[0x00, 0x00, 0xFE, 0xFF])
+        || bytes.starts_with(&[0xFF, 0xFE, 0x00, 0x00])
+        || bytes.starts_with(&[0x00, 0x00, 0x00, 0x3C])
+        || bytes.starts_with(&[0x3C, 0x00, 0x00, 0x00])
+    {
+        return None;
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return decode_utf16(rest, true).map(Cow::Owned);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return decode_utf16(rest, false).map(Cow::Owned);
+    }
+    if bytes.starts_with(&[0x3C, 0x00]) {
+        return decode_utf16(bytes, true).map(Cow::Owned);
+    }
+    if bytes.starts_with(&[0x00, 0x3C]) {
+        return decode_utf16(bytes, false).map(Cow::Owned);
+    }
+    std::str::from_utf8(bytes).ok().map(Cow::Borrowed)
+}
+
+fn decode_utf16(bytes: &[u8], little_endian: bool) -> Option<String> {
+    let (chunks, remainder) = bytes.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    let units: Vec<u16> = chunks
+        .iter()
+        .map(|pair| {
+            if little_endian {
+                u16::from_le_bytes(*pair)
+            } else {
+                u16::from_be_bytes(*pair)
+            }
+        })
+        .collect();
+    String::from_utf16(&units).ok()
+}
+
+const SVG_NAMESPACE: &str = "http://www.w3.org/2000/svg";
+const XML_NAMESPACE: &str = "http://www.w3.org/XML/1998/namespace";
+
+type NsBindings<'a> = Vec<(Option<&'a str>, String)>;
+
+struct SvgXmlValidator<'a> {
+    src: &'a str,
+    pos: usize,
+    elements: usize,
+    attributes: usize,
+    depth: usize,
+    accepted_root: bool,
+    stack: Vec<(&'a str, NsBindings<'a>)>,
+}
+
+impl<'a> SvgXmlValidator<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            pos: 0,
+            elements: 0,
+            attributes: 0,
+            depth: 0,
+            accepted_root: false,
+            stack: Vec::new(),
+        }
+    }
+
+    fn rest(&self) -> &'a str {
+        &self.src[self.pos..]
+    }
+
+    fn validate(mut self) -> bool {
+        // Optional XML declaration is only permitted at byte 0 (after BOM).
+        if self.starts_with_xml_decl() && !self.parse_xml_decl() {
+            return false;
+        }
+        // Prolog: only whitespace and comments before the root element.
+        if !self.skip_misc() {
+            return false;
+        }
+        if !self.rest().starts_with('<')
+            || self.rest().starts_with("</")
+            || self.rest().starts_with("<!")
+            || self.rest().starts_with("<?")
+        {
+            return false;
+        }
+        if !self.parse_start_tag() {
+            return false;
+        }
+
+        while self.depth > 0 {
+            if self.pos >= self.src.len() {
+                return false;
+            }
+            let rest = self.rest();
+            if rest.starts_with("<!--") {
+                if !self.skip_comment() {
+                    return false;
+                }
+            } else if rest.starts_with("<![CDATA[") {
+                if !self.parse_cdata() {
+                    return false;
+                }
+            } else if rest.starts_with("</") {
+                if !self.parse_end_tag() {
+                    return false;
+                }
+            } else if rest.starts_with("<?") || rest.starts_with("<!") {
+                return false;
+            } else if rest.starts_with('<') {
+                if !self.parse_start_tag() {
+                    return false;
+                }
+            } else if !self.parse_text() {
+                return false;
+            }
+        }
+
+        // Epilog: only whitespace and comments after the root element closes.
+        if !self.skip_misc() {
+            return false;
+        }
+        self.accepted_root && self.depth == 0 && self.pos == self.src.len()
+    }
+
+    fn starts_with_xml_decl(&self) -> bool {
+        let rest = self.rest();
+        if let Some(after) = rest.strip_prefix("<?xml") {
+            after
+                .as_bytes()
+                .first()
+                .is_some_and(|b| is_xml_whitespace(*b))
+        } else {
+            false
+        }
+    }
+
+    fn parse_xml_decl(&mut self) -> bool {
+        self.pos += 5; // "<?xml"
+        let Some(end) = self.rest().find("?>") else {
+            return false;
+        };
+        let body = &self.rest()[..end];
+        self.pos += end + 2;
+
+        // Validate well-formed pseudo-attributes inside `<?xml ... ?>`.
+        let mut cursor = body;
+        let mut saw_version = false;
+        loop {
+            let trimmed = trim_xml_ws_start(cursor);
+            if trimmed.is_empty() {
+                break;
+            }
+            if trimmed.len() == cursor.len() {
+                // Attributes in XMLDecl must be separated by whitespace.
+                return false;
+            }
+            let name_len = scan_xml_name(trimmed);
+            if name_len == 0 {
+                return false;
+            }
+            let name = &trimmed[..name_len];
+            if !matches!(name, "version" | "encoding" | "standalone") {
+                return false;
+            }
+            if name == "version" {
+                saw_version = true;
+            }
+            let after_name = trim_xml_ws_start(&trimmed[name_len..]);
+            let Some(after_eq) = after_name.strip_prefix('=') else {
                 return false;
             };
-            rest = &after[end + 2..];
-        } else if let Some(after) = rest.strip_prefix("<!--") {
-            let Some(end) = after.find("-->") else {
+            let after_eq = trim_xml_ws_start(after_eq);
+            let Some(quote) = after_eq.as_bytes().first().copied() else {
                 return false;
             };
-            rest = &after[end + 3..];
-        } else if rest.len() >= 9 && rest[..9].eq_ignore_ascii_case("<!doctype") {
-            let Some(end) = rest.find('>') else {
+            if quote != b'"' && quote != b'\'' {
+                return false;
+            }
+            let after_open = &after_eq[1..];
+            let Some(close) = after_open.find(quote as char) else {
                 return false;
             };
-            rest = &rest[end + 1..];
+            if close == 0 {
+                return false;
+            }
+            cursor = &after_open[close + 1..];
+        }
+        saw_version
+    }
+
+    fn skip_misc(&mut self) -> bool {
+        loop {
+            self.skip_xml_ws();
+            if self.rest().starts_with("<!--") {
+                if !self.skip_comment() {
+                    return false;
+                }
+            } else {
+                return true;
+            }
+        }
+    }
+
+    fn skip_xml_ws(&mut self) {
+        let bytes = self.src.as_bytes();
+        while self.pos < bytes.len() && is_xml_whitespace(bytes[self.pos]) {
+            self.pos += 1;
+        }
+    }
+
+    fn skip_comment(&mut self) -> bool {
+        self.pos += 4; // "<!--"
+        let Some(end) = self.rest().find("-->") else {
+            return false;
+        };
+        let body = &self.rest()[..end];
+        // XML 1.0 forbids `--` inside comments (and trailing `-` before `-->`).
+        if body.contains("--") || body.ends_with('-') {
+            return false;
+        }
+        self.pos += end + 3;
+        true
+    }
+
+    fn parse_cdata(&mut self) -> bool {
+        self.pos += 9; // "<![CDATA["
+        let Some(end) = self.rest().find("]]>") else {
+            return false;
+        };
+        let body = &self.rest()[..end];
+        if contains_ascii_case_insensitive(body, "@import") {
+            return false;
+        }
+        self.pos += end + 3;
+        true
+    }
+
+    fn parse_text(&mut self) -> bool {
+        let rest = self.rest();
+        let len = rest.find('<').unwrap_or(rest.len());
+        let raw = &rest[..len];
+        if raw.contains("]]>") {
+            return false;
+        }
+        let Some(decoded) = decode_xml_entities(raw) else {
+            return false;
+        };
+        if contains_ascii_case_insensitive(&decoded, "@import") {
+            return false;
+        }
+        self.pos += len;
+        true
+    }
+
+    fn parse_start_tag(&mut self) -> bool {
+        self.pos += 1; // '<'
+        let name_len = scan_xml_name(self.rest());
+        if name_len == 0 {
+            return false;
+        }
+        let qname = &self.rest()[..name_len];
+        let Some((prefix, local)) = split_qname(qname) else {
+            return false;
+        };
+        self.pos += name_len;
+
+        let mut ns_bindings: Vec<(Option<&'a str>, String)> = Vec::new();
+        let mut attrs: Vec<(&'a str, String)> = Vec::new();
+        let mut seen_names: Vec<&'a str> = Vec::new();
+
+        let self_closing = loop {
+            let before_ws = self.pos;
+            self.skip_xml_ws();
+            let had_ws = self.pos > before_ws;
+
+            if self.rest().starts_with("/>") {
+                self.pos += 2;
+                break true;
+            }
+            if self.rest().starts_with('>') {
+                self.pos += 1;
+                break false;
+            }
+            if !had_ws || self.pos >= self.src.len() {
+                return false;
+            }
+
+            let attr_len = scan_xml_name(self.rest());
+            if attr_len == 0 {
+                return false;
+            }
+            let attr_name = &self.rest()[..attr_len];
+            if split_qname(attr_name).is_none() || seen_names.contains(&attr_name) {
+                return false;
+            }
+            seen_names.push(attr_name);
+            self.pos += attr_len;
+
+            self.skip_xml_ws();
+            if !self.rest().starts_with('=') {
+                return false;
+            }
+            self.pos += 1;
+            self.skip_xml_ws();
+
+            let Some(quote) = self.rest().as_bytes().first().copied() else {
+                return false;
+            };
+            if quote != b'"' && quote != b'\'' {
+                return false;
+            }
+            self.pos += 1;
+            let Some(close) = self.rest().find(quote as char) else {
+                return false;
+            };
+            let raw_val = &self.rest()[..close];
+            if raw_val.contains('<') {
+                return false;
+            }
+            let Some(decoded_val) = decode_xml_entities(raw_val) else {
+                return false;
+            };
+            self.pos += close + 1;
+
+            if attr_name == "xmlns" {
+                ns_bindings.push((None, decoded_val));
+            } else if let Some(ns_prefix) = attr_name.strip_prefix("xmlns:") {
+                if ns_prefix.is_empty() || decoded_val.is_empty() {
+                    return false;
+                }
+                ns_bindings.push((Some(ns_prefix), decoded_val));
+            } else {
+                attrs.push((attr_name, decoded_val));
+                if self.attributes + attrs.len() > MAX_SVG_ATTRIBUTES {
+                    return false;
+                }
+            }
+        };
+
+        // Resolve element and prefixed-attribute namespaces against current
+        // bindings plus enclosing scopes.
+        let resolved_ns = self.resolve_namespace(prefix, &ns_bindings);
+        if prefix.is_some() && resolved_ns.is_none() {
+            return false;
+        }
+        for (attr_name, _) in &attrs {
+            if let Some((Some(attr_prefix), _)) = split_qname(attr_name) {
+                if self
+                    .resolve_namespace(Some(attr_prefix), &ns_bindings)
+                    .is_none()
+                {
+                    return false;
+                }
+            }
+        }
+
+        if self.elements == 0 {
+            let root_ok =
+                local.eq_ignore_ascii_case("svg") && resolved_ns.as_deref() == Some(SVG_NAMESPACE);
+            if !root_ok {
+                return false;
+            }
+            self.accepted_root = true;
+        }
+
+        self.elements += 1;
+        self.attributes += attrs.len();
+        self.depth += 1;
+        if self.elements > MAX_SVG_ELEMENTS
+            || self.attributes > MAX_SVG_ATTRIBUTES
+            || self.depth > MAX_SVG_DEPTH
+        {
+            return false;
+        }
+        if is_active_svg_element(local) || !svg_attributes_are_self_contained(&attrs) {
+            return false;
+        }
+
+        if self_closing {
+            self.depth -= 1;
+        } else {
+            self.stack.push((qname, ns_bindings));
+        }
+        true
+    }
+
+    fn parse_end_tag(&mut self) -> bool {
+        self.pos += 2; // "</"
+        let name_len = scan_xml_name(self.rest());
+        if name_len == 0 {
+            return false;
+        }
+        let qname = &self.rest()[..name_len];
+        self.pos += name_len;
+        self.skip_xml_ws();
+        if !self.rest().starts_with('>') {
+            return false;
+        }
+        self.pos += 1;
+
+        let Some((expected, _)) = self.stack.pop() else {
+            return false;
+        };
+        if expected != qname || self.depth == 0 {
+            return false;
+        }
+        self.depth -= 1;
+        true
+    }
+
+    fn resolve_namespace(
+        &self,
+        prefix: Option<&str>,
+        current: &[(Option<&'a str>, String)],
+    ) -> Option<String> {
+        if prefix == Some("xml") {
+            return Some(XML_NAMESPACE.to_owned());
+        }
+        for (bound_prefix, uri) in current.iter().rev() {
+            if *bound_prefix == prefix {
+                return (!uri.is_empty()).then(|| uri.clone());
+            }
+        }
+        for (_, bindings) in self.stack.iter().rev() {
+            for (bound_prefix, uri) in bindings.iter().rev() {
+                if *bound_prefix == prefix {
+                    return (!uri.is_empty()).then(|| uri.clone());
+                }
+            }
+        }
+        None
+    }
+}
+
+fn is_xml_whitespace(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+fn trim_xml_ws_start(s: &str) -> &str {
+    s.trim_start_matches([' ', '\t', '\r', '\n'])
+}
+
+fn scan_xml_name(s: &str) -> usize {
+    let mut chars = s.char_indices();
+    let Some((_, first)) = chars.next() else {
+        return 0;
+    };
+    if !is_xml_name_start(first) {
+        return 0;
+    }
+    let mut end = first.len_utf8();
+    for (idx, ch) in chars {
+        if is_xml_name_char(ch) {
+            end = idx + ch.len_utf8();
         } else {
             break;
         }
     }
-    let Some(after) = rest.strip_prefix('<') else {
+    end
+}
+
+fn is_xml_name_start(c: char) -> bool {
+    c.is_ascii_alphabetic()
+        || c == '_'
+        || c == ':'
+        || matches!(
+            c as u32,
+            0xC0..=0xD6
+                | 0xD8..=0xF6
+                | 0xF8..=0x2FF
+                | 0x370..=0x37D
+                | 0x37F..=0x1FFF
+                | 0x200C..=0x200D
+                | 0x2070..=0x218F
+                | 0x2C00..=0x2FEF
+                | 0x3001..=0xD7FF
+                | 0xF900..=0xFDCF
+                | 0xFDF0..=0xFFFD
+                | 0x10000..=0xEFFFF
+        )
+}
+
+fn is_xml_name_char(c: char) -> bool {
+    is_xml_name_start(c)
+        || c.is_ascii_digit()
+        || matches!(c, '-' | '.' | '\u{B7}')
+        || matches!(c as u32, 0x0300..=0x036F | 0x203F..=0x2040)
+}
+
+fn split_qname(qname: &str) -> Option<(Option<&str>, &str)> {
+    match qname.split_once(':') {
+        None => (!qname.is_empty()).then_some((None, qname)),
+        Some((prefix, local)) => {
+            if prefix.is_empty() || local.is_empty() || local.contains(':') {
+                None
+            } else {
+                Some((Some(prefix), local))
+            }
+        }
+    }
+}
+
+fn decode_xml_entities(input: &str) -> Option<String> {
+    if !input.contains('&') {
+        return Some(input.to_owned());
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        let semi = after.find(';')?;
+        let entity = &after[..semi];
+        match entity {
+            "lt" => out.push('<'),
+            "gt" => out.push('>'),
+            "amp" => out.push('&'),
+            "quot" => out.push('"'),
+            "apos" => out.push('\''),
+            _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                let hex = &entity[2..];
+                if hex.is_empty() || hex.len() > 6 {
+                    return None;
+                }
+                let code = u32::from_str_radix(hex, 16).ok()?;
+                let ch = valid_xml_char(code)?;
+                out.push(ch);
+            }
+            _ if entity.starts_with('#') => {
+                let dec = &entity[1..];
+                if dec.is_empty() || dec.len() > 7 {
+                    return None;
+                }
+                let code = dec.parse::<u32>().ok()?;
+                let ch = valid_xml_char(code)?;
+                out.push(ch);
+            }
+            _ => return None,
+        }
+        rest = &after[semi + 1..];
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+fn valid_xml_char(code: u32) -> Option<char> {
+    let valid = matches!(
+        code,
+        0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF
+    );
+    valid.then(|| char::from_u32(code)).flatten()
+}
+
+fn is_active_svg_element(local: &str) -> bool {
+    matches!(
+        local.to_ascii_lowercase().as_str(),
+        "style"
+            | "base"
+            | "script"
+            | "foreignobject"
+            | "iframe"
+            | "object"
+            | "embed"
+            | "audio"
+            | "video"
+            | "animate"
+            | "animatemotion"
+            | "animatetransform"
+            | "set"
+            | "discard"
+    )
+}
+
+fn svg_attributes_are_self_contained(attrs: &[(&str, String)]) -> bool {
+    for (raw_name, raw_value) in attrs {
+        let name = raw_name
+            .rsplit(':')
+            .next()
+            .unwrap_or(raw_name)
+            .to_ascii_lowercase();
+        let value = raw_value.trim();
+        if name.starts_with("on") {
+            return false;
+        }
+        if name == "base" && !value.is_empty() {
+            return false;
+        }
+        if name == "style" && !value.is_empty() {
+            return false;
+        }
+        if (name == "href" || name == "src") && !value.is_empty() && !value.starts_with('#') {
+            return false;
+        }
+        if contains_ascii_case_insensitive(value, "url(") && !fragment_urls_only(value) {
+            return false;
+        }
+    }
+    true
+}
+
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.len() > h.len() {
         return false;
-    };
-    let name_end = after
-        .find(|character: char| character.is_whitespace() || character == '>' || character == '/')
-        .unwrap_or(after.len());
-    let name = &after[..name_end];
-    let local = name.rsplit(':').next().unwrap_or(name);
-    local == "svg"
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+fn fragment_urls_only(value: &str) -> bool {
+    let mut remainder = value;
+    while let Some(pos) = find_ascii_case_insensitive(remainder, "url(") {
+        let after_start = &remainder[pos + 4..];
+        let Some(close) = after_start.find(')') else {
+            return false;
+        };
+        let target = after_start[..close].trim_matches([' ', '\t', '\r', '\n', '"', '\'']);
+        if !target.starts_with('#') {
+            return false;
+        }
+        remainder = &after_start[close + 1..];
+    }
+    true
+}
+
+fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return Some(0);
+    }
+    if n.len() > h.len() {
+        return None;
+    }
+    h.windows(n.len()).position(|w| w.eq_ignore_ascii_case(n))
 }
 
 fn base64_encode_into(bytes: &[u8], output: &mut String) {

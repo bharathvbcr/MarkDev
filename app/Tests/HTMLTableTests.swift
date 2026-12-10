@@ -476,6 +476,42 @@ final class HTMLTableTests: XCTestCase {
         XCTAssertNil(HTMLFlowLink.openableURL("file:///tmp/note.md"))
         XCTAssertNil(HTMLFlowLink.openableURL("notes/a.md"))
         XCTAssertNil(HTMLFlowLink.openableURL(""))
+        XCTAssertNil(HTMLFlowLink.openableURL("data:text/html,hello"))
+        XCTAssertNil(HTMLFlowLink.openableURL("applescript://com.apple.scripteditor"))
+        XCTAssertNil(HTMLFlowLink.openableURL("custom-scheme:foo"))
+
+        for disallowed in [
+            "javascript:alert(1)",
+            "JAVASCRIPT:alert(1)",
+            "data:text/html,hello",
+            "applescript://com.apple.scripteditor",
+            "custom-scheme:foo",
+            "file:///tmp/note.md",
+        ] {
+            let parsed = try XCTUnwrap(
+                HTMLFlow.parse(#"<p><a href="\#(disallowed)">Click</a></p>"#),
+                disallowed)
+            for item in parsed.items {
+                if case .run(let run) = item {
+                    XCTAssertNil(run.href, "disallowed scheme leaked into HTMLFlow.Run: \(disallowed)")
+                }
+                if case .image(let image) = item {
+                    XCTAssertNil(image.href, "disallowed scheme leaked into HTMLFlow.Image: \(disallowed)")
+                }
+            }
+            let layout = HTMLFlowLayout.make(
+                flow: parsed, columnWidth: 400, directory: nil,
+                theme: .standard, ink: .labelColor)
+            XCTAssertTrue(layout.links.isEmpty, "disallowed scheme produced a clickable link: \(disallowed)")
+        }
+
+        let allowedFlow = try XCTUnwrap(
+            HTMLFlow.parse(#"<p><a href="https://example.com/ok">Safe</a></p>"#))
+        let allowedRun = allowedFlow.items.compactMap { item -> HTMLFlow.Run? in
+            if case .run(let run) = item { return run }
+            return nil
+        }.first
+        XCTAssertEqual(allowedRun?.href, "https://example.com/ok")
     }
 
     func testTheEditorDrawsTheSplitTableAndBringsItBackForTheCaret() throws {

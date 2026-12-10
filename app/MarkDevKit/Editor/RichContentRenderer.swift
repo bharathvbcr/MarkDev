@@ -2025,7 +2025,7 @@ public final class RichContentRenderer {
     private static func detectedType(in data: Data, matches url: URL) -> Bool {
         let vector = BoundedVectorImageFormat(filenameExtension: url.pathExtension)
         if vector == .svg {
-            return BoundedSVGValidator.identifiesSVG(
+            return BoundedSVGValidator.validatesImportedAsset(
                 data,
                 maximumBytes: maxVectorBytes)
         }

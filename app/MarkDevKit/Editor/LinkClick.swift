@@ -17,8 +17,10 @@ public enum LinkClick: Equatable, Sendable {
     case heading(String)
     /// Scheme-less relative path, or `file:` that the workspace must resolve.
     case document(String)
-    /// `http` / `https` / `mailto` / `tel`, or any other residual scheme.
+    /// `http` / `https` / `mailto` / `tel` (or protocol-relative `//host/...`).
     case external
+    /// Any other URL scheme (e.g. `javascript:`, `data:`, `applescript:`), dropped silently.
+    case blocked
 }
 
 extension LinkClick {
@@ -56,9 +58,7 @@ extension LinkClick {
         case "http", "https", "mailto", "tel":
             return .external
         default:
-            // Residual junk schemes (`foo:bar`) still go to AppKit; only
-            // scheme-less paths were the -50 failure this exists to stop.
-            return .external
+            return .blocked
         }
     }
 

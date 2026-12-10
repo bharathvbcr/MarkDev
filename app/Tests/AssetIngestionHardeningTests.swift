@@ -370,6 +370,69 @@ final class AssetIngestionHardeningTests: XCTestCase {
         }
     }
 
+    func testRendererRejectsUnsafeSVGsBeforeImageDecodingAndRendersValidSVGs() throws {
+        let directory = try temporaryDirectory("RendererSVGValidation")
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let unsafeFixtures: [(String, String)] = [
+            ("script.svg", #"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#),
+            ("onload.svg", #"<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><rect width="8" height="8"/></svg>"#),
+            ("foreign.svg", #"<svg xmlns="http://www.w3.org/2000/svg"><foreignObject><body>x</body></foreignObject></svg>"#),
+            ("doctype.svg", #"<!DOCTYPE svg [<!ENTITY x "y">]><svg xmlns="http://www.w3.org/2000/svg"><text>&x;</text></svg>"#),
+            ("style.svg", #"<svg xmlns="http://www.w3.org/2000/svg"><rect style="fill:red" width="8" height="8"/></svg>"#),
+            ("ext-href.svg", #"<svg xmlns="http://www.w3.org/2000/svg"><image href="https://example.invalid/x.png" width="8" height="8"/></svg>"#),
+        ]
+
+        let renderer = RichContentRenderer()
+        for (name, content) in unsafeFixtures {
+            try Data(content.utf8).write(to: directory.appendingPathComponent(name))
+            guard case .failure(let failure) = renderer.image(
+                at: name,
+                relativeTo: directory,
+                maxWidth: 100)
+            else {
+                return XCTFail("unsafe SVG \(name) should fail before NSImage decoding")
+            }
+            XCTAssertTrue(failure.reason.contains(name), failure.reason)
+        }
+
+        let safeSVG = #"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8" viewBox="0 0 8 8"><rect width="8" height="8" fill="#1f2328"/></svg>"#
+        try Data(safeSVG.utf8).write(to: directory.appendingPathComponent("safe.svg"))
+        guard case .success(let rendered) = renderer.image(
+            at: "safe.svg",
+            relativeTo: directory,
+            maxWidth: 100)
+        else {
+            return XCTFail("valid self-contained SVG should still render")
+        }
+        XCTAssertGreaterThan(rendered.size.width, 0)
+        XCTAssertGreaterThan(rendered.size.height, 0)
+    }
+
+    func testSharedSVGSecurityCorpusMatchesValidator() throws {
+        struct CorpusFixture: Decodable {
+            let name: String
+            let accept: Bool
+            let svg: String
+        }
+
+        let corpusURL = repositoryRoot
+            .appendingPathComponent("core/tests/fixtures/svg_security_corpus.json")
+        let data = try Data(contentsOf: corpusURL)
+        let fixtures = try JSONDecoder().decode([CorpusFixture].self, from: data)
+        XCTAssertFalse(fixtures.isEmpty)
+
+        for fixture in fixtures {
+            let actual = BoundedSVGValidator.validatesImportedAsset(
+                Data(fixture.svg.utf8),
+                maximumBytes: BoundedVectorImageFormat.maximumBytes)
+            XCTAssertEqual(
+                actual,
+                fixture.accept,
+                "BoundedSVGValidator mismatch on shared fixture '\(fixture.name)'")
+        }
+    }
+
     func testValidPDFUsesTheBoundedVectorAdmissionAndRenderPath() async throws {
         let documentDirectory = try temporaryDirectory("MinimalPDF")
         defer { try? FileManager.default.removeItem(at: documentDirectory) }

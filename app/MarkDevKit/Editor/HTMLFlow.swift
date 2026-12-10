@@ -264,7 +264,8 @@ public struct HTMLFlow: Equatable, Sendable, Hashable {
         _ scanner: inout HTMLTagScanner,
         href: String?,
         until closer: String?,
-        closerRequired: Bool
+        closerRequired: Bool,
+        inAnchor: Bool = false
     ) -> [Item]? {
         var items: [Item] = []
         while !scanner.isAtEnd {
@@ -282,7 +283,7 @@ public struct HTMLFlow: Equatable, Sendable, Hashable {
                 items.append(.image(Self.image(from: image, href: href)))
                 continue
             }
-            if href == nil {
+            if !inAnchor {
                 switch takeAnchor(&scanner) {
                 case .hit(let nested):
                     items.append(contentsOf: nested)
@@ -293,7 +294,7 @@ public struct HTMLFlow: Equatable, Sendable, Hashable {
                     break
                 }
             }
-            if let phrase = takePhrase(&scanner, href: href) {
+            if let phrase = takePhrase(&scanner, href: href, inAnchor: inAnchor) {
                 items.append(contentsOf: phrase)
                 continue
             }
@@ -476,13 +477,18 @@ public struct HTMLFlow: Equatable, Sendable, Hashable {
             return .miss
         }
         guard !selfClosing else { return .refuse }
+        let safeHref = attributes["href"].flatMap { HTMLFlowLink.openableURL($0)?.absoluteString }
         guard let items = parseItems(
-            &scanner, href: attributes["href"], until: "a", closerRequired: true)
+            &scanner, href: safeHref, until: "a", closerRequired: true, inAnchor: true)
         else { return .refuse }
         return .hit(items)
     }
 
-    private static func takePhrase(_ scanner: inout HTMLTagScanner, href: String?) -> [Item]? {
+    private static func takePhrase(
+        _ scanner: inout HTMLTagScanner,
+        href: String?,
+        inAnchor: Bool
+    ) -> [Item]? {
         let saved = scanner.cursor
         guard let (name, _, selfClosing) = scanner.openTag() else {
             scanner.cursor = saved
@@ -499,7 +505,7 @@ public struct HTMLFlow: Equatable, Sendable, Hashable {
             return nil
         }
         guard let inner = parseItems(
-            &scanner, href: href, until: name, closerRequired: true)
+            &scanner, href: href, until: name, closerRequired: true, inAnchor: inAnchor)
         else { return nil }
         return inner.map { item in
             switch item {

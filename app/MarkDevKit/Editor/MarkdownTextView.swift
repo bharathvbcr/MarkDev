@@ -1469,9 +1469,11 @@ public final class MarkdownTextView: ScrollingTextView {
     /// Follows a wikilink, footnote, in-document heading, or local document link.
     public override func clicked(onLink link: Any, at charIndex: Int) {
         let url: URL? =
-            (link as? URL) ?? (link as? String).flatMap(URL.init(string:))
+            (link as? URL)
+            ?? (link as? String).flatMap {
+                URL(string: $0.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
         guard let url else {
-            super.clicked(onLink: link, at: charIndex)
             return
         }
 
@@ -1492,6 +1494,8 @@ public final class MarkdownTextView: ScrollingTextView {
             onFollowDocumentLink?(destination)
         case .external:
             super.clicked(onLink: link, at: charIndex)
+        case .blocked:
+            return
         }
     }
 
