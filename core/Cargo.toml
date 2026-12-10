@@ -50,7 +50,7 @@ name = "markdev"
 crate-type = ["staticlib", "lib"]
 
 [features]
-default = ["ffi", "highlight", "mathml"]
+default = ["ffi", "highlight", "mathml", "mermaid"]
 # Gates the C ABI and the cbindgen header build. Embedders link the module
 # crates directly and never need either.
 ffi = ["dep:cbindgen"]
@@ -59,6 +59,9 @@ highlight = ["dep:markdev-highlight"]
 # Typesets `$…$` / `$$…$$` as MathML in HTML export, so browsers draw real
 # math without script. Forwarded to `markdev-html`.
 mathml = ["markdev-html/mathml"]
+# Renders `mermaid` fenced code blocks as sanitized inline SVG without script.
+# Forwarded to `markdev-html`.
+mermaid = ["markdev-html/mermaid"]
 
 [dependencies]
 # Sibling crates by path, as each member names its own, so a crate copied out
