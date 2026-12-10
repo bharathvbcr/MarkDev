@@ -9,6 +9,8 @@
   <meta property="og:title" content="MarkDev — A little more room to think.">
   <meta property="og:description" content="Native Markdown. Connected notes. Ordinary files. A workspace made for your Mac.">
   <meta property="og:type" content="website">
+  <meta property="og:url" content="https://markdev.vbcr.dev/">
+  <link rel="canonical" href="https://markdev.vbcr.dev/">
   <title>MarkDev — A little more room to think.</title>
   <link rel="stylesheet" href="styles.css">
   <script src="site.js" defer></script>
@@ -52,7 +54,9 @@
               <div class="note-callout"><span aria-hidden="true">✳</span><p>The best tool is the one that lets you<br>stay with the thought.</p></div>
               <div class="note-tasks"><p><span aria-hidden="true">☑</span> Collect the loose pieces</p><p><span aria-hidden="true">☐</span> See what connects</p></div>
             </div>
-            <pre class="note-source" id="source-example" hidden><code># A place to begin.
+            <details class="source-example-disclosure">
+              <summary>View Markdown source</summary>
+              <pre class="note-source" id="source-example"><code># A place to begin.
 
 Good ideas rarely arrive fully formed.
 Give them a little space.
@@ -70,6 +74,7 @@ Leave yourself something to come back to.
 
 - [x] Collect the loose pieces
 - [ ] See what connects</code></pre>
+            </details>
             <div class="editor-status"><span>Markdown</span><span id="mode-status" role="status">Preview example</span><span>UTF-8</span></div>
           </div>
           <aside class="demo-inspector" aria-label="Illustrated note outline"><p class="sidebar-label">OUTLINE</p><p class="outline-active">A place to begin.</p><p>Follow the interesting thread</p><div class="connection-sketch" aria-hidden="true"><svg viewBox="0 0 160 155" fill="none"><path d="M79 76L29 32M79 76L137 43M79 76L126 128M79 76L28 120M29 32L137 43M28 120L126 128"/><circle cx="79" cy="76" r="10"/><circle cx="29" cy="32" r="5"/><circle cx="137" cy="43" r="6"/><circle cx="126" cy="128" r="5"/><circle cx="28" cy="120" r="7"/></svg></div><p class="sketch-caption">Leave room for connections.</p></aside>
@@ -119,7 +124,7 @@ Leave yourself something to come back to.
             <span class="sample-label">ILLUSTRATIVE NOTE</span>
             <h3>Make the next step clear.</h3>
             <p>A little structure turns a loose observation into something you can work with.</p>
-            <table><caption>Plan for a small experiment</caption><thead><tr><th scope="col">Step</th><th scope="col">Question</th></tr></thead><tbody><tr><td>Observe</td><td>What changed?</td></tr><tr><td>Compare</td><td>What stayed the same?</td></tr><tr><td>Repeat</td><td>Does it happen again?</td></tr></tbody></table>
+            <div class="table-scroll"><table><caption>Plan for a small experiment</caption><thead><tr><th scope="col">Step</th><th scope="col">Question</th></tr></thead><tbody><tr><td>Observe</td><td>What changed?</td></tr><tr><td>Compare</td><td>What stayed the same?</td></tr><tr><td>Repeat</td><td>Does it happen again?</td></tr></tbody></table></div>
             <div class="code-example"><span>python</span><pre><code>observations = ["notice", "compare"]
 for step in observations:
     print(step)</code></pre></div>

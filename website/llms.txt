@@ -1,0 +1,16 @@
+# MarkDev
+
+> Native macOS Markdown workspace. Write with live preview, connect local notes, and keep your terminal beside your ideas.
+
+## Website
+
+- [MarkDev Home](https://markdev.vbcr.dev/): Product overview, workspace illustration, features, and FAQ.
+
+## Documentation
+
+- [Documentation Index](https://github.com/bharathvbcr/MarkDev/blob/main/docs/README.md): All guides and technical references.
+- [User Guide](https://github.com/bharathvbcr/MarkDev/blob/main/docs/user-guide.md): Opening files, vaults, split panes, terminal, and optional writing assistance.
+- [Markdown Support](https://github.com/bharathvbcr/MarkDev/blob/main/docs/markdown-support.md): Supported CommonMark extensions, math, Mermaid diagrams, and compatibility limits.
+- [Vault and Graph](https://github.com/bharathvbcr/MarkDev/blob/main/docs/vault-and-graph.md): Wikilinks, backlinks, unlinked mentions, and filtered link graphs.
+- [Getting Started](https://github.com/bharathvbcr/MarkDev/blob/main/docs/getting-started.md): Toolchain, architecture, and building from source.
+- [Troubleshooting](https://github.com/bharathvbcr/MarkDev/blob/main/docs/troubleshooting.md): Quick Look checks, diagnostics, and support.

@@ -3357,8 +3357,11 @@ struct WorkspaceView: View {
                 try HTMLExporter.exportVaultSite(vaultRoot: vaultRoot, to: output)
             }.value
             if !report.skipped.isEmpty || report.truncated {
+                let crawlerSummary =
+                    report.crawlerFileCount > 0
+                    ? " and \(report.crawlerFileCount) crawler files" : ""
                 errorMessage =
-                    "Exported \(report.pages) notes. "
+                    "Exported \(report.pages) notes\(crawlerSummary). "
                     + (report.truncated ? "The vault had more notes than one export includes. " : "")
                     + (report.skipped.isEmpty ? "" : "\(report.skipped.count) could not be exported.")
             }

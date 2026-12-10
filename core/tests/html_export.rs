@@ -823,3 +823,42 @@ fn obsidians_attachment_folder_setting_is_honoured() {
         assert!(html.contains("src=\"data:image/png;base64,"), "{setting}");
     }
 }
+
+#[test]
+fn frontmatter_seo_metadata_is_escaped_and_urls_are_allowlisted() {
+    let source = "---\n\
+title: \"Doc <Title> & \\\"Quotes\\\"\"\n\
+description: \"Summary with <script> & \\\"quotes\\\"\"\n\
+canonical: https://example.com/notes/demo.html\n\
+og_image: https://example.com/cover.png\n\
+noindex: true\n\
+---\n\
+# Body\n";
+    let html = render_document(source, "Fallback").unwrap();
+
+    assert!(html.contains("<title>Doc &lt;Title&gt; &amp; \"Quotes\"</title>"));
+    assert!(html.contains(
+        "<meta name=\"description\" content=\"Summary with &lt;script&gt; &amp; &quot;quotes&quot;\">"
+    ));
+    assert!(html.contains("<link rel=\"canonical\" href=\"https://example.com/notes/demo.html\">"));
+    assert!(html.contains(
+        "<meta property=\"og:title\" content=\"Doc &lt;Title&gt; &amp; &quot;Quotes&quot;\">"
+    ));
+    assert!(
+        html.contains("<meta property=\"og:url\" content=\"https://example.com/notes/demo.html\">")
+    );
+    assert!(html.contains("<meta property=\"og:image\" content=\"https://example.com/cover.png\">"));
+    assert!(html.contains("<meta name=\"robots\" content=\"noindex, nofollow\">"));
+    assert!(html.contains("default-src 'none'"));
+
+    // Unsafe URL schemes in frontmatter must be omitted.
+    let unsafe_source = "---\n\
+canonical: javascript:alert(1)\n\
+og_image: data:image/svg+xml,<svg/>\n\
+---\n\
+# Safe\n";
+    let safe_html = render_document(unsafe_source, "Safe").unwrap();
+    assert!(!safe_html.contains("rel=\"canonical\""));
+    assert!(!safe_html.contains("og:image"));
+    assert!(!safe_html.to_ascii_lowercase().contains("javascript:"));
+}

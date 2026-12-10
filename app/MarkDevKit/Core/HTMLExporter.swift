@@ -205,27 +205,102 @@ public enum HTMLExporter {
 
     // MARK: - Vault site
 
+    /// Structured publishing options for whole-vault static site export.
+    ///
+    /// Any non-nil field overrides the corresponding entry in `markdev.site.toml`.
+    public struct VaultSiteOptions: Encodable, Equatable, Sendable {
+        public enum IndexStrategy: String, Encodable, Equatable, Sendable {
+            case preserveRoot = "preserve_root"
+            case directory = "directory"
+        }
+
+        public enum RobotsPolicy: String, Encodable, Equatable, Sendable {
+            case allow = "allow"
+            case disallow = "disallow"
+        }
+
+        public var siteURL: String?
+        public var title: String?
+        public var description: String?
+        public var indexStrategy: IndexStrategy?
+        public var robotsPolicy: RobotsPolicy?
+        public var emitLLMsFull: Bool?
+
+        public init(
+            siteURL: String? = nil,
+            title: String? = nil,
+            description: String? = nil,
+            indexStrategy: IndexStrategy? = nil,
+            robotsPolicy: RobotsPolicy? = nil,
+            emitLLMsFull: Bool? = nil
+        ) {
+            self.siteURL = siteURL
+            self.title = title
+            self.description = description
+            self.indexStrategy = indexStrategy
+            self.robotsPolicy = robotsPolicy
+            self.emitLLMsFull = emitLLMsFull
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case siteURL = "site_url"
+            case title
+            case description
+            case indexStrategy = "index_strategy"
+            case robotsPolicy = "robots_policy"
+            case emitLLMsFull = "emit_llms_full"
+        }
+    }
+
     /// What exporting a vault as a site did.
     public struct VaultSiteReport: Decodable, Equatable, Sendable {
-        /// Pages written, not counting the index.
+        /// Pages written, not counting the generated directory index.
         public let pages: Int
         /// Notes not exported, each with the reason.
         public let skipped: [String]
         /// The site's front page.
         public let index: String
+        /// Generated directory listing path when an authored root `index.md` was preserved.
+        public let directory: String?
+        /// Crawler and discovery files written alongside the site.
+        public let crawlerFiles: [String]
         /// Whether the vault had more notes than one export renders.
         public let truncated: Bool
 
         public var indexURL: URL { URL(fileURLWithPath: index) }
+        public var directoryURL: URL? { directory.map { URL(fileURLWithPath: $0) } }
+        public var crawlerFileCount: Int { crawlerFiles.count }
+
+        enum CodingKeys: String, CodingKey {
+            case pages
+            case skipped
+            case index
+            case directory
+            case crawlerFiles = "crawler_files"
+            case truncated
+        }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            self.pages = try container.decode(Int.self, forKey: .pages)
+            self.skipped = try container.decode([String].self, forKey: .skipped)
+            self.index = try container.decode(String.self, forKey: .index)
+            self.directory = try container.decodeIfPresent(String.self, forKey: .directory)
+            self.crawlerFiles =
+                try container.decodeIfPresent([String].self, forKey: .crawlerFiles) ?? []
+            self.truncated = try container.decode(Bool.self, forKey: .truncated)
+        }
     }
 
     /// Renders every note in `vaultRoot` into `outputDirectory` as a linked
     /// static site — each note a page at the same relative path, links
-    /// between notes pointing at each other's pages, and an `index.html`
-    /// listing everything. Blocking: call it off the main actor.
-    public static func exportVaultSite(vaultRoot: URL, to outputDirectory: URL) throws
-        -> VaultSiteReport
-    {
+    /// between notes pointing at each other's pages, crawler files
+    /// (`robots.txt`, `sitemap.xml`, `llms.txt`, and optional `llms-full.txt`),
+    /// and a root index honoring `markdev.site.toml` and `options`. Blocking:
+    /// call it off the main actor.
+    public static func exportVaultSite(
+        vaultRoot: URL, to outputDirectory: URL, options: VaultSiteOptions? = nil
+    ) throws -> VaultSiteReport {
         guard BoundedRegularFileReader.hasLocalFileAuthority(vaultRoot),
             BoundedRegularFileReader.hasLocalFileAuthority(outputDirectory)
         else {
@@ -233,12 +308,31 @@ public enum HTMLExporter {
         }
         let vault = Array(vaultRoot.standardizedFileURL.path.utf8)
         let output = Array(outputDirectory.standardizedFileURL.path.utf8)
+        let configBytes: [UInt8]
+        if let options {
+            do {
+                configBytes = Array(try JSONEncoder().encode(options))
+            } catch {
+                throw HTMLExporterError.siteExportFailed(
+                    "Could not encode site export options: \(error.localizedDescription)")
+            }
+        } else {
+            configBytes = []
+        }
         #if canImport(CMarkDev)
             let handle = vault.withUnsafeBufferPointer { vaultBuffer in
                 output.withUnsafeBufferPointer { outputBuffer in
-                    md_site_export(
-                        vaultBuffer.baseAddress, UInt(vaultBuffer.count),
-                        outputBuffer.baseAddress, UInt(outputBuffer.count))
+                    if configBytes.isEmpty {
+                        return md_site_export(
+                            vaultBuffer.baseAddress, UInt(vaultBuffer.count),
+                            outputBuffer.baseAddress, UInt(outputBuffer.count))
+                    }
+                    return configBytes.withUnsafeBufferPointer { configBuffer in
+                        md_site_export_with_config(
+                            vaultBuffer.baseAddress, UInt(vaultBuffer.count),
+                            outputBuffer.baseAddress, UInt(outputBuffer.count),
+                            configBuffer.baseAddress, UInt(configBuffer.count))
+                    }
                 }
             }
             guard let handle else { throw HTMLExporterError.renderingFailed }

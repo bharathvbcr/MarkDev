@@ -185,6 +185,294 @@ pub enum LinkBase<'a> {
     FileUrl,
 }
 
+/// SEO and Open Graph metadata rendered into an exported document's `<head>`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DocumentMetadata {
+    /// Page title override (falls back to the document title argument).
+    pub title: Option<String>,
+    /// Meta description and `og:description`.
+    pub description: Option<String>,
+    /// Canonical HTTP(S) URL for `<link rel="canonical">` and `og:url`.
+    pub canonical: Option<String>,
+    /// Open Graph image HTTP(S) URL for `og:image`.
+    pub og_image: Option<String>,
+    /// Emits `<meta name="robots" content="noindex, nofollow">` when true.
+    pub noindex: bool,
+}
+
+impl DocumentMetadata {
+    /// Merges frontmatter metadata (`self`) over site-level defaults (`fallback`).
+    pub fn with_fallback(&self, fallback: &DocumentMetadata) -> DocumentMetadata {
+        DocumentMetadata {
+            title: self.title.clone().or_else(|| fallback.title.clone()),
+            description: self
+                .description
+                .clone()
+                .or_else(|| fallback.description.clone()),
+            canonical: self
+                .canonical
+                .clone()
+                .or_else(|| fallback.canonical.clone()),
+            og_image: self.og_image.clone().or_else(|| fallback.og_image.clone()),
+            noindex: self.noindex || fallback.noindex,
+        }
+    }
+}
+
+/// Validates that `url` uses an explicit `http://` or `https://` scheme with a
+/// non-empty host and no unsafe control, whitespace, or HTML delimiter bytes.
+pub fn is_valid_http_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.len() != url.len() || trimmed.len() > 2048 {
+        return false;
+    }
+    if trimmed
+        .bytes()
+        .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'"' | b'\'' | b'<' | b'>' | b'\\' | b'`'))
+    {
+        return false;
+    }
+    let rest = if trimmed.len() > 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+        &trimmed[8..]
+    } else if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+        &trimmed[7..]
+    } else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = if let Some(after_bracket) = authority.strip_prefix('[') {
+        // IPv6 literal: `[::1]` or `[::1]:8080`
+        let Some(end) = after_bracket.find(']') else {
+            return false;
+        };
+        let ip = &after_bracket[..end];
+        let tail = &after_bracket[end + 1..];
+        if !tail.is_empty() && !tail.starts_with(':') {
+            return false;
+        }
+        ip
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
+}
+
+/// Extracts SEO metadata (`title`, `description`, `canonical`, `og_image`,
+/// `noindex`) from a Markdown note's leading YAML or TOML frontmatter block.
+pub fn extract_frontmatter_metadata(source: &str) -> DocumentMetadata {
+    let Some(block) = leading_frontmatter_text(source) else {
+        return DocumentMetadata::default();
+    };
+    parse_frontmatter_fields(&block)
+}
+
+fn leading_frontmatter_text(source: &str) -> Option<String> {
+    let mut parser = Parser::new_ext(source, options()).into_offset_iter();
+    let (Event::Start(Tag::MetadataBlock(_)), range) = parser.next()? else {
+        return None;
+    };
+    if range.start != 0 {
+        return None;
+    }
+    let mut text = String::new();
+    for (event, _) in parser {
+        match event {
+            Event::Text(value) => text.push_str(&value),
+            Event::End(TagEnd::MetadataBlock(_)) => break,
+            _ => {}
+        }
+    }
+    Some(text)
+}
+
+fn parse_frontmatter_fields(block: &str) -> DocumentMetadata {
+    let mut meta = DocumentMetadata::default();
+    for raw_line in block.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let sep = match (line.find(':'), line.find('=')) {
+            (Some(c), Some(e)) => Some(c.min(e)),
+            (Some(c), None) => Some(c),
+            (None, Some(e)) => Some(e),
+            (None, None) => None,
+        };
+        let Some(index) = sep else {
+            continue;
+        };
+        let key = line[..index].trim().to_ascii_lowercase();
+        let raw_value = line[index + 1..].trim();
+        if raw_value.is_empty() {
+            continue;
+        }
+        match key.as_str() {
+            "title" => {
+                if let Some(value) = parse_scalar_string(raw_value) {
+                    if !value.is_empty() {
+                        meta.title = Some(value);
+                    }
+                }
+            }
+            "description" => {
+                if let Some(value) = parse_scalar_string(raw_value) {
+                    if !value.is_empty() {
+                        meta.description = Some(value);
+                    }
+                }
+            }
+            "canonical" => {
+                if let Some(value) = parse_scalar_string(raw_value) {
+                    if is_valid_http_url(&value) {
+                        meta.canonical = Some(value);
+                    }
+                }
+            }
+            "og_image" | "og-image" => {
+                if let Some(value) = parse_scalar_string(raw_value) {
+                    if is_valid_http_url(&value) {
+                        meta.og_image = Some(value);
+                    }
+                }
+            }
+            "noindex" => {
+                if let Some(value) = parse_scalar_bool(raw_value) {
+                    meta.noindex = value;
+                }
+            }
+            _ => {}
+        }
+    }
+    meta
+}
+
+fn parse_scalar_string(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let mut out = String::with_capacity(rest.len());
+        let mut chars = rest.chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '"' => return Some(out),
+                '\\' => {
+                    let escaped = chars.next()?;
+                    match escaped {
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        'n' => out.push(' '),
+                        'r' => {}
+                        't' => out.push(' '),
+                        other => out.push(other),
+                    }
+                }
+                other => out.push(other),
+            }
+        }
+        None
+    } else if let Some(rest) = trimmed.strip_prefix('\'') {
+        let mut out = String::with_capacity(rest.len());
+        let mut chars = rest.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    chars.next();
+                    out.push('\'');
+                } else {
+                    return Some(out);
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        None
+    } else {
+        // Unquoted scalar; strip trailing inline comment preceded by whitespace.
+        let value = match trimmed.find(" #") {
+            Some(pos) => trimmed[..pos].trim_end(),
+            None => trimmed,
+        };
+        Some(value.to_owned())
+    }
+}
+
+fn parse_scalar_bool(raw: &str) -> Option<bool> {
+    let cleaned = parse_scalar_string(raw)?;
+    match cleaned.trim().to_ascii_lowercase().as_str() {
+        "true" | "yes" | "1" => Some(true),
+        "false" | "no" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn write_escaped_attr(output: &mut BoundedHTMLWriter, value: &str) -> io::Result<()> {
+    for ch in value.chars() {
+        match ch {
+            '&' => output.write_all(b"&amp;")?,
+            '"' => output.write_all(b"&quot;")?,
+            '<' => output.write_all(b"&lt;")?,
+            '>' => output.write_all(b"&gt;")?,
+            '\n' | '\r' => output.write_all(b" ")?,
+            other => {
+                let mut buf = [0u8; 4];
+                output.write_all(other.encode_utf8(&mut buf).as_bytes())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_meta_tags(
+    output: &mut BoundedHTMLWriter,
+    effective_title: &str,
+    meta: &DocumentMetadata,
+) -> io::Result<()> {
+    if let Some(description) = meta.description.as_deref().filter(|d| !d.is_empty()) {
+        output.write_all(b"\n<meta name=\"description\" content=\"")?;
+        write_escaped_attr(output, description)?;
+        output.write_all(b"\">")?;
+    }
+    if let Some(canonical) = meta.canonical.as_deref().filter(|u| is_valid_http_url(u)) {
+        output.write_all(b"\n<link rel=\"canonical\" href=\"")?;
+        write_escaped_attr(output, canonical)?;
+        output.write_all(b"\">")?;
+    }
+    if meta.noindex {
+        output.write_all(b"\n<meta name=\"robots\" content=\"noindex, nofollow\">")?;
+    }
+    let has_og_context = meta.description.is_some()
+        || meta.canonical.as_deref().is_some_and(is_valid_http_url)
+        || meta.og_image.as_deref().is_some_and(is_valid_http_url)
+        || meta.title.is_some();
+    if has_og_context {
+        output.write_all(b"\n<meta property=\"og:title\" content=\"")?;
+        write_escaped_attr(output, effective_title)?;
+        output.write_all(b"\">")?;
+        output.write_all(b"\n<meta property=\"og:type\" content=\"article\">")?;
+        if let Some(description) = meta.description.as_deref().filter(|d| !d.is_empty()) {
+            output.write_all(b"\n<meta property=\"og:description\" content=\"")?;
+            write_escaped_attr(output, description)?;
+            output.write_all(b"\">")?;
+        }
+        if let Some(canonical) = meta.canonical.as_deref().filter(|u| is_valid_http_url(u)) {
+            output.write_all(b"\n<meta property=\"og:url\" content=\"")?;
+            write_escaped_attr(output, canonical)?;
+            output.write_all(b"\">")?;
+        }
+        if let Some(image) = meta.og_image.as_deref().filter(|u| is_valid_http_url(u)) {
+            output.write_all(b"\n<meta property=\"og:image\" content=\"")?;
+            write_escaped_attr(output, image)?;
+            output.write_all(b"\">")?;
+        }
+    }
+    Ok(())
+}
+
 /// Renders a complete browser-ready document from MarkDev's Markdown dialect.
 pub fn render_document(source: &str, title: &str) -> Result<String, HTMLExportError> {
     render_document_with_options(source, title, &ExportOptions::default())
@@ -195,6 +483,19 @@ pub fn render_document_with_options(
     source: &str,
     title: &str,
     export: &ExportOptions<'_>,
+) -> Result<String, HTMLExportError> {
+    render_document_with_metadata(source, title, export, &DocumentMetadata::default())
+}
+
+/// [`render_document_with_options`] with site-level SEO metadata defaults.
+///
+/// Frontmatter fields (`title`, `description`, `canonical`, `og_image`,
+/// `noindex`) take precedence over `fallback_metadata`.
+pub fn render_document_with_metadata(
+    source: &str,
+    title: &str,
+    export: &ExportOptions<'_>,
+    fallback_metadata: &DocumentMetadata,
 ) -> Result<String, HTMLExportError> {
     if source.len() > MAX_SOURCE_BYTES {
         return Err(HTMLExportError::SourceTooLarge {
@@ -210,7 +511,16 @@ pub fn render_document_with_options(
     }
 
     let clean_source = without_nul(source);
-    let clean_title = without_nul(title);
+    let frontmatter_meta = extract_frontmatter_metadata(clean_source.as_ref());
+    let resolved_meta = frontmatter_meta.with_fallback(fallback_metadata);
+    let raw_effective_title = resolved_meta.title.as_deref().unwrap_or(title);
+    if raw_effective_title.len() > MAX_TITLE_BYTES {
+        return Err(HTMLExportError::TitleTooLarge {
+            actual: raw_effective_title.len(),
+            maximum: MAX_TITLE_BYTES,
+        });
+    }
+    let clean_title = without_nul(raw_effective_title);
 
     // Render straight into a writer that refuses the first byte beyond the
     // ceiling. Checking a String after `push_html` returns is too late: the
@@ -229,8 +539,11 @@ pub fn render_document_with_options(
         std::iter::once(Event::Text(CowStr::Borrowed(clean_title.as_ref()))),
     )
     .map_err(|_| output.error())?;
+    output.write_all(b"</title>").map_err(|_| output.error())?;
+    write_meta_tags(&mut output, clean_title.as_ref(), &resolved_meta)
+        .map_err(|_| output.error())?;
     output
-        .write_all(DOCUMENT_MIDDLE.as_bytes())
+        .write_all(DOCUMENT_STYLE_START.as_bytes())
         .map_err(|_| output.error())?;
     write_body(&mut output, clean_source.as_ref(), export)?;
     output
@@ -2747,10 +3060,27 @@ const DOCUMENT_PREFIX: &str = r#"<!doctype html>
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data: file:; media-src 'self' data: file:; style-src 'unsafe-inline'; font-src data:; object-src 'none'; base-uri 'none'; form-action 'none'">
 <title>"#;
 
+/// Returns `source` with any leading YAML/TOML frontmatter block removed.
+pub(crate) fn strip_frontmatter(source: &str) -> &str {
+    let mut parser = Parser::new_ext(source, options()).into_offset_iter();
+    let Some((Event::Start(Tag::MetadataBlock(_)), range)) = parser.next() else {
+        return source;
+    };
+    if range.start != 0 {
+        return source;
+    }
+    for (event, end_range) in parser {
+        if matches!(event, Event::End(TagEnd::MetadataBlock(_))) {
+            return &source[end_range.end..];
+        }
+    }
+    source
+}
+
 /// Plain CSS that works in every current browser engine (Safari, Chrome,
 /// Edge, Firefox) without script, fonts, or network access. Colours are
 /// custom properties so the dark palette and print styles only swap values.
-const DOCUMENT_MIDDLE: &str = r#"</title>
+const DOCUMENT_STYLE_START: &str = r#"
 <style>
 :root {
   color-scheme: light dark;

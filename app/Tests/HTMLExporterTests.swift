@@ -151,6 +151,8 @@ final class HTMLExporterTests: XCTestCase {
         let report = try HTMLExporter.exportVaultSite(vaultRoot: vault, to: site)
         XCTAssertEqual(report.pages, 2)
         XCTAssertTrue(report.skipped.isEmpty)
+        XCTAssertEqual(report.crawlerFileCount, 3)
+        XCTAssertEqual(report.crawlerFiles, ["robots.txt", "sitemap.xml", "llms.txt"])
         let home = try String(
             contentsOf: site.appendingPathComponent("Home.html"), encoding: .utf8)
         XCTAssertTrue(home.contains("href=\"Projects/Plan.html\""))
@@ -162,5 +164,43 @@ final class HTMLExporterTests: XCTestCase {
                 return XCTFail("expected a site failure, got \(error)")
             }
         }
+    }
+
+    func testVaultSiteExportWithPublishingOptionsPreservesRootAndEmitsCrawlerBundle() throws {
+        let root = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("MarkDevSiteOptions-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let vault = root.appendingPathComponent("Vault", isDirectory: true)
+        try FileManager.default.createDirectory(at: vault, withIntermediateDirectories: true)
+        try Data("---\ntitle: Welcome\ndescription: Vault home\n---\n# Welcome\n".utf8)
+            .write(to: vault.appendingPathComponent("index.md"))
+        try Data("---\nnoindex: true\n---\n# Draft\n".utf8)
+            .write(to: vault.appendingPathComponent("Draft.md"))
+        let site = root.appendingPathComponent("Site", isDirectory: true)
+
+        let options = HTMLExporter.VaultSiteOptions(
+            siteURL: "https://notes.example.com",
+            title: "My Notes",
+            description: "Published notes",
+            indexStrategy: .preserveRoot,
+            robotsPolicy: .allow,
+            emitLLMsFull: true
+        )
+        let report = try HTMLExporter.exportVaultSite(vaultRoot: vault, to: site, options: options)
+        XCTAssertEqual(report.pages, 2)
+        XCTAssertEqual(report.crawlerFileCount, 4)
+        XCTAssertTrue(report.crawlerFiles.contains("llms-full.txt"))
+        XCTAssertNotNil(report.directoryURL)
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: site.appendingPathComponent("directory.html").path)
+        )
+        let indexHTML = try String(contentsOf: report.indexURL, encoding: .utf8)
+        XCTAssertTrue(indexHTML.contains("<title>Welcome</title>"))
+        XCTAssertTrue(
+            indexHTML.contains("<link rel=\"canonical\" href=\"https://notes.example.com/\">"))
+        let sitemap = try String(
+            contentsOf: site.appendingPathComponent("sitemap.xml"), encoding: .utf8)
+        XCTAssertTrue(sitemap.contains("https://notes.example.com/"))
+        XCTAssertFalse(sitemap.contains("Draft.html"))
     }
 }

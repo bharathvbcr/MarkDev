@@ -322,7 +322,7 @@ pub unsafe extern "C" fn md_html_render_with_base(
 /// Exports every note under `vault` as a linked static site in `output`.
 ///
 /// Returns UTF-8 JSON, read with `md_html_bytes` and released with
-/// `md_html_free`: on success `{"pages", "skipped", "index", "truncated"}`,
+/// `md_html_free`: on success `{"pages", "skipped", "index", "crawler_files", "truncated", ...}`,
 /// on failure `{"error": "…"}`. Returns null only for invalid arguments.
 ///
 /// # Safety
@@ -335,32 +335,93 @@ pub unsafe extern "C" fn md_site_export(
     output: *const u8,
     output_len: usize,
 ) -> *mut HTMLHandle {
+    md_site_export_with_config(vault, vault_len, output, output_len, ptr::null(), 0)
+}
+
+/// Exports every note under `vault` as a linked static site in `output` using
+/// optional JSON-encoded [`crate::site::SiteExportConfig`] overrides.
+///
+/// When `config_json_len` is 0, `markdev.site.toml` (if present) and defaults
+/// are used. Returns UTF-8 JSON read with `md_html_bytes` and released with
+/// `md_html_free`. Returns null only for invalid pointer/UTF-8 arguments.
+///
+/// # Safety
+///
+/// Non-null pointers must each address at least their corresponding length.
+#[no_mangle]
+pub unsafe extern "C" fn md_site_export_with_config(
+    vault: *const u8,
+    vault_len: usize,
+    output: *const u8,
+    output_len: usize,
+    config_json: *const u8,
+    config_json_len: usize,
+) -> *mut HTMLHandle {
+    const MAX_CONFIG_JSON_BYTES: usize = 64 * 1024;
     let Some(vault) = read_utf8(vault, vault_len) else {
         return ptr::null_mut();
     };
     let Some(output) = read_utf8(output, output_len) else {
         return ptr::null_mut();
     };
-    if vault.is_empty() || output.is_empty() || vault.contains('\0') || output.contains('\0') {
+    let Some(config_raw) = read_utf8(config_json, config_json_len) else {
+        return ptr::null_mut();
+    };
+    if vault.is_empty()
+        || output.is_empty()
+        || vault.contains('\0')
+        || output.contains('\0')
+        || config_raw.contains('\0')
+    {
         return ptr::null_mut();
     }
-    let json = match crate::site::export_site(Path::new(vault), Path::new(output)) {
-        Ok(report) => serde_json::to_string(&report),
-        Err(error) => {
-            let message = match error {
-                crate::site::SiteExportError::VaultUnreadable => {
-                    "The vault folder could not be read.".to_owned()
-                }
-                crate::site::SiteExportError::OutputIsVault => {
-                    "Choose a folder other than the vault itself.".to_owned()
-                }
-                crate::site::SiteExportError::OutputUnwritable(detail) => {
-                    format!("The site folder could not be written: {detail}")
-                }
-            };
-            serde_json::to_string(&serde_json::json!({ "error": message }))
+    let config = if config_raw.trim().is_empty() {
+        crate::site::SiteExportConfig::default()
+    } else if config_raw.len() > MAX_CONFIG_JSON_BYTES {
+        let Ok(json) = serde_json::to_string(&serde_json::json!({
+            "error": "The site export configuration is too large."
+        })) else {
+            return ptr::null_mut();
+        };
+        return Box::into_raw(Box::new(HTMLHandle {
+            bytes: json.into_bytes().into_boxed_slice(),
+        }));
+    } else {
+        match serde_json::from_str::<crate::site::SiteExportConfig>(config_raw) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                let Ok(json) = serde_json::to_string(&serde_json::json!({
+                    "error": format!("Invalid site export configuration: {error}")
+                })) else {
+                    return ptr::null_mut();
+                };
+                return Box::into_raw(Box::new(HTMLHandle {
+                    bytes: json.into_bytes().into_boxed_slice(),
+                }));
+            }
         }
     };
+    let json =
+        match crate::site::export_site_with_config(Path::new(vault), Path::new(output), &config) {
+            Ok(report) => serde_json::to_string(&report),
+            Err(error) => {
+                let message = match error {
+                    crate::site::SiteExportError::VaultUnreadable => {
+                        "The vault folder could not be read.".to_owned()
+                    }
+                    crate::site::SiteExportError::OutputIsVault => {
+                        "Choose a folder other than the vault itself.".to_owned()
+                    }
+                    crate::site::SiteExportError::OutputUnwritable(detail) => {
+                        format!("The site folder could not be written: {detail}")
+                    }
+                    crate::site::SiteExportError::InvalidConfig(detail) => {
+                        format!("Invalid site publishing configuration: {detail}")
+                    }
+                };
+                serde_json::to_string(&serde_json::json!({ "error": message }))
+            }
+        };
     let Ok(json) = json else {
         return ptr::null_mut();
     };

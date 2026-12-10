@@ -80,9 +80,23 @@ icon. Native app/document icon geometry remains owned by `MarkDevLogo.swift`.
 
 ## Publishing
 
-No hosting provider or production domain is configured. Deploy the contents of
-`website/` to an authorized static host; preserve relative asset paths so both
-root and subdirectory hosting work. Publish the linked documentation first.
-Once a real URL is selected, add its canonical/Open Graph URL metadata and
-verify live assets, links, HTTPS, and mobile layout. Local preview does not
-establish a deployed website.
+The default production origin is `https://markdev.vbcr.dev/`, and `website/`
+stays commit-ready with `index.html`, `robots.txt`, `sitemap.xml`, and
+`llms.txt` already generated so static hosts can deploy `website/` directly
+without a Node.js toolchain or third-party build step.
+
+To target a different origin (for example a staging or preview host), run the
+stdlib-only generator before deploying:
+
+```sh
+python3 tools/docs/build_site.py --origin https://staging.example.com/
+```
+
+The script synchronizes `<link rel="canonical">` and `<meta property="og:url">`
+in `website/index.html` and regenerates `website/robots.txt`,
+`website/sitemap.xml`, and `website/llms.txt` while keeping all local asset
+paths relative. Run `just check-docs` (or `python3 tools/docs/check_site.py`)
+to verify crawler files, origin consistency, non-JavaScript `#source-example`
+disclosure markup, and `.table-scroll` wrappers before publishing. Publish the
+linked repository documentation first, then verify live assets, links, HTTPS,
+and mobile layout on the deployed host.

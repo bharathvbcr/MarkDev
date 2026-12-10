@@ -235,3 +235,242 @@ fn site_export_confines_reads_to_vault_root_and_does_not_embed_outside_files() {
         );
     }
 }
+
+#[test]
+fn manifest_preserves_root_index_emits_crawlers_and_excludes_noindex() {
+    let vault = Scratch::new("manifest");
+    vault.write(
+        "markdev.site.toml",
+        br#"
+# Vault publishing manifest
+site_url = "https://notes.example.com/"
+title = "Field Notes"
+description = "Published research vault"
+index_strategy = "preserve_root"
+robots_policy = "allow"
+emit_llms_full = true
+"#,
+    );
+    vault.write(
+        "index.md",
+        b"---\ntitle: \"Welcome & Overview\"\ndescription: \"Start here for <notes>\"\nog_image: https://notes.example.com/og.png\n---\n# Welcome\n\nAuthored root page.\n",
+    );
+    vault.write(
+        "Guides/Getting Started.md",
+        b"---\ndescription: Quick start guide\n---\n# Getting Started\n\nHello world.\n",
+    );
+    vault.write(
+        "Drafts/Secret.md",
+        b"---\ntitle: Internal Draft\nnoindex: true\n---\n# Secret\n\nDo not index.\n",
+    );
+    let out = vault.0.join("_site");
+
+    let report = export_site(&vault.0, &out).unwrap();
+    assert_eq!(report.pages, 3);
+    assert!(report.skipped.is_empty());
+    assert_eq!(
+        report.crawler_files,
+        vec!["robots.txt", "sitemap.xml", "llms.txt", "llms-full.txt"]
+    );
+    assert_eq!(report.index, out.canonicalize().unwrap().join("index.html"));
+    assert_eq!(
+        report.directory,
+        Some(out.canonicalize().unwrap().join("directory.html"))
+    );
+
+    // Authored index.md is preserved at index.html and NOT overwritten by the listing.
+    let index_html = read(&out.join("index.html"));
+    assert!(index_html.contains("Authored root page."));
+    assert!(index_html.contains("<title>Welcome &amp; Overview</title>"));
+    assert!(
+        index_html.contains("<meta name=\"description\" content=\"Start here for &lt;notes&gt;\">")
+    );
+    assert!(index_html.contains("<link rel=\"canonical\" href=\"https://notes.example.com/\">"));
+    assert!(
+        index_html.contains("<meta property=\"og:url\" content=\"https://notes.example.com/\">")
+    );
+    assert!(index_html
+        .contains("<meta property=\"og:image\" content=\"https://notes.example.com/og.png\">"));
+    assert!(index_html.contains("default-src 'none'"));
+
+    // Generated directory listing moved to directory.html.
+    let directory_html = read(&out.join("directory.html"));
+    assert!(directory_html.contains("Field Notes"));
+    assert!(directory_html.contains("Guides/Getting%20Started.html"));
+
+    // Draft page gets robots noindex tag.
+    let draft_html = read(&out.join("Drafts/Secret.html"));
+    assert!(draft_html.contains("<meta name=\"robots\" content=\"noindex, nofollow\">"));
+
+    // robots.txt honors allow policy and points to sitemap.xml.
+    let robots = read(&out.join("robots.txt"));
+    assert!(robots.contains("User-agent: *\nAllow: /"));
+    assert!(robots.contains("Sitemap: https://notes.example.com/sitemap.xml"));
+
+    // sitemap.xml includes public pages and excludes noindex pages.
+    let sitemap = read(&out.join("sitemap.xml"));
+    assert!(sitemap.contains("<loc>https://notes.example.com/</loc>"));
+    assert!(sitemap.contains("<loc>https://notes.example.com/Guides/Getting%20Started.html</loc>"));
+    assert!(sitemap.contains("<loc>https://notes.example.com/directory.html</loc>"));
+    assert!(!sitemap.contains("Drafts/Secret.html"));
+
+    // llms.txt and llms-full.txt include public pages and exclude noindex pages.
+    let llms = read(&out.join("llms.txt"));
+    assert!(llms.contains("# Field Notes"));
+    assert!(llms.contains("> Published research vault"));
+    assert!(llms.contains("https://notes.example.com/Guides/Getting%20Started.html"));
+    assert!(!llms.contains("Secret"));
+
+    let llms_full = read(&out.join("llms-full.txt"));
+    assert!(llms_full.contains("Authored root page."));
+    assert!(llms_full.contains("Hello world."));
+    assert!(!llms_full.contains("Do not index."));
+}
+
+#[test]
+fn directory_strategy_and_disallow_robots_override_manifest() {
+    let vault = Scratch::new("override");
+    vault.write(
+        "markdev.site.toml",
+        b"site_url = \"https://prod.example.com\"\nindex_strategy = \"preserve_root\"\nrobots_policy = \"allow\"\n",
+    );
+    vault.write("index.md", b"# Authored Home\n");
+    vault.write("Note.md", b"# Note\n");
+    let out = vault.0.join("site");
+
+    let config = markdev::site::SiteExportConfig {
+        site_url: Some("https://staging.example.com".to_owned()),
+        index_strategy: Some(markdev::site::IndexStrategy::Directory),
+        robots_policy: Some(markdev::site::RobotsPolicy::Disallow),
+        emit_llms_full: Some(false),
+        ..Default::default()
+    };
+    let report = markdev::site::export_site_with_config(&vault.0, &out, &config).unwrap();
+    assert!(report.directory.is_none());
+    assert!(!out.join("directory.html").exists());
+    assert!(!out.join("llms-full.txt").exists());
+    assert_eq!(
+        report.crawler_files,
+        vec!["robots.txt", "sitemap.xml", "llms.txt"]
+    );
+
+    let index_html = read(&out.join("index.html"));
+    assert!(index_html.contains("Note.html"));
+    assert!(!index_html.contains("Authored Home"));
+
+    let robots = read(&out.join("robots.txt"));
+    assert_eq!(robots, "User-agent: *\nDisallow: /\n");
+
+    let sitemap = read(&out.join("sitemap.xml"));
+    assert!(sitemap.contains("https://staging.example.com/Note.html"));
+    assert!(!sitemap.contains("prod.example.com"));
+}
+
+#[test]
+fn invalid_site_url_and_escaping_manifest_symlink_are_rejected() {
+    let scratch = Scratch::new("bad-manifest");
+    let outside = scratch.0.join("outside.toml");
+    std::fs::write(&outside, b"title = \"Outside\"\n").unwrap();
+
+    let vault_dir = scratch.0.join("vault");
+    std::fs::create_dir_all(&vault_dir).unwrap();
+    let vault = Scratch(vault_dir);
+    vault.write("Note.md", b"Hello");
+    vault.write("markdev.site.toml", b"site_url = \"javascript:alert(1)\"\n");
+
+    let out = scratch.0.join("site");
+    let err = export_site(&vault.0, &out).unwrap_err();
+    assert!(matches!(err, SiteExportError::InvalidConfig(_)), "{err:?}");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        std::fs::remove_file(vault.0.join("markdev.site.toml")).unwrap();
+        symlink(&outside, vault.0.join("markdev.site.toml")).unwrap();
+        let err = export_site(&vault.0, &out).unwrap_err();
+        assert!(matches!(err, SiteExportError::InvalidConfig(_)), "{err:?}");
+    }
+}
+
+#[test]
+fn llms_full_respects_size_budget() {
+    let vault = Scratch::new("llms-budget");
+    let big_body = "x".repeat(4096);
+    vault.write("A.md", format!("# A\n\n{big_body}").as_bytes());
+    vault.write("B.md", format!("# B\n\n{big_body}").as_bytes());
+    let out = vault.0.join("site");
+
+    let config = markdev::site::SiteExportConfig {
+        emit_llms_full: Some(true),
+        max_llms_full_bytes: Some(512),
+        ..Default::default()
+    };
+    markdev::site::export_site_with_config(&vault.0, &out, &config).unwrap();
+    let llms_full = read(&out.join("llms-full.txt"));
+    assert!(
+        llms_full.len() <= 512,
+        "llms-full.txt exceeded budget: {} bytes",
+        llms_full.len()
+    );
+    assert!(llms_full.contains("Truncated"));
+}
+
+#[cfg(feature = "ffi")]
+#[test]
+fn ffi_md_site_export_with_config_applies_options_and_reports_crawlers() {
+    let vault = Scratch::new("ffi-config");
+    vault.write("index.md", b"# Home\n");
+    vault.write("Note.md", b"# Note\n");
+    let out = vault.0.join("site");
+
+    let vault_str = vault.0.to_string_lossy().into_owned();
+    let out_str = out.to_string_lossy().into_owned();
+    let config_json = r#"{"site_url":"https://docs.example.org","emit_llms_full":true,"index_strategy":"preserve_root"}"#;
+
+    let handle = unsafe {
+        markdev::ffi::md_site_export_with_config(
+            vault_str.as_ptr(),
+            vault_str.len(),
+            out_str.as_ptr(),
+            out_str.len(),
+            config_json.as_ptr(),
+            config_json.len(),
+        )
+    };
+    assert!(!handle.is_null());
+    let mut len = 0usize;
+    let ptr = unsafe { markdev::ffi::md_html_bytes(handle, &mut len) };
+    let payload = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let json: serde_json::Value = serde_json::from_slice(payload).unwrap();
+    unsafe { markdev::ffi::md_html_free(handle) };
+
+    assert_eq!(json["pages"], 2);
+    assert_eq!(
+        json["crawler_files"],
+        serde_json::json!(["robots.txt", "sitemap.xml", "llms.txt", "llms-full.txt"])
+    );
+    assert!(json["directory"]
+        .as_str()
+        .unwrap()
+        .ends_with("directory.html"));
+
+    // Invalid JSON config returns an error payload rather than crashing.
+    let bad_json = "{not valid json";
+    let bad_handle = unsafe {
+        markdev::ffi::md_site_export_with_config(
+            vault_str.as_ptr(),
+            vault_str.len(),
+            out_str.as_ptr(),
+            out_str.len(),
+            bad_json.as_ptr(),
+            bad_json.len(),
+        )
+    };
+    assert!(!bad_handle.is_null());
+    let mut bad_len = 0usize;
+    let bad_ptr = unsafe { markdev::ffi::md_html_bytes(bad_handle, &mut bad_len) };
+    let bad_payload = unsafe { std::slice::from_raw_parts(bad_ptr, bad_len) };
+    let bad_val: serde_json::Value = serde_json::from_slice(bad_payload).unwrap();
+    unsafe { markdev::ffi::md_html_free(bad_handle) };
+    assert!(bad_val["error"].as_str().is_some());
+}
