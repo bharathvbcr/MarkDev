@@ -1,0 +1,5 @@
+User-agent: *
+Allow: /
+
+Host: markdev.vbcr.dev
+Sitemap: https://markdev.vbcr.dev/sitemap.xml

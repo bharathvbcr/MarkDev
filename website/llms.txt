@@ -1,0 +1,29 @@
+# MarkDev
+
+> A native macOS Markdown workspace for writing, connected notes, and local files. Built with SwiftUI, AppKit, TextKit 2, and a Rust core.
+
+## Product
+
+- [MarkDev Website](https://markdev.vbcr.dev/): Static product overview, workspace examples, features, FAQ, and download notes.
+- [GitHub Repository](https://github.com/bharathvbcr/MarkDev): Source code, issue tracker, and release history.
+- [Published Releases](https://github.com/bharathvbcr/MarkDev/releases): Prebuilt macOS downloads and release artifacts.
+
+## Documentation
+
+- [Documentation Index](https://github.com/bharathvbcr/MarkDev/blob/main/docs/README.md): Overview of all MarkDev guides.
+- [User Guide](https://github.com/bharathvbcr/MarkDev/blob/main/docs/user-guide.md): First steps, shortcuts, vaults, and optional writing assistance.
+- [Markdown Support](https://github.com/bharathvbcr/MarkDev/blob/main/docs/markdown-support.md): CommonMark extensions, Obsidian syntax, math, Mermaid diagrams, and compatibility limits.
+- [Vault and Graph](https://github.com/bharathvbcr/MarkDev/blob/main/docs/vault-and-graph.md): Saved vaults, wikilinks, backlinks, and filtered link graphs.
+- [Getting Started (Build Guide)](https://github.com/bharathvbcr/MarkDev/blob/main/docs/getting-started.md): Toolchain setup and building MarkDev from source.
+- [Architecture](https://github.com/bharathvbcr/MarkDev/blob/main/docs/architecture.md): Application architecture across SwiftUI, AppKit, and Rust.
+- [Editor Engine](https://github.com/bharathvbcr/MarkDev/blob/main/docs/editor-engine.md): TextKit 2 and Rust incremental parsing pipeline.
+- [Core Integration](https://github.com/bharathvbcr/MarkDev/blob/main/docs/core-integration.md): Embedding the Rust core through Cargo features.
+- [Performance](https://github.com/bharathvbcr/MarkDev/blob/main/docs/performance.md): Target budgets and enforced test gates.
+- [Troubleshooting](https://github.com/bharathvbcr/MarkDev/blob/main/docs/troubleshooting.md): Common issues, Quick Look checks, and diagnostic reports.
+- [Release Index](https://github.com/bharathvbcr/MarkDev/blob/main/docs/releases/README.md): Version history, signing status, and CPU requirements.
+
+## Project Policies
+
+- [Security Policy](https://github.com/bharathvbcr/MarkDev/blob/main/SECURITY.md): Security boundaries and private vulnerability reporting.
+- [Contributing](https://github.com/bharathvbcr/MarkDev/blob/main/CONTRIBUTING.md): Contribution guidelines and DCO.
+- [License](https://github.com/bharathvbcr/MarkDev/blob/main/LICENSE): Dual-licensed under MIT or Apache-2.0.

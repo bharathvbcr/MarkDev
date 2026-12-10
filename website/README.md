@@ -1,8 +1,9 @@
 # MarkDev product website
 
-A standalone static product site: `index.html`, `styles.css`, and `site.js`.
-It is separate from MarkDev.app and requires no framework, package install,
-external fonts, analytics, or build step.
+A standalone static product site: `index.html`, `404.html`, `styles.css`,
+`site.js`, and GitHub Pages / discovery metadata (`CNAME`, `robots.txt`,
+`sitemap.xml`, `llms.txt`). It is separate from MarkDev.app and requires no
+framework, package install, external fonts, analytics, or build step.
 
 ## Preview and verify
 
@@ -22,9 +23,12 @@ just check-docs
 ```
 
 This runs the Python static site checker and existing Rust documentation
-contracts. The site checker also runs through `just check` and `just ci-core`. The checker validates local assets, fragments, semantic landmarks,
-unique IDs, and repository documentation destinations. It does not contact
-GitHub or claim browser validation.
+contracts. The site checker also runs through `just check`, `just ci-core`, and
+the GitHub Pages deployment workflow. The checker validates local assets,
+fragments, semantic landmarks, unique IDs, repository documentation
+destinations, and canonical host consistency across `CNAME`, `robots.txt`,
+`sitemap.xml`, `llms.txt`, `404.html`, and HTML canonical/Open Graph metadata.
+It does not contact GitHub or claim browser validation.
 
 For browser review, inspect desktop and narrow/mobile widths; ensure no
 horizontal page overflow, switch the Preview/Source example with pointer and
@@ -80,9 +84,45 @@ icon. Native app/document icon geometry remains owned by `MarkDevLogo.swift`.
 
 ## Publishing
 
-No hosting provider or production domain is configured. Deploy the contents of
-`website/` to an authorized static host; preserve relative asset paths so both
-root and subdirectory hosting work. Publish the linked documentation first.
-Once a real URL is selected, add its canonical/Open Graph URL metadata and
-verify live assets, links, HTTPS, and mobile layout. Local preview does not
-establish a deployed website.
+The site is published to GitHub Pages at <https://markdev.vbcr.dev/> from the
+`website/` directory by [`.github/workflows/pages.yml`](../.github/workflows/pages.yml).
+On every push to `main` (and on manual `workflow_dispatch`), the workflow runs
+`python3 tools/docs/check_site.py` and deploys `website/` to the `github-pages`
+environment.
+
+### Domain and DNS configuration
+
+- **Custom domain file:** `website/CNAME` binds the Pages deployment to
+  `markdev.vbcr.dev`.
+- **DNS record:** Configure a `CNAME` record for `markdev.vbcr.dev` pointing to
+  `bharathvbcr.github.io`.
+- **Repository settings:** In GitHub repository settings under **Pages**, set
+  the source to **GitHub Actions**, confirm the custom domain is
+  `markdev.vbcr.dev`, and enable **Enforce HTTPS**.
+
+Preserve relative asset paths in `index.html` (`styles.css`, `site.js`) so
+`just website` local preview continues to work unchanged. Publish linked
+repository documentation before or alongside site updates.
+
+### Deployment verification
+
+After DNS propagation and a successful Pages workflow run, verify the live
+endpoints:
+
+```sh
+curl -fsSI https://markdev.vbcr.dev/
+curl -fsS https://markdev.vbcr.dev/robots.txt
+curl -fsS https://markdev.vbcr.dev/sitemap.xml
+curl -fsS https://markdev.vbcr.dev/llms.txt
+curl -i http://markdev.vbcr.dev/
+curl -i https://markdev.vbcr.dev/markdev
+```
+
+Confirm that:
+
+- `https://markdev.vbcr.dev/` returns HTTP 200 with the static MarkDev page.
+- `/robots.txt`, `/sitemap.xml`, and `/llms.txt` return HTTP 200 and reference
+  only `markdev.vbcr.dev` and official MarkDev repository links.
+- `http://markdev.vbcr.dev/` redirects to `https://markdev.vbcr.dev/`.
+- Unmapped paths (such as `/markdev` or `/waylode`) return HTTP 404 with the
+  MarkDev `404.html` page.
