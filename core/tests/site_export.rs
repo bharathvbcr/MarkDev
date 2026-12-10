@@ -235,3 +235,55 @@ fn site_export_confines_reads_to_vault_root_and_does_not_embed_outside_files() {
         );
     }
 }
+
+#[cfg(feature = "mermaid-runtime")]
+#[test]
+fn site_export_emits_one_shared_mermaid_runtime_asset_for_all_pages() {
+    let vault = Scratch::new("mermaid-site");
+    vault.write(
+        "Home.md",
+        b"# Home\n\n```mermaid\nflowchart LR\n  A[Edit] --> B[Export]\n```\n",
+    );
+    vault.write(
+        "Guides/Architecture.md",
+        b"# Architecture\n\n```mermaid\nsequenceDiagram\n  User->>MarkDev: Export\n```\n",
+    );
+    vault.write("Plain.md", b"# Plain\n\nNo diagrams.");
+
+    let out = vault.0.join("_site");
+    let report = export_site(&vault.0, &out).unwrap();
+    assert_eq!(report.pages, 3);
+
+    let shared_runtime = out.join("assets/mermaid-runtime.js");
+    assert!(
+        shared_runtime.is_file(),
+        "vault site export must write one shared assets/mermaid-runtime.js"
+    );
+    let runtime_bytes = std::fs::read(&shared_runtime).unwrap();
+    assert!(
+        runtime_bytes.len() > 100_000,
+        "shared runtime must contain the bundled offline Mermaid + DOMPurify script"
+    );
+
+    let home = read(&out.join("Home.html"));
+    assert!(home.contains("<figure class=\"mermaid-block\">"));
+    assert!(home.contains("<script src=\"assets/mermaid-runtime.js\" defer></script>"));
+    assert!(home.contains("script-src 'self';"));
+    assert!(
+        home.len() < runtime_bytes.len(),
+        "root page must reference shared runtime instead of inlining it"
+    );
+
+    let arch = read(&out.join("Guides/Architecture.html"));
+    assert!(arch.contains("<figure class=\"mermaid-block\">"));
+    assert!(arch.contains("<script src=\"../assets/mermaid-runtime.js\" defer></script>"));
+    assert!(arch.contains("script-src 'self';"));
+    assert!(
+        arch.len() < runtime_bytes.len(),
+        "nested page must reference shared runtime instead of inlining it"
+    );
+
+    let plain = read(&out.join("Plain.html"));
+    assert!(!plain.contains("mermaid-runtime.js"));
+    assert!(!plain.contains("script-src"));
+}

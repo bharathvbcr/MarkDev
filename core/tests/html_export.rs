@@ -823,3 +823,82 @@ fn obsidians_attachment_folder_setting_is_honoured() {
         assert!(html.contains("src=\"data:image/png;base64,"), "{setting}");
     }
 }
+
+#[test]
+fn mermaid_fences_render_inside_semantic_figure_with_preserved_escaped_source() {
+    let md = "```mermaid\ngraph TD\n  A[Start] --> B[<script>alert(1)</script>]\n```\n";
+    let html = render_document(md, "Mermaid").expect("mermaid note should export");
+
+    assert!(html.contains("<figure class=\"mermaid-block\">"));
+    assert!(html.contains("<pre><code class=\"language-mermaid\">"));
+    assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert!(!html.contains("<script>"));
+    assert!(html.contains("default-src 'none'"));
+    assert!(
+        !html.contains("script-src"),
+        "default export without mermaid_runtime must stay script-free"
+    );
+}
+
+#[cfg(feature = "mermaid-runtime")]
+#[test]
+fn opt_in_inline_mermaid_runtime_pins_exact_sha256_csp_without_unsafe_directives() {
+    use markdev::html::{mermaid_runtime_js, mermaid_runtime_sha256_csp, MermaidRuntime};
+
+    let md = "```mermaid\nstateDiagram-v2\n  [*] --> Idle\n  Idle --> Rendered\n```\n";
+    let html = render_document_with_options(
+        md,
+        "State",
+        &ExportOptions {
+            mermaid_runtime: MermaidRuntime::Inline,
+            ..Default::default()
+        },
+    )
+    .expect("inline mermaid runtime export should succeed");
+
+    let expected_hash = mermaid_runtime_sha256_csp();
+    assert!(expected_hash.starts_with("'sha256-"));
+    assert!(html.contains(&format!("script-src {expected_hash};")));
+    assert!(
+        !html.contains("script-src 'unsafe-inline'") && !html.contains("'unsafe-eval'"),
+        "CSP must never permit unsafe-inline or unsafe-eval scripts"
+    );
+    assert!(html.contains("<figure class=\"mermaid-block\">"));
+    assert!(html.contains("<pre><code class=\"language-mermaid\">"));
+    assert!(html.contains(&format!("<script>{}</script>", mermaid_runtime_js())));
+    assert!(
+        !mermaid_runtime_js()
+            .to_ascii_lowercase()
+            .contains("</script"),
+        "inline runtime must not contain an unescaped </script closing tag"
+    );
+}
+
+#[test]
+fn external_mermaid_runtime_uses_self_csp_and_skips_pages_without_mermaid() {
+    use markdev::html::MermaidRuntime;
+
+    let with_mermaid = render_document_with_options(
+        "```mermaid\ngantt\n  title Demo\n  section S\n  Task :a1, 2026-01-01, 5d\n```",
+        "Gantt",
+        &ExportOptions {
+            mermaid_runtime: MermaidRuntime::External("../assets/mermaid-runtime.js"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(with_mermaid.contains("script-src 'self';"));
+    assert!(with_mermaid.contains("<script src=\"../assets/mermaid-runtime.js\" defer></script>"));
+
+    let without_mermaid = render_document_with_options(
+        "# Plain note\n\nNo diagrams here.",
+        "Plain",
+        &ExportOptions {
+            mermaid_runtime: MermaidRuntime::External("assets/mermaid-runtime.js"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!without_mermaid.contains("script-src"));
+    assert!(!without_mermaid.contains("mermaid-runtime.js"));
+}
