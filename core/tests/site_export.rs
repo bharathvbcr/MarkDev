@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use markdev::site::{export_site, SiteExportError};
+use markdev::site::{export_site, export_site_with_options, SiteExportError, SiteExportOptions};
 
 struct Scratch(PathBuf);
 
@@ -234,4 +234,149 @@ fn site_export_confines_reads_to_vault_root_and_does_not_embed_outside_files() {
             "withheld escaping note embed link missing: {html}"
         );
     }
+}
+
+#[test]
+fn root_index_markdown_is_preserved_and_listing_moves_to_directory() {
+    let vault = Scratch::new("root-index");
+    vault.write(
+        "index.md",
+        b"---\ntitle: My Digital Garden\ndescription: Personal notes & essays\nsite_url: https://notes.example.com/\n---\n\n# Welcome Home\n\nCustom landing page.\n",
+    );
+    vault.write(
+        "Home.md",
+        b"---\ndescription: Quick overview\n---\n\n# Home\n",
+    );
+    vault.write("Guides/Start Here.md", b"# Start Here\n");
+    let out = vault.0.join("_site");
+
+    let report = export_site(&vault.0, &out).unwrap();
+    assert_eq!(report.pages, 3);
+    assert_eq!(report.index, out.join("index.html"));
+
+    let index_html = read(&out.join("index.html"));
+    assert!(
+        index_html.contains("Custom landing page."),
+        "authored index.md must not be overwritten"
+    );
+    assert!(index_html.contains("<title>My Digital Garden</title>"));
+    assert!(
+        index_html.contains("<meta name=\"description\" content=\"Personal notes &amp; essays\">")
+    );
+    assert!(index_html.contains("<link rel=\"canonical\" href=\"https://notes.example.com/\">"));
+    assert!(
+        index_html.contains("<meta property=\"og:url\" content=\"https://notes.example.com/\">")
+    );
+    assert!(index_html.contains("<meta property=\"og:type\" content=\"website\">"));
+
+    let directory_html = read(&out.join("directory.html"));
+    assert!(directory_html.contains("href=\"Home.html\""));
+    assert!(directory_html.contains("href=\"Guides/Start%20Here.html\""));
+    assert!(directory_html
+        .contains("<link rel=\"canonical\" href=\"https://notes.example.com/directory.html\">"));
+
+    let home_html = read(&out.join("Home.html"));
+    assert!(
+        home_html.contains("<link rel=\"canonical\" href=\"https://notes.example.com/Home.html\">")
+    );
+    assert!(home_html
+        .contains("<meta property=\"og:url\" content=\"https://notes.example.com/Home.html\">"));
+    assert!(home_html.contains("<meta name=\"description\" content=\"Quick overview\">"));
+
+    let robots = read(&out.join("robots.txt"));
+    assert!(robots.contains("User-agent: *"));
+    assert!(robots.contains("Allow: /"));
+    assert!(robots.contains("Sitemap: https://notes.example.com/sitemap.xml"));
+
+    let llms = read(&out.join("llms.txt"));
+    assert!(llms.contains("# My Digital Garden"));
+    assert!(llms.contains("> Personal notes & essays"));
+    assert!(llms.contains("https://notes.example.com/Home.html"));
+    assert!(llms.contains("https://notes.example.com/directory.html"));
+
+    let sitemap = read(&out.join("sitemap.xml"));
+    assert!(sitemap.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
+    assert!(sitemap.contains("<loc>https://notes.example.com/</loc>"));
+    assert!(sitemap.contains("<loc>https://notes.example.com/Home.html</loc>"));
+    assert!(sitemap.contains("<loc>https://notes.example.com/Guides/Start%20Here.html</loc>"));
+    assert!(sitemap.contains("<loc>https://notes.example.com/directory.html</loc>"));
+
+    let leftovers = std::fs::read_dir(&out)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .count();
+    assert_eq!(leftovers, 0);
+}
+
+#[test]
+fn export_site_with_options_emits_sitemap_and_canonical_urls_without_root_index() {
+    let vault = Scratch::new("with-options");
+    vault.write("Note.md", b"# Note\n\nBody.");
+    let out = vault.0.join("site");
+
+    let report = export_site_with_options(
+        &vault.0,
+        &out,
+        &SiteExportOptions {
+            base_url: Some("https://docs.example.com/vault/"),
+        },
+    )
+    .unwrap();
+    assert_eq!(report.pages, 1);
+    assert_eq!(report.index, out.join("index.html"));
+    assert!(!out.join("directory.html").exists());
+
+    let note_html = read(&out.join("Note.html"));
+    assert!(note_html
+        .contains("<link rel=\"canonical\" href=\"https://docs.example.com/vault/Note.html\">"));
+    assert!(note_html.contains(
+        "<meta property=\"og:url\" content=\"https://docs.example.com/vault/Note.html\">"
+    ));
+
+    let index_html = read(&out.join("index.html"));
+    assert!(
+        index_html.contains("<link rel=\"canonical\" href=\"https://docs.example.com/vault/\">")
+    );
+
+    let sitemap = read(&out.join("sitemap.xml"));
+    assert!(sitemap.contains("<loc>https://docs.example.com/vault/</loc>"));
+    assert!(sitemap.contains("<loc>https://docs.example.com/vault/Note.html</loc>"));
+
+    let robots = read(&out.join("robots.txt"));
+    assert!(robots.contains("Sitemap: https://docs.example.com/vault/sitemap.xml"));
+}
+
+#[test]
+fn site_export_without_valid_base_url_omits_sitemap_and_relative_canonicals() {
+    let vault = Scratch::new("no-base-url");
+    vault.write(
+        "index.markdown",
+        b"---\nsite_url: javascript:alert(1)\n---\n\n# Authored Index\n",
+    );
+    vault.write("Note.md", b"# Note\n");
+    let out = vault.0.join("site");
+
+    let report = export_site(&vault.0, &out).unwrap();
+    assert_eq!(report.index, out.join("index.html"));
+    assert!(out.join("directory.html").is_file());
+    assert!(out.join("robots.txt").is_file());
+    assert!(out.join("llms.txt").is_file());
+    assert!(
+        !out.join("sitemap.xml").exists(),
+        "sitemap.xml must not be written without a valid HTTP(S) base_url"
+    );
+
+    let robots = read(&out.join("robots.txt"));
+    assert!(!robots.contains("Sitemap:"));
+
+    let index_html = read(&out.join("index.html"));
+    assert!(index_html.contains("Authored Index"));
+    assert!(!index_html.contains("rel=\"canonical\""));
+    assert!(!index_html.contains("property=\"og:url\""));
+    assert!(!index_html.contains("javascript:"));
+
+    let note_html = read(&out.join("Note.html"));
+    assert!(!note_html.contains("rel=\"canonical\""));
+    assert!(!note_html.contains("property=\"og:url\""));
 }

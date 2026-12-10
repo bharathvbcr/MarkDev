@@ -1,6 +1,7 @@
 # MarkDev product website
 
-A standalone static product site: `index.html`, `styles.css`, and `site.js`.
+A standalone static product site: `index.html`, `styles.css`, `site.js`, and
+static crawler metadata (`robots.txt`, `sitemap.xml`, `llms.txt`).
 It is separate from MarkDev.app and requires no framework, package install,
 external fonts, analytics, or build step.
 
@@ -80,9 +81,10 @@ icon. Native app/document icon geometry remains owned by `MarkDevLogo.swift`.
 
 ## Publishing
 
-No hosting provider or production domain is configured. Deploy the contents of
-`website/` to an authorized static host; preserve relative asset paths so both
-root and subdirectory hosting work. Publish the linked documentation first.
-Once a real URL is selected, add its canonical/Open Graph URL metadata and
-verify live assets, links, HTTPS, and mobile layout. Local preview does not
-establish a deployed website.
+The site is configured for `https://markdev.vbcr.dev/` with matching
+`<link rel="canonical">`, `og:url`, `robots.txt`, `sitemap.xml`, and `llms.txt`.
+Deploy the contents of `website/` to an authorized static host; preserve
+relative asset paths so both root and subdirectory hosting work. Publish the
+linked documentation first, and verify live assets, crawler files, links,
+HTTPS, and mobile layout after deployment. Local preview does not establish a
+deployed website.

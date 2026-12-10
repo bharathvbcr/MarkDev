@@ -1,0 +1,17 @@
+# MarkDev
+
+> Native macOS Markdown workspace with live preview, local vaults, wikilinks, backlinks, link graph, integrated terminal, and safe standalone HTML/site export.
+
+- Website: https://markdev.vbcr.dev/
+- Repository: https://github.com/bharathvbcr/MarkDev
+- Releases: https://github.com/bharathvbcr/MarkDev/releases
+
+## Documentation
+
+- [User Guide](https://github.com/bharathvbcr/MarkDev/blob/main/docs/user-guide.md): Opening notes, saving vaults, writing assistance, and exporting.
+- [Markdown Support](https://github.com/bharathvbcr/MarkDev/blob/main/docs/markdown-support.md): CommonMark, Obsidian-flavored extensions, math, tables, and Mermaid diagrams.
+- [Vaults and Link Graph](https://github.com/bharathvbcr/MarkDev/blob/main/docs/vault-and-graph.md): Wikilinks, backlinks, unlinked mentions, and filtered graph navigation.
+- [Getting Started](https://github.com/bharathvbcr/MarkDev/blob/main/docs/getting-started.md): Toolchain, architecture, and building from source.
+- [Troubleshooting](https://github.com/bharathvbcr/MarkDev/blob/main/docs/troubleshooting.md): Common issues, Quick Look checks, and diagnostics.
+- [Releases](https://github.com/bharathvbcr/MarkDev/blob/main/docs/releases/README.md): Release artifacts, CPU support, and signing notes.
+- [Security Policy](https://github.com/bharathvbcr/MarkDev/blob/main/SECURITY.md): Security boundaries and vulnerability reporting.

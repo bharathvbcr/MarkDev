@@ -6,6 +6,12 @@ const preview = document.getElementById('preview-example');
 const source = document.getElementById('source-example');
 const status = document.getElementById('mode-status');
 if (controls && preview && source && status) {
+  const disclosure = source.closest('details');
+  if (disclosure) {
+    disclosure.before(source);
+    disclosure.hidden = true;
+  }
+  source.hidden = true;
   controls.hidden = false;
   document.querySelectorAll('.interactive-hint').forEach((hint) => { hint.hidden = false; });
   controls.addEventListener('click', (event) => {

@@ -823,3 +823,83 @@ fn obsidians_attachment_folder_setting_is_honoured() {
         assert!(html.contains("src=\"data:image/png;base64,"), "{setting}");
     }
 }
+
+#[test]
+fn frontmatter_emits_escaped_seo_and_open_graph_metadata() {
+    let source = "\
+---
+title: \"Notes & <Ideas> \\\"2026\\\"\"
+description: 'A \"quoted\" & <escaped> summary'
+canonical: https://notes.example.com/posts/hello?a=1&b=2
+---
+
+# Body heading
+";
+    let html = render_document(source, "Fallback").unwrap();
+
+    assert!(
+        html.contains("<title>Notes &amp; &lt;Ideas&gt; &quot;2026&quot;</title>"),
+        "{html}"
+    );
+    assert!(
+        html.contains(
+            "<meta name=\"description\" content=\"A &quot;quoted&quot; &amp; &lt;escaped&gt; summary\">"
+        ),
+        "{html}"
+    );
+    assert!(
+        html.contains(
+            "<link rel=\"canonical\" href=\"https://notes.example.com/posts/hello?a=1&amp;b=2\">"
+        ),
+        "{html}"
+    );
+    assert!(
+        html.contains(
+            "<meta property=\"og:title\" content=\"Notes &amp; &lt;Ideas&gt; &quot;2026&quot;\">"
+        ),
+        "{html}"
+    );
+    assert!(
+        html.contains(
+            "<meta property=\"og:description\" content=\"A &quot;quoted&quot; &amp; &lt;escaped&gt; summary\">"
+        ),
+        "{html}"
+    );
+    assert!(
+        html.contains("<meta property=\"og:type\" content=\"article\">"),
+        "{html}"
+    );
+    assert!(
+        html.contains(
+            "<meta property=\"og:url\" content=\"https://notes.example.com/posts/hello?a=1&amp;b=2\">"
+        ),
+        "{html}"
+    );
+    assert!(html.contains("default-src 'none'"), "CSP remains intact");
+}
+
+#[test]
+fn hostile_canonical_schemes_and_relative_urls_are_rejected() {
+    for bad in [
+        "javascript:alert(1)",
+        "JaVaScRiPt:alert(1)",
+        "data:text/html,<script>alert(1)</script>",
+        "file:///etc/passwd",
+        "//evil.example/page",
+        "/relative/path.html",
+        "relative.html",
+        "https://example.com/has space",
+        "https://",
+    ] {
+        let source = format!("---\ncanonical: \"{bad}\"\n---\n\nHello\n");
+        let html = render_document(&source, "Safe").unwrap();
+        assert!(
+            !html.contains("rel=\"canonical\""),
+            "rejected canonical {bad:?} leaked into head: {html}"
+        );
+        assert!(
+            !html.contains("property=\"og:url\""),
+            "rejected og:url {bad:?} leaked into head: {html}"
+        );
+    }
+}

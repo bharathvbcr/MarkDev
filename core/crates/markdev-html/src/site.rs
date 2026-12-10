@@ -14,14 +14,26 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::{
-    encode_path_component, render_document, render_document_with_options, ExportOptions,
-    FileAccess, LinkBase, SiteLayout, MAX_SOURCE_BYTES,
+    encode_path_component, extract_frontmatter_metadata, render_document_with_metadata,
+    validate_base_url, ExportOptions, FileAccess, LinkBase, PageMetadata, SiteLayout,
+    MAX_SOURCE_BYTES,
 };
 
 /// Most notes one site export renders.
 pub const MAX_SITE_NOTES: usize = 20_000;
 /// Most directory entries one site export examines while collecting notes.
 const MAX_SITE_SCAN_ENTRIES: usize = 200_000;
+
+/// Optional publishing settings for [`export_site_with_options`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SiteExportOptions<'a> {
+    /// Absolute `http://` or `https://` base URL where the exported site will
+    /// be hosted (for example `https://notes.example.com` or
+    /// `https://example.com/docs`). When valid, pages receive absolute
+    /// `<link rel="canonical">` and `og:url` metadata and `sitemap.xml` is
+    /// emitted alongside `robots.txt` and `llms.txt`.
+    pub base_url: Option<&'a str>,
+}
 
 /// What a site export did.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -46,11 +58,27 @@ pub enum SiteExportError {
     OutputUnwritable(String),
 }
 
+struct ExportedPage {
+    relative: PathBuf,
+    title: String,
+    description: Option<String>,
+}
+
 /// Renders every note under `vault_root` into `output_root`.
 ///
 /// `output_root` is created if needed. It may sit inside the vault (its own
 /// pages are then skipped when collecting notes) but must not be the vault.
 pub fn export_site(vault_root: &Path, output_root: &Path) -> Result<SiteReport, SiteExportError> {
+    export_site_with_options(vault_root, output_root, &SiteExportOptions::default())
+}
+
+/// Renders every note under `vault_root` into `output_root` with explicit
+/// publishing options.
+pub fn export_site_with_options(
+    vault_root: &Path,
+    output_root: &Path,
+    site_options: &SiteExportOptions<'_>,
+) -> Result<SiteReport, SiteExportError> {
     let vault = fs::canonicalize(vault_root).map_err(|_| SiteExportError::VaultUnreadable)?;
     if !vault.is_dir() {
         return Err(SiteExportError::VaultUnreadable);
@@ -64,11 +92,22 @@ pub fn export_site(vault_root: &Path, output_root: &Path) -> Result<SiteReport, 
     }
 
     let (notes, truncated) = collect_notes(&vault, &output);
+    let root_index_meta = find_root_index_metadata(&vault, &notes);
+    let base_url = match site_options.base_url {
+        Some(explicit) => validate_base_url(explicit),
+        None => root_index_meta
+            .as_ref()
+            .and_then(|meta| meta.site_url.as_deref().or(meta.base_url.as_deref()))
+            .and_then(validate_base_url),
+    };
+
     let mut report = SiteReport {
         truncated,
         ..SiteReport::default()
     };
-    let mut written: Vec<(PathBuf, String)> = Vec::new();
+    let mut written: Vec<ExportedPage> = Vec::new();
+    let mut has_root_index = false;
+    let root_index_path = output.join("index.html");
 
     for note in notes {
         let Ok(relative) = note.strip_prefix(&vault) else {
@@ -82,7 +121,8 @@ pub fn export_site(vault_root: &Path, output_root: &Path) -> Result<SiteReport, 
                 .push(format!("{display}: unreadable or too large"));
             continue;
         };
-        let page = output.join(&relative).with_extension("html");
+        let relative_html = relative.with_extension("html");
+        let page = output.join(&relative_html);
         let Some(folder) = page.parent() else {
             continue;
         };
@@ -90,10 +130,20 @@ pub fn export_site(vault_root: &Path, output_root: &Path) -> Result<SiteReport, 
             report.skipped.push(format!("{display}: {error}"));
             continue;
         }
-        let title = note
+        let stem_title = note
             .file_stem()
             .map(|stem| stem.to_string_lossy().into_owned())
             .unwrap_or_else(|| display.clone());
+        let frontmatter = extract_frontmatter_metadata(&source);
+        let page_title = frontmatter.title.unwrap_or_else(|| stem_title.clone());
+        let is_root_index = page == root_index_path;
+        let derived_canonical = base_url
+            .as_deref()
+            .map(|base| page_url(base, &relative_html));
+        let page_meta = PageMetadata {
+            canonical_url: derived_canonical.as_deref(),
+            og_type: if is_root_index { "website" } else { "article" },
+        };
         let options = ExportOptions {
             asset_base: note.parent(),
             vault_root: Some(&vault),
@@ -106,7 +156,7 @@ pub fn export_site(vault_root: &Path, output_root: &Path) -> Result<SiteReport, 
             remote_media: false,
             max_embedded_bytes: None,
         };
-        let html = match render_document_with_options(&source, &title, &options) {
+        let html = match render_document_with_metadata(&source, &stem_title, &options, &page_meta) {
             Ok(html) => html,
             Err(error) => {
                 report.skipped.push(format!("{display}: {error:?}"));
@@ -117,21 +167,180 @@ pub fn export_site(vault_root: &Path, output_root: &Path) -> Result<SiteReport, 
             report.skipped.push(format!("{display}: {error}"));
             continue;
         }
+        if is_root_index {
+            has_root_index = true;
+        }
         report.pages += 1;
-        written.push((relative.with_extension("html"), title));
+        written.push(ExportedPage {
+            relative: relative_html,
+            title: page_title,
+            description: frontmatter.description,
+        });
     }
 
-    let site_title = vault
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
+    let site_title = root_index_meta
+        .as_ref()
+        .and_then(|meta| meta.title.clone())
+        .or_else(|| {
+            vault
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
         .unwrap_or_else(|| "Vault".to_owned());
-    let index = output.join("index.html");
-    let html = render_document(&index_markdown(&site_title, &written), &site_title)
-        .map_err(|e| SiteExportError::OutputUnwritable(format!("{e:?}")))?;
-    write_atomically(&index, html.as_bytes())
+    let site_description = root_index_meta
+        .as_ref()
+        .and_then(|meta| meta.description.clone());
+
+    let listing_relative = if has_root_index {
+        PathBuf::from("directory.html")
+    } else {
+        PathBuf::from("index.html")
+    };
+    let listing_path = output.join(&listing_relative);
+    let listing_canonical = base_url
+        .as_deref()
+        .map(|base| page_url(base, &listing_relative));
+    let listing_meta = PageMetadata {
+        canonical_url: listing_canonical.as_deref(),
+        og_type: "website",
+    };
+    let listing_html = render_document_with_metadata(
+        &index_markdown(&site_title, &written),
+        &site_title,
+        &ExportOptions::default(),
+        &listing_meta,
+    )
+    .map_err(|e| SiteExportError::OutputUnwritable(format!("{e:?}")))?;
+    write_atomically(&listing_path, listing_html.as_bytes())
         .map_err(|e| SiteExportError::OutputUnwritable(e.to_string()))?;
-    report.index = index;
+
+    let robots = render_robots_txt(base_url.as_deref());
+    write_atomically(&output.join("robots.txt"), robots.as_bytes())
+        .map_err(|e| SiteExportError::OutputUnwritable(e.to_string()))?;
+
+    let llms = render_llms_txt(
+        &site_title,
+        site_description.as_deref(),
+        &written,
+        has_root_index,
+        base_url.as_deref(),
+    );
+    write_atomically(&output.join("llms.txt"), llms.as_bytes())
+        .map_err(|e| SiteExportError::OutputUnwritable(e.to_string()))?;
+
+    if let Some(base) = base_url.as_deref() {
+        let sitemap = render_sitemap_xml(base, &written, has_root_index);
+        write_atomically(&output.join("sitemap.xml"), sitemap.as_bytes())
+            .map_err(|e| SiteExportError::OutputUnwritable(e.to_string()))?;
+    }
+
+    report.index = root_index_path;
     Ok(report)
+}
+
+fn find_root_index_metadata(vault: &Path, notes: &[PathBuf]) -> Option<crate::FrontmatterMetadata> {
+    let root_note = notes.iter().find(|note| {
+        note.strip_prefix(vault)
+            .ok()
+            .is_some_and(|rel| rel.with_extension("html") == Path::new("index.html"))
+    })?;
+    let source = read_note(root_note)?;
+    Some(extract_frontmatter_metadata(&source))
+}
+
+fn encoded_relative_href(relative: &Path) -> String {
+    relative
+        .components()
+        .map(|c| encode_path_component(&c.as_os_str().to_string_lossy()))
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn page_url(base_url: &str, relative_html: &Path) -> String {
+    if relative_html == Path::new("index.html") {
+        format!("{base_url}/")
+    } else {
+        format!("{base_url}/{}", encoded_relative_href(relative_html))
+    }
+}
+
+fn render_robots_txt(base_url: Option<&str>) -> String {
+    let mut out = String::from("User-agent: *\nAllow: /\n");
+    if let Some(base) = base_url {
+        out.push_str(&format!("\nSitemap: {base}/sitemap.xml\n"));
+    }
+    out
+}
+
+fn render_llms_txt(
+    site_title: &str,
+    site_description: Option<&str>,
+    pages: &[ExportedPage],
+    has_root_index: bool,
+    base_url: Option<&str>,
+) -> String {
+    let mut out = format!("# {site_title}\n");
+    if let Some(desc) = site_description {
+        out.push_str(&format!("\n> {desc}\n"));
+    }
+    out.push_str("\n## Pages\n\n");
+    for page in pages {
+        let destination = match base_url {
+            Some(base) => page_url(base, &page.relative),
+            None => encoded_relative_href(&page.relative),
+        };
+        match page.description.as_deref() {
+            Some(desc) => out.push_str(&format!("- [{}]({destination}): {desc}\n", page.title)),
+            None => out.push_str(&format!("- [{}]({destination})\n", page.title)),
+        }
+    }
+    if has_root_index {
+        let dir_rel = Path::new("directory.html");
+        let destination = match base_url {
+            Some(base) => page_url(base, dir_rel),
+            None => encoded_relative_href(dir_rel),
+        };
+        out.push_str(&format!(
+            "- [Directory]({destination}): Complete index of vault pages\n"
+        ));
+    }
+    out
+}
+
+fn render_sitemap_xml(base_url: &str, pages: &[ExportedPage], has_root_index: bool) -> String {
+    let mut out = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n",
+    );
+    if !has_root_index {
+        let root_loc = escape_xml(&format!("{base_url}/"));
+        out.push_str(&format!("  <url><loc>{root_loc}</loc></url>\n"));
+    }
+    for page in pages {
+        let loc = escape_xml(&page_url(base_url, &page.relative));
+        out.push_str(&format!("  <url><loc>{loc}</loc></url>\n"));
+    }
+    if has_root_index {
+        let dir_loc = escape_xml(&page_url(base_url, Path::new("directory.html")));
+        out.push_str(&format!("  <url><loc>{dir_loc}</loc></url>\n"));
+    }
+    out.push_str("</urlset>\n");
+    out
+}
+
+fn escape_xml(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(character),
+        }
+    }
+    out
 }
 
 /// Every Markdown note in the vault, sorted, skipping hidden folders,
@@ -216,21 +425,19 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// The front page: every note by folder, linking to its page.
-fn index_markdown(title: &str, pages: &[(PathBuf, String)]) -> String {
+fn index_markdown(title: &str, pages: &[ExportedPage]) -> String {
     let mut folders: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-    for (relative, name) in pages {
-        let folder = relative
+    for page in pages {
+        let folder = page
+            .relative
             .parent()
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_default();
-        let href: Vec<String> = relative
-            .components()
-            .map(|c| encode_path_component(&c.as_os_str().to_string_lossy()))
-            .collect();
+        let href = encoded_relative_href(&page.relative);
         folders
             .entry(folder)
             .or_default()
-            .push((escape_markdown(name), href.join("/")));
+            .push((escape_markdown(&page.title), href));
     }
     let mut markdown = format!("# {}\n\n", escape_markdown(title));
     markdown.push_str(&format!(
