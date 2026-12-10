@@ -21,6 +21,8 @@ fn generate_header() {
 
     println!("cargo:rerun-if-changed=src/ffi.rs");
     println!("cargo:rerun-if-changed=crates/markdev-md/src/model.rs");
+    println!("cargo:rerun-if-changed=crates/markdev-html/src/svg.rs");
+    println!("cargo:rerun-if-changed=crates/markdev-html/src/url_policy.rs");
     println!("cargo:rerun-if-changed=cbindgen.toml");
 
     if let Err(e) = std::fs::create_dir_all(out.parent().expect("include dir")) {

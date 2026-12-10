@@ -2,10 +2,59 @@
 //  LinkClick.swift
 //  MarkDevKit
 //
-//  Pure classification of an editor link click — what to do, not how.
+//  Pure classification of an editor link click — backed by the canonical
+//  Rust URL scheme policy over C FFI.
 //
 
 import Foundation
+
+#if canImport(CMarkDev)
+    import CMarkDev
+#endif
+
+/// Canonical URL scheme classification backed by Rust (`md_url_classify`).
+public enum URLPolicyClass: UInt8, Equatable, Sendable {
+    case disallowed = 0
+    case externalHttp = 1
+    case externalAction = 2
+    case protocolRelative = 3
+    case fragment = 4
+    case documentPath = 5
+    case fileUrl = 6
+    case internalWiki = 7
+    case internalFootnote = 8
+}
+
+/// Shared URL scheme policy delegating directly to the Rust core over FFI.
+public enum URLPolicy {
+    /// Classifies `raw` under the canonical MarkDev URL scheme policy.
+    public static func classify(_ raw: String) -> URLPolicyClass {
+        #if canImport(CMarkDev)
+            let utf8 = Array(raw.utf8)
+            let code: UInt8 = utf8.withUnsafeBufferPointer { buffer in
+                md_url_classify(buffer.baseAddress, UInt(buffer.count))
+            }
+            switch code {
+            case UInt8(MDURL_CLASS_EXTERNAL_HTTP): return .externalHttp
+            case UInt8(MDURL_CLASS_EXTERNAL_ACTION): return .externalAction
+            case UInt8(MDURL_CLASS_PROTOCOL_RELATIVE): return .protocolRelative
+            case UInt8(MDURL_CLASS_FRAGMENT): return .fragment
+            case UInt8(MDURL_CLASS_DOCUMENT_PATH): return .documentPath
+            case UInt8(MDURL_CLASS_FILE_URL): return .fileUrl
+            case UInt8(MDURL_CLASS_INTERNAL_WIKI): return .internalWiki
+            case UInt8(MDURL_CLASS_INTERNAL_FOOTNOTE): return .internalFootnote
+            default: return .disallowed
+            }
+        #else
+            return .disallowed
+        #endif
+    }
+
+    /// Whether `href` is permitted on an inline HTML `<a>` anchor parsed by ``HTMLFlow``.
+    public static func isAllowedAnchorHref(_ href: String) -> Bool {
+        classify(href) != .disallowed
+    }
+}
 
 /// What ``MarkdownTextView.clicked(onLink:at:)`` should do with a URL.
 public enum LinkClick: Equatable, Sendable {
@@ -15,50 +64,39 @@ public enum LinkClick: Equatable, Sendable {
     case footnote(String)
     /// In-document jump — `#heading` only, never a path.
     case heading(String)
-    /// Scheme-less relative path, or `file:` that the workspace must resolve.
+    /// Scheme-less relative path, or local `file:` that the workspace must resolve.
     case document(String)
-    /// `http` / `https` / `mailto` / `tel`, or any other residual scheme.
+    /// Approved external URL (`http`, `https`, `mailto`, `tel`, or protocol-relative).
     case external
+    /// Unapproved or unsafe URL scheme that must never be forwarded to AppKit.
+    case blocked
 }
 
 extension LinkClick {
     /// Classifies `url` without side effects — tests exercise this directly.
     public static func classify(_ url: URL) -> LinkClick {
-        if url.scheme == MarkdownStyler.wikiLinkScheme {
+        switch URLPolicy.classify(url.absoluteString) {
+        case .internalWiki:
             let target = (url.host(percentEncoded: false) ?? url.absoluteString)
                 .replacingOccurrences(of: "\(MarkdownStyler.wikiLinkScheme)://", with: "")
             return .wiki(target.removingPercentEncoding ?? target)
-        }
-
-        if url.scheme == MarkdownStyler.footnoteScheme {
+        case .internalFootnote:
             let target = (url.host(percentEncoded: false) ?? url.absoluteString)
                 .replacingOccurrences(of: "\(MarkdownStyler.footnoteScheme)://", with: "")
             return .footnote(target.removingPercentEncoding ?? target)
-        }
-
-        if isHeadingOnly(url) {
-            let anchor = headingAnchor(from: url)
-            return .heading(anchor)
-        }
-
-        let absolute = url.absoluteString
-        // Protocol-relative URLs are not vault paths.
-        if absolute.hasPrefix("//") {
-            return .external
-        }
-
-        let scheme = url.scheme?.lowercased()
-        if scheme == nil || scheme == "file" {
+        case .fragment:
+            return .heading(headingAnchor(from: url))
+        case .documentPath:
+            if isHeadingOnly(url) {
+                return .heading(headingAnchor(from: url))
+            }
             return .document(documentDestination(from: url))
-        }
-
-        switch scheme {
-        case "http", "https", "mailto", "tel":
+        case .fileUrl:
+            return .document(documentDestination(from: url))
+        case .externalHttp, .externalAction, .protocolRelative:
             return .external
-        default:
-            // Residual junk schemes (`foo:bar`) still go to AppKit; only
-            // scheme-less paths were the -50 failure this exists to stop.
-            return .external
+        case .disallowed:
+            return .blocked
         }
     }
 

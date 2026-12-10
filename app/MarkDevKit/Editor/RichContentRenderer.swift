@@ -1582,7 +1582,22 @@ public final class RichContentRenderer {
                 key: key)
         }
 
-        guard let image = NSImage(data: snapshot.data) else {
+        let vectorData: Data
+        if BoundedVectorImageFormat(filenameExtension: url.pathExtension) == .svg {
+            guard let sanitized = BoundedSVGValidator.sanitize(
+                snapshot.data,
+                maximumBytes: Self.maxVectorBytes)
+            else {
+                let failure = RenderFailure(reason: "Unreadable image: \(url.lastPathComponent)")
+                store(failure, for: key)
+                return .failure(failure)
+            }
+            vectorData = sanitized
+        } else {
+            vectorData = snapshot.data
+        }
+
+        guard let image = NSImage(data: vectorData) else {
             let failure = RenderFailure(reason: "Unreadable image: \(url.lastPathComponent)")
             store(failure, for: key)
             return .failure(failure)
@@ -2025,9 +2040,9 @@ public final class RichContentRenderer {
     private static func detectedType(in data: Data, matches url: URL) -> Bool {
         let vector = BoundedVectorImageFormat(filenameExtension: url.pathExtension)
         if vector == .svg {
-            return BoundedSVGValidator.identifiesSVG(
+            return BoundedSVGValidator.sanitize(
                 data,
-                maximumBytes: maxVectorBytes)
+                maximumBytes: maxVectorBytes) != nil
         }
         let options = [kCGImageSourceShouldCache: false] as CFDictionary
         guard let source = CGImageSourceCreateWithData(data as CFData, options),
