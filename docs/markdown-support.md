@@ -32,7 +32,20 @@ Smart punctuation is disabled so text offsets remain faithful to the source. The
 
 Wikilink anchor navigation resolves supported headings and Obsidian block ids (`[[Note#^id]]`, `[[#^id]]`); see [vault resolution](vault-and-graph.md).
 
+## Dialects
+
+`markdev-md` and `markdev-html` expose an explicit two-mode `Dialect` enum so callers can choose between Obsidian vault semantics and portable GitHub-flavored Markdown:
+
+| Dialect | Default | Enabled syntax |
+| --- | --- | --- |
+| `Dialect::ObsidianVault` | Yes (`#[default]`) | Full CommonMark + GFM (tables, strikethrough, footnotes, `- [ ]`/`- [x]` task lists, GitHub alerts, math, definition lists, YAML/TOML frontmatter) **plus** all [Obsidian syntax](#obsidian-syntax) below: wikilinks (`[[Note]]`, `![[embed]]`), `%%comments%%`, `^[inline footnotes]`, `==highlights==`, `#tags`, `^block-id` anchors, custom task statuses (`- [/]`, `- [-]`, etc.), and `\|300` / `\|300x200` image size suffixes. |
+| `Dialect::StrictGfm` | Opt-in (`parse_checked_with_dialect`, `Document::try_from_str_with_dialect`, `ExportOptions::dialect`) | Portable CommonMark + GFM (tables, strikethrough, footnotes, standard `- [ ]`/`- [x]` task lists, GitHub alerts `> [!NOTE]` through `> [!CAUTION]`, math, definition lists, YAML/TOML frontmatter). Disables `ENABLE_WIKILINKS` and skips all Obsidian-only passes so literal `%%...%%`, `^block-id`, `^[text]`, `#word`, `==text==`, `- [/]`, `[[wikilink]]`, and `\|300` image alt text are preserved untouched. |
+
+MarkDev's editor and default HTML exports use `Dialect::ObsidianVault` for full Obsidian vault compatibility. Embedders rendering portable Git repository Markdown or commit messages (such as Waylode) select `Dialect::StrictGfm`.
+
 ## Obsidian syntax
+
+The rules below apply under `Dialect::ObsidianVault` (and are skipped under `Dialect::StrictGfm`, except for GitHub alerts):
 
 | Syntax | In the editor | In HTML export |
 | --- | --- | --- |

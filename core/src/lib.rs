@@ -31,4 +31,7 @@ pub use markdev_html::site;
 pub use markdev_md as md;
 pub use markdev_vault as vault;
 
-pub use md::{parse_checked, BlockKind, ParseError, ParseResult, SpanKind};
+pub use md::{
+    parse_checked, parse_checked_with_dialect, BlockKind, Dialect, ParseError, ParseResult,
+    SpanKind,
+};
