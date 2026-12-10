@@ -80,16 +80,21 @@ mod tests {
 
         let canonical = signing_message("PUT", &uri, 1_700_000_000_123, body).unwrap();
         let canonical_str = String::from_utf8(canonical).unwrap();
-        let expected_hash =
-            "93a23971a914e5eacbf0a8d25154cda309c3c1c72fbb9914d47c60f3cb681588";
+        let expected_hash = "93a23971a914e5eacbf0a8d25154cda309c3c1c72fbb9914d47c60f3cb681588";
         assert_eq!(
             canonical_str,
             format!("PUT\n/v1/sync/markdev-personal/snapshots\n1700000000123\n{expected_hash}")
         );
 
-        let headers =
-            sign_request(keys.signing_key(), "dev_mac_01", "PUT", &uri, 1_700_000_000_123, body)
-                .unwrap();
+        let headers = sign_request(
+            keys.signing_key(),
+            "dev_mac_01",
+            "PUT",
+            &uri,
+            1_700_000_000_123,
+            body,
+        )
+        .unwrap();
         let pairs = headers.pairs();
         assert_eq!(pairs[0], (DEVICE_HEADER, "dev_mac_01".to_string()));
         assert_eq!(pairs[1], (TIMESTAMP_HEADER, "1700000000123".to_string()));
@@ -504,7 +509,10 @@ mod tests {
             "",
         ] {
             assert!(
-                matches!(validate_vault_rel_path(bad), Err(SyncError::PathTraversal(_))),
+                matches!(
+                    validate_vault_rel_path(bad),
+                    Err(SyncError::PathTraversal(_))
+                ),
                 "expected PathTraversal for {bad:?}"
             );
         }
@@ -638,8 +646,7 @@ mod tests {
         let local_non_overlap = "# Daily Note (Edited Title)\nLine 1\nLine 2\nLine 3\n";
         let remote_non_overlap = "# Daily Note\nLine 1\nLine 2\nLine 3 (Footer Added)\n";
 
-        let merged =
-            try_three_way_merge(base_text, local_non_overlap, remote_non_overlap).unwrap();
+        let merged = try_three_way_merge(base_text, local_non_overlap, remote_non_overlap).unwrap();
         assert_eq!(
             merged,
             "# Daily Note (Edited Title)\nLine 1\nLine 2\nLine 3 (Footer Added)\n"
@@ -677,11 +684,8 @@ mod tests {
         base_contents.insert("Note.md".to_string(), base_text.as_bytes().to_vec());
 
         // Pre-populate the base conflict copy path so S3 O_EXCL collision fallback is exercised!
-        let first_conflict_name = conflict_copy_path(
-            "Note.md",
-            "dev_ipad",
-            &snap.upserted[0].blake3_hex,
-        );
+        let first_conflict_name =
+            conflict_copy_path("Note.md", "dev_ipad", &snap.upserted[0].blake3_hex);
         fs::write(
             local_dir.path().join(&first_conflict_name),
             "USER PREVIOUSLY EDITED CONFLICT COPY — MUST NOT BE OVERWRITTEN",
@@ -750,7 +754,10 @@ mod tests {
             deleted: Vec::new(),
         };
         let raw_dup = serde_json::to_vec(&dup_snap).unwrap();
-        assert!(matches!(decode_snapshot(&raw_dup), Err(SyncError::PathCollision(_))));
+        assert!(matches!(
+            decode_snapshot(&raw_dup),
+            Err(SyncError::PathCollision(_))
+        ));
         let tmp = TempDir::new().unwrap();
         assert!(matches!(
             apply_snapshot_to_vault(tmp.path(), &dup_snap, None, None),
@@ -771,7 +778,10 @@ mod tests {
             deleted: Vec::new(),
         };
         let raw_col = serde_json::to_vec(&collide_snap).unwrap();
-        assert!(matches!(decode_snapshot(&raw_col), Err(SyncError::PathCollision(_))));
+        assert!(matches!(
+            decode_snapshot(&raw_col),
+            Err(SyncError::PathCollision(_))
+        ));
         assert!(matches!(
             apply_snapshot_to_vault(tmp.path(), &collide_snap, None, None),
             Err(SyncError::PathCollision(_))
@@ -791,7 +801,9 @@ mod tests {
         let raw_both = serde_json::to_vec(&both_snap).unwrap();
         assert!(matches!(
             decode_snapshot(&raw_both),
-            Err(SyncError::Malformed("path listed in both deleted and manifest"))
+            Err(SyncError::Malformed(
+                "path listed in both deleted and manifest"
+            ))
         ));
     }
 
