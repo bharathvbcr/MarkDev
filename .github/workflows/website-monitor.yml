@@ -1,0 +1,32 @@
+name: Website Monitor
+
+on:
+  schedule:
+    - cron: "0 9 * * *"
+  workflow_dispatch:
+    inputs:
+      base_url:
+        description: "Base URL to verify"
+        required: false
+        default: "https://markdev.vbcr.dev"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: website-monitor
+  cancel-in-progress: true
+
+jobs:
+  synthetic-check:
+    name: Verify live markdev.vbcr.dev routing and canonicals
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Run synthetic live site check
+        env:
+          BASE_URL: ${{ inputs.base_url || 'https://markdev.vbcr.dev' }}
+        run: python3 tools/docs/check_live_site.py --base-url "$BASE_URL"

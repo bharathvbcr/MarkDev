@@ -376,6 +376,10 @@ ci: ci-local
 
 check-site:
     python3 tools/docs/check_site.py
+    python3 -m unittest discover -s tools/docs -p 'test_*.py' -v
+
+check-live-site $URL="https://markdev.vbcr.dev":
+    python3 tools/docs/check_live_site.py --base-url "$URL"
 
 # Validate every DevCouncil 7-layer specification under specs/. Needs the
 # `devcouncil` binary on PATH and fails loudly without it; local only, since

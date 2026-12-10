@@ -1,0 +1,23 @@
+# MarkDev
+
+> Native macOS Markdown workspace with live preview, connected local notes, split panes, and an integrated terminal.
+
+Canonical site: https://markdev.vbcr.dev/
+Source repository: https://github.com/bharathvbcr/MarkDev
+
+## Product Overview
+
+- Native macOS 26+ app built with SwiftUI, AppKit, TextKit 2, and a Rust core.
+- Source, Live Preview, and Reading modes operate on ordinary local Markdown files.
+- Supports CommonMark, tables, task lists, LaTeX math, supported Mermaid diagrams, local images, wikilinks, backlinks, and a filtered link graph.
+- Optional writing assistance via on-device Apple Intelligence or a separately installed MANVI harness.
+
+## Documentation
+
+- [User Guide](https://github.com/bharathvbcr/MarkDev/blob/main/docs/user-guide.md): Opening notes, saving vaults, and daily workflows.
+- [Markdown Support](https://github.com/bharathvbcr/MarkDev/blob/main/docs/markdown-support.md): Supported syntax, Obsidian extensions, and compatibility limits.
+- [Vault and Graph](https://github.com/bharathvbcr/MarkDev/blob/main/docs/vault-and-graph.md): Wikilinks, backlinks, unlinked mentions, and graph filtering.
+- [Getting Started (Build from Source)](https://github.com/bharathvbcr/MarkDev/blob/main/docs/getting-started.md): Toolchain requirements, architecture, and build instructions.
+- [Troubleshooting](https://github.com/bharathvbcr/MarkDev/blob/main/docs/troubleshooting.md): Common issues, Quick Look checks, and local diagnostics.
+- [Releases](https://github.com/bharathvbcr/MarkDev/blob/main/docs/releases/README.md): Release history, CPU architecture support, and signing notes.
+- [Security Policy](https://github.com/bharathvbcr/MarkDev/blob/main/SECURITY.md): Local file boundaries, terminal permissions, and vulnerability reporting.

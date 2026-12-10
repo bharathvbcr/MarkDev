@@ -1,0 +1,44 @@
+name: Website Static Artifact
+
+on:
+  push:
+    branches: [ "main" ]
+    paths:
+      - "website/**"
+      - "tools/docs/check_site.py"
+      - "tools/docs/check_live_site.py"
+      - "tools/docs/test_check_live_site.py"
+      - ".github/workflows/website-publish.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: website-publish-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package-website:
+    name: Validate and package website static artifact
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Validate static website and synthetic check tests
+        run: |
+          python3 tools/docs/check_site.py
+          python3 -m unittest discover -s tools/docs -p 'test_*.py' -v
+      - name: Stage publishable static website bundle
+        run: |
+          mkdir -p dist/website
+          cp website/index.html website/404.html website/styles.css website/site.js \
+             website/robots.txt website/sitemap.xml website/llms.txt dist/website/
+      - name: Upload static website artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: markdev-website
+          path: dist/website
+          retention-days: 30

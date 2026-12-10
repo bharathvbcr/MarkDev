@@ -1,6 +1,7 @@
 # MarkDev product website
 
-A standalone static product site: `index.html`, `styles.css`, and `site.js`.
+A standalone static product site: `index.html`, `404.html`, `styles.css`,
+`site.js`, `robots.txt`, `sitemap.xml`, and `llms.txt`.
 It is separate from MarkDev.app and requires no framework, package install,
 external fonts, analytics, or build step.
 
@@ -78,11 +79,60 @@ signing status. Do not describe a source version as a downloadable release.
 The brand is a text wordmark with a typographic chevron, not a replacement app
 icon. Native app/document icon geometry remains owned by `MarkDevLogo.swift`.
 
-## Publishing
+## Publishing and edge routing
 
-No hosting provider or production domain is configured. Deploy the contents of
-`website/` to an authorized static host; preserve relative asset paths so both
-root and subdirectory hosting work. Publish the linked documentation first.
-Once a real URL is selected, add its canonical/Open Graph URL metadata and
-verify live assets, links, HTTPS, and mobile layout. Local preview does not
-establish a deployed website.
+Production traffic for `https://markdev.vbcr.dev/` is split across two
+repositories with explicit ownership boundaries:
+
+- **`bharathvbcr/MarkDev` (this repository)** owns the static site source in
+  `website/`, host-scoped metadata (`robots.txt`, `sitemap.xml`, `llms.txt`,
+  `404.html`, and canonical/Open Graph tags in `index.html`), static validation
+  (`tools/docs/check_site.py`), static artifact packaging
+  (`.github/workflows/website-publish.yml`), and scheduled synthetic monitoring
+  (`.github/workflows/website-monitor.yml`).
+- **External `vbcr.dev` edge router** (lives outside `bharathvbcr/MarkDev`) owns
+  DNS, TLS, analytics governance, and host-based routing across `*.vbcr.dev`
+  (`bharath.vbcr.dev`, `waylode.vbcr.dev`, and `markdev.vbcr.dev`).
+
+### Static artifact publish target
+
+Pushes to `main` touching `website/` (or manual `workflow_dispatch` runs of
+`website-publish.yml`) validate the site and package the publishable files
+(`index.html`, `404.html`, `styles.css`, `site.js`, `robots.txt`,
+`sitemap.xml`, `llms.txt`) into the `markdev-website` static artifact for sync
+to the static origin bucket/storage proxied by the `vbcr.dev` edge router.
+Preserve relative asset paths so both root and subdirectory hosting work, and
+publish any newly linked repository documentation on `main` first.
+
+### Edge router contract (`vbcr.dev`)
+
+When configuring or updating the shared `vbcr.dev` edge router (for example, a
+Cloudflare Worker or reverse-proxy virtual host):
+
+1. Match `Host: markdev.vbcr.dev` explicitly **before** any wildcard
+   `*.vbcr.dev` portfolio SPA rule so `bharath.vbcr.dev` and `waylode.vbcr.dev`
+   continue routing unchanged.
+2. Proxy `markdev.vbcr.dev` requests to the stable published `website/` static
+   origin—never hardcode ephemeral branch or commit URLs inside the edge router
+   so `website/` updates propagate cleanly.
+3. **Disable SPA fallback rewriting** for `markdev.vbcr.dev`: unmapped paths
+   (such as `/markdev` or `/waylode`) must return HTTP `404` with the body of
+   `website/404.html`, never HTTP `200` with the portfolio SPA shell.
+4. Serve `robots.txt`, `sitemap.xml`, and `llms.txt` directly from the MarkDev
+   static origin with `https://markdev.vbcr.dev/` canonicals and zero
+   `bharath.vbcr.dev` directives.
+
+### Cross-repository coordination and verification
+
+After syncing a `website/` publish or changing the `vbcr.dev` edge router, run
+the synthetic check against production:
+
+```sh
+just check-live-site
+```
+
+This runs `tools/docs/check_live_site.py` (also executed daily by
+`.github/workflows/website-monitor.yml`) and fails if `markdev.vbcr.dev`
+reverts to serving `bharath.vbcr.dev` content, portfolio canonicals, or HTTP
+200 SPA fallbacks on `/markdev` or `/waylode`. Local preview (`just website`)
+does not establish a deployed website.

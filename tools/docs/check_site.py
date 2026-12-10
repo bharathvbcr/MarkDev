@@ -1,14 +1,17 @@
-"""Check the static site's local links and its canonical repository doc targets."""
+"""Check the static site's local links, host-scoped metadata, and canonical repository doc targets."""
 
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 import re
 import sys
+import xml.etree.ElementTree as ET
 
 
 ROOT = Path(__file__).resolve().parents[2]
 SITE = ROOT / "website"
+CANONICAL_ORIGIN = "https://markdev.vbcr.dev/"
+FORBIDDEN_HOST = "bharath.vbcr.dev"
 
 
 class Page(HTMLParser):
@@ -20,6 +23,8 @@ class Page(HTMLParser):
         self.tags = []
         self.title = False
         self.in_title = False
+        self.canonical_urls = []
+        self.og_urls = []
         self.feed(body)
         self.close()
 
@@ -27,6 +32,10 @@ class Page(HTMLParser):
         attrs = dict(attrs)
         self.tags.append(tag)
         self.in_title = tag == "title" or self.in_title
+        if tag == "link" and attrs.get("rel") == "canonical" and "href" in attrs:
+            self.canonical_urls.append(attrs["href"])
+        if tag == "meta" and attrs.get("property") == "og:url" and "content" in attrs:
+            self.og_urls.append(attrs["content"])
         if "id" in attrs:
             value = attrs["id"]
             if value in self.ids:
@@ -45,6 +54,46 @@ class Page(HTMLParser):
             self.title = True
 
 
+def check_host_scoped_files(errors):
+    required_files = ("index.html", "404.html", "robots.txt", "sitemap.xml", "llms.txt")
+    for name in required_files:
+        path = SITE / name
+        if not path.is_file():
+            errors.append(f"Missing required website file: website/{name}")
+            continue
+        text = path.read_text()
+        if FORBIDDEN_HOST in text.lower():
+            errors.append(f"{name}: contains forbidden portfolio host {FORBIDDEN_HOST}")
+
+    robots = SITE / "robots.txt"
+    if robots.is_file():
+        robots_text = robots.read_text()
+        expected_sitemap = f"Sitemap: {CANONICAL_ORIGIN}sitemap.xml"
+        if expected_sitemap not in robots_text:
+            errors.append(f"robots.txt: missing {expected_sitemap!r}")
+
+    sitemap = SITE / "sitemap.xml"
+    if sitemap.is_file():
+        try:
+            tree = ET.fromstring(sitemap.read_text())
+        except ET.ParseError as exc:
+            errors.append(f"sitemap.xml: invalid XML ({exc})")
+        else:
+            locs = [
+                (elem.text or "").strip()
+                for elem in tree.iter()
+                if elem.tag.endswith("loc")
+            ]
+            if CANONICAL_ORIGIN not in locs:
+                errors.append(f"sitemap.xml: missing <loc>{CANONICAL_ORIGIN}</loc>")
+
+    llms = SITE / "llms.txt"
+    if llms.is_file():
+        llms_text = llms.read_text()
+        if "MarkDev" not in llms_text or CANONICAL_ORIGIN not in llms_text:
+            errors.append(f"llms.txt: must reference MarkDev and {CANONICAL_ORIGIN}")
+
+
 def main():
     errors = []
     pages = sorted(SITE.glob("*.html"))
@@ -57,6 +106,11 @@ def main():
             errors.append(f"{path.name}: duplicate IDs {page.duplicates}")
         if not page.title or page.tags.count("h1") != 1 or page.tags.count("main") != 1:
             errors.append(f"{path.name}: needs a title, one h1, and one main landmark")
+        if path.name == "index.html":
+            if CANONICAL_ORIGIN not in page.canonical_urls:
+                errors.append(f"{path.name}: missing canonical link {CANONICAL_ORIGIN}")
+            if CANONICAL_ORIGIN not in page.og_urls:
+                errors.append(f"{path.name}: missing og:url {CANONICAL_ORIGIN}")
         for raw in page.links:
             if not raw:
                 errors.append(f"{path.name}: empty link")
@@ -86,6 +140,7 @@ def main():
                     continue
                 if fragment not in ids:
                     errors.append(f"{path.name}: missing fragment {raw}")
+    check_host_scoped_files(errors)
     if errors:
         print("\n".join(errors), file=sys.stderr)
         return 1
