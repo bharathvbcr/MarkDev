@@ -617,4 +617,90 @@ final class TableStressTests: XCTestCase {
             before, after,
             "cells are styled with the theme's font; a theme change must re-measure them")
     }
+
+    func testWideOverflowingTableSignalsClippingAndFittingTableDoesNot() {
+        let word = String(repeating: "W", count: 120)
+        let narrow = view("Intro.\n\n| a | b |\n|---|---|\n| \(word) | y |\n", width: 180)
+        let narrowRows = rowFragments(in: narrow).compactMap(\.row)
+        XCTAssertFalse(narrowRows.isEmpty)
+        for row in narrowRows {
+            XCTAssertTrue(row.grid.overflows)
+            XCTAssertTrue(row.isClipped, "overflowing table rows must signal clipping")
+        }
+
+        let wide = view("Intro.\n\n| a | b |\n|---|---|\n| short | text |\n", width: 600)
+        let wideRows = rowFragments(in: wide).compactMap(\.row)
+        XCTAssertFalse(wideRows.isEmpty)
+        for row in wideRows {
+            XCTAssertFalse(row.grid.overflows)
+            XCTAssertFalse(row.isClipped, "fitting table rows must not signal clipping")
+        }
+    }
+
+    func testTableCellSpansSurvivePreFilteringWhenOverlappingFromBeforeRange() throws {
+        let source = "Intro.\n\n| Col |\n|---|\n| cell |\n"
+        let nsSource = source as NSString
+        let parsed = ParsedDocument.parse(source)
+        let table = try XCTUnwrap(parsed.tables.first)
+        let bodyRow = try XCTUnwrap(parsed.blocks.first { $0.kind == .tableRow })
+        let cellRange = nsSource.range(of: "cell")
+
+        // A span starting before the table that overlaps into the cell must be
+        // retained by table-scoped pre-filtering and clipped to the cell.
+        let overlappingSpan = StyleSpan(
+            range: NSRange(location: 0, length: NSMaxRange(cellRange)),
+            kind: .inlineCode,
+            depth: 0,
+            data: 0)
+        let augmented = ParsedDocument(
+            spans: [overlappingSpan] + parsed.spans,
+            markers: parsed.markers,
+            blocks: parsed.blocks,
+            strings: parsed.strings)
+
+        let resolver = TableLayoutResolver()
+        let layout = try XCTUnwrap(resolver.layout(
+            forRowAt: bodyRow.range,
+            inTable: table,
+            document: augmented,
+            text: nsSource,
+            availableWidth: 400,
+            theme: .standard,
+            ink: .black))
+        XCTAssertFalse(
+            layout.cells[0].pills.isEmpty,
+            "an inline span starting before the table/cell must still style the overlapping cell")
+    }
+
+    func testTableSolvingScalesLinearlyWithUnrelatedDocumentSpans() throws {
+        func solveTime(noiseParagraphs: Int) throws -> TimeInterval {
+            let noise = String(repeating: "Some **bold** and `code` and *italic* prose.\n\n", count: noiseParagraphs)
+            let tableText = "| A | B | C | D |\n|---|---|---|---|\n"
+                + String(repeating: "| **one** | `two` | *three* | four |\n", count: 40)
+            let source = noise + tableText
+            let document = ParsedDocument.parse(source)
+            let table = try XCTUnwrap(document.tables.last)
+            let row = try XCTUnwrap(document.blocks.last { $0.kind == .tableRow })
+            let resolver = TableLayoutResolver()
+            let nsSource = source as NSString
+            let start = CFAbsoluteTimeGetCurrent()
+            let layout = resolver.layout(
+                forRowAt: row.range,
+                inTable: table,
+                document: document,
+                text: nsSource,
+                availableWidth: 600,
+                theme: .standard,
+                ink: .black)
+            let elapsed = CFAbsoluteTimeGetCurrent() - start
+            XCTAssertNotNil(layout)
+            return elapsed
+        }
+
+        let small = try solveTime(noiseParagraphs: 20)
+        let large = try solveTime(noiseParagraphs: 800)
+        XCTAssertLessThan(
+            large, max(small * 6, 0.25),
+            "table layout should not degrade quadratically with spans outside the table")
+    }
 }

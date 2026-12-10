@@ -275,12 +275,22 @@ struct TableRowLayout: Sendable {
     let height: CGFloat
     let isHeader: Bool
     let isLast: Bool
+    /// Whether the solved grid exceeded the available width and its trailing
+    /// edge clips against the row's container.
+    let isClipped: Bool
 
-    init(grid: TableGrid, cells: [TableCellDrawing], isHeader: Bool, isLast: Bool) {
+    init(
+        grid: TableGrid,
+        cells: [TableCellDrawing],
+        isHeader: Bool,
+        isLast: Bool,
+        isClipped: Bool? = nil
+    ) {
         self.grid = grid
         self.cells = cells
         self.isHeader = isHeader
         self.isLast = isLast
+        self.isClipped = isClipped ?? grid.overflows
         // An empty row is still a row: it keeps a line's worth of height so a
         // blank row in the source reads as a blank row rather than as a rule
         // drawn on top of the row below it.
@@ -537,6 +547,19 @@ final class TableLayoutResolver {
         var index = Self.firstBlockIndex(atOrAfter: table.range.location, in: document.blocks)
         let tableEnd = NSMaxRange(table.range)
 
+        // Pre-filter spans and markers to `table.range` once per table rather
+        // than scanning the entire document for every cell. `spanIndices` and
+        // `markerIndices` widen backwards via prefix-max-end so spans starting
+        // before the table or a cell that overlap it are preserved.
+        let tableSpans = document.spans[document.spanIndices(overlapping: table.range)].filter {
+            NSIntersectionRange($0.range, table.range).length > 0
+        }
+        let tableMarkers = document.markers[document.markerIndices(overlapping: table.range)].filter {
+            NSIntersectionRange($0.range, table.range).length > 0
+        }
+        let tableDocument = ParsedDocument(
+            spans: tableSpans, markers: tableMarkers, blocks: [], strings: document.strings)
+
         var rowRanges: [NSRange] = []
         var sourcesByRow: [[CellSource]] = []
         var alignments = [TableAlignment](repeating: .auto, count: columnCount)
@@ -562,7 +585,7 @@ final class TableLayoutResolver {
                     !sourcesByRow.isEmpty
                 else { continue }
                 sourcesByRow[sourcesByRow.count - 1][column] = cellSource(
-                    block.range, in: text, document: document)
+                    block.range, in: text, tableDocument: tableDocument)
                 if let alignment = block.tableAlignment, alignment != .auto {
                     alignments[column] = alignment
                 }
@@ -614,7 +637,8 @@ final class TableLayoutResolver {
                         ink: ink)
                 },
                 isHeader: rowIndex == headerIndex,
-                isLast: rowIndex == styled.count - 1
+                isLast: rowIndex == styled.count - 1,
+                isClipped: grid.overflows
             )
         }
         return Solved(rows: rows, rowRanges: rowRanges)
@@ -647,7 +671,7 @@ final class TableLayoutResolver {
         text: "", document: .empty, spans: [], markers: [])
 
     private func cellSource(
-        _ range: NSRange, in text: NSString, document: ParsedDocument
+        _ range: NSRange, in text: NSString, tableDocument: ParsedDocument
     ) -> CellSource {
         var start = min(max(range.location, 0), text.length)
         var end = min(NSMaxRange(range), text.length)
@@ -656,24 +680,26 @@ final class TableLayoutResolver {
         guard end > start else { return Self.emptyCellSource }
 
         let absolute = NSRange(location: start, length: end - start)
-        let localSpans = document.spans.compactMap { span -> StyleSpan? in
-            let clipped = NSIntersectionRange(span.range, absolute)
-            guard clipped.length > 0 else { return nil }
-            return StyleSpan(
-                range: NSRange(
-                    location: clipped.location - absolute.location, length: clipped.length),
-                kind: span.kind, depth: span.depth, data: span.data)
-        }
-        let localMarkers = document.markers.compactMap { marker -> SyntaxMarker? in
-            let clipped = NSIntersectionRange(marker.range, absolute)
-            guard clipped.length > 0 else { return nil }
-            return SyntaxMarker(
-                range: NSRange(
-                    location: clipped.location - absolute.location, length: clipped.length),
-                block: 0)
-        }
+        let localSpans = tableDocument.spans[tableDocument.spanIndices(overlapping: absolute)]
+            .compactMap { span -> StyleSpan? in
+                let clipped = NSIntersectionRange(span.range, absolute)
+                guard clipped.length > 0 else { return nil }
+                return StyleSpan(
+                    range: NSRange(
+                        location: clipped.location - absolute.location, length: clipped.length),
+                    kind: span.kind, depth: span.depth, data: span.data)
+            }
+        let localMarkers = tableDocument.markers[tableDocument.markerIndices(overlapping: absolute)]
+            .compactMap { marker -> SyntaxMarker? in
+                let clipped = NSIntersectionRange(marker.range, absolute)
+                guard clipped.length > 0 else { return nil }
+                return SyntaxMarker(
+                    range: NSRange(
+                        location: clipped.location - absolute.location, length: clipped.length),
+                    block: 0)
+            }
         let localDocument = ParsedDocument(
-            spans: localSpans, markers: localMarkers, blocks: [], strings: document.strings)
+            spans: localSpans, markers: localMarkers, blocks: [], strings: tableDocument.strings)
         let spanKeys = localSpans.map { span in
             SpanKey(
                 range: RangeKey(location: span.range.location, length: span.range.length),

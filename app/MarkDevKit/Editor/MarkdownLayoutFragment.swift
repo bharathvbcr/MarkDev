@@ -1404,6 +1404,21 @@ extension MarkdownLayoutFragment {
     private func drawTableCells(
         _ row: TableRowLayout, in context: CGContext, within rect: CGRect
     ) {
+        if row.isClipped {
+            context.saveGState()
+            context.clip(to: rect)
+        }
+        defer {
+            if row.isClipped {
+                context.restoreGState()
+                if let palette {
+                    context.setFillColor(palette.tableBorder)
+                    context.fill(
+                        CGRect(x: rect.maxX - 2, y: rect.minY, width: 2, height: rect.height))
+                }
+            }
+        }
+
         let origin = CGPoint(
             x: rect.minX + Metrics.panelInset,
             y: rect.minY + TableRowLayout.Metrics.verticalPadding)
