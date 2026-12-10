@@ -305,4 +305,51 @@ final class MermaidHTMLTests: XCTestCase {
         else { return XCTFail("expected a node in each graph") }
         XCTAssertEqual(taggedNode.width, plainNode.width, accuracy: 2)
     }
+
+    func testUnquotedNodeAndEdgeLabelsDropHTMLTags() {
+        let source = """
+            flowchart LR
+              A[<b>Start</b><br/>Step 1] -->|<i>go</i>| B(<code>Middle</code>)
+              B --> C{<strong>Done?</strong>}
+            """
+        let cleaned = MermaidHTML.sanitized(source)
+        XCTAssertFalse(cleaned.contains("<b>"), cleaned)
+        XCTAssertFalse(cleaned.contains("<i>"), cleaned)
+        XCTAssertFalse(cleaned.contains("<code>"), cleaned)
+        XCTAssertFalse(cleaned.contains("<strong>"), cleaned)
+        XCTAssertTrue(cleaned.contains("Start\\nStep 1"), cleaned)
+        XCTAssertTrue(cleaned.contains("|go|"), cleaned)
+        XCTAssertTrue(cleaned.contains("(Middle)"), cleaned)
+        XCTAssertTrue(cleaned.contains("{Done?}"), cleaned)
+        XCTAssertTrue(cleaned.contains("-->"), cleaned)
+    }
+
+    func testArrowsAndDirectivesArePreservedBySanitizer() {
+        let source = """
+            %%{init: {'theme': 'dark'}}%%
+            classDiagram
+              Animal <|-- Duck
+              Bird --|> Wing
+              A <--> B
+              C -.-> D
+            """
+        XCTAssertEqual(MermaidHTML.sanitized(source), source)
+    }
+
+    func testUnquotedHTMLFlowchartParsesWithoutMarkup() throws {
+        let source = """
+            flowchart TD
+              Start[<b>Boot</b><br/>Init] -->|<em>ok</em>| Next(<code>Run</code>)
+              Next --> End{<i>Stop</i>}
+            """
+        let graph = try MermaidRenderer.parse(MermaidHTML.sanitized(source))
+        guard case .flowchart(let model) = graph.typedPayload else {
+            return XCTFail("expected a flowchart")
+        }
+        XCTAssertEqual(model.nodesInOrder.count, 3)
+        for (_, node) in model.nodesInOrder {
+            XCTAssertFalse(node.label.contains("<"), "\(node.id) retained HTML: \(node.label)")
+            XCTAssertFalse(node.label.isEmpty, "\(node.id) lost its label")
+        }
+    }
 }

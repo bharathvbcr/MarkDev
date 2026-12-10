@@ -270,7 +270,9 @@ targets:
       - path: app/MarkDevKit/Editor/MarkdownLayoutFragment.swift
       - path: app/MarkDevKit/Editor/MarkdownStyler.swift
       - path: app/MarkDevKit/Editor/MarkdownTextView.swift
+      - path: app/MarkDevKit/Editor/MermaidGanttRenderer.swift
       - path: app/MarkDevKit/Editor/MermaidHTML.swift
+      - path: app/MarkDevKit/Editor/MermaidRenderWorker.swift
       - path: app/MarkDevKit/Editor/MermaidSubgraphPack.swift
       - path: app/MarkDevKit/Editor/RenderedBlocks.swift
       - path: app/MarkDevKit/Editor/RevealPolicy.swift

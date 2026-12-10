@@ -417,6 +417,18 @@ public final class MarkdownTextView: ScrollingTextView {
     private var assetImportTask: Task<Void, Never>?
     private var isApplyingAssetTextMutation = false
 
+    private struct PendingDiagramKey: Hashable {
+        let source: String
+        let widthBits: UInt64
+        let dark: Bool
+        let scaleBits: UInt64
+    }
+
+    /// Background Mermaid diagram renders currently in flight for visible
+    /// fragments, keyed so repeated layout passes coalesce onto one task and
+    /// document or appearance switches cancel obsolete work immediately.
+    private var pendingDiagramTasks: [PendingDiagramKey: Task<Void, Never>] = [:]
+
     /// Tracks the exact just-inserted reference while its file is committing.
     /// Ordinary edits before it move the range; edits touching it invalidate
     /// rollback rather than risking deletion of user-authored text.
@@ -928,6 +940,7 @@ public final class MarkdownTextView: ScrollingTextView {
             return false
         }
         #if !MARKDEV_QUICKLOOK
+        cancelPendingDiagramRenders()
         invalidateAssetIngestion()
         pendingAssetInsertion = nil
         isReplacingDocument = true
@@ -2214,6 +2227,9 @@ extension MarkdownTextView: @preconcurrency NSTextLayoutManagerDelegate {
         // fragment already laid out, so they are rebuilt from scratch.
         tableLayout.flush()
         reresolveTableFragments()
+        #if !MARKDEV_QUICKLOOK
+        cancelPendingDiagramRenders()
+        #endif
         paletteStore.replace(makePalette())
         reresolveRenderedContentInView()
         refreshInlineMathTypesetting()
@@ -2813,6 +2829,10 @@ extension MarkdownTextView {
         if window != nil {
             needsLayout = true
             needsDisplay = true
+        } else {
+            #if !MARKDEV_QUICKLOOK
+            cancelPendingDiagramRenders()
+            #endif
         }
     }
 
@@ -3199,6 +3219,7 @@ extension MarkdownTextView {
     /// metrics from anywhere.
     func resolveRenderedContent(for fragment: MarkdownLayoutFragment) {
         fragment.htmlFlow = nil
+        fragment.isPendingDiagramRender = false
         #if !MARKDEV_QUICKLOOK
         htmlFlowFragments.remove(fragment)
         #endif
@@ -3231,10 +3252,36 @@ extension MarkdownTextView {
             return
         }
 
-        switch RichContentRenderer.shared.render(renderRequest(for: block)) {
+        let request = renderRequest(for: block)
+        if case .diagram = block.kind {
+            if let cached = RichContentRenderer.shared.cachedResult(for: request) {
+                switch cached {
+                case .success(let content):
+                    fragment.renderedContent = content
+                    fragment.renderFailure = nil
+                case .failure(let failure):
+                    fragment.renderedContent = nil
+                    fragment.renderFailure = failure
+                }
+                return
+            }
+            #if !MARKDEV_QUICKLOOK
+            if window != nil {
+                fragment.renderedContent = nil
+                fragment.renderFailure = nil
+                fragment.isPendingDiagramRender = true
+                scheduleAsyncDiagramRender(for: fragment, request: request)
+                return
+            }
+            #endif
+        }
+
+        switch RichContentRenderer.shared.render(request) {
         case .success(let content):
             fragment.renderedContent = content
+            fragment.renderFailure = nil
         case .failure(let failure):
+            fragment.renderedContent = nil
             // Alt text is the author's own description; showing it beats a
             // bare file name the reader cannot place. Applied here rather than
             // inside the renderer because it is how this surface *presents* a
@@ -3247,6 +3294,68 @@ extension MarkdownTextView {
             }
         }
     }
+
+    #if !MARKDEV_QUICKLOOK
+    private func cancelPendingDiagramRenders() {
+        for task in pendingDiagramTasks.values {
+            task.cancel()
+        }
+        pendingDiagramTasks.removeAll()
+    }
+
+    private func scheduleAsyncDiagramRender(
+        for fragment: MarkdownLayoutFragment,
+        request: RenderRequest
+    ) {
+        let key = PendingDiagramKey(
+            source: request.block.source,
+            widthBits: Double(request.context.width).bitPattern,
+            dark: request.context.dark,
+            scaleBits: Double(request.context.scale).bitPattern)
+        guard pendingDiagramTasks[key] == nil else { return }
+
+        let generation = paletteStore.generation
+        let fragmentRange: NSRange?
+        if let manager = textLayoutManager {
+            let elementRange = fragment.textElement?.elementRange ?? fragment.rangeInElement
+            let start = manager.offset(
+                from: manager.documentRange.location, to: elementRange.location)
+            let end = manager.offset(
+                from: manager.documentRange.location, to: elementRange.endLocation)
+            fragmentRange = start >= 0 && end >= start
+                ? NSRange(location: start, length: end - start)
+                : nil
+        } else {
+            fragmentRange = nil
+        }
+
+        pendingDiagramTasks[key] = Task { @MainActor [weak self, weak fragment] in
+            defer {
+                self?.pendingDiagramTasks.removeValue(forKey: key)
+            }
+            guard (try? await RichContentRenderer.shared.diagramAsync(
+                request.block.source,
+                maxWidth: request.context.width,
+                dark: request.context.dark,
+                scale: request.context.scale)) != nil
+            else { return }
+            guard let self, !Task.isCancelled else { return }
+            guard self.paletteStore.generation == generation else { return }
+
+            if let fragment {
+                fragment.stampedGeneration = 0
+            }
+            if let range = fragmentRange {
+                self.invalidateFragments(scope: range)
+            } else if let fragment, let manager = self.textLayoutManager {
+                let elementRange = fragment.textElement?.elementRange ?? fragment.rangeInElement
+                manager.invalidateLayout(for: elementRange)
+            }
+            self.needsLayout = true
+            self.needsDisplay = true
+        }
+    }
+    #endif
 
     /// What it takes to draw `block` in this view, right now.
     ///

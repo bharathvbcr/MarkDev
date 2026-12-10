@@ -669,6 +669,110 @@ final class RichContentRendererTests: XCTestCase {
         else { return XCTFail("nonsense should not render as a diagram") }
     }
 
+    func testAGanttChartRendersInLightAndDarkAppearances() {
+        let renderer = makeRenderer()
+        let source = """
+            gantt
+                title Release Schedule
+                dateFormat YYYY-MM-DD
+                axisFormat %b %d
+                excludes weekends
+                section Planning
+                Design spec     :done, spec, 2026-01-05, 5d
+                Architecture    :active, arch, after spec, 4d
+                section Delivery
+                Core build      :crit, build, after arch, 1w
+                Launch          :milestone, m1, after build, 0d
+            """
+
+        guard case .success(let light) = renderer.diagram(source, maxWidth: 680, dark: false) else {
+            return XCTFail("a full gantt diagram should render in light mode")
+        }
+        guard case .success(let dark) = renderer.diagram(source, maxWidth: 680, dark: true) else {
+            return XCTFail("a full gantt diagram should render in dark mode")
+        }
+
+        XCTAssertGreaterThan(light.size.width, 100)
+        XCTAssertGreaterThan(light.size.height, 80)
+        XCTAssertLessThanOrEqual(light.size.width, 680.5)
+        XCTAssertNotNil(light.cgImage)
+
+        XCTAssertGreaterThan(dark.size.width, 100)
+        XCTAssertGreaterThan(dark.size.height, 80)
+        XCTAssertLessThanOrEqual(dark.size.width, 680.5)
+        XCTAssertNotNil(dark.cgImage)
+    }
+
+    func testAnEmptyGanttChartFailsCleanly() {
+        let renderer = makeRenderer()
+        guard case .failure(let failure) = renderer.diagram(
+            "gantt\n  title Empty Chart", maxWidth: 500, dark: false)
+        else { return XCTFail("a gantt chart with no tasks should fail") }
+        XCTAssertFalse(failure.reason.isEmpty)
+    }
+
+    func testDiagramAsyncRendersAndPopulatesTheCache() async throws {
+        let renderer = makeRenderer()
+        let source = "flowchart LR\n  A[Start] --> B[Finish]"
+        let request = RenderRequest(
+            block: RenderedBlock(kind: .diagram, source: source),
+            directory: nil,
+            context: RenderContext(
+                width: 480, dark: false, mathFontSize: 16, textColor: .labelColor, scale: 2))
+
+        XCTAssertNil(renderer.cachedResult(for: request))
+
+        let result = try await renderer.diagramAsync(source, maxWidth: 480, dark: false, scale: 2)
+        guard case .success(let content) = result else {
+            return XCTFail("diagramAsync should render a valid flowchart")
+        }
+        XCTAssertGreaterThan(content.size.width, 0)
+        XCTAssertGreaterThan(content.size.height, 0)
+        XCTAssertNotNil(renderer.cachedResult(for: request))
+        XCTAssertTrue(renderer.isCached(request))
+        XCTAssertEqual(renderer.inFlightDiagramCountForTesting, 0)
+    }
+
+    func testConcurrentDiagramAsyncRequestsDeduplicateToOneBitmap() async throws {
+        let renderer = makeRenderer()
+        let source = """
+            gantt
+                title Concurrent Gantt
+                dateFormat YYYY-MM-DD
+                section Work
+                Task A :a1, 2026-02-01, 5d
+                Task B :after a1, 3d
+            """
+
+        async let first = renderer.diagramAsync(source, maxWidth: 500, dark: true, scale: 2)
+        async let second = renderer.diagramAsync(source, maxWidth: 500, dark: true, scale: 2)
+
+        let (r1, r2) = try await (first, second)
+        guard case .success(let c1) = r1, case .success(let c2) = r2 else {
+            return XCTFail("both concurrent callers should receive the rendered diagram")
+        }
+        XCTAssertTrue(c1.image === c2.image, "deduplicated requests should share one cached image")
+        XCTAssertEqual(renderer.inFlightDiagramCountForTesting, 0)
+    }
+
+    func testCancelledDiagramAsyncThrowsCancellationError() async {
+        let renderer = makeRenderer()
+        let task = Task { @MainActor in
+            try await renderer.diagramAsync(
+                "flowchart TD\n  A --> B", maxWidth: 400, dark: false, scale: 2)
+        }
+        task.cancel()
+
+        do {
+            _ = try await task.value
+        } catch is CancellationError {
+            // Expected when cancelled before completion.
+        } catch {
+            XCTFail("unexpected error from cancelled diagramAsync: \(error)")
+        }
+        XCTAssertEqual(renderer.inFlightDiagramCountForTesting, 0)
+    }
+
     // MARK: - Images
 
     func testALocalImageLoadsAndIsScaledToTheColumn() throws {

@@ -220,6 +220,10 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
     var stampedGeneration: Int = 0
     /// Why rendering failed, when it did.
     var renderFailure: RenderFailure?
+    /// True while an uncached Mermaid diagram is rendering on the background
+    /// worker so the fragment draws a lightweight placeholder instead of
+    /// collapsing to zero height.
+    var isPendingDiagramRender = false
 
     /// A word drawn in the block's top strip in place of the line of syntax
     /// that named it — a fence's language, an alert's flavour.
@@ -290,6 +294,9 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
         }
         if let renderedContent {
             return renderedContent.size.height + Metrics.blockPadding * 2
+        }
+        if isPendingDiagramRender {
+            return Metrics.failureHeight
         }
         return renderFailure == nil ? 0 : Metrics.failureHeight
     }
@@ -1225,12 +1232,50 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
             return
         }
 
+        if isPendingDiagramRender {
+            drawPlaceholder(
+                "Rendering diagram…", in: context,
+                at: CGPoint(x: point.x, y: point.y + contentTop))
+            return
+        }
+
         // Never a silent blank: an empty space where a diagram should be is
         // indistinguishable from one the app cannot render.
         if let failure = renderFailure {
             drawFailure(
                 failure.reason, in: context, at: CGPoint(x: point.x, y: point.y + contentTop))
         }
+    }
+
+    private func drawPlaceholder(_ message: String, in context: CGContext, at point: CGPoint) {
+        guard let palette else { return }
+        let rect = CGRect(
+            x: point.x, y: point.y,
+            width: max(containerWidth - Metrics.blockPadding, 80),
+            height: Metrics.failureHeight - Metrics.blockPadding)
+
+        context.saveGState()
+        defer { context.restoreGState() }
+        context.addPath(
+            CGPath(
+                roundedRect: rect, cornerWidth: Metrics.cornerRadius,
+                cornerHeight: Metrics.cornerRadius, transform: nil))
+        context.setFillColor(palette.codeBackground)
+        context.fillPath()
+
+        let inset = rect.insetBy(dx: 0.5, dy: 0.5)
+        context.addPath(
+            CGPath(
+                roundedRect: inset, cornerWidth: Metrics.cornerRadius,
+                cornerHeight: Metrics.cornerRadius, transform: nil))
+        context.setStrokeColor(palette.codeBorder)
+        context.setLineWidth(1)
+        context.strokePath()
+
+        context.clip(to: rect.insetBy(dx: Metrics.blockPadding / 2, dy: 0))
+        drawLabel(
+            message, font: palette.failureFont, color: palette.secondaryColor,
+            at: CGPoint(x: rect.minX + Metrics.blockPadding, y: rect.midY - 6), in: context)
     }
 
     /// Names the kind of content that failed, so a library's own error message

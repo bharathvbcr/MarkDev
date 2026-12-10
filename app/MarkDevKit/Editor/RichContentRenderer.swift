@@ -123,13 +123,13 @@ public final class RichContentRenderer {
     /// at different sizes. Non-finite inputs are canonical because every render
     /// path rejects or replaces them before drawing; negative zero is likewise
     /// canonicalised to the zero actually used by arithmetic.
-    private enum ScalarKey: Hashable {
+    private enum ScalarKey: Hashable, Sendable {
         case absent
         case invalid
         case finite(UInt64)
     }
 
-    private struct Key: Hashable {
+    private struct Key: Hashable, Sendable {
         let kind: String
         let source: String
         let scale: ScalarKey
@@ -173,8 +173,15 @@ public final class RichContentRenderer {
         return packed
     }
 
+    @MainActor
+    private final class InFlightDiagram {
+        var task: Task<Void, Never>?
+        var waiters: [UUID: CheckedContinuation<Result<RenderedContent, RenderFailure>, any Error>] = [:]
+    }
+
     private var cache: [Key: RenderedContent] = [:]
     private var failures: [Key: RenderFailure] = [:]
+    private var inFlightDiagrams: [Key: InFlightDiagram] = [:]
     /// SwiftMath's package-global manager is mutable and nonisolated. Keep the
     /// font cache owned by this renderer instead: the renderer is MainActor-
     /// isolated, so every lookup and mutation has one enforced executor.
@@ -304,6 +311,16 @@ public final class RichContentRenderer {
 
     /// Discards everything, for a theme or appearance change.
     public func invalidate() {
+        let pending = inFlightDiagrams.values
+        inFlightDiagrams.removeAll()
+        for entry in pending {
+            entry.task?.cancel()
+            let waiters = entry.waiters.values
+            entry.waiters.removeAll()
+            for continuation in waiters {
+                continuation.resume(throwing: CancellationError())
+            }
+        }
         cache.removeAll()
         failures.removeAll()
         order.removeAll()
@@ -609,6 +626,39 @@ public final class RichContentRenderer {
         }
         guard let key = key(for: request) else { return false }
         return cache[key] != nil || failures[key] != nil
+    }
+
+    /// Returns a cached success or failure for `request` without triggering a
+    /// render, or `nil` on a cache miss.
+    public func cachedResult(for request: RenderRequest) -> Result<RenderedContent, RenderFailure>? {
+        guard case .diagram = request.block.kind else {
+            guard let key = key(for: request) else { return nil }
+            if let content = cache[key] { return .success(content) }
+            if let failure = failures[key] { return .failure(failure) }
+            return nil
+        }
+        return cachedDiagram(
+            request.block.source,
+            maxWidth: request.context.width,
+            dark: request.context.dark,
+            scale: request.context.scale)
+    }
+
+    /// Returns a cached diagram success or failure without rendering, or `nil`
+    /// on a cache miss.
+    public func cachedDiagram(
+        _ source: String,
+        maxWidth: CGFloat,
+        dark: Bool,
+        scale: CGFloat = RichContentRenderer.rasterScale
+    ) -> Result<RenderedContent, RenderFailure>? {
+        guard Self.sourceFits(source, byteLimit: Self.maxDiagramBytes) else {
+            return .failure(RenderFailure(reason: "Diagram too long (limit 64.0 KB)"))
+        }
+        let key = key(forDiagram: source, maxWidth: maxWidth, dark: dark, scale: scale)
+        if let content = cache[key] { return .success(content) }
+        if let failure = failures[key] { return .failure(failure) }
+        return nil
     }
 
     private func isImageCached(_ request: RenderRequest) -> Bool {
@@ -1111,15 +1161,10 @@ public final class RichContentRenderer {
 
     // MARK: - Diagrams
 
-    /// Maximum Mermaid source admitted to synchronous parsing and layout.
-    ///
-    /// Unlike the prefetcher's smaller opportunistic bound, this protects the
-    /// on-demand path itself. BeautifulMermaid parses and lays out on the main
-    /// actor with no cancellation seam; bounding its input is the only reliable
-    /// pre-layout work bound available here.
+    /// Maximum Mermaid source admitted to parsing and layout (64 KB).
     private static let maxDiagramBytes = 64 * 1_024
 
-    /// Renders a Mermaid diagram.
+    /// Renders a Mermaid diagram synchronously.
     ///
     /// Unsupported diagram types come back as a failure carrying the reason,
     /// so the editor can show the source with an explanation instead of an
@@ -1149,322 +1194,184 @@ public final class RichContentRenderer {
             return .failure(failure)
         }
 
-        do {
-            // The zinc presets are the neutral pair; a themed diagram should
-            // sit in the document, not shout a palette of its own.
-            let theme: DiagramTheme = dark ? .zincDark : .zincLight
-            // README mermaid writes HTML inside labels; the native renderer
-            // paints those tags as text. Sanitize before layout so the
-            // picture shows the words GitHub would have formatted. Packing
-            // runs after layout: ELK stacks disconnected LR subgraphs into
-            // a column, which is not what `flowchart LR` asked for.
-            let mermaid = MermaidHTML.sanitized(source)
-            let positioned = MermaidSubgraphPack.applied(
-                to: try MermaidRenderer.layout(mermaid))
-            guard let rendered = rasterise(
-                positioned, theme: theme, maxWidth: maxWidth, scale: scale)
-            else {
-                let failure = RenderFailure(reason: "Could not rasterise diagram")
-                store(failure, for: key)
-                return .failure(failure)
-            }
-
+        // Capture Core Graphics background parameters on @MainActor so the
+        // worker never calls AppKit color APIs off the main actor.
+        let theme: DiagramTheme = dark ? .zincDark : .zincLight
+        let workerResult = MermaidRenderWorker.render(
+            source: source,
+            maxWidth: maxWidth,
+            dark: dark,
+            scale: scale,
+            background: theme.background.cgColor,
+            transparent: theme.transparent)
+        switch workerResult {
+        case .success(let bitmap):
+            let rendered = RenderedContent(cgImage: bitmap.cgImage, size: bitmap.size)
             store(rendered, for: key)
             return .success(rendered)
-        } catch {
-            let failure = RenderFailure(reason: describe(error))
+        case .failure(let failure):
             store(failure, for: key)
             return .failure(failure)
         }
     }
 
+    /// Renders a Mermaid diagram asynchronously off `@MainActor` with
+    /// cooperative cancellation and in-flight request deduplication.
+    ///
+    /// Cache accounting (`cache`, `failures`, `cachedPixels`, `pixelBudget`)
+    /// remains synchronized on `@MainActor`. Cancelling a caller's task throws
+    /// `CancellationError` immediately; when the last waiter for an in-flight
+    /// key cancels, the underlying background worker task is cancelled too.
+    public func diagramAsync(
+        _ source: String,
+        maxWidth: CGFloat,
+        dark: Bool,
+        scale: CGFloat = RichContentRenderer.rasterScale
+    ) async throws -> Result<RenderedContent, RenderFailure> {
+        try Task.checkCancellation()
+
+        guard Self.sourceFits(source, byteLimit: Self.maxDiagramBytes) else {
+            return .failure(
+                RenderFailure(reason: "Diagram too long (limit 64.0 KB)"))
+        }
+        let key = key(forDiagram: source, maxWidth: maxWidth, dark: dark, scale: scale)
+        if let cached = cache[key] { return .success(cached) }
+        if let failed = failures[key] { return .failure(failed) }
+
+        guard Self.isDrawable(maxWidth) else {
+            let failure = RenderFailure(reason: "No room to draw a diagram")
+            store(failure, for: key)
+            return .failure(failure)
+        }
+
+        let inFlight: InFlightDiagram
+        if let existing = inFlightDiagrams[key] {
+            inFlight = existing
+        } else {
+            let created = InFlightDiagram()
+            inFlightDiagrams[key] = created
+            let theme: DiagramTheme = dark ? .zincDark : .zincLight
+            let background = theme.background.cgColor
+            let transparent = theme.transparent
+            created.task = Task { @MainActor [weak self] in
+                do {
+                    let workerResult = try await MermaidRenderWorker.renderAsync(
+                        source: source,
+                        maxWidth: maxWidth,
+                        dark: dark,
+                        scale: scale,
+                        background: background,
+                        transparent: transparent)
+                    guard let self, self.inFlightDiagrams[key] === created else { return }
+                    let resolved: Result<RenderedContent, RenderFailure>
+                    switch workerResult {
+                    case .success(let bitmap):
+                        let rendered = RenderedContent(cgImage: bitmap.cgImage, size: bitmap.size)
+                        self.store(rendered, for: key)
+                        resolved = .success(rendered)
+                    case .failure(let failure):
+                        self.store(failure, for: key)
+                        resolved = .failure(failure)
+                    }
+                    self.inFlightDiagrams.removeValue(forKey: key)
+                    let waiters = created.waiters.values
+                    created.waiters.removeAll()
+                    for continuation in waiters {
+                        continuation.resume(returning: resolved)
+                    }
+                } catch {
+                    guard let self, self.inFlightDiagrams[key] === created else { return }
+                    self.inFlightDiagrams.removeValue(forKey: key)
+                    let waiters = created.waiters.values
+                    created.waiters.removeAll()
+                    for continuation in waiters {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+            inFlight = created
+        }
+
+        let waiterID = UUID()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if Task.isCancelled {
+                    if self.inFlightDiagrams[key] === inFlight, inFlight.waiters.isEmpty {
+                        inFlight.task?.cancel()
+                        self.inFlightDiagrams.removeValue(forKey: key)
+                    }
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                if let cached = self.cache[key] {
+                    continuation.resume(returning: .success(cached))
+                    return
+                }
+                if let failed = self.failures[key] {
+                    continuation.resume(returning: .failure(failed))
+                    return
+                }
+                guard self.inFlightDiagrams[key] === inFlight else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                inFlight.waiters[waiterID] = continuation
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.cancelDiagramWaiter(waiterID, for: key, inFlight: inFlight)
+            }
+        }
+    }
+
+    private func cancelDiagramWaiter(
+        _ waiterID: UUID,
+        for key: Key,
+        inFlight: InFlightDiagram
+    ) {
+        guard inFlightDiagrams[key] === inFlight else { return }
+        if let continuation = inFlight.waiters.removeValue(forKey: waiterID) {
+            continuation.resume(throwing: CancellationError())
+        }
+        if inFlight.waiters.isEmpty {
+            inFlight.task?.cancel()
+            inFlightDiagrams.removeValue(forKey: key)
+        }
+    }
+
+    /// Number of currently active deduplicated background diagram jobs, for tests.
+    var inFlightDiagramCountForTesting: Int {
+        inFlightDiagrams.count
+    }
+
     /// Rasterised at twice the drawn size, so a diagram is sharp on a Retina
     /// display without the layout fragment having to resample it.
-    public static let rasterScale: CGFloat = 2
+    public static let rasterScale: CGFloat = MermaidRenderWorker.rasterScale
 
     /// An upper bound on a diagram's bitmap, in pixels.
-    ///
-    /// The *drawn* size is bounded by the column, but the layout is not: a
-    /// graph with a few hundred nodes lays out thousands of points across, and
-    /// rasterising that at full size would allocate hundreds of megabytes for
-    /// a picture that is then drawn 600 points wide. Rendering at the size it
-    /// will be drawn at costs nothing in quality and bounds the allocation.
-    private static let maxRasterPixels: CGFloat = 16_000_000
+    private static let maxRasterPixels: CGFloat = MermaidRenderWorker.maxRasterPixels
 
-    /// Highest useful caller-selected density. Production callers use 1–4x;
-    /// 8x leaves headroom for export while preventing a hostile finite scale
-    /// from forcing every small render up to the full 16-megapixel ceiling.
-    private static let maximumRasterScale: CGFloat = 8
+    /// Highest useful caller-selected density.
+    private static let maximumRasterScale: CGFloat = MermaidRenderWorker.maximumRasterScale
 
     /// Decoded raster storage is bounded as well as pixel count. A high-depth
     /// decoder result can consume more than four bytes per pixel, and row
     /// padding means `width * height` alone is not a memory bound.
     private static let maxDecodedRasterBytes = 64_000_000
 
-    /// The pixels-per-point a picture `size` points across can be rasterised
-    /// at without passing ``maxRasterPixels``.
-    ///
-    /// Shared by the diagram and the vector-image paths, which have the same
-    /// problem: neither has pixels of its own, so both would otherwise
-    /// rasterise whatever their layout happens to measure. A nonsense scale
-    /// falls back to ``rasterScale`` rather than failing — it reaches this
-    /// from a caller-supplied number, and a picture is owed to the reader.
     private static func canonicalRasterScale(_ requested: CGFloat) -> CGFloat {
-        guard requested.isFinite, requested >= 1 else { return rasterScale }
-        // Canonically clamp both rendering and key identity at this ceiling.
-        return min(requested, maximumRasterScale)
+        MermaidRenderWorker.canonicalRasterScale(requested)
     }
 
     private static func fittedScale(_ requested: CGFloat, for size: CGSize) -> CGFloat {
-        guard size.width.isFinite, size.height.isFinite,
-            size.width > 0, size.height > 0
-        else { return 0 }
-
-        let requested = canonicalRasterScale(requested)
-        // Divide before multiplying: hostile but finite dimensions or scales
-        // must not overflow to infinity and turn the correction into NaN.
-        let areaLimit = ((maxRasterPixels / size.width) / size.height).squareRoot()
-        let dimensionLimit = maxRasterPixels / max(size.width, size.height)
-        let fitted = min(requested, min(areaLimit, dimensionLimit))
-        return fitted.isFinite && fitted > 0 ? fitted : 0
+        MermaidRenderWorker.fittedScale(requested, for: size)
     }
 
-    /// Converts fitted point geometry to safe integer bitmap dimensions.
-    /// Rounding may put a mathematically capped area a few pixels over its
-    /// ceiling, so the larger side is tightened once using integer arithmetic.
     private static func fittedPixelDimensions(
         for size: CGSize,
         scale requested: CGFloat
     ) -> (width: Int, height: Int)? {
-        let scale = fittedScale(requested, for: size)
-        let rawWidth = (size.width * scale).rounded()
-        let rawHeight = (size.height * scale).rounded()
-        guard rawWidth.isFinite, rawHeight.isFinite,
-            rawWidth >= 0, rawHeight >= 0,
-            rawWidth <= maxRasterPixels + 1,
-            rawHeight <= maxRasterPixels + 1
-        else { return nil }
-
-        var width = max(1, Int(max(0, rawWidth)))
-        var height = max(1, Int(max(0, rawHeight)))
-        let limit = Int(maxRasterPixels)
-        let (area, overflow) = width.multipliedReportingOverflow(by: height)
-        if overflow || area > limit {
-            if width >= height {
-                width = max(1, limit / height)
-            } else {
-                height = max(1, limit / width)
-            }
-        }
-        return (width, height)
-    }
-
-    /// Draws a laid-out diagram into a bitmap, the right way up.
-    ///
-    /// BeautifulMermaid's own image path cannot be used here. Its
-    /// `DiagramRenderer` draws in a top-left coordinate space — its
-    /// documentation says so, and says callers must flip a `CGContext` before
-    /// calling it — but on AppKit `MermaidImageRenderer._renderPrepared` never
-    /// performs that flip, despite a comment claiming it does. A raw
-    /// `CGContext` has its origin at the bottom left, so every diagram it
-    /// returns is mirrored top to bottom: a `flowchart TD` renders bottom-up
-    /// and the glyphs come out upside down. (The library's `MermaidLayer` and
-    /// `MermaidView` paths do flip, so only the image path is affected.)
-    ///
-    /// Rendering through `DiagramRenderer` here rather than flipping the bitmap
-    /// the library's image path hands back matters for more than tidiness: a
-    /// post-flip would silently invert the picture *again* the day the library
-    /// is fixed, and the failure would look exactly like this bug reappearing.
-    /// Going through the positioned graph also lets subgraph packing run
-    /// between layout and draw.
-    private func rasterise(
-        _ positioned: PositionedGraph,
-        theme: DiagramTheme,
-        maxWidth: CGFloat,
-        scale requested: CGFloat
-    ) -> RenderedContent? {
-        let bounds = CGRect(
-            x: 0, y: 0,
-            width: max(1, positioned.width),
-            height: max(1, positioned.height))
-        // A layout can come back degenerate or non-finite from a malformed
-        // source; `CGContext` would accept the NaN and paint nothing.
-        guard bounds.width.isFinite, bounds.height.isFinite,
-            bounds.minX.isFinite, bounds.minY.isFinite,
-            bounds.width >= 1, bounds.height >= 1,
-            maxWidth.isFinite, maxWidth >= 1
-        else { return nil }
-
-        // Wide graphs are scaled down rather than clipped: a diagram cut off
-        // at the column edge is worse than a smaller readable one.
-        let columnFit = min(
-            1,
-            min(
-                maxWidth / bounds.width,
-                Self.maxDrawnLength / max(bounds.width, bounds.height)))
-        let size = CGSize(width: bounds.width * columnFit, height: bounds.height * columnFit)
-
-        guard let pixels = Self.fittedPixelDimensions(for: size, scale: requested)
-        else { return nil }
-        let pixelWidth = pixels.width
-        let pixelHeight = pixels.height
-
-        guard let context = CGContext(
-            data: nil, width: pixelWidth, height: pixelHeight,
-            bitsPerComponent: 8, bytesPerRow: 0,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-                | CGBitmapInfo.byteOrder32Big.rawValue)
-        else { return nil }
-
-        // The renderer fills `bounds`, which rounding can leave a hair short of
-        // the bitmap's edge; an unpainted sliver reads as a torn border.
-        if !theme.transparent {
-            context.setFillColor(theme.background.cgColor)
-            context.fill(
-                CGRect(x: 0, y: 0, width: CGFloat(pixelWidth), height: CGFloat(pixelHeight)))
-        }
-
-        // Become the top-left space the renderer draws in. Without this the
-        // diagram is mirrored top to bottom — which is the bug above.
-        context.translateBy(x: 0, y: CGFloat(pixelHeight))
-        context.scaleBy(x: 1, y: -1)
-
-        // Map the layout's bounds exactly onto the bitmap. Deriving the factors
-        // from the rounded pixel counts rather than from `scale` keeps the
-        // diagram flush with the edges it was measured against.
-        context.scaleBy(
-            x: CGFloat(pixelWidth) / bounds.width, y: CGFloat(pixelHeight) / bounds.height)
-        context.translateBy(x: -bounds.minX, y: -bounds.minY)
-
-        DiagramRenderer(theme: theme).render(positioned, in: context, bounds: bounds)
-
-        guard let image = context.makeImage() else { return nil }
-        return Self.cropDiagramCanvas(
-            image, context: context, background: theme.background.cgColor,
-            originalSize: size, originalFit: columnFit, maxWidth: maxWidth)
-    }
-
-    /// Removes the layout engine's minimum canvas while retaining a deliberate
-    /// 2pt antialiasing guard around the diagram.
-    ///
-    /// BeautifulMermaid's prepared bounds are a drawing canvas, not the ink's
-    /// bounds. Compact graphs routinely arrive with 30–40pt above and below
-    /// their nodes; treating that canvas as document content creates blank
-    /// bands even after every source line has collapsed correctly. Cropping
-    /// the finished raster is authoritative because it includes labels,
-    /// strokes, arrowheads, and shadows—the layout model alone does not.
-    private static func cropDiagramCanvas(
-        _ image: CGImage,
-        context: CGContext,
-        background: CGColor,
-        originalSize: CGSize,
-        originalFit: CGFloat,
-        maxWidth: CGFloat
-    ) -> RenderedContent? {
-        guard let data = context.data else { return nil }
-        let width = image.width
-        let height = image.height
-        let bytesPerRow = context.bytesPerRow
-        guard width > 0, height > 0, bytesPerRow >= width * 4 else { return nil }
-
-        let colourSpace = CGColorSpaceCreateDeviceRGB()
-        let converted = background.converted(
-            to: colourSpace, intent: .defaultIntent, options: nil)
-        let components = converted?.components ?? background.components ?? []
-        let red: CGFloat
-        let green: CGFloat
-        let blue: CGFloat
-        let alpha: CGFloat
-        if components.count >= 4 {
-            red = components[0]
-            green = components[1]
-            blue = components[2]
-            alpha = components[3]
-        } else if components.count >= 2 {
-            red = components[0]
-            green = components[0]
-            blue = components[0]
-            alpha = components[1]
-        } else {
-            red = 0
-            green = 0
-            blue = 0
-            alpha = 0
-        }
-        // The bitmap is premultiplied RGBA.
-        let backgroundBytes = (
-            Int((red * alpha * 255).rounded()),
-            Int((green * alpha * 255).rounded()),
-            Int((blue * alpha * 255).rounded()),
-            Int((alpha * 255).rounded()))
-        let pixels = data.assumingMemoryBound(to: UInt8.self)
-        var minX = width
-        var minY = height
-        var maxX = -1
-        var maxY = -1
-
-        for y in 0..<height {
-            let row = y * bytesPerRow
-            for x in 0..<width {
-                let offset = row + x * 4
-                let difference =
-                    abs(Int(pixels[offset]) - backgroundBytes.0)
-                    + abs(Int(pixels[offset + 1]) - backgroundBytes.1)
-                    + abs(Int(pixels[offset + 2]) - backgroundBytes.2)
-                    + abs(Int(pixels[offset + 3]) - backgroundBytes.3)
-                guard difference > 16 else { continue }
-                minX = min(minX, x)
-                minY = min(minY, y)
-                maxX = max(maxX, x)
-                maxY = max(maxY, y)
-            }
-        }
-        // A supported parse that paints no distinguishable content is a
-        // rendering failure, not a successful blank panel.
-        guard maxX >= minX, maxY >= minY else { return nil }
-
-        let pointsPerPixelX = originalSize.width / CGFloat(width)
-        let pointsPerPixelY = originalSize.height / CGFloat(height)
-        // Page-level breathing room belongs to the layout fragment. Keeping
-        // it here as well double-counts the gap; these two points exist only
-        // so a faint shadow or antialiased stroke is never cut at the crop.
-        let paddingX = max(1, Int((2 / pointsPerPixelX).rounded(.up)))
-        let paddingY = max(1, Int((2 / pointsPerPixelY).rounded(.up)))
-        let left = max(0, minX - paddingX)
-        let top = max(0, minY - paddingY)
-        let right = min(width - 1, maxX + paddingX)
-        let bottom = min(height - 1, maxY + paddingY)
-        let crop = CGRect(
-            x: left, y: top,
-            width: right - left + 1, height: bottom - top + 1)
-        guard let cropped = image.cropping(to: crop) else { return nil }
-        // Fit the *ink* to the column, not the larger canvas it arrived in.
-        // Otherwise a graph whose prepared canvas is 400pt but whose visible
-        // content is 383pt is unnecessarily left 17pt shy of a 400pt column.
-        // Quantising the natural point size also makes logical geometry
-        // independent of whether the reader requested a 2x or 4x raster:
-        // antialiasing can move the detected edge by one pixel, but zooming
-        // must add detail rather than subtly resize the graph.
-        let safeFit = max(originalFit, .leastNonzeroMagnitude)
-        let naturalWidth = CGFloat(cropped.width) * pointsPerPixelX / safeFit
-        let naturalHeight = CGFloat(cropped.height) * pointsPerPixelY / safeFit
-        let inkFit = min(1, maxWidth / naturalWidth)
-        let fittedWidth = naturalWidth * inkFit
-        let fittedHeight = naturalHeight * inkFit
-        let croppedSize = CGSize(
-            width: inkFit < 1 ? maxWidth : ceil(fittedWidth),
-            height: ceil(fittedHeight))
-        return RenderedContent(cgImage: cropped, size: croppedSize)
-    }
-
-    /// A readable explanation for a diagram error.
-    private func describe(_ error: Error) -> String {
-        let text = "\(error)"
-        if text.lowercased().contains("unsupported") {
-            return "Unsupported diagram type"
-        }
-        return text.count > 120 ? String(text.prefix(120)) + "…" : text
+        MermaidRenderWorker.fittedPixelDimensions(for: size, scale: requested)
     }
 
     // MARK: - Images

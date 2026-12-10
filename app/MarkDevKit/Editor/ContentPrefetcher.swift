@@ -164,6 +164,7 @@ public final class ContentPrefetcher {
     private var nextOwnerIndex: [Priority: Int] = [:]
     private var documentContexts: [Owner: RenderContext] = [:]
     private var driver: Task<Void, Never>?
+    private var activeDiagramWork: (owner: Owner, task: Task<Void, Never>)?
 
     /// The context the open document is being rendered in.
     ///
@@ -264,6 +265,8 @@ public final class ContentPrefetcher {
     /// that is no longer open, and the connected half describes what *that*
     /// document linked to.
     public func cancel() {
+        activeDiagramWork?.task.cancel()
+        activeDiagramWork = nil
         driver?.cancel()
         driver = nil
         queues.removeAll()
@@ -275,6 +278,10 @@ public final class ContentPrefetcher {
 
     /// Drops one pane's work without disturbing any other pane.
     public func cancel(owner: Owner) {
+        if activeDiagramWork?.owner == owner {
+            activeDiagramWork?.task.cancel()
+            activeDiagramWork = nil
+        }
         for priority in Priority.allCases {
             removeQueue(for: owner, priority: priority)
         }
@@ -354,9 +361,80 @@ public final class ContentPrefetcher {
         return hasWork
     }
 
+    /// Async counterpart to ``step()`` used by the background driver loop.
+    ///
+    /// Diagram blocks are dispatched onto ``MermaidRenderWorker`` via
+    /// ``RichContentRenderer/diagramAsync(_:maxWidth:dark:scale:)`` so layout,
+    /// rasterisation, and canvas cropping never block `@MainActor`, and
+    /// cancelling the prefetcher or owning pane cancels any in-flight job.
+    @discardableResult
+    func stepAsync() async -> Bool {
+        var inspections = 0
+        while !Task.isCancelled,
+            inspections < Self.maximumInspectionsPerStep,
+            let (priority, owner, request) = takeNextWithOwner()
+        {
+            inspections += 1
+            let isImageRequest: Bool
+            if case .image = request.block.kind {
+                isImageRequest = true
+            } else {
+                isImageRequest = false
+            }
+
+            guard Self.sourceIsAdmitted(request.block.source) else {
+                declined += 1
+                if isImageRequest { return hasWork }
+                continue
+            }
+
+            if renderer.isCached(request) {
+                if isImageRequest { return hasWork }
+                continue
+            }
+
+            guard renderer.cachedPixels < ceiling(for: priority) else {
+                declined += queuedCount(for: priority) + 1
+                removeAllQueues(for: priority)
+                if isImageRequest { return hasWork }
+                continue
+            }
+
+            if case .diagram = request.block.kind {
+                let renderer = self.renderer
+                let workTask = Task { @MainActor in
+                    _ = try? await renderer.diagramAsync(
+                        request.block.source,
+                        maxWidth: request.context.width,
+                        dark: request.context.dark,
+                        scale: request.context.scale)
+                }
+                activeDiagramWork = (owner, workTask)
+                await workTask.value
+                if activeDiagramWork?.task == workTask {
+                    activeDiagramWork = nil
+                }
+                if !workTask.isCancelled && !Task.isCancelled {
+                    warmed += 1
+                }
+                return hasWork
+            }
+
+            _ = renderer.render(request)
+            warmed += 1
+            return hasWork
+        }
+        return hasWork
+    }
+
     /// Pops the next request, highest priority first and round-robin within a
     /// priority so one pane cannot monopolise every document turn.
     private func takeNext() -> (Priority, RenderRequest)? {
+        guard let (priority, _, request) = takeNextWithOwner() else { return nil }
+        return (priority, request)
+    }
+
+    private func takeNextWithOwner() -> (Priority, Owner, RenderRequest)? {
         for priority in Priority.allCases {
             while var owners = ownerOrder[priority], !owners.isEmpty {
                 var cursor = (nextOwnerIndex[priority] ?? 0) % owners.count
@@ -379,7 +457,7 @@ public final class ContentPrefetcher {
                     cursor = (cursor + 1) % owners.count
                     nextOwnerIndex[priority] = cursor
                 }
-                return (priority, request)
+                return (priority, owner, request)
             }
         }
         return nil
@@ -464,7 +542,7 @@ public final class ContentPrefetcher {
             } catch {
                 return
             }
-            while !Task.isCancelled, let prefetcher = self, prefetcher.step() {
+            while !Task.isCancelled, let prefetcher = self, await prefetcher.stepAsync() {
                 do {
                     try await Task.sleep(for: Self.stepPause)
                 } catch {

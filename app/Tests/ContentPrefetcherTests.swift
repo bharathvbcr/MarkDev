@@ -537,4 +537,61 @@ final class ContentPrefetcherTests: XCTestCase {
         XCTAssertTrue(
             renderer.isCached(RenderRequest(block: block, directory: nil, context: context())))
     }
+
+    func testStepAsyncWarmsDiagramBlocksAndPopulatesCache() async {
+        let renderer = RichContentRenderer()
+        let prefetcher = ContentPrefetcher(renderer: renderer)
+        let diagram = RenderedBlock(
+            kind: .diagram,
+            source: "flowchart LR\n  A[One] --> B[Two]")
+        let renderContext = context()
+
+        prefetcher.warmDocument([diagram], in: nil, using: renderContext)
+        _ = await prefetcher.stepAsync()
+
+        XCTAssertEqual(prefetcher.warmed, 1)
+        XCTAssertTrue(
+            renderer.isCached(
+                RenderRequest(block: diagram, directory: nil, context: renderContext)))
+    }
+
+    func testCancelDropsQueuedAndInFlightDiagramWork() async {
+        let renderer = RichContentRenderer()
+        let prefetcher = ContentPrefetcher(renderer: renderer)
+        let first = RenderedBlock(kind: .diagram, source: "flowchart LR\n  A --> B")
+        let second = RenderedBlock(kind: .diagram, source: "flowchart LR\n  C --> D")
+        let renderContext = context()
+
+        prefetcher.warmDocument([first, second], in: nil, using: renderContext)
+        prefetcher.cancel()
+
+        XCTAssertFalse(prefetcher.hasWork)
+        let more = await prefetcher.stepAsync()
+        XCTAssertFalse(more)
+    }
+
+    func testCancelOwnerPreservesOtherOwnersDiagramWarming() async {
+        let renderer = RichContentRenderer()
+        let prefetcher = ContentPrefetcher(renderer: renderer)
+        let cancelledOwner = ContentPrefetcher.Owner()
+        let survivingOwner = ContentPrefetcher.Owner()
+        let cancelledDiagram = RenderedBlock(kind: .diagram, source: "flowchart LR\n  X --> Y")
+        let survivingDiagram = RenderedBlock(kind: .diagram, source: "flowchart LR\n  P --> Q")
+        let renderContext = context()
+
+        prefetcher.warmDocument(
+            [cancelledDiagram], owner: cancelledOwner, in: nil, using: renderContext)
+        prefetcher.warmDocument(
+            [survivingDiagram], owner: survivingOwner, in: nil, using: renderContext)
+        prefetcher.cancel(owner: cancelledOwner)
+
+        while await prefetcher.stepAsync() {}
+
+        XCTAssertFalse(
+            renderer.isCached(
+                RenderRequest(block: cancelledDiagram, directory: nil, context: renderContext)))
+        XCTAssertTrue(
+            renderer.isCached(
+                RenderRequest(block: survivingDiagram, directory: nil, context: renderContext)))
+    }
 }
