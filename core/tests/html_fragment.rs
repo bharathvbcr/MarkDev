@@ -1115,3 +1115,113 @@ fn the_embed_budget_bounds_what_one_render_copies_in() {
     // Asking for more than the export ceiling is clamped, not honoured.
     assert_eq!(embeds(&render(Some(usize::MAX))), 2);
 }
+
+#[test]
+fn allow_media_elements_defaults_to_true_and_preserves_audio_video() {
+    let options = ExportOptions::default();
+    assert!(options.allow_media_elements);
+    let rendered = render_fragment("![song](song.mp3)\n\n![clip](clip.mp4)", &options)
+        .unwrap()
+        .html;
+    assert!(
+        rendered.contains("<audio class=\"media-embed\" controls src=\"song.mp3\"></audio>"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("<video class=\"media-embed\" controls src=\"clip.mp4\"></video>"),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn disabling_media_elements_emits_external_cards_for_https_and_placeholders_otherwise() {
+    let options = ExportOptions {
+        file_access: FileAccess::None,
+        remote_media: false,
+        allow_media_elements: false,
+        ..Default::default()
+    };
+    let source = "\
+![Demo walkthrough](https://cdn.example.com/demos/walkthrough.mp4)
+![Podcast episode](https://media.example.org/episodes/ep1.mp3?ref=readme)
+![](https://cdn.example.com/clip.webm)
+![Local video](assets/local.mp4)
+![[voice-note.mp3]]
+![Plain http](http://example.com/clip.mp4)
+![Scheme relative](//cdn.example.com/clip.mp4)
+![File url](file:///tmp/secret.mp4)
+![Script url](javascript:alert(1)//clip.mp4)
+![Malformed https](https://exa mple.com/clip.mp4)
+![Empty host](https:///clip.mp4)
+";
+    let rendered = render_fragment(source, &options).unwrap().html;
+    let lower = rendered.to_ascii_lowercase();
+    assert!(!lower.contains("<audio"), "{rendered}");
+    assert!(!lower.contains("<video"), "{rendered}");
+    assert_eq!(audit(&rendered), Ok(()), "{rendered}");
+
+    // Valid https audio/video targets render as external-link cards.
+    assert!(
+        rendered.contains(
+            "<a class=\"embed-link media-embed-link\" data-media-kind=\"video\" href=\"https://cdn.example.com/demos/walkthrough.mp4\">"
+        ),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("<span class=\"media-embed-kind\">Video</span>"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("<span class=\"media-embed-label\">Demo walkthrough</span>"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("<span class=\"media-embed-host\">cdn.example.com</span>"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("<span class=\"media-embed-action\">Open in browser</span>"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(
+            "<a class=\"embed-link media-embed-link\" data-media-kind=\"audio\" href=\"https://media.example.org/episodes/ep1.mp3?ref=readme\">"
+        ),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("<span class=\"media-embed-kind\">Audio</span>"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("<span class=\"media-embed-label\">clip.webm</span>"),
+        "{rendered}"
+    );
+
+    // Local and disallowed targets render as static placeholders.
+    assert!(
+        rendered.contains(
+            "<span class=\"gp-md-missing-media\" data-media-kind=\"video\" title=\"Inline media playback is disabled in repository Markdown.\">Local video</span>"
+        ),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(
+            "<span class=\"gp-md-missing-media\" data-media-kind=\"audio\" title=\"Inline media playback is disabled in repository Markdown.\">voice-note.mp3</span>"
+        ),
+        "{rendered}"
+    );
+    assert!(
+        !rendered.contains("href=\"http://example.com/clip.mp4\""),
+        "{rendered}"
+    );
+    assert!(
+        !rendered.contains("href=\"//cdn.example.com/clip.mp4\""),
+        "{rendered}"
+    );
+    assert!(
+        !rendered.contains("href=\"file:///tmp/secret.mp4\""),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("javascript:"), "{rendered}");
+}
