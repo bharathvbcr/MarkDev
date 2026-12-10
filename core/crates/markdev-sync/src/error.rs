@@ -58,11 +58,16 @@ impl fmt::Display for SyncError {
             Self::PathCollision(p) => write!(f, "colliding or duplicate vault path rejected: {p}"),
             Self::SymlinkRejected(p) => write!(f, "symlink rejected during vault sync: {p}"),
             Self::SizeCapExceeded { limit, actual } => {
-                write!(f, "vault snapshot exceeds {limit}-byte cap ({actual} bytes)")
+                write!(
+                    f,
+                    "vault snapshot exceeds {limit}-byte cap ({actual} bytes)"
+                )
             }
             Self::Malformed(what) => write!(f, "malformed sync payload: {what}"),
             Self::CertificateInvalid(what) => write!(f, "device certificate rejected: {what}"),
-            Self::RollbackDetected(what) => write!(f, "snapshot rollback or mismatch detected: {what}"),
+            Self::RollbackDetected(what) => {
+                write!(f, "snapshot rollback or mismatch detected: {what}")
+            }
             Self::SignatureInvalid(what) => write!(f, "signature verification failed: {what}"),
             Self::DecryptFailed(what) => write!(f, "decryption failed: {what}"),
             Self::NotARecipient => write!(f, "this device is not a recipient of the envelope"),

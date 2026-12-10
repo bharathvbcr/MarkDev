@@ -231,7 +231,9 @@ pub fn frame_put_snapshot_body(meta: &RelaySnapshotMeta, sealed_blob: &[u8]) -> 
         });
     }
     if meta.size != sealed_blob.len() {
-        return Err(SyncError::InvalidInput("meta.size must equal sealed_blob.len()"));
+        return Err(SyncError::InvalidInput(
+            "meta.size must equal sealed_blob.len()",
+        ));
     }
     if meta.recipients.is_empty() || meta.recipients.len() > MAX_RECIPIENTS {
         return Err(SyncError::InvalidInput("recipients count"));
@@ -283,8 +285,8 @@ pub fn parse_put_snapshot_body(body: &[u8]) -> Result<(RelaySnapshotMeta, &[u8])
             actual: sealed.len(),
         });
     }
-    let meta: RelaySnapshotMeta =
-        serde_json::from_slice(meta_slice).map_err(|_| SyncError::Malformed("envelope meta json"))?;
+    let meta: RelaySnapshotMeta = serde_json::from_slice(meta_slice)
+        .map_err(|_| SyncError::Malformed("envelope meta json"))?;
     if sealed.is_empty() || meta.size != sealed.len() {
         return Err(SyncError::Malformed("meta size mismatch"));
     }
