@@ -642,6 +642,42 @@ h1 em {
 .formula-sample sub,.formula-sample sup {
   font-size:16px;
 }
+.mermaid-mini-sample {
+  margin-top:14px;
+  padding:10px 12px;
+  border-radius:var(--radius-small);
+  background:var(--code-surface);
+  border:1px solid var(--line);
+  color:var(--ink);
+}
+.mermaid-mini-sample svg {
+  display:block;
+  width:100%;
+  height:auto;
+}
+.mermaid-example {
+  margin:18px 0 0;
+  border-radius:var(--radius-small);
+  background:var(--code-surface);
+  border:1px solid var(--line);
+  overflow:hidden;
+}
+.mermaid-example-canvas {
+  padding:16px 14px;
+  overflow-x:auto;
+}
+.mermaid-example-canvas svg {
+  display:block;
+  width:100%;
+  height:auto;
+}
+.mermaid-example .source-disclosure {
+  border-top:1px solid var(--line);
+  margin:0;
+}
+.mermaid-example .source-disclosure summary {
+  padding:9px 14px;
+}
 .shortcut-sample {
   display:flex;
   align-items:center;

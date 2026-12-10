@@ -310,6 +310,7 @@ pub unsafe extern "C" fn md_html_render_with_base(
         file_access: FileAccess::Unrestricted,
         remote_media: false,
         max_embedded_bytes: None,
+        mermaid_renderer: None,
     };
     let Ok(html) = render_document_with_options(source, title, &options) else {
         return ptr::null_mut();

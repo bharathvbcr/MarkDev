@@ -235,3 +235,36 @@ fn site_export_confines_reads_to_vault_root_and_does_not_embed_outside_files() {
         );
     }
 }
+
+#[test]
+fn site_export_with_mermaid_embeds_sanitized_svg_and_preserves_source() {
+    let vault = Scratch::new("mermaid_site_vault");
+    let out = Scratch::new("mermaid_site_out");
+
+    vault.write(
+        "Architecture.md",
+        b"# Architecture\n\n```mermaid\nflowchart LR\n  A[Markdown] --> B[SVG]\n```\n\n```mermaid\ninvalid syntax\n```\n",
+    );
+
+    let renderer = |src: &str| -> Result<String, String> {
+        if src.contains("flowchart LR") {
+            Ok(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 60"><rect x="4" y="4" width="192" height="52" rx="6"/><text x="100" y="34" text-anchor="middle">Flow</text></svg>"#.to_owned())
+        } else {
+            Err("Mermaid syntax error: invalid syntax".to_owned())
+        }
+    };
+
+    let report = markdev::site::export_site_with_mermaid(&vault.0, &out.0, Some(&renderer))
+        .expect("site export with mermaid should succeed");
+    assert_eq!(report.pages, 1);
+
+    let html = read(&out.0.join("Architecture.html"));
+    assert!(html.contains("default-src 'none'"));
+    assert!(html.contains("<figure class=\"mermaid-diagram\">"));
+    assert!(html.contains("<div class=\"mermaid-svg\"><svg"));
+    assert!(html.contains("<details class=\"mermaid-source\">"));
+    assert!(html.contains("A[Markdown] --&gt; B[SVG]"));
+    assert!(html.contains("data-mermaid-error=\"parse\""));
+    assert!(html.contains("Mermaid syntax error: invalid syntax"));
+    assert!(html.contains("<code class=\"language-mermaid\">invalid syntax\n</code>"));
+}
