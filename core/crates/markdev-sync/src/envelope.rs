@@ -156,10 +156,7 @@ impl<'a> Reader<'a> {
     }
 
     fn take(&mut self, n: usize, what: &'static str) -> Result<&'a [u8]> {
-        let end = self
-            .pos
-            .checked_add(n)
-            .ok_or(SyncError::Malformed(what))?;
+        let end = self.pos.checked_add(n).ok_or(SyncError::Malformed(what))?;
         let slice = self
             .buf
             .get(self.pos..end)
@@ -329,8 +326,7 @@ impl Header {
         let lane = r.text(64, "lane")?.to_string();
         check_lane(&lane).map_err(|_| SyncError::Malformed("lane"))?;
         let snapshot_id = r.text(64, "snapshot_id")?.to_string();
-        check_id(&snapshot_id, "snapshot_id")
-            .map_err(|_| SyncError::Malformed("snapshot_id"))?;
+        check_id(&snapshot_id, "snapshot_id").map_err(|_| SyncError::Malformed("snapshot_id"))?;
         let parent_id = r.text(64, "parent_id")?.to_string();
         if !parent_id.is_empty() {
             check_id(&parent_id, "parent_id").map_err(|_| SyncError::Malformed("parent_id"))?;
@@ -436,7 +432,10 @@ pub fn seal_envelope(
     }
     for (i, cert) in recipients.iter().enumerate() {
         cert.verify(identity_verifying_key, now_unix_secs, revoked_device_ids)?;
-        if recipients[..i].iter().any(|r| r.device_id == cert.device_id) {
+        if recipients[..i]
+            .iter()
+            .any(|r| r.device_id == cert.device_id)
+        {
             return Err(SyncError::InvalidInput("duplicate recipient"));
         }
     }
@@ -470,7 +469,11 @@ pub fn seal_envelope(
         let mut buf = Zeroizing::new(Vec::with_capacity(end - start + TAG_LEN));
         buf.extend_from_slice(&payload[start..end]);
         cipher
-            .encrypt_in_place(&chunk_nonce(idx as u64, idx + 1 == chunk_count), &aad, &mut *buf)
+            .encrypt_in_place(
+                &chunk_nonce(idx as u64, idx + 1 == chunk_count),
+                &aad,
+                &mut *buf,
+            )
             .map_err(|_| SyncError::DecryptFailed("chunk encryption"))?;
         ciphertext.extend_from_slice(&buf);
     }
@@ -503,7 +506,9 @@ pub fn seal_envelope(
     }
 
     let header_bytes = header.encode();
-    let sig = sender.signing_key().sign(&header_signing_input(&header_bytes));
+    let sig = sender
+        .signing_key()
+        .sign(&header_signing_input(&header_bytes));
     let total_len = header_bytes.len() + SIGNATURE_LEN + ciphertext.len();
     if total_len > MAX_ENVELOPE_BYTES {
         return Err(SyncError::SizeCapExceeded {
@@ -561,9 +566,12 @@ pub fn open_envelope(
         .get(&header.sender_device_id)
         .ok_or(SyncError::CertificateInvalid("unknown sender device"))?;
     if sender_cert.device_id != header.sender_device_id {
-        return Err(SyncError::CertificateInvalid("sender certificate device_id mismatch"));
+        return Err(SyncError::CertificateInvalid(
+            "sender certificate device_id mismatch",
+        ));
     }
-    let sender_vk = sender_cert.verify(identity_verifying_key, now_unix_secs, revoked_device_ids)?;
+    let sender_vk =
+        sender_cert.verify(identity_verifying_key, now_unix_secs, revoked_device_ids)?;
 
     let sig_bytes: [u8; SIGNATURE_LEN] = reader.array("header_signature")?;
     let sig = Signature::from_bytes(&sig_bytes);
@@ -593,8 +601,11 @@ pub fn open_envelope(
 
     let context = header.context_hash();
     let shared = diffie_hellman(&recipient_keys.agreement_secret, &wrap.ephemeral_pub)?;
-    let (wrap_key, wrap_nonce) =
-        wrap_material(&shared, &wrap.ephemeral_pub, &recipient_keys.agreement_public())?;
+    let (wrap_key, wrap_nonce) = wrap_material(
+        &shared,
+        &wrap.ephemeral_pub,
+        &recipient_keys.agreement_public(),
+    )?;
     let mut key_buf = Zeroizing::new(wrap.wrapped_key.to_vec());
     cipher_from_key(&wrap_key)
         .decrypt_in_place(
