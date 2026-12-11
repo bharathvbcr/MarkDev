@@ -40,12 +40,7 @@ mod unix_impl {
     }
 
     fn c_segment(seg: &str) -> Result<CString> {
-        if seg.is_empty()
-            || seg == "."
-            || seg == ".."
-            || seg.contains('/')
-            || seg.contains('\0')
-        {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.contains('/') || seg.contains('\0') {
             return Err(SyncError::PathTraversal(seg.to_string()));
         }
         CString::new(seg).map_err(|_| SyncError::PathTraversal(seg.to_string()))
@@ -284,7 +279,11 @@ mod unix_impl {
                 libc::openat(
                     self.fd.as_raw_fd(),
                     c_tmp.as_ptr(),
-                    libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
                     target_mode,
                 )
             };
@@ -330,7 +329,11 @@ mod unix_impl {
                 libc::openat(
                     self.fd.as_raw_fd(),
                     c_target.as_ptr(),
-                    libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
                     0o644 as libc::c_uint,
                 )
             };
