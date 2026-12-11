@@ -63,7 +63,10 @@ impl VaultManifest {
         b3.update(b"markdev-vault-manifest/v1\0");
         s2.update(b"markdev-vault-manifest/v1\0");
         for e in &entries {
-            let line = format!("{}\0{}\0{}\0{}\n", e.path, e.size, e.blake3_hex, e.sha256_hex);
+            let line = format!(
+                "{}\0{}\0{}\0{}\n",
+                e.path, e.size, e.blake3_hex, e.sha256_hex
+            );
             b3.update(line.as_bytes());
             s2.update(line.as_bytes());
         }
@@ -526,7 +529,9 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<VaultSnapshot> {
             return Err(SyncError::PathCollision(del.clone()));
         }
         if manifest_folded.contains(&folded) {
-            return Err(SyncError::Malformed("path listed in both deleted and manifest"));
+            return Err(SyncError::Malformed(
+                "path listed in both deleted and manifest",
+            ));
         }
     }
     let mut seen_upserted: BTreeSet<String> = BTreeSet::new();
@@ -617,14 +622,22 @@ fn append_tag_to_filename(file: &str, tag: &str) -> String {
             let overhead = 1 + tag.len() + 1 + ext_trimmed.len();
             let max_stem = MAX_SEGMENT_BYTES.saturating_sub(overhead).max(1);
             let safe_stem = truncate_utf8_bytes(stem, max_stem).trim_end_matches(['.', ' ']);
-            let safe_stem = if safe_stem.is_empty() { "note" } else { safe_stem };
+            let safe_stem = if safe_stem.is_empty() {
+                "note"
+            } else {
+                safe_stem
+            };
             format!("{safe_stem}.{tag}.{ext_trimmed}")
         }
         _ => {
             let overhead = 1 + tag.len();
             let max_stem = MAX_SEGMENT_BYTES.saturating_sub(overhead).max(1);
             let safe_stem = truncate_utf8_bytes(file, max_stem).trim_end_matches(['.', ' ']);
-            let safe_stem = if safe_stem.is_empty() { "note" } else { safe_stem };
+            let safe_stem = if safe_stem.is_empty() {
+                "note"
+            } else {
+                safe_stem
+            };
             format!("{safe_stem}.{tag}")
         }
     }
@@ -691,10 +704,7 @@ pub fn try_three_way_merge(base: &str, local: &str, remote: &str) -> Option<Stri
     None
 }
 
-fn single_changed_span<'a>(
-    base: &[&str],
-    target: &'a [&'a str],
-) -> (usize, usize, &'a [&'a str]) {
+fn single_changed_span<'a>(base: &[&str], target: &'a [&'a str]) -> (usize, usize, &'a [&'a str]) {
     let mut prefix = 0usize;
     while prefix < base.len() && prefix < target.len() && base[prefix] == target[prefix] {
         prefix += 1;
@@ -800,14 +810,15 @@ pub fn apply_snapshot_to_vault(
                     parent_dir.write_file_atomic(file_name, &delta.remote_bytes)?;
                     report.written.push(delta.path.clone());
                 } else {
-                    let merged = base_contents
-                        .and_then(|map| map.get(&delta.path))
-                        .and_then(|base_raw| {
-                            let base_str = std::str::from_utf8(base_raw).ok()?;
-                            let local_str = std::str::from_utf8(&local_bytes).ok()?;
-                            let remote_str = std::str::from_utf8(&delta.remote_bytes).ok()?;
-                            try_three_way_merge(base_str, local_str, remote_str)
-                        });
+                    let merged =
+                        base_contents
+                            .and_then(|map| map.get(&delta.path))
+                            .and_then(|base_raw| {
+                                let base_str = std::str::from_utf8(base_raw).ok()?;
+                                let local_str = std::str::from_utf8(&local_bytes).ok()?;
+                                let remote_str = std::str::from_utf8(&delta.remote_bytes).ok()?;
+                                try_three_way_merge(base_str, local_str, remote_str)
+                            });
                     if let Some(merged_text) = merged {
                         parent_dir.write_file_atomic(file_name, merged_text.as_bytes())?;
                         report.merged.push(delta.path.clone());

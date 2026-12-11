@@ -29,7 +29,8 @@ impl DeviceCertificate {
         issued_at: i64,
         expires_at: i64,
     ) -> Vec<u8> {
-        let mut msg = Vec::with_capacity(DOMAIN_CERT.len() + 1 + 1 + device_id.len() + 32 + 32 + 16);
+        let mut msg =
+            Vec::with_capacity(DOMAIN_CERT.len() + 1 + 1 + device_id.len() + 32 + 32 + 16);
         msg.extend_from_slice(DOMAIN_CERT);
         msg.push(CERT_VERSION);
         msg.push(u8::try_from(device_id.len()).unwrap_or(u8::MAX));
