@@ -12,7 +12,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use markdev::html::{ExportOptions, FileAccess, Fragment, render_fragment};
+use markdev::html::{render_fragment, ExportOptions, FileAccess, Fragment};
 use proptest::prelude::*;
 
 fn fragment(source: &str) -> Fragment {
@@ -357,11 +357,9 @@ fn inline_syntax_is_consumed_and_nesting_survives() {
 #[test]
 fn headings_carry_unique_ids_and_the_outline_names_them() {
     let rendered = fragment("# Hello **World**\n\n## Dup\n\n## Dup\n\nSetext\n======\n");
-    assert!(
-        rendered
-            .html
-            .starts_with("<h1 id=\"hello-world\">Hello <strong>World</strong>")
-    );
+    assert!(rendered
+        .html
+        .starts_with("<h1 id=\"hello-world\">Hello <strong>World</strong>"));
     let outline: Vec<(u8, &str, &str)> = rendered
         .headings
         .iter()

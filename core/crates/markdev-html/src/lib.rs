@@ -19,9 +19,9 @@ use std::io::{self, Read, Write};
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 
-use pulldown_cmark::{CodeBlockKind, CowStr, Event, LinkType, Parser, Tag, TagEnd, html};
+use pulldown_cmark::{html, CodeBlockKind, CowStr, Event, LinkType, Parser, Tag, TagEnd};
 
-use markdev_md::model::{BlockKind, CALLOUT_FOLD_COLLAPSED, CalloutKind, SpanKind, Utf16Mapper};
+use markdev_md::model::{BlockKind, CalloutKind, SpanKind, Utf16Mapper, CALLOUT_FOLD_COLLAPSED};
 use markdev_md::obsidian;
 use markdev_md::parse::{
     display_math_is_valid, inline_math_is_valid, options, parse_checked, scan_tags,
@@ -550,7 +550,7 @@ const MAX_MATH_NESTING: usize = 48;
 #[cfg(feature = "mathml")]
 fn render_math(latex: &str, display: bool) -> Option<String> {
     use pulldown_latex::config::DisplayMode;
-    use pulldown_latex::{Parser as LatexParser, RenderConfig, Storage, push_mathml};
+    use pulldown_latex::{push_mathml, Parser as LatexParser, RenderConfig, Storage};
 
     if latex.trim().is_empty() || latex.len() > MAX_MATH_BYTES {
         return None;
