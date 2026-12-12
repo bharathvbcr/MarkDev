@@ -13,7 +13,7 @@ MarkDev preserves Markdown source and renders it with native text and drawing AP
 | Wikilinks | Note targets, heading and `^block` anchors, and display aliases |
 | Math | Inline/display math and supported LaTeX forms, rendered through SwiftMath |
 | Mermaid | Supported flowchart, sequence, class, state, ER, and Gantt diagrams rendered natively and as zero-JavaScript sanitized inline SVG in HTML export; unsupported or malformed input stays visible as a fallback notice with preserved source |
-| Code fences | Native highlighting for supported Rust, Swift, JavaScript, Python, JSON, and Bash grammars |
+| Code fences | Native highlighting for supported Rust, Swift, JavaScript, TypeScript, TSX, Python, Go, JSON, HTML, CSS, YAML, and Bash grammars |
 | Frontmatter | Structured YAML/TOML display; note indexing extracts supported metadata |
 | Callouts | GitHub alerts and every Obsidian callout type, custom titles, and `+`/`-` folding |
 | Definition lists, highlights, tags | Selected Markdown extensions with source-preserving styling |
@@ -26,7 +26,7 @@ Remote images are not fetched. Keep an image alongside the document, in its `ass
 
 Math is constrained by the commands SwiftMath can typeset. MarkDev normalizes supported command spellings and checks delimiters so ordinary currency is less likely to become math. Unsupported expressions must not be treated as successful renders.
 
-HTML source is parsed into supported native content; scripts and arbitrary web layouts are not executed. Opening an `.mdx` file does not provide a JSX runtime. `typescript`, `ts`, and `tsx` fences currently use the JavaScript grammar; their acceptance is not a promise of full TypeScript grammar coverage.
+HTML source is parsed into supported native content; scripts and arbitrary web layouts are not executed. Opening an `.mdx` file does not provide a JSX runtime. `typescript`/`ts`, `tsx`, `go`, `html`, `css`, and `yaml` fences are highlighted with their own native tree-sitter grammars alongside Rust, Swift, JavaScript, Python, JSON, and Bash.
 
 Smart punctuation is disabled so text offsets remain faithful to the source. The parser's subscript option is also disabled; tilde runs use its enabled strikethrough behavior. Do not infer syntax support from another Markdown editor's extension list.
 
