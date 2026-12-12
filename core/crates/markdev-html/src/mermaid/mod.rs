@@ -87,9 +87,17 @@ impl fmt::Display for MermaidError {
 /// Renders a Mermaid fenced code block to complete, sanitized HTML:
 /// either `<figure class="mermaid-diagram">...` on success, or a styled
 /// fallback notice above `<pre><code class="language-mermaid">...` on error.
+///
+/// A diagram type this renderer does not draw at all (`pie`, `mindmap`,
+/// `gitGraph`, …) is not an error in the note: it stays the labelled code
+/// block every Mermaid fence exported as before diagrams were drawn, rather
+/// than gaining a warning banner the author can do nothing about.
 pub fn render_mermaid_block(source: &str) -> String {
     let escaped_source = svg::escape_xml(source.trim_end_matches('\n'));
     match render_mermaid_svg(source) {
+        Err(MermaidError::UnsupportedDiagram(_)) => {
+            format!("<pre><code class=\"language-mermaid\">{escaped_source}</code></pre>\n")
+        }
         Ok((kind, sanitized_svg)) => {
             format!(
                 "<figure class=\"mermaid-diagram\" data-mermaid-kind=\"{}\">\n\
@@ -290,12 +298,36 @@ mod tests {
     }
 
     #[test]
+    fn diagram_types_it_does_not_draw_stay_plain_code_blocks() {
+        for src in [
+            "pie\n  \"A\" : 50",
+            "mindmap\n  root((Notes))",
+            "gitGraph\n  commit",
+        ] {
+            assert!(matches!(
+                render_mermaid_svg(src),
+                Err(MermaidError::UnsupportedDiagram(_))
+            ));
+            let html = render_mermaid_block(src);
+            assert!(!html.contains("mermaid-fallback"), "{src}: {html}");
+            assert!(!html.contains("mermaid-error"), "{src}: {html}");
+            assert!(
+                html.starts_with("<pre><code class=\"language-mermaid\">"),
+                "{src}: {html}"
+            );
+        }
+        // Escaped like any other code block: the source is shown, never run.
+        let html = render_mermaid_block("pie\n  \"<b>A</b>\" : 50");
+        assert!(html.contains("&lt;b&gt;"), "{html}");
+        assert!(!html.contains("<b>"), "{html}");
+    }
+
+    #[test]
     fn malformed_syntax_falls_back_gracefully() {
         for bad in [
             "sequenceDiagram\n  Alice -> Bob\n  loop Forever\n    Alice->>Bob: hi",
             "gantt\n  section Broken\n  TaskWithNoColon",
             "flowchart TD\n  A[Unclosed",
-            "pie\n  \"A\" : 50",
         ] {
             let html = render_mermaid_block(bad);
             assert!(html.contains("class=\"mermaid-fallback\""), "{bad}: {html}");
