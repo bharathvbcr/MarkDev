@@ -73,6 +73,18 @@ public enum LinkClick: Equatable, Sendable {
 }
 
 extension LinkClick {
+    /// Classifies whatever `NSTextView.clicked(onLink:at:)` was handed — a
+    /// `URL`, or the `String` a `.link` attribute may hold instead.
+    ///
+    /// Anything that is not a URL is `.blocked`, not passed on. AppKit would
+    /// otherwise receive a link nothing here has classified, which is exactly
+    /// the path the scheme allowlist exists to close.
+    public static func classify(link: Any) -> LinkClick {
+        let url = (link as? URL) ?? (link as? String).flatMap(URL.init(string:))
+        guard let url else { return .blocked }
+        return classify(url)
+    }
+
     /// Classifies `url` without side effects — tests exercise this directly.
     public static func classify(_ url: URL) -> LinkClick {
         switch URLPolicy.classify(url.absoluteString) {

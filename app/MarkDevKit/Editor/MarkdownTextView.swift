@@ -1468,14 +1468,7 @@ public final class MarkdownTextView: ScrollingTextView {
 
     /// Follows a wikilink, footnote, in-document heading, or local document link.
     public override func clicked(onLink link: Any, at charIndex: Int) {
-        let url: URL? =
-            (link as? URL) ?? (link as? String).flatMap(URL.init(string:))
-        guard let url else {
-            super.clicked(onLink: link, at: charIndex)
-            return
-        }
-
-        switch LinkClick.classify(url) {
+        switch LinkClick.classify(link: link) {
         case .wiki(let target) where target.hasPrefix("#"):
             // `[[#Heading]]` and `[[#^block]]` point inside this note; there
             // is no other note to resolve.

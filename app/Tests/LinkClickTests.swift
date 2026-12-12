@@ -152,6 +152,16 @@ final class LinkClickTests: XCTestCase {
         }
     }
 
+    func testLinksThatAreNotURLsAreBlockedRatherThanHandedToAppKit() {
+        // An empty string is the one spelling no Foundation version parses.
+        XCTAssertEqual(LinkClick.classify(link: ""), .blocked)
+        XCTAssertEqual(LinkClick.classify(link: 42), .blocked)
+        XCTAssertEqual(LinkClick.classify(link: "javascript:alert(1)"), .blocked)
+        XCTAssertEqual(LinkClick.classify(link: "https://example.com"), .external)
+        XCTAssertEqual(
+            LinkClick.classify(link: URL(string: "https://example.com")!), .external)
+    }
+
     func testClickedBlockedSchemeIsSwallowedByMarkdownTextView() {
         let view = MarkdownTextView.make(theme: .standard)
         var documentCalls = 0
@@ -161,7 +171,9 @@ final class LinkClickTests: XCTestCase {
 
         for raw in ["javascript:alert(1)", "foo:bar", "ssh://evil.example"] {
             view.clicked(onLink: URL(string: raw)!, at: 0)
+            view.clicked(onLink: raw, at: 0)
         }
+        view.clicked(onLink: "", at: 0)
 
         XCTAssertEqual(documentCalls, 0)
         XCTAssertEqual(wikiCalls, 0)
