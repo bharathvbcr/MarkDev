@@ -965,6 +965,7 @@ public final class MarkdownTextView: ScrollingTextView {
         warmedContents = []
         #endif
         parsed = document.parsed
+        toggledFailedBlocks.removeAll()
         refreshRevealedBlocks()
         restyle()
         prefetchRenderedContent()
@@ -1001,6 +1002,15 @@ public final class MarkdownTextView: ScrollingTextView {
             document.rebuild(from: text)
         }
         parsed = document.parsed
+        if let editedRange, delta != 0, !toggledFailedBlocks.isEmpty {
+            let replacedEnd = editedRange.location + editedRange.length - delta
+            toggledFailedBlocks = Set(
+                toggledFailedBlocks.compactMap { location in
+                    if location < editedRange.location { return location }
+                    if location >= replacedEnd { return max(0, location + delta) }
+                    return nil
+                })
+        }
 
         var scope = incrementalScope(
             from: previous, to: parsed, edited: editedRange, delta: delta,
@@ -1126,6 +1136,13 @@ public final class MarkdownTextView: ScrollingTextView {
     /// here is written to the note.
     private(set) var toggledCallouts: Set<Int> = []
 
+    /// Failed rendered blocks the reader has clicked open to inspect their
+    /// source, keyed by the block's starting offset. Clicking `Show source`
+    /// reveals the native code panel; clicking `Hide source` collapses it back
+    /// to the wrapped error banner. Ephemeral view state only: nothing here is
+    /// written to the note.
+    private(set) var toggledFailedBlocks: Set<Int> = []
+
     /// Reapplies attributes for the current parse and selection.
     private func restyle(scope: NSRange? = nil) {
         guard !isStyling, let storage = textStorage else { return }
@@ -1141,7 +1158,8 @@ public final class MarkdownTextView: ScrollingTextView {
         hiddenRanges = HiddenRanges(
             document: parsed, selection: selectedRange(), mode: mode, isEditing: isEditing,
             rendered: renderedBlocks, text: storage.string as NSString,
-            calloutToggles: toggledCallouts)
+            calloutToggles: toggledCallouts,
+            failedBlockToggles: toggledFailedBlocks)
         // The styler grows the scope to whole lines and reports what it
         // actually wrote. Every layer below is scoped to *that*, not to
         // `scope`: the styler opens by clearing the range it settled on, so a
@@ -1755,6 +1773,17 @@ public final class MarkdownTextView: ScrollingTextView {
             toggledCallouts.remove(location)
         } else {
             toggledCallouts.insert(location)
+        }
+        restyle()
+    }
+
+    /// Toggles a failed rendered block starting at `location` between its
+    /// wrapped failure banner and its native code panel.
+    func toggleFailedBlockSource(startingAt location: Int) {
+        if toggledFailedBlocks.contains(location) {
+            toggledFailedBlocks.remove(location)
+        } else {
+            toggledFailedBlocks.insert(location)
         }
         restyle()
     }
@@ -2497,20 +2526,40 @@ extension MarkdownTextView {
     func resolveControls(for fragment: MarkdownLayoutFragment, at range: NSRange) {
         #if MARKDEV_QUICKLOOK
         // Controls are app authority, not renderer output. Keep the canonical
-        // fragment type but compile no copy/zoom offer or action into Quick Look.
+        // fragment type but compile no copy/zoom/toggle offer or action into
+        // Quick Look.
         fragment.offersCopy = false
         fragment.offersZoom = false
+        fragment.offersSourceToggle = false
+        fragment.sourceToggleShowingSource = false
         fragment.copyConfirmed = false
         fragment.hoveredControl = nil
         #else
+        fragment.offersCopy = false
+        fragment.offersZoom = false
+        fragment.offersSourceToggle = false
+        fragment.sourceToggleShowingSource = false
         switch fragment.decoration {
         case .code(let edge, _):
             // The head of the block only: the chip belongs to the panel, and
             // one per line of a fence would be a column of them.
             fragment.offersCopy = edge.roundsTop && hasCopyableCode(at: range)
+            if mode != .source, edge.roundsTop,
+                let entry = renderedBlocks.entry(overlapping: range),
+                toggledFailedBlocks.contains(entry.range.location)
+            {
+                fragment.offersSourceToggle = true
+                fragment.sourceToggleShowingSource = true
+            }
         case .rendered:
             fragment.offersZoom =
                 ContentZoomViewer.isAvailable && fragment.renderedContentRect != nil
+            if fragment.renderFailure != nil,
+                Self.supportsSourceToggle(fragment.decoration.rendered)
+            {
+                fragment.offersSourceToggle = true
+                fragment.sourceToggleShowingSource = false
+            }
         default:
             break
         }
@@ -2523,7 +2572,7 @@ extension MarkdownTextView {
         // Registered here because this is the one place that decides a fragment
         // offers a control, so the set hit-testing searches cannot fall out of
         // step with the set that draws.
-        if fragment.offersCopy || fragment.offersZoom {
+        if fragment.offersCopy || fragment.offersZoom || fragment.offersSourceToggle {
             controlFragments.add(fragment)
         } else {
             controlFragments.remove(fragment)
@@ -2532,6 +2581,13 @@ extension MarkdownTextView {
     }
 
     #if !MARKDEV_QUICKLOOK
+    /// Whether a failed rendered block has a native `.code` panel to toggle to.
+    private static func supportsSourceToggle(_ block: RenderedBlock?) -> Bool {
+        switch block?.kind {
+        case .diagram, .math: true
+        default: false
+        }
+    }
     /// Whether the block at `range` has any code to put on the pasteboard.
     ///
     /// An empty fence offers no chip: a control that can only ever do nothing
@@ -2698,6 +2754,9 @@ extension MarkdownTextView {
                     self.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
                 )
             }
+        case .toggleSource:
+            guard let entry = renderedBlocks.entry(overlapping: range) else { return }
+            toggleFailedBlockSource(startingAt: entry.range.location)
         }
     }
 
@@ -3283,6 +3342,11 @@ extension MarkdownTextView {
         case .failure(let failure):
             fragment.renderedContent = nil
             fragment.renderPending = false
+            // Alt text is the author's own description; showing it beats a
+            // bare file name the reader cannot place. Applied here rather than
+            // inside the renderer because it is how this surface *presents* a
+            // failure — the cache holds the failure itself, so the prefetcher
+            // and the fragment still share one answer.
             if case .image(let alt) = fragment.decoration.rendered?.kind, !alt.isEmpty {
                 fragment.renderFailure = RenderFailure(reason: "\(alt) — \(failure.reason)")
             } else {

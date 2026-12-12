@@ -326,8 +326,16 @@ public struct RenderedBlocks: Sendable, Equatable {
     ///   Blank lines between the rows of a stitched table belong to no block,
     ///   so a caret sitting on one would otherwise leave the grid drawn.
     ///   Reading mode passes `nil`: a caret there is not a request to edit.
-    public func collapsedRanges(revealed: Set<Int>, selection: NSRange? = nil) -> [NSRange] {
+    /// - Parameter excludingLocations: starting offsets of blocks the reader
+    ///   has explicitly toggled open (such as failed diagrams revealing their
+    ///   source in reading mode).
+    public func collapsedRanges(
+        revealed: Set<Int>,
+        selection: NSRange? = nil,
+        excludingLocations: Set<Int> = []
+    ) -> [NSRange] {
         entries.lazy.filter { entry in
+            if excludingLocations.contains(entry.range.location) { return false }
             if entry.blocks.contains(where: revealed.contains) { return false }
             if let selection, Self.intersects(entry.range, selection) { return false }
             return true
