@@ -41,9 +41,38 @@ final class BlockDecorationTests: XCTestCase {
 
     func testPlainBlockquotesAreQuotes() {
         let source = "> just a quote"
-        guard case .quote = decoration(source, at: range(of: "just a quote", in: source)) else {
+        guard case .quote(_, let depth) = decoration(source, at: range(of: "just a quote", in: source)) else {
             return XCTFail("expected quote decoration")
         }
+        XCTAssertEqual(depth, 1)
+    }
+
+    func testNestedBlockquotesReportEnclosingQuoteDepth() {
+        let source = "> outer\n> > inner\n> > > deepest"
+        guard case .quote(_, let outerDepth) = decoration(source, at: range(of: "outer", in: source)) else {
+            return XCTFail("expected outer quote decoration")
+        }
+        guard case .quote(_, let innerDepth) = decoration(source, at: range(of: "inner", in: source)) else {
+            return XCTFail("expected inner quote decoration")
+        }
+        guard case .quote(_, let deepestDepth) = decoration(source, at: range(of: "deepest", in: source)) else {
+            return XCTFail("expected deepest quote decoration")
+        }
+        XCTAssertEqual(outerDepth, 1)
+        XCTAssertEqual(innerDepth, 2)
+        XCTAssertEqual(deepestDepth, 3)
+    }
+
+    func testBlockquoteInsideListStartsAtQuoteDepthOne() {
+        let source = "- list item\n  > quoted inside list"
+        guard case .quote(_, let depth) = decoration(
+            source, at: range(of: "quoted inside list", in: source))
+        else {
+            return XCTFail("expected quote decoration")
+        }
+        XCTAssertEqual(
+            depth, 1,
+            "list ancestors must not inflate blockquote nesting depth")
     }
 
     func testThematicBreaksAreRules() {

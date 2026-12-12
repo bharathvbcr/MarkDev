@@ -438,4 +438,58 @@ final class BlockLayoutTests: XCTestCase {
             "both fences carry a copy chip, so both reserve the strip it sits in")
         XCTAssertLessThan(quoteTop, plainTop, "a quote draws nothing above its first line")
     }
+
+    // MARK: - Blockquote nesting
+
+    func testNestedBlockquoteIndentsScaleByQuoteDepth() throws {
+        let view = makeView("> outer\n> > inner\n> > > deepest\n")
+        let outer = try XCTUnwrap(lineStyle(view, containing: "outer"))
+        let inner = try XCTUnwrap(lineStyle(view, containing: "inner"))
+        let deepest = try XCTUnwrap(lineStyle(view, containing: "deepest"))
+        let step = MarkdownLayoutFragment.Metrics.quoteIndentStep
+
+        XCTAssertEqual(outer.firstLineHeadIndent, step, accuracy: 0.001)
+        XCTAssertEqual(outer.headIndent, step, accuracy: 0.001)
+        XCTAssertEqual(inner.firstLineHeadIndent, step * 2, accuracy: 0.001)
+        XCTAssertEqual(inner.headIndent, step * 2, accuracy: 0.001)
+        XCTAssertEqual(deepest.firstLineHeadIndent, step * 3, accuracy: 0.001)
+        XCTAssertEqual(deepest.headIndent, step * 3, accuracy: 0.001)
+    }
+
+    func testBlockquoteInsideListUsesSingleLevelQuoteIndent() throws {
+        let view = makeView("- list item\n  > quoted inside list\n")
+        let quoted = try XCTUnwrap(lineStyle(view, containing: "quoted inside list"))
+        let step = MarkdownLayoutFragment.Metrics.quoteIndentStep
+
+        XCTAssertEqual(quoted.firstLineHeadIndent, step, accuracy: 0.001)
+        XCTAssertEqual(quoted.headIndent, step, accuracy: 0.001)
+    }
+
+    func testCalloutIndentStaysFixedAtOneLevel() throws {
+        let view = makeView("> [!NOTE]\n> callout body\n")
+        let body = try XCTUnwrap(lineStyle(view, containing: "callout body"))
+
+        XCTAssertEqual(body.firstLineHeadIndent, 16, accuracy: 0.001)
+        XCTAssertEqual(body.headIndent, 16, accuracy: 0.001)
+    }
+
+    func testQuoteBarRectsDrawOneBarPerLevelAndClampToFragmentWidth() {
+        let wide = CGRect(x: 0, y: 0, width: 200, height: 24)
+        let bars = MarkdownLayoutFragment.quoteBarRects(in: wide, depth: 3)
+        let step = MarkdownLayoutFragment.Metrics.quoteIndentStep
+        let barWidth = MarkdownLayoutFragment.Metrics.barWidth
+
+        XCTAssertEqual(bars.count, 3)
+        XCTAssertEqual(bars[0], CGRect(x: 0, y: 0, width: barWidth, height: 24))
+        XCTAssertEqual(bars[1], CGRect(x: step, y: 0, width: barWidth, height: 24))
+        XCTAssertEqual(bars[2], CGRect(x: step * 2, y: 0, width: barWidth, height: 24))
+
+        // Narrow fragment: bars must clamp inside rect.maxX without overflowing.
+        let narrow = CGRect(x: 4, y: 0, width: 18, height: 24)
+        let clamped = MarkdownLayoutFragment.quoteBarRects(in: narrow, depth: 4)
+        XCTAssertEqual(clamped.count, 2)
+        XCTAssertEqual(clamped[0], CGRect(x: 4, y: 0, width: barWidth, height: 24))
+        XCTAssertEqual(clamped[1], CGRect(x: 4 + step, y: 0, width: 2, height: 24))
+        XCTAssertTrue(clamped.allSatisfy { $0.maxX <= narrow.maxX })
+    }
 }
