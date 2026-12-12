@@ -872,7 +872,6 @@ fn embedded_local_svgs_are_sanitized_before_base64_encoding() {
     assert!(svg_text.contains("<rect width=\"12\" height=\"12\" fill=\"#123456\"/>"));
 }
 
-
 #[cfg(feature = "mermaid")]
 #[test]
 fn mermaid_fences_render_all_six_diagram_types_as_sanitized_inline_svg() {
