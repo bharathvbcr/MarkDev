@@ -75,7 +75,9 @@ pub fn validate_relay_url(url: &str) -> Result<()> {
             return Ok(());
         }
     }
-    Err(SyncError::InvalidInput("relay_url must use https:// (http:// only allowed on loopback)"))
+    Err(SyncError::InvalidInput(
+        "relay_url must use https:// (http:// only allowed on loopback)",
+    ))
 }
 
 /// Persistent, fork-aware per-lane anti-rollback high-water mark.
@@ -99,8 +101,9 @@ impl LaneWatermark {
     /// Loads a persisted watermark JSON file if present, or returns an empty watermark.
     pub fn load(path: &Path) -> Result<Self> {
         match std::fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|_| SyncError::Malformed("watermark json")),
+            Ok(bytes) => {
+                serde_json::from_slice(&bytes).map_err(|_| SyncError::Malformed("watermark json"))
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::new()),
             Err(e) => Err(SyncError::Io(e)),
         }
