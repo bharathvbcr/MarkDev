@@ -823,3 +823,162 @@ fn obsidians_attachment_folder_setting_is_honoured() {
         assert!(html.contains("src=\"data:image/png;base64,"), "{setting}");
     }
 }
+
+#[test]
+fn embedded_local_svgs_are_sanitized_before_base64_encoding() {
+    let scratch = Scratch::new("svg-sanitize-embed");
+    scratch.write(
+        "assets/hostile.svg",
+        br##"<?xml version="1.0"?>
+<!DOCTYPE svg [<!ENTITY x "boom">]>
+<?xml-stylesheet href="https://evil.invalid/x.css"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" onload="alert(1)">
+  <script>alert('xss')</script>
+  <foreignObject><body><script>pwn()</script></body></foreignObject>
+  <rect width="12" height="12" fill="#123456" onclick="evil()" style="fill:url(https://evil.invalid/a)"/>
+</svg>"##,
+    );
+
+    let html = export_with_base("![Hostile](assets/hostile.svg)", &scratch);
+    let prefix = "src=\"data:image/svg+xml;base64,";
+    let start = html.find(prefix).expect("SVG should be embedded") + prefix.len();
+    let end = html[start..].find('"').unwrap() + start;
+    let b64 = &html[start..end];
+
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut decoded = Vec::new();
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for b in b64.bytes() {
+        if b == b'=' {
+            break;
+        }
+        let val = TABLE.iter().position(|&c| c == b).expect("valid base64") as u32;
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            decoded.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    let svg_text = String::from_utf8(decoded).unwrap();
+    assert!(!svg_text.contains("<script"));
+    assert!(!svg_text.contains("foreignObject"));
+    assert!(!svg_text.contains("onload"));
+    assert!(!svg_text.contains("onclick"));
+    assert!(!svg_text.contains("DOCTYPE"));
+    assert!(!svg_text.contains("xml-stylesheet"));
+    assert!(!svg_text.contains("evil.invalid"));
+    assert!(svg_text.contains("<rect width=\"12\" height=\"12\" fill=\"#123456\"/>"));
+}
+
+#[cfg(feature = "mermaid")]
+#[test]
+fn mermaid_fences_render_all_six_diagram_types_as_sanitized_inline_svg() {
+    let md = r#"# Architecture
+
+```mermaid
+flowchart TD
+  A[Author] --> B{Sanitizer}
+  B -->|OK| C([SVG])
+```
+
+```mermaid
+sequenceDiagram
+  participant Author
+  participant markdev-html
+  participant Sanitizer
+  Author->>markdev-html: Parse Mermaid
+  markdev-html->>Sanitizer: Validate SVG
+  Sanitizer-->>Author: Embed Static Output
+```
+
+```mermaid
+classDiagram
+  class Engine {
+    +render(src)
+  }
+  class Sanitizer
+  Engine --> Sanitizer : validates
+```
+
+```mermaid
+stateDiagram-v2
+  [*] --> Parsing
+  Parsing --> Rendered : valid
+  Rendered --> [*]
+```
+
+```mermaid
+erDiagram
+  Document ||--o{ Diagram : contains
+  Document {
+    string id PK
+    string title
+  }
+  Diagram {
+    string id PK
+    string mermaid_src
+  }
+```
+
+```mermaid
+gantt
+  title Export Pipeline
+  dateFormat YYYY-MM-DD
+  section Core
+  Parser :done, p1, 2026-01-01, 4d
+  Layout :active, l1, after p1, 3d
+```
+"#;
+
+    let html = render_document(md, "Mermaid Showcase").expect("should export");
+    // Closed CSP stays intact with zero JavaScript.
+    assert!(html.contains("default-src 'none'"));
+    assert!(!html.to_ascii_lowercase().contains("<script"));
+
+    for kind in ["flowchart", "sequence", "class", "state", "er", "gantt"] {
+        assert!(
+            html.contains(&format!("data-mermaid-kind=\"{kind}\"")),
+            "missing rendered diagram kind {kind}"
+        );
+    }
+    assert_eq!(html.matches("<figure class=\"mermaid-diagram\"").count(), 6);
+    assert_eq!(
+        html.matches("<details class=\"mermaid-source\">").count(),
+        6
+    );
+    assert_eq!(
+        html.matches("<svg xmlns=\"http://www.w3.org/2000/svg\"")
+            .count(),
+        6
+    );
+}
+
+#[cfg(feature = "mermaid")]
+#[test]
+fn invalid_and_hostile_mermaid_blocks_fall_back_without_failing_export() {
+    let md = r#"```mermaid
+sequenceDiagram
+  loop Broken
+    A->>B: Missing end
+```
+
+```mermaid
+flowchart TD
+  A["<script>alert(1)</script>"] --> B["Safe"]
+```
+
+```mermaid
+flowchart TD
+  A --> B
+  click A "javascript:alert(1)"
+```
+"#;
+    let html = render_document(md, "Fallback").expect("export should not fail");
+    assert!(!html.to_ascii_lowercase().contains("<script>"));
+    assert!(!html.to_ascii_lowercase().contains("foreignobject"));
+    assert_eq!(html.matches("class=\"mermaid-fallback\"").count(), 2);
+    assert_eq!(html.matches("<figure class=\"mermaid-diagram\"").count(), 1);
+    assert!(html.contains("<pre><code class=\"language-mermaid\">"));
+}

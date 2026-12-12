@@ -33,7 +33,7 @@ license = "MIT OR Apache-2.0"
 rust-version = "1.100"
 
 [workspace.dependencies]
-pulldown-cmark = { version = "0.13", default-features = false, features = ["html", "simd"] }
+pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html", "simd"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
@@ -50,7 +50,7 @@ name = "markdev"
 crate-type = ["staticlib", "lib"]
 
 [features]
-default = ["ffi", "highlight", "mathml"]
+default = ["ffi", "highlight", "mathml", "mermaid"]
 # Gates the C ABI and the cbindgen header build. Embedders link the module
 # crates directly and never need either.
 ffi = ["dep:cbindgen"]
@@ -59,6 +59,9 @@ highlight = ["dep:markdev-highlight", "markdev-html/highlight"]
 # Typesets `$…$` / `$$…$$` as MathML in HTML export, so browsers draw real
 # math without script. Forwarded to `markdev-html`.
 mathml = ["markdev-html/mathml"]
+# Renders `mermaid` fenced code blocks as sanitized inline SVG without script.
+# Forwarded to `markdev-html`.
+mermaid = ["markdev-html/mermaid"]
 
 [dependencies]
 # Sibling crates by path, as each member names its own, so a crate copied out
@@ -89,6 +92,10 @@ required-features = ["ffi", "highlight"]
 
 [[test]]
 name = "html_export"
+required-features = ["ffi"]
+
+[[test]]
+name = "ffi_security"
 required-features = ["ffi"]
 
 [[test]]

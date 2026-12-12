@@ -486,7 +486,16 @@ public enum MarkdownStyler {
                 paragraph.firstLineHeadIndent = MarkdownLayoutFragment.Metrics.panelInset
                 paragraph.headIndent = MarkdownLayoutFragment.Metrics.panelInset
                 storage.addAttribute(.paragraphStyle, value: paragraph, range: lines)
-            case .blockQuote, .callout:
+            case .blockQuote:
+                let depth = max(document.quoteDepth(of: block.range), 1)
+                let indent = CGFloat(depth) * MarkdownLayoutFragment.Metrics.quoteIndentStep
+                let paragraph = NSMutableParagraphStyle()
+                paragraph.lineSpacing = theme.lineSpacing
+                paragraph.firstLineHeadIndent = indent
+                paragraph.headIndent = indent
+                storage.addAttribute(.foregroundColor, value: theme.quoteColor, range: range)
+                storage.addAttribute(.paragraphStyle, value: paragraph, range: lines)
+            case .callout:
                 let paragraph = NSMutableParagraphStyle()
                 paragraph.lineSpacing = theme.lineSpacing
                 paragraph.firstLineHeadIndent = 16

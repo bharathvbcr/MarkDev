@@ -292,12 +292,12 @@ actor DocumentAssetStore {
             throw DocumentAssetError.vectorTooLarge(
                 maximumBytes: Self.maximumVectorBytes)
         }
-        try validateImageBytes(
+        let validatedData = try validateImageBytes(
             data,
             filenameExtension: filenameExtension,
             enforceRasterLimit: vector == nil)
         return ValidatedAsset(
-            data: data,
+            data: validatedData,
             filenameExtension: filenameExtension,
             alt: boundedAlt(alt))
     }
@@ -306,14 +306,14 @@ actor DocumentAssetStore {
         _ data: Data,
         filenameExtension: String,
         enforceRasterLimit: Bool
-    ) throws {
+    ) throws -> Data {
         guard !data.isEmpty else { throw DocumentAssetError.unsupportedImage }
         if BoundedVectorImageFormat(filenameExtension: filenameExtension) == .svg {
-            guard BoundedSVGValidator.validatesImportedAsset(
+            guard let sanitized = BoundedSVGValidator.sanitize(
                 data,
                 maximumBytes: Self.maximumVectorBytes)
             else { throw DocumentAssetError.unsupportedImage }
-            return
+            return sanitized
         }
         let options = [kCGImageSourceShouldCache: false] as CFDictionary
         guard let source = CGImageSourceCreateWithData(data as CFData, options),
@@ -321,7 +321,7 @@ actor DocumentAssetStore {
             detectedType(of: source, matches: filenameExtension)
         else { throw DocumentAssetError.unsupportedImage }
 
-        guard enforceRasterLimit else { return }
+        guard enforceRasterLimit else { return data }
         guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, options)
             as? [CFString: Any],
             let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.int64Value,
@@ -334,6 +334,7 @@ actor DocumentAssetStore {
             throw DocumentAssetError.rasterTooLarge(
                 maximumPixels: Self.maximumRasterPixels)
         }
+        return data
     }
 
     private static func detectedType(

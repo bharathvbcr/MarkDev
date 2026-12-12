@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-labelledby="markdev-mark-title">
+  <title id="markdev-mark-title">MarkDev</title>
+  <defs>
+    <linearGradient id="markdev-fold" x1="63.16" y1="46.56" x2="218.06" y2="283.66" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#147daa"/>
+      <stop offset="1" stop-color="#0b4a74"/>
+    </linearGradient>
+    <linearGradient id="markdev-arrow" x1="372.97" y1="46.56" x2="372.97" y2="465.44" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#38bef9"/>
+      <stop offset="1" stop-color="#0e82c6"/>
+    </linearGradient>
+    <linearGradient id="markdev-lit" x1="176.97" y1="46.56" x2="176.97" y2="421.97" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#8bf9e7"/>
+      <stop offset="1" stop-color="#28d0c3"/>
+    </linearGradient>
+  </defs>
+  <path d="M20.48 46.56L105.84 46.56L260.74 283.66L175.39 283.66Z" fill="url(#markdev-fold)"/>
+  <path d="M330.29 46.56L415.65 46.56L415.65 315.28L491.52 315.28L372.97 465.44L254.42 315.28L330.29 315.28Z" fill="url(#markdev-arrow)"/>
+  <path d="M20.48 46.56L105.84 46.56L105.84 421.97L20.48 421.97ZM175.39 283.66L260.74 283.66L415.65 46.56L330.29 46.56Z" fill="url(#markdev-lit)"/>
+</svg>

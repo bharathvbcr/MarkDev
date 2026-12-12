@@ -47,6 +47,20 @@ public struct RenderedContent: @unchecked Sendable {
         self.baselineFromBottom = baselineFromBottom
         self.cgImage = cgImage
     }
+
+    /// A reserved band with no bitmap yet.
+    ///
+    /// Used while a vector or diagram is rasterised off the main actor. The
+    /// size is what the fragment lays out against, so the page can keep a
+    /// height before the pixels exist. `cgImage` stays nil until they do —
+    /// a fragment paints a filled panel in that rect rather than a blank gap.
+    public init(reserving size: CGSize) {
+        let safe = CGSize(width: max(size.width, 1), height: max(size.height, 1))
+        self.image = NSImage(size: safe)
+        self.size = safe
+        self.baselineFromBottom = nil
+        self.cgImage = nil
+    }
 }
 
 /// Everything a block's appearance depends on besides the block itself.
@@ -104,6 +118,32 @@ public struct RenderRequest: Equatable {
 public struct RenderFailure: Error, Sendable, Equatable {
     public let reason: String
     public init(reason: String) { self.reason = reason }
+}
+
+/// Serial lane for vector and diagram rasterisation.
+///
+/// One queue, not a pool: BeautifulMermaid's layout and AppKit's vector draw
+/// are synchronous and are not re-entrant. A private `CGContext` and a
+/// thread-local `NSGraphicsContext` are the whole of the draw, so it does not
+/// need the main actor — and it must not run there, because a path-dense SVG
+/// is hundreds of milliseconds of geometry.
+private enum RasterLane {
+    private static let queue = DispatchQueue(label: "dev.markdev.raster", qos: .userInitiated)
+
+    static func run<T: Sendable>(_ work: @Sendable @escaping () -> T) async -> T {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                continuation.resume(returning: work())
+            }
+        }
+    }
+}
+
+/// A bitmap and how long the draw itself took, not the hop back to the cache.
+private struct TimedRaster: @unchecked Sendable {
+    let result: Result<RenderedContent, RenderFailure>
+    let draw: Duration
+    var natural: CGSize? = nil
 }
 
 /// Renders LaTeX, Mermaid, and images for the editor.
@@ -195,9 +235,18 @@ public final class RichContentRenderer {
     }
 
     private var expensive: [FileGenerationKey: Key] = [:]
+    /// Natural size learned the first time a vector file was decoded, so a
+    /// later width can reuse an expensive bitmap without opening the file again.
+    private var vectorNaturalSize: [FileGenerationKey: CGSize] = [:]
     private var expensiveOrder: [FileGenerationKey] = []
     private var order: [Key] = []
     private var failureOrder: [Key] = []
+    /// Bumped by ``invalidate()``. An in-flight raster adopted under an older
+    /// epoch is dropped rather than written into the cache that just cleared.
+    private var rasterEpoch: UInt64 = 0
+    private var nextRasterTicket: UInt64 = 0
+    private var rasterFlights: [UInt64: Task<Result<RenderedContent, RenderFailure>, Never>] = [:]
+    private var rasterFlightByKey: [Key: UInt64] = [:]
     /// Bounded: a long document full of diagrams should not pin every bitmap
     /// it has ever scrolled past.
     private let limit = 128
@@ -310,8 +359,71 @@ public final class RichContentRenderer {
         failureOrder.removeAll()
         expensive.removeAll()
         expensiveOrder.removeAll()
+        vectorNaturalSize.removeAll()
         cachedPixels = 0
         retainedSourceBytes = 0
+        rasterEpoch += 1
+        rasterFlightByKey.removeAll()
+        for flight in rasterFlights.values { flight.cancel() }
+        rasterFlights.removeAll()
+    }
+
+    /// Height reserved for a diagram whose cropped size is not known until
+    /// rasterisation finishes. A filled band of this height, not the layout
+    /// engine's canvas: that canvas is the blank the crop exists to remove.
+    public static let pendingDiagramHeight: CGFloat = 44
+
+    /// One off-main raster the editor can lay out against before it finishes.
+    public struct RasterTicket: Sendable {
+        public let id: UInt64
+        public let placeholder: RenderedContent
+        fileprivate let task: Task<Result<RenderedContent, RenderFailure>, Never>
+    }
+
+    /// Either the cache (or a cheap path) already has the answer, or a vector
+    /// or diagram raster is running off the main actor.
+    public enum ScheduledRaster: Sendable {
+        case immediate(Result<RenderedContent, RenderFailure>)
+        case pending(RasterTicket)
+    }
+
+    /// The editor and the prefetcher enter here.
+    ///
+    /// Cache hits, math, rasters, embeds, and admission failures are
+    /// delivered immediately, on the caller. An uncached vector or diagram
+    /// returns a placeholder and finishes on ``RasterLane`` — the same draw
+    /// ``render(_:)`` uses, so the cache key and the bitmap stay one answer.
+    public func scheduleRaster(_ request: RenderRequest) -> ScheduledRaster {
+        switch request.block.kind {
+        case .diagram:
+            return scheduleDiagram(request)
+        case .image:
+            return scheduleImage(request)
+        default:
+            return .immediate(render(request))
+        }
+    }
+
+    /// The bitmap for a ticket ``scheduleRaster(_:)`` already started.
+    public func finish(
+        _ ticket: RasterTicket
+    ) async -> Result<RenderedContent, RenderFailure> {
+        await ticket.task.value
+    }
+
+    /// Awaits an off-main raster when there is one, otherwise ``render(_:)``.
+    ///
+    /// Suspending here is the point: the draw runs on ``RasterLane`` and the
+    /// main actor can paint, scroll, and type while it does.
+    public func renderDeferred(
+        _ request: RenderRequest
+    ) async -> Result<RenderedContent, RenderFailure> {
+        switch scheduleRaster(request) {
+        case .immediate(let result):
+            return result
+        case .pending(let ticket):
+            return await ticket.task.value
+        }
     }
 
     /// Canonicalises a scalar before it enters a cache key.
@@ -323,7 +435,7 @@ public final class RichContentRenderer {
     }
 
     /// Whether a caller-supplied dimension can be drawn at all.
-    private static func isDrawable(_ value: CGFloat) -> Bool {
+    private nonisolated static func isDrawable(_ value: CGFloat) -> Bool {
         value.isFinite && value >= 1
     }
 
@@ -1135,52 +1247,104 @@ public final class RichContentRenderer {
         dark: Bool,
         scale: CGFloat = RichContentRenderer.rasterScale
     ) -> Result<RenderedContent, RenderFailure> {
+        switch preparedDiagram(source, maxWidth: maxWidth, dark: dark, scale: scale) {
+        case .ready(let result):
+            return result
+        case .raster(let key):
+            return storeProduced(
+                Self.produceDiagram(source, maxWidth: maxWidth, dark: dark, scale: scale).result,
+                for: key)
+        }
+    }
+
+    /// Cache and admission only. Layout and raster stay out of this function
+    /// so the editor can run them off the main actor.
+    private func preparedDiagram(
+        _ source: String,
+        maxWidth: CGFloat,
+        dark: Bool,
+        scale: CGFloat
+    ) -> PreparedDiagram {
         guard Self.sourceFits(source, byteLimit: Self.maxDiagramBytes) else {
-            return .failure(
-                RenderFailure(reason: "Diagram too long (limit 64.0 KB)"))
+            return .ready(.failure(
+                RenderFailure(reason: "Diagram too long (limit 64.0 KB)")))
         }
         let key = key(forDiagram: source, maxWidth: maxWidth, dark: dark, scale: scale)
-        if let cached = cache[key] { return .success(cached) }
-        if let failed = failures[key] { return .failure(failed) }
-
+        if let cached = cache[key] { return .ready(.success(cached)) }
+        if let failed = failures[key] { return .ready(.failure(failed)) }
         guard Self.isDrawable(maxWidth) else {
             let failure = RenderFailure(reason: "No room to draw a diagram")
             store(failure, for: key)
-            return .failure(failure)
+            return .ready(.failure(failure))
         }
+        return .raster(key)
+    }
 
+    private enum PreparedDiagram {
+        case ready(Result<RenderedContent, RenderFailure>)
+        case raster(Key)
+    }
+
+    /// Layout, raster, and crop. No cache access: safe on ``RasterLane``.
+    ///
+    /// The zinc presets are the neutral pair; a themed diagram should sit in
+    /// the document, not shout a palette of its own. README mermaid writes
+    /// HTML inside labels; the native renderer paints those tags as text.
+    /// Sanitize before layout so the picture shows the words GitHub would
+    /// have formatted. Packing runs after layout: ELK stacks disconnected LR
+    /// subgraphs into a column, which is not what `flowchart LR` asked for.
+    fileprivate nonisolated static func produceDiagram(
+        _ source: String,
+        maxWidth: CGFloat,
+        dark: Bool,
+        scale: CGFloat
+    ) -> TimedRaster {
+        let clock = ContinuousClock()
+        let started = clock.now
+        let result: Result<RenderedContent, RenderFailure>
         do {
-            // The zinc presets are the neutral pair; a themed diagram should
-            // sit in the document, not shout a palette of its own.
             let theme: DiagramTheme = dark ? .zincDark : .zincLight
-            // README mermaid writes HTML inside labels; the native renderer
-            // paints those tags as text. Sanitize before layout so the
-            // picture shows the words GitHub would have formatted. Packing
-            // runs after layout: ELK stacks disconnected LR subgraphs into
-            // a column, which is not what `flowchart LR` asked for.
             let mermaid = MermaidHTML.sanitized(source)
             let positioned = MermaidSubgraphPack.applied(
                 to: try MermaidRenderer.layout(mermaid))
-            guard let rendered = rasterise(
+            if let rendered = rasterise(
                 positioned, theme: theme, maxWidth: maxWidth, scale: scale)
-            else {
-                let failure = RenderFailure(reason: "Could not rasterise diagram")
-                store(failure, for: key)
-                return .failure(failure)
+            {
+                result = .success(rendered)
+            } else {
+                result = .failure(RenderFailure(reason: "Could not rasterise diagram"))
             }
-
-            store(rendered, for: key)
-            return .success(rendered)
         } catch {
-            let failure = RenderFailure(reason: describe(error))
-            store(failure, for: key)
-            return .failure(failure)
+            result = .failure(RenderFailure(reason: describe(error)))
+        }
+        return TimedRaster(result: result, draw: clock.now - started)
+    }
+
+    private func scheduleDiagram(_ request: RenderRequest) -> ScheduledRaster {
+        let source = request.block.source
+        let maxWidth = request.context.width
+        let dark = request.context.dark
+        let scale = request.context.scale
+        switch preparedDiagram(source, maxWidth: maxWidth, dark: dark, scale: scale) {
+        case .ready(let result):
+            return .immediate(result)
+        case .raster(let key):
+            let placeholder = RenderedContent(
+                reserving: CGSize(
+                    width: min(max(maxWidth, 1), Self.maxDrawnLength),
+                    height: Self.pendingDiagramHeight))
+            let ticket = enqueue(key: key, placeholder: placeholder) {
+                Self.produceDiagram(source, maxWidth: maxWidth, dark: dark, scale: scale)
+            } adopt: { produced in
+                self.storeProduced(produced.result, for: key)
+            }
+            return .pending(ticket)
         }
     }
 
     /// Rasterised at twice the drawn size, so a diagram is sharp on a Retina
     /// display without the layout fragment having to resample it.
-    public static let rasterScale: CGFloat = 2
+    public nonisolated static let rasterScale: CGFloat = 2
 
     /// An upper bound on a diagram's bitmap, in pixels.
     ///
@@ -1189,12 +1353,12 @@ public final class RichContentRenderer {
     /// rasterising that at full size would allocate hundreds of megabytes for
     /// a picture that is then drawn 600 points wide. Rendering at the size it
     /// will be drawn at costs nothing in quality and bounds the allocation.
-    private static let maxRasterPixels: CGFloat = 16_000_000
+    private nonisolated static let maxRasterPixels: CGFloat = 16_000_000
 
     /// Highest useful caller-selected density. Production callers use 1–4x;
     /// 8x leaves headroom for export while preventing a hostile finite scale
     /// from forcing every small render up to the full 16-megapixel ceiling.
-    private static let maximumRasterScale: CGFloat = 8
+    private nonisolated static let maximumRasterScale: CGFloat = 8
 
     /// Decoded raster storage is bounded as well as pixel count. A high-depth
     /// decoder result can consume more than four bytes per pixel, and row
@@ -1209,13 +1373,13 @@ public final class RichContentRenderer {
     /// rasterise whatever their layout happens to measure. A nonsense scale
     /// falls back to ``rasterScale`` rather than failing — it reaches this
     /// from a caller-supplied number, and a picture is owed to the reader.
-    private static func canonicalRasterScale(_ requested: CGFloat) -> CGFloat {
+    private nonisolated static func canonicalRasterScale(_ requested: CGFloat) -> CGFloat {
         guard requested.isFinite, requested >= 1 else { return rasterScale }
         // Canonically clamp both rendering and key identity at this ceiling.
         return min(requested, maximumRasterScale)
     }
 
-    private static func fittedScale(_ requested: CGFloat, for size: CGSize) -> CGFloat {
+    private nonisolated static func fittedScale(_ requested: CGFloat, for size: CGSize) -> CGFloat {
         guard size.width.isFinite, size.height.isFinite,
             size.width > 0, size.height > 0
         else { return 0 }
@@ -1232,7 +1396,7 @@ public final class RichContentRenderer {
     /// Converts fitted point geometry to safe integer bitmap dimensions.
     /// Rounding may put a mathematically capped area a few pixels over its
     /// ceiling, so the larger side is tightened once using integer arithmetic.
-    private static func fittedPixelDimensions(
+    private nonisolated static func fittedPixelDimensions(
         for size: CGSize,
         scale requested: CGFloat
     ) -> (width: Int, height: Int)? {
@@ -1277,7 +1441,7 @@ public final class RichContentRenderer {
     /// is fixed, and the failure would look exactly like this bug reappearing.
     /// Going through the positioned graph also lets subgraph packing run
     /// between layout and draw.
-    private func rasterise(
+    private nonisolated static func rasterise(
         _ positioned: PositionedGraph,
         theme: DiagramTheme,
         maxWidth: CGFloat,
@@ -1354,7 +1518,7 @@ public final class RichContentRenderer {
     /// bands even after every source line has collapsed correctly. Cropping
     /// the finished raster is authoritative because it includes labels,
     /// strokes, arrowheads, and shadows—the layout model alone does not.
-    private static func cropDiagramCanvas(
+    private nonisolated static func cropDiagramCanvas(
         _ image: CGImage,
         context: CGContext,
         background: CGColor,
@@ -1458,13 +1622,231 @@ public final class RichContentRenderer {
         return RenderedContent(cgImage: cropped, size: croppedSize)
     }
 
-    /// A readable explanation for a diagram error.
-    private func describe(_ error: Error) -> String {
-        let text = "\(error)"
-        if text.lowercased().contains("unsupported") {
+    /// A readable, plain-language explanation for a diagram error. Called from
+    /// `RasterLane` as well as the main actor, so it and everything it uses
+    /// are nonisolated: pure string work on values.
+    private nonisolated static func describe(_ error: Error) -> String {
+        describeDiagramError(error)
+    }
+
+    /// The most of a diagram error the banner shows. The banner wraps now
+    /// rather than truncating at one line, but an error can echo the source
+    /// it choked on — a 5,000-character node label — and a banner as tall as
+    /// that is a page of noise in front of the note. The full source stays a
+    /// click away behind the disclosure.
+    nonisolated static let maxDiagramErrorLength = 400
+
+    /// Formats a Mermaid layout or parse error into a plain-language message
+    /// without raw Swift enum debug syntax or arbitrary truncation.
+    nonisolated static func describeDiagramError(_ error: Error) -> String {
+        let text: String
+        if let localized = (error as? LocalizedError)?.errorDescription,
+            case let trimmed = normalizeWhitespace(localized),
+            !trimmed.isEmpty, !looksLikeRawSwiftEnum(trimmed)
+        {
+            text = trimmed
+        } else {
+            text = formatDiagramErrorDescription(String(describing: error))
+        }
+        guard text.count > maxDiagramErrorLength else { return text }
+        return String(text.prefix(maxDiagramErrorLength)) + "…"
+    }
+
+    /// Translates raw Swift error descriptions (such as `invalidHeader("…")` or
+    /// `unsupportedDiagramType("gantt")`) into plain-language sentences.
+    nonisolated static func formatDiagramErrorDescription(_ raw: String) -> String {
+        let normalized = normalizeWhitespace(raw)
+        guard !normalized.isEmpty else {
+            return "Could not render diagram"
+        }
+
+        if let parsed = parseSwiftEnumError(normalized) {
+            let key = parsed.name.lowercased()
+            let detail = parsed.detail
+            if key.contains("unsupported") {
+                if let detail, !detail.isEmpty {
+                    return "Unsupported diagram type: \(detail)"
+                }
+                return "Unsupported diagram type"
+            }
+            if key.contains("empty") {
+                return "Empty diagram source"
+            }
+            if key.contains("invalidheader") || key.contains("unknownheader") {
+                if let detail, !detail.isEmpty {
+                    return "Unrecognized diagram header: \(detail)"
+                }
+                return "Unrecognized diagram header"
+            }
+            if key.contains("invaliddirection") {
+                if let detail, !detail.isEmpty {
+                    return "Invalid diagram direction: \(detail)"
+                }
+                return "Invalid diagram direction"
+            }
+            if key.contains("parse") || key.contains("syntax") {
+                if let detail, !detail.isEmpty {
+                    return "Diagram syntax error: \(detail)"
+                }
+                return "Diagram syntax error"
+            }
+            if key.contains("layout") {
+                if let detail, !detail.isEmpty {
+                    return "Could not lay out diagram: \(detail)"
+                }
+                return "Could not lay out diagram"
+            }
+
+            let label = humanizeIdentifier(parsed.name)
+            if let detail, !detail.isEmpty {
+                return "\(label): \(detail)"
+            }
+            return label
+        }
+
+        if normalized.lowercased().contains("unsupported") {
             return "Unsupported diagram type"
         }
-        return text.count > 120 ? String(text.prefix(120)) + "…" : text
+        return normalized
+    }
+
+    private nonisolated static func normalizeWhitespace(_ text: String) -> String {
+        text.components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
+
+    private nonisolated static func looksLikeRawSwiftEnum(_ text: String) -> Bool {
+        parseSwiftEnumError(text) != nil
+    }
+
+    /// Parses Swift enum debug output such as `invalidHeader("foo")` or
+    /// `parseError(line: 3, message: "unexpected token")` into its case name
+    /// and cleaned detail text.
+    private nonisolated static func parseSwiftEnumError(_ text: String) -> (name: String, detail: String?)? {
+        // Optional module/type prefix (e.g. `MermaidError.invalidHeader("…")`)
+        let candidate: Substring
+        if let open = text.firstIndex(of: "("),
+            let dot = text[..<open].lastIndex(of: ".")
+        {
+            candidate = text[text.index(after: dot)...]
+        } else if !text.contains(" "), let dot = text.lastIndex(of: ".") {
+            candidate = text[text.index(after: dot)...]
+        } else {
+            candidate = text[...]
+        }
+
+        guard let open = candidate.firstIndex(of: "(") else {
+            // Bare camelCase enum case with no associated value (e.g. `emptyInput`).
+            guard !candidate.isEmpty,
+                let first = candidate.first, first.isLowercase,
+                candidate.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" }),
+                candidate.contains(where: \.isUppercase)
+            else { return nil }
+            return (String(candidate), nil)
+        }
+
+        guard candidate.last == ")" else { return nil }
+        let name = String(candidate[..<open])
+        guard !name.isEmpty,
+            let first = name.first, first.isLetter,
+            name.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" })
+        else { return nil }
+
+        let innerStart = candidate.index(after: open)
+        let innerEnd = candidate.index(before: candidate.endIndex)
+        let inner = candidate[innerStart..<innerEnd].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !inner.isEmpty else { return (name, nil) }
+
+        let detail = extractErrorDetail(from: inner)
+        return (name, detail.isEmpty ? nil : detail)
+    }
+
+    /// Extracts readable text from Swift enum associated values, unquoting
+    /// string literals while keeping any numeric context like `line: 3`.
+    private nonisolated static func extractErrorDetail(from inner: String) -> String {
+        // Pull out quoted segments or strip label wrappers like `message: "…"`.
+        var parts: [String] = []
+        var index = inner.startIndex
+        while index < inner.endIndex {
+            if inner[index] == "\"" {
+                var end = inner.index(after: index)
+                var escaped = false
+                while end < inner.endIndex {
+                    let ch = inner[end]
+                    if escaped {
+                        escaped = false
+                    } else if ch == "\\" {
+                        escaped = true
+                    } else if ch == "\"" {
+                        break
+                    }
+                    end = inner.index(after: end)
+                }
+                if end < inner.endIndex {
+                    let content = unescapeSwiftString(
+                        String(inner[inner.index(after: index)..<end]))
+                    if !content.isEmpty { parts.append(content) }
+                    index = inner.index(after: end)
+                    continue
+                }
+            }
+            index = inner.index(after: index)
+        }
+        if !parts.isEmpty {
+            return parts.joined(separator: " — ")
+        }
+        return normalizeWhitespace(inner)
+    }
+
+    private nonisolated static func unescapeSwiftString(_ text: String) -> String {
+        var result = ""
+        result.reserveCapacity(text.count)
+        var index = text.startIndex
+        while index < text.endIndex {
+            let ch = text[index]
+            if ch == "\\", let next = text.index(index, offsetBy: 1, limitedBy: text.endIndex),
+                next < text.endIndex
+            {
+                switch text[next] {
+                case "n", "r", "t":
+                    result.append(" ")
+                case "\"":
+                    result.append("\"")
+                case "\\":
+                    result.append("\\")
+                default:
+                    result.append(text[next])
+                }
+                index = text.index(after: next)
+            } else {
+                result.append(ch)
+                index = text.index(after: index)
+            }
+        }
+        return normalizeWhitespace(result)
+    }
+
+    private nonisolated static func humanizeIdentifier(_ identifier: String) -> String {
+        var words: [String] = []
+        var current = ""
+        for ch in identifier {
+            if ch == "_" {
+                if !current.isEmpty {
+                    words.append(current.lowercased())
+                    current = ""
+                }
+            } else if ch.isUppercase, !current.isEmpty {
+                words.append(current.lowercased())
+                current = String(ch)
+            } else {
+                current.append(ch)
+            }
+        }
+        if !current.isEmpty { words.append(current.lowercased()) }
+        guard let first = words.first else { return identifier }
+        let capitalized = first.prefix(1).uppercased() + first.dropFirst()
+        return ([capitalized] + words.dropFirst()).joined(separator: " ")
     }
 
     // MARK: - Images
@@ -1482,6 +1864,29 @@ public final class RichContentRenderer {
         maxWidth: CGFloat,
         width requested: CGFloat? = nil
     ) -> Result<RenderedContent, RenderFailure> {
+        switch classifiedImage(
+            at: source, relativeTo: base, maxWidth: maxWidth, width: requested)
+        {
+        case .immediate(let result):
+            return result
+        case .vector(let job):
+            return renderVectorSync(job)
+        }
+    }
+
+    private enum ClassifiedImage {
+        case immediate(Result<RenderedContent, RenderFailure>)
+        case vector(VectorJob)
+    }
+
+    /// File identity, admission, and the cache key. Decoding a vector's
+    /// geometry is not part of this: that is what blocks the main actor.
+    private func classifiedImage(
+        at source: String,
+        relativeTo base: URL?,
+        maxWidth: CGFloat,
+        width requested: CGFloat? = nil
+    ) -> ClassifiedImage {
         // Keyed on the *resolved file*, not on the reference as written. Two
         // notes in different folders that both say `![](diagram.png)` mean two
         // different pictures, and a key built from the text alone served the
@@ -1500,12 +1905,12 @@ public final class RichContentRenderer {
         guard Self.isDrawable(bounded) else {
             let failure = RenderFailure(reason: "No room to draw an image")
             store(failure, for: requestKey)
-            return .failure(failure)
+            return .immediate(.failure(failure))
         }
         guard let url else {
             let failure = RenderFailure(reason: "Remote images are not loaded")
             store(failure, for: requestKey)
-            return .failure(failure)
+            return .immediate(.failure(failure))
         }
 
         // The requested extension is the immutable format authority for this
@@ -1521,14 +1926,14 @@ public final class RichContentRenderer {
         } catch let error as BoundedRegularFileReadError {
             // Path/open failures are transient and have no file generation to
             // bind to. Caching one would hide a file created or replaced later.
-            return .failure(
+            return .immediate(.failure(
                 Self.describeReadFailure(
                     error,
                     filename: url.lastPathComponent,
-                    vector: scalable))
+                    vector: scalable)))
         } catch {
-            return .failure(
-                RenderFailure(reason: "Could not read image: \(url.lastPathComponent)"))
+            return .immediate(.failure(
+                RenderFailure(reason: "Could not read image: \(url.lastPathComponent)")))
         }
 
         let openedKey = key(
@@ -1537,8 +1942,8 @@ public final class RichContentRenderer {
             explicit: asked != nil,
             format: format,
             generation: lease.generation)
-        if let cached = cache[openedKey] { return .success(cached) }
-        if let failed = failures[openedKey] { return .failure(failed) }
+        if let cached = cache[openedKey] { return .immediate(.success(cached)) }
+        if let failed = failures[openedKey] { return .immediate(.failure(failed)) }
 
         let snapshot: BoundedRegularFileSnapshot
         do {
@@ -1546,14 +1951,14 @@ public final class RichContentRenderer {
         } catch let error as BoundedRegularFileReadError {
             // A changed descriptor is likewise transient. Its original
             // generation must not acquire a stable failure for a torn read.
-            return .failure(
+            return .immediate(.failure(
                 Self.describeReadFailure(
                     error,
                     filename: url.lastPathComponent,
-                    vector: scalable))
+                    vector: scalable)))
         } catch {
-            return .failure(
-                RenderFailure(reason: "Could not read image: \(url.lastPathComponent)"))
+            return .immediate(.failure(
+                RenderFailure(reason: "Could not read image: \(url.lastPathComponent)")))
         }
 
         let key = key(
@@ -1563,57 +1968,239 @@ public final class RichContentRenderer {
             format: format,
             generation: snapshot.generation)
         if key != openedKey {
-            if let cached = cache[key] { return .success(cached) }
-            if let failed = failures[key] { return .failure(failed) }
+            if let cached = cache[key] { return .immediate(.success(cached)) }
+            if let failed = failures[key] { return .immediate(.failure(failed)) }
         }
 
         guard Self.detectedType(in: snapshot.data, matches: url) else {
             let failure = RenderFailure(reason: "Unreadable image: \(url.lastPathComponent)")
             store(failure, for: key)
-            return .failure(failure)
+            return .immediate(.failure(failure))
         }
 
         if !scalable {
-            return raster(
+            return .immediate(raster(
                 snapshot.data,
                 from: snapshot.canonicalURL,
                 boundedWidth: bounded,
                 requestedWidth: asked,
-                key: key)
+                key: key))
         }
 
-        guard let image = NSImage(data: snapshot.data) else {
-            let failure = RenderFailure(reason: "Unreadable image: \(url.lastPathComponent)")
-            store(failure, for: key)
-            return .failure(failure)
-        }
-        // Both dimensions, and both finite: a file NSImage decodes to a zero or
-        // NaN size scales to a NaN height, which reaches TextKit as a fragment
-        // measurement and brings the layout down a long way from this line.
-        guard Self.isDrawable(image.size.width), Self.isDrawable(image.size.height) else {
-            let failure = RenderFailure(reason: "Unreadable image: \(url.lastPathComponent)")
-            store(failure, for: key)
-            return .failure(failure)
+        // Sanitized on this side of the hand-off, so the off-main draw only
+        // ever decodes the cleaned bytes — the same ones import stored.
+        let vectorData: Data
+        if BoundedVectorImageFormat(filenameExtension: url.pathExtension) == .svg {
+            guard let sanitized = BoundedSVGValidator.sanitize(
+                snapshot.data,
+                maximumBytes: Self.maxVectorBytes)
+            else {
+                let failure = RenderFailure(reason: "Unreadable image: \(url.lastPathComponent)")
+                store(failure, for: key)
+                return .immediate(.failure(failure))
+            }
+            vectorData = sanitized
+        } else {
+            vectorData = snapshot.data
         }
 
-        // A width the note asked for is honoured as asked; without one the
-        // file's own size stands, scaled down only if it overruns the column.
-        // Growing a picture is therefore always something the document said,
-        // never something this decided — which is what keeps a small icon
-        // small.
-        let natural = image.size
-        let drawnWidth = asked == nil ? min(natural.width, bounded) : bounded
-        let size = Self.drawable(
-            CGSize(width: drawnWidth, height: natural.height * (drawnWidth / natural.width)))
-
-        return vector(
-            image,
-            at: size,
-            from: FileGenerationKey(
+        return .vector(VectorJob(
+            data: vectorData,
+            filename: url.lastPathComponent,
+            bounded: bounded,
+            requested: asked,
+            file: FileGenerationKey(
                 path: snapshot.canonicalURL.path,
                 generation: snapshot.generation,
                 format: format),
-            for: key)
+            key: key))
+    }
+
+    private struct VectorJob {
+        let data: Data
+        let filename: String
+        let bounded: CGFloat
+        let requested: CGFloat?
+        let file: FileGenerationKey
+        let key: Key
+    }
+
+    /// Natural point size of a vector, from the file AppKit will draw.
+    /// Nil when the file does not decode to a drawable size.
+    nonisolated private static func naturalVectorSize(data: Data) -> CGSize? {
+        guard let image = NSImage(data: data),
+            isDrawable(image.size.width),
+            isDrawable(image.size.height)
+        else { return nil }
+        return image.size
+    }
+
+    /// The size a vector is drawn at. One formula for the synchronous path,
+    /// the off-main path, and the placeholder, so they cannot disagree.
+    nonisolated static func drawnVectorSize(
+        natural: CGSize, bounded: CGFloat, requested: CGFloat?
+    ) -> CGSize {
+        let drawnWidth = requested == nil ? min(natural.width, bounded) : bounded
+        return drawable(
+            CGSize(width: drawnWidth, height: natural.height * (drawnWidth / natural.width)))
+    }
+
+    /// A placeholder size read from the SVG header, without decoding paths.
+    ///
+    /// `width`/`height` when they are bare numbers (optional `px`), otherwise
+    /// the `viewBox` size. Anything else — a PDF, a percentage, a missing
+    /// header — returns nil and the fragment reserves the diagram band
+    /// instead, then relayouts that one fragment when the real size arrives.
+    nonisolated static func nominalVectorSize(data: Data) -> CGSize? {
+        guard let header = String(data: data.prefix(4_096), encoding: .utf8)?
+            .lowercased(),
+            let svgStart = header.range(of: "<svg"),
+            let svgEnd = header.range(of: ">", range: svgStart.upperBound..<header.endIndex)
+        else { return nil }
+        let tag = header[svgStart.lowerBound..<svgEnd.upperBound]
+        if let width = svgLength(named: "width", in: tag),
+            let height = svgLength(named: "height", in: tag)
+        {
+            return CGSize(width: width, height: height)
+        }
+        guard let box = svgAttribute("viewbox", in: tag) else { return nil }
+        let parts = box.split { $0 == " " || $0 == "," || $0 == "\t" || $0 == "\n" }
+            .compactMap { Double($0) }
+        guard parts.count == 4, parts[2] > 0, parts[3] > 0 else { return nil }
+        return CGSize(width: parts[2], height: parts[3])
+    }
+
+    private nonisolated static func svgAttribute(_ name: String, in tag: Substring) -> String? {
+        guard let key = tag.range(of: name + "=") else { return nil }
+        var cursor = key.upperBound
+        guard cursor < tag.endIndex else { return nil }
+        let quote = tag[cursor]
+        guard quote == "\"" || quote == "'" else { return nil }
+        cursor = tag.index(after: cursor)
+        guard let end = tag[cursor...].firstIndex(of: quote), cursor < end else { return nil }
+        return String(tag[cursor..<end])
+    }
+
+    private nonisolated static func svgLength(named name: String, in tag: Substring) -> CGFloat? {
+        guard var raw = svgAttribute(name, in: tag)?.trimmingCharacters(in: .whitespaces) else {
+            return nil
+        }
+        if raw.hasSuffix("px") { raw.removeLast(2) }
+        guard let value = Double(raw), value > 0, value.isFinite else { return nil }
+        return CGFloat(value)
+    }
+
+    private func renderVectorSync(_ job: VectorJob) -> Result<RenderedContent, RenderFailure> {
+        guard let natural = Self.naturalVectorSize(data: job.data) else {
+            let failure = RenderFailure(reason: "Unreadable image: \(job.filename)")
+            store(failure, for: job.key)
+            return .failure(failure)
+        }
+        vectorNaturalSize[job.file] = natural
+        let size = Self.drawnVectorSize(
+            natural: natural, bounded: job.bounded, requested: job.requested)
+        if let reused = reusedExpensiveVector(at: size, from: job.file, for: job.key) {
+            return reused
+        }
+        let clock = ContinuousClock()
+        let started = clock.now
+        guard let bitmap = Self.rasteriseVector(job.data, at: size) else {
+            let failure = RenderFailure(reason: "Could not rasterise image")
+            store(failure, for: job.key)
+            return .failure(failure)
+        }
+        return storeVector(
+            RenderedContent(cgImage: bitmap, size: size),
+            draw: clock.now - started,
+            file: job.file,
+            key: job.key)
+    }
+
+    private func scheduleImage(_ request: RenderRequest) -> ScheduledRaster {
+        switch classifiedImage(
+            at: request.block.source,
+            relativeTo: request.directory,
+            maxWidth: request.context.width,
+            width: Self.requestedWidth(for: request))
+        {
+        case .immediate(let result):
+            return .immediate(result)
+        case .vector(let job):
+            if let natural = vectorNaturalSize[job.file] {
+                let size = Self.drawnVectorSize(
+                    natural: natural, bounded: job.bounded, requested: job.requested)
+                if let reused = reusedExpensiveVector(at: size, from: job.file, for: job.key) {
+                    return .immediate(reused)
+                }
+            }
+            let placeholder = vectorPlaceholder(for: job)
+            let ticket = enqueue(key: job.key, placeholder: placeholder) {
+                Self.produceVector(job.data, filename: job.filename, bounded: job.bounded, requested: job.requested)
+            } adopt: { produced in
+                self.adoptVector(produced, job: job)
+            }
+            return .pending(ticket)
+        }
+    }
+
+    private func vectorPlaceholder(for job: VectorJob) -> RenderedContent {
+        if let natural = vectorNaturalSize[job.file]
+            ?? Self.nominalVectorSize(data: job.data)
+        {
+            return RenderedContent(
+                reserving: Self.drawnVectorSize(
+                    natural: natural, bounded: job.bounded, requested: job.requested))
+        }
+        return RenderedContent(
+            reserving: CGSize(
+                width: min(max(job.bounded, 1), Self.maxDrawnLength),
+                height: Self.pendingDiagramHeight))
+    }
+
+    /// Decode, size, and draw a vector away from the main actor.
+    fileprivate nonisolated static func produceVector(
+        _ data: Data,
+        filename: String,
+        bounded: CGFloat,
+        requested: CGFloat?
+    ) -> TimedRaster {
+        let clock = ContinuousClock()
+        guard let natural = naturalVectorSize(data: data) else {
+            return TimedRaster(
+                result: .failure(RenderFailure(reason: "Unreadable image: \(filename)")),
+                draw: .zero,
+                natural: nil)
+        }
+        let size = drawnVectorSize(natural: natural, bounded: bounded, requested: requested)
+        let started = clock.now
+        guard let bitmap = rasteriseVector(data, at: size) else {
+            return TimedRaster(
+                result: .failure(RenderFailure(reason: "Could not rasterise image")),
+                draw: clock.now - started,
+                natural: natural)
+        }
+        return TimedRaster(
+            result: .success(RenderedContent(cgImage: bitmap, size: size)),
+            draw: clock.now - started,
+            natural: natural)
+    }
+
+    private func adoptVector(
+        _ produced: TimedRaster, job: VectorJob
+    ) -> Result<RenderedContent, RenderFailure> {
+        if let natural = produced.natural {
+            vectorNaturalSize[job.file] = natural
+        }
+        switch produced.result {
+        case .success(let content):
+            if let reused = reusedExpensiveVector(at: content.size, from: job.file, for: job.key) {
+                return reused
+            }
+            return storeVector(content, draw: produced.draw, file: job.file, key: job.key)
+        case .failure(let failure):
+            store(failure, for: job.key)
+            return .failure(failure)
+        }
     }
 
     /// Requests the first raster frame only after its declared output cost has
@@ -1920,47 +2507,52 @@ public final class RichContentRenderer {
     /// re-renders, and the trade is stated plainly: a heavy picture goes
     /// slightly soft when the column changes, instead of freezing the window
     /// every time it does.
-    private func vector(
-        _ image: NSImage, at size: CGSize, from file: FileGenerationKey, for key: Key
+    /// Serves a later size of a vector that already proved expensive to draw.
+    /// The bitmap is the one already cached; only its logical size changes.
+    private func reusedExpensiveVector(
+        at size: CGSize, from file: FileGenerationKey, for key: Key
+    ) -> Result<RenderedContent, RenderFailure>? {
+        guard let already = expensive[file], let kept = cache[already], let bitmap = kept.cgImage
+        else { return nil }
+        if already == key { return .success(kept) }
+
+        let content = RenderedContent(cgImage: bitmap, size: size)
+        // Move the one cache-owned bitmap to the new logical-size key.
+        // The CGImage allocation is unchanged, so its pixel charge is too.
+        cache.removeValue(forKey: already)
+        cache[key] = content
+        if let index = order.firstIndex(of: already) {
+            order[index] = key
+        } else {
+            order.append(key)
+        }
+        subtractRetainedSourceBytes(Self.sourceBytes(of: already))
+        addRetainedSourceBytes(Self.sourceBytes(of: key))
+        expensive[file] = key
+        enforceRetainedSourceBudget(protecting: key)
+        if cache[key] == nil {
+            expensive.removeValue(forKey: file)
+            if let index = expensiveOrder.firstIndex(of: file) {
+                expensiveOrder.remove(at: index)
+            }
+        }
+        return .success(content)
+    }
+
+    /// Stores a vector bitmap and, when the draw itself was slow, remembers
+    /// the file so the next size scales this bitmap instead of drawing again.
+    ///
+    /// `.zero` is the deterministic test/diagnostic sentinel: even a clock
+    /// whose resolution reports a zero-length render must take the expensive
+    /// reuse path. Positive production budgets retain their measured rule.
+    private func storeVector(
+        _ rendered: RenderedContent,
+        draw: Duration,
+        file: FileGenerationKey,
+        key: Key
     ) -> Result<RenderedContent, RenderFailure> {
-        if let already = expensive[file], let kept = cache[already], let bitmap = kept.cgImage {
-            if already == key { return .success(kept) }
-
-            let content = RenderedContent(cgImage: bitmap, size: size)
-            // Move the one cache-owned bitmap to the new logical-size key.
-            // The CGImage allocation is unchanged, so its pixel charge is too.
-            cache.removeValue(forKey: already)
-            cache[key] = content
-            if let index = order.firstIndex(of: already) {
-                order[index] = key
-            } else {
-                order.append(key)
-            }
-            subtractRetainedSourceBytes(Self.sourceBytes(of: already))
-            addRetainedSourceBytes(Self.sourceBytes(of: key))
-            expensive[file] = key
-            enforceRetainedSourceBudget(protecting: key)
-            if cache[key] == nil {
-                expensive.removeValue(forKey: file)
-                if let index = expensiveOrder.firstIndex(of: file) {
-                    expensiveOrder.remove(at: index)
-                }
-            }
-            return .success(content)
-        }
-
-        let clock = ContinuousClock()
-        let started = clock.now
-        guard let rendered = rasterise(image, at: size) else {
-            let failure = RenderFailure(reason: "Could not rasterise image")
-            store(failure, for: key)
-            return .failure(failure)
-        }
-        // `.zero` is the deterministic test/diagnostic sentinel: even a clock
-        // whose resolution reports a zero-length render must take the expensive
-        // reuse path. Positive production budgets retain their measured rule.
         store(rendered, for: key)
-        if (expensiveRasterBudget == .zero || clock.now - started > expensiveRasterBudget),
+        if (expensiveRasterBudget == .zero || draw > expensiveRasterBudget),
             cache[key] != nil
         {
             remember(key, for: file)
@@ -1968,11 +2560,56 @@ public final class RichContentRenderer {
         return .success(rendered)
     }
 
+    private func storeProduced(
+        _ result: Result<RenderedContent, RenderFailure>, for key: Key
+    ) -> Result<RenderedContent, RenderFailure> {
+        switch result {
+        case .success(let rendered):
+            store(rendered, for: key)
+            return .success(rendered)
+        case .failure(let failure):
+            store(failure, for: key)
+            return .failure(failure)
+        }
+    }
+
+    /// Starts one raster per cache key. A second caller for the same key
+    /// awaits the flight already running.
+    private func enqueue(
+        key: Key,
+        placeholder: RenderedContent,
+        produce: @escaping @Sendable () -> TimedRaster,
+        adopt: @escaping (TimedRaster) -> Result<RenderedContent, RenderFailure>
+    ) -> RasterTicket {
+        if let existing = rasterFlightByKey[key], let task = rasterFlights[existing] {
+            return RasterTicket(id: existing, placeholder: placeholder, task: task)
+        }
+        let id = nextRasterTicket
+        nextRasterTicket += 1
+        let epoch = rasterEpoch
+        let task = Task { @MainActor in
+            let produced = await RasterLane.run(produce)
+            self.rasterFlights.removeValue(forKey: id)
+            if self.rasterFlightByKey[key] == id {
+                self.rasterFlightByKey.removeValue(forKey: key)
+            }
+            guard epoch == self.rasterEpoch else {
+                return Result<RenderedContent, RenderFailure>.failure(
+                    RenderFailure(reason: "Render was discarded"))
+            }
+            return adopt(produced)
+        }
+        rasterFlights[id] = task
+        rasterFlightByKey[key] = id
+        return RasterTicket(id: id, placeholder: placeholder, task: task)
+    }
+
     /// The most a vector file may weigh before it is refused, in bytes.
     ///
     /// Rasterising one is unbounded work with no cheap way to predict it and
-    /// no way to interrupt it: it happens on the main actor, synchronously,
-    /// while TextKit builds a fragment. Measured on this machine, path-dense
+    /// no way to interrupt it. The editor runs that draw on ``RasterLane``,
+    /// off the main actor; ``render(_:)`` still draws inline for a caller
+    /// that needs the bitmap before it returns. Measured on this machine, path-dense
     /// SVG costs about 2.6ms per kilobyte — 104KB drew in 0.36s and 10MB in
     /// **30 seconds**, which is not a slow app but a hung one.
     ///
@@ -2025,9 +2662,9 @@ public final class RichContentRenderer {
     private static func detectedType(in data: Data, matches url: URL) -> Bool {
         let vector = BoundedVectorImageFormat(filenameExtension: url.pathExtension)
         if vector == .svg {
-            return BoundedSVGValidator.identifiesSVG(
+            return BoundedSVGValidator.sanitize(
                 data,
-                maximumBytes: maxVectorBytes)
+                maximumBytes: maxVectorBytes) != nil
         }
         let options = [kCGImageSourceShouldCache: false] as CFDictionary
         guard let source = CGImageSourceCreateWithData(data as CFData, options),
@@ -2050,7 +2687,7 @@ public final class RichContentRenderer {
     /// that measurement is handed to TextKit as a fragment's height. The cap
     /// is far past any real picture: a 900x20,000 pixel screenshot drawn in a
     /// 600-point column comes to 13,333 points and is untouched.
-    private static let maxDrawnLength: CGFloat = 20_000
+    private nonisolated static let maxDrawnLength: CGFloat = 20_000
 
     /// `size` brought back to something that can actually be drawn: never
     /// longer than ``maxDrawnLength`` on a side, and never thinner than a
@@ -2063,7 +2700,7 @@ public final class RichContentRenderer {
     /// one point tall is what they asked for as nearly as the screen allows.
     /// The shape is kept while it can be, and given up rather than the
     /// picture.
-    private static func drawable(_ size: CGSize) -> CGSize {
+    private nonisolated static func drawable(_ size: CGSize) -> CGSize {
         guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else {
             return CGSize(width: 1, height: 1)
         }
@@ -2096,8 +2733,9 @@ public final class RichContentRenderer {
         BoundedVectorImageFormat(filenameExtension: url.pathExtension) != nil
     }
 
-    /// Draws a vector image into a bitmap of its own, at the size it will be
-    /// drawn on the page.
+    /// Draws `data` at `size` into a bitmap. Creates the `NSImage` on the
+    /// calling thread and draws it into a private context, so a background
+    /// queue can run it without touching the main actor's graphics state.
     ///
     /// `NSImage` is asked to draw rather than to hand back a `CGImage`:
     /// `cgImage(forProposedRect:)` rasterises at the *display's* backing scale
@@ -2107,11 +2745,10 @@ public final class RichContentRenderer {
     /// from a scale of its own: the viewer opens one *larger*, where it opens
     /// a diagram at the same size in more detail. So there is one scale here —
     /// the Retina one — and no knob for a caller to disagree with.
-    private func rasterise(_ image: NSImage, at size: CGSize) -> RenderedContent? {
-        guard Self.isDrawable(size.width), Self.isDrawable(size.height) else { return nil }
-
-        guard let pixels = Self.fittedPixelDimensions(for: size, scale: Self.rasterScale)
-        else { return nil }
+    nonisolated static func rasteriseVector(_ data: Data, at size: CGSize) -> CGImage? {
+        guard isDrawable(size.width), isDrawable(size.height) else { return nil }
+        guard let image = NSImage(data: data) else { return nil }
+        guard let pixels = fittedPixelDimensions(for: size, scale: rasterScale) else { return nil }
         let pixelWidth = pixels.width
         let pixelHeight = pixels.height
 
@@ -2133,8 +2770,7 @@ public final class RichContentRenderer {
             from: .zero, operation: .sourceOver, fraction: 1)
         NSGraphicsContext.restoreGraphicsState()
 
-        guard let bitmap = context.makeImage() else { return nil }
-        return RenderedContent(cgImage: bitmap, size: size)
+        return context.makeImage()
     }
 
     /// Resolves an image reference to a local file.

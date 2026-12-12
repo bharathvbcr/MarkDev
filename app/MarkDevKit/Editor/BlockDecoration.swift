@@ -103,7 +103,8 @@ public enum BlockDecoration: Sendable, Equatable {
     case code(edge: BlockEdge, language: String?)
     /// A GFM alert, tinted by kind.
     case callout(kind: CalloutKind, edge: BlockEdge)
-    case quote(edge: BlockEdge)
+    /// A blockquote, with its nesting level among enclosing blockquotes (1-based).
+    case quote(edge: BlockEdge, depth: Int)
     /// A thematic break, drawn as a line in place of its `---`.
     case rule
     /// A block replaced by rendered content: a formula, a diagram, an image.
@@ -221,7 +222,7 @@ extension BlockDecoration {
         case .callout:
             return .callout(kind: block.calloutKind ?? .note, edge: edge)
         case .blockQuote:
-            return .quote(edge: edge)
+            return .quote(edge: edge, depth: max(document.quoteDepth(of: block.range), 1))
         case .rule:
             return .rule
         default:

@@ -262,6 +262,47 @@ final class AssetIngestionHardeningTests: XCTestCase {
         else { return XCTFail("a validated minimal SVG did not render") }
     }
 
+    func testDesignToolSVGWithDoctypeAndActiveConstructsIsSanitizedBeforeStorageAndRender() async throws {
+        let documentDirectory = try temporaryDirectory("SanitizedSVG")
+        defer { try? FileManager.default.removeItem(at: documentDirectory) }
+        let raw = Data(
+            """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+            <!-- Exported from Design Tool -->
+            <svg xmlns="http://www.w3.org/2000/svg" width="8" height="8" viewBox="0 0 8 8" onload="alert(1)">
+              <script>alert('xss')</script>
+              <foreignObject><body>bad</body></foreignObject>
+              <rect width="8" height="8" fill="#123456" onclick="evil()"/>
+            </svg>
+            """.utf8)
+
+        let store = DocumentAssetStore()
+        let batch = try await store.prepare(
+            [.pasteboard(data: raw, filenameExtension: "svg", suggestedAlt: "Diagram")],
+            for: documentDirectory,
+            generation: UUID())
+        let asset = try XCTUnwrap(batch.assets.first)
+        try await store.commit(asset, from: batch)
+
+        let written = documentDirectory
+            .appendingPathComponent("assets", isDirectory: true)
+            .appendingPathComponent(asset.filename)
+        let savedText = try String(contentsOf: written, encoding: .utf8)
+        XCTAssertFalse(savedText.contains("DOCTYPE"))
+        XCTAssertFalse(savedText.contains("<script"))
+        XCTAssertFalse(savedText.contains("foreignObject"))
+        XCTAssertFalse(savedText.contains("onload"))
+        XCTAssertFalse(savedText.contains("onclick"))
+        XCTAssertTrue(savedText.contains("<rect width=\"8\" height=\"8\" fill=\"#123456\"/>"))
+
+        guard case .success = RichContentRenderer().image(
+            at: asset.relativePath,
+            relativeTo: documentDirectory,
+            maxWidth: 100)
+        else { return XCTFail("sanitized SVG did not render") }
+    }
+
     func testImportedSVGRejectsExternalCSSAndBaseResolution() {
         let hostile = [
             #"<svg xmlns="http://www.w3.org/2000/svg"><style>@import url('https://example.invalid/x.css');</style></svg>"#,
@@ -704,9 +745,10 @@ final class AssetIngestionArchitectureContractTests: XCTestCase {
                 "the shared bounded reader does not name \(required)")
         }
         for required in [
-            "XMLParser",
-            "shouldResolveExternalEntities = false",
-            "externalEntityResolvingPolicy = .never",
+            "md_svg_sanitize",
+            "md_svg_bytes",
+            "md_svg_stripped_unsafe",
+            "md_svg_free",
             "maximumElements",
             "maximumAttributes",
             "maximumDepth",

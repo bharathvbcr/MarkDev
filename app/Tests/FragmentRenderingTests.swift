@@ -398,12 +398,13 @@ final class FragmentRenderingTests: XCTestCase {
         XCTAssertGreaterThan(diagrams, 0, "a mermaid fence should render as a diagram")
     }
 
-    func testRenderedMermaidReplacesItsCollapsedSourceWithoutBlankBands() throws {
+    func testRenderedMermaidReplacesItsCollapsedSourceWithoutBlankBands() async throws {
         let view = MarkdownTextView.make()
         view.mode = .reading
         view.frame = NSRect(x: 0, y: 0, width: 520, height: 700)
         view.setMarkdown(
             "Before.\n\n```mermaid\nflowchart TD\n\nA[Start] --> B[Finish]\n```\n\nAfter.\n")
+        await view.settleRasters()
 
         let manager = try XCTUnwrap(view.textLayoutManager)
         manager.ensureLayout(for: manager.documentRange)

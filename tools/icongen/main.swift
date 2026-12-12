@@ -2,12 +2,12 @@
 //  main.swift
 //  icongen
 //
-//  Renders app/MarkDev/Assets.xcassets from MarkDevLogo: the app icon, and
-//  the badge macOS composes into the Markdown document icon.
+//  Renders app/MarkDev/Assets.xcassets, DocumentIcon.iconset, and the tracked
+//  PNG/SVG brand assets from MarkDevLogo.
 //
 //  Compiled together with app/MarkDevKit/Brand/MarkDevLogo.swift by
-//  `just icons`, so the icon on disk cannot drift from the mark the app
-//  draws — there is one geometry, rasterised here and vector-drawn there.
+//  `just icons` and `just brand`, so the icons and standalone brand files on
+//  disk cannot drift from the mark the app draws.
 //
 
 import CoreGraphics
@@ -115,11 +115,43 @@ private struct Failure: Error, CustomStringConvertible {
     init(_ description: String) { self.description = description }
 }
 
+private func generateBrandAssets(brandDirectory: URL, faviconURL: URL) throws {
+    try FileManager.default.createDirectory(at: brandDirectory, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(
+        at: faviconURL.deletingLastPathComponent(), withIntermediateDirectories: true
+    )
+
+    try write(
+        render(pixels: 1024, style: .app),
+        to: brandDirectory.appendingPathComponent("logo.png")
+    )
+    let appSVG = MarkDevLogo.svg(style: .app)
+    let markSVG = MarkDevLogo.svg(style: .mark)
+    try appSVG.write(
+        to: brandDirectory.appendingPathComponent("logo.svg"), atomically: true, encoding: .utf8
+    )
+    try markSVG.write(
+        to: brandDirectory.appendingPathComponent("logo-mark.svg"), atomically: true, encoding: .utf8
+    )
+    try appSVG.write(to: faviconURL, atomically: true, encoding: .utf8)
+
+    print("icongen: wrote logo.png, logo.svg, logo-mark.svg, and \(faviconURL.lastPathComponent)")
+}
+
 // --- Entry point -----------------------------------------------------------
 
 do {
+    if CommandLine.arguments.count == 4 && CommandLine.arguments[1] == "--brand" {
+        let brandDir = URL(fileURLWithPath: CommandLine.arguments[2])
+        let favicon = URL(fileURLWithPath: CommandLine.arguments[3])
+        try generateBrandAssets(brandDirectory: brandDir, faviconURL: favicon)
+        exit(0)
+    }
+
     guard CommandLine.arguments.count == 3 else {
-        throw Failure("usage: icongen <Assets.xcassets> <DocumentIcon.iconset>")
+        throw Failure(
+            "usage: icongen <Assets.xcassets> <DocumentIcon.iconset> | icongen --brand <brand-dir> <favicon.svg>"
+        )
     }
     let catalog = URL(fileURLWithPath: CommandLine.arguments[1])
     let iconSet = catalog.appendingPathComponent("AppIcon.appiconset")

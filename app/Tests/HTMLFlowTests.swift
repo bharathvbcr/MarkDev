@@ -191,4 +191,27 @@ final class HTMLFlowTests: XCTestCase {
         }
         XCTAssertTrue(hero.images[0].fillsColumn)
     }
+
+    func testAnchorsWithDisallowedSchemesAreRefusedAtParseTime() {
+        for markup in [
+            #"<p><a href="javascript:alert(1)">click</a></p>"#,
+            #"<p><a href="JaVaScRiPt:alert(1)">click</a></p>"#,
+            #"<p><a href="vbscript:msgbox(1)">click</a></p>"#,
+            #"<p><a href="data:text/html,<script>alert(1)</script>">click</a></p>"#,
+            #"<p><a href="ssh://evil.example">click</a></p>"#,
+            #"<p><a href="foo:bar">click</a></p>"#,
+        ] {
+            XCTAssertNil(HTMLFlow.parse(markup), "disallowed href must be refused: \(markup)")
+        }
+
+        for allowed in [
+            #"<p><a href="https://example.com/">web</a></p>"#,
+            #"<p><a href="mailto:user@example.com">mail</a></p>"#,
+            #"<p><a href="tel:+15550100">call</a></p>"#,
+            ##"<p><a href="#section">jump</a></p>"##,
+            #"<p><a href="docs/guide.md">doc</a></p>"#,
+        ] {
+            XCTAssertNotNil(HTMLFlow.parse(allowed), "approved href must parse: \(allowed)")
+        }
+    }
 }

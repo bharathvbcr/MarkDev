@@ -14,6 +14,10 @@ import XCTest
 
 @testable import MarkDevKit
 
+private final class RasterArrival: @unchecked Sendable {
+    var done = false
+}
+
 private func restoreExactRendererFixtureModificationTime(
     of file: URL,
     to generation: MarkDevKit.BoundedRegularFileGeneration
@@ -2031,5 +2035,126 @@ final class RichContentRendererTests: XCTestCase {
                 "\\frac{1", fontSize: 14, color: .labelColor, display: false)
         else { return XCTFail("invalid latex should fail") }
         XCTAssertEqual(first, second)
+    }
+
+    // MARK: - Off the main actor
+
+    private func pageContext(width: CGFloat = 400) -> RenderContext {
+        RenderContext(
+            width: width, dark: false, mathFontSize: 16, textColor: .black, scale: 2)
+    }
+
+    private func pathDenseFixture() -> URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/path-dense.svg")
+    }
+
+    @MainActor
+    func testDeferredCircleMatchesSynchronousRender() async throws {
+        let directory = try directory(containing: ["circle.svg": circleSVG(size: 80)])
+        let block = RenderedBlock(kind: .image(alt: "circle"), source: "circle.svg")
+        let request = RenderRequest(
+            block: block, directory: directory, context: pageContext())
+        let verdict: String? = await {
+            let syncRenderer = self.makeRenderer()
+            let deferredRenderer = self.makeRenderer()
+            guard case .success(let sync) = syncRenderer.render(request),
+                case .success(let deferred) = await deferredRenderer.renderDeferred(request)
+            else { return "both paths should draw the circle" }
+            guard abs(sync.size.width - deferred.size.width) < 0.5,
+                abs(sync.size.height - deferred.size.height) < 0.5
+            else { return "deferred size \(deferred.size) disagreed with sync \(sync.size)" }
+            guard deferred.cgImage != nil, deferredRenderer.isCached(request) else {
+                return "a finished deferred render should be cached"
+            }
+            guard case .immediate = deferredRenderer.scheduleRaster(request) else {
+                return "a cached vector should not rasterise again"
+            }
+            return nil
+        }()
+        if let verdict { XCTFail(verdict) }
+    }
+
+    @MainActor
+    func testPathDenseVectorRasterLeavesTheMainActor() async throws {
+        let fixture = pathDenseFixture()
+        let bytes = try Data(contentsOf: fixture).count
+        XCTAssertGreaterThan(bytes, 80_000, "the committed fixture has to be path-dense")
+        let block = RenderedBlock(kind: .image(alt: "dense"), source: fixture.lastPathComponent)
+        let request = RenderRequest(
+            block: block, directory: fixture.deletingLastPathComponent(), context: pageContext())
+        let verdict: String? = await {
+            let renderer = self.makeRenderer()
+            let clock = ContinuousClock()
+            let started = clock.now
+            let scheduled = renderer.scheduleRaster(request)
+            let scheduledIn = clock.now - started
+            guard case .pending(let ticket) = scheduled else {
+                return "an uncached path-dense SVG should not draw before returning"
+            }
+            guard ticket.placeholder.cgImage == nil else {
+                return "the reservation is a size, not a bitmap"
+            }
+            guard scheduledIn < .milliseconds(80) else {
+                return "scheduling took \(scheduledIn); the draw ran on the caller"
+            }
+            let arrival = RasterArrival()
+            let waiter = Task { @MainActor in
+                let result = await renderer.finish(ticket)
+                arrival.done = true
+                return result
+            }
+            var hopsBeforeDone = 0
+            while hopsBeforeDone < 40, !arrival.done {
+                await Task.yield()
+                if !arrival.done { hopsBeforeDone += 1 }
+            }
+            let result = await waiter.value
+            guard hopsBeforeDone >= 1 else {
+                return "the main actor did not resume while the raster was in flight"
+            }
+            guard case .success(let content) = result, content.cgImage != nil else {
+                return "the deferred raster should produce a bitmap"
+            }
+            guard abs(content.size.width - ticket.placeholder.size.width) < 0.5,
+                abs(content.size.height - ticket.placeholder.size.height) < 0.5
+            else {
+                return "placeholder \(ticket.placeholder.size) should match the draw \(content.size)"
+            }
+            let drawnIn = clock.now - started
+            guard drawnIn > .milliseconds(40) else {
+                return "fixture drew in \(drawnIn); it is not dense enough to prove the lane"
+            }
+            guard renderer.isCached(request) else { return "the lane should fill the same cache" }
+            return nil
+        }()
+        if let verdict { XCTFail(verdict) }
+    }
+
+    @MainActor
+    func testDiagramPlaceholderIsAShortBandUntilTheCroppedSizeArrives() async throws {
+        let block = RenderedBlock(
+            kind: .diagram,
+            source: "flowchart TD\nA[Start]-->B[Middle]-->C[End]")
+        let request = RenderRequest(block: block, directory: nil, context: pageContext())
+        let verdict: String? = await {
+            let renderer = self.makeRenderer()
+            guard case .pending(let ticket) = renderer.scheduleRaster(request) else {
+                return "an uncached diagram should reserve a band"
+            }
+            guard ticket.placeholder.cgImage == nil else {
+                return "the band is not the diagram"
+            }
+            guard abs(ticket.placeholder.size.height - RichContentRenderer.pendingDiagramHeight) < 0.5
+            else { return "diagram reservation should be the short band" }
+            guard case .success(let content) = await renderer.finish(ticket), content.cgImage != nil
+            else { return "the diagram should rasterise" }
+            guard abs(content.size.height - ticket.placeholder.size.height) > 0.5 else {
+                return "cropped height matched the band, so a relayout would not be required"
+            }
+            return nil
+        }()
+        if let verdict { XCTFail(verdict) }
     }
 }

@@ -133,17 +133,11 @@ h1,h2,h3,h4,p {
   letter-spacing:-1px;
 }
 .brand-symbol {
-  display:grid;
-  place-items:center;
-  margin-right:8px;
-  background:linear-gradient(160deg,#39406e,#171a33);
-  color:#6febd6;
-  border-radius:9px;
-  width:27px;
-  height:27px;
-  font-size:23px;
-  line-height:1;
-  padding-bottom:0;
+  display:block;
+  flex:none;
+  margin-right:7px;
+  width:30px;
+  height:30px;
 }
 .brand-period {
   color:var(--accent);
@@ -642,6 +636,38 @@ h1 em {
 .formula-sample sub,.formula-sample sup {
   font-size:16px;
 }
+.diagram-sample {
+  margin-top:20px;
+  padding:10px 12px;
+  border:1px solid var(--line);
+  border-radius:var(--radius-small);
+  background:var(--code-surface);
+}
+.diagram-sample svg {
+  display:block;
+  width:100%;
+  max-width:260px;
+  height:auto;
+}
+.diagram-sample .sample-node {
+  fill:var(--surface);
+  stroke:var(--accent);
+  stroke-width:1.4;
+}
+.diagram-sample .sample-node-accent {
+  stroke:var(--ink);
+}
+.diagram-sample .sample-label {
+  fill:var(--ink);
+  font:500 11.5px/1 var(--mono);
+}
+.diagram-sample .sample-edge {
+  stroke:var(--accent);
+  stroke-width:1.5;
+}
+.diagram-sample .sample-arrow {
+  fill:var(--accent);
+}
 .shortcut-sample {
   display:flex;
   align-items:center;
@@ -979,9 +1005,8 @@ summary { cursor:pointer; }
     display:none;
   }
   .brand-symbol {
-    width:24px;
-    height:24px;
-    font-size:21px;
+    width:26px;
+    height:26px;
   }
   .hero {
     padding-top:57px;
