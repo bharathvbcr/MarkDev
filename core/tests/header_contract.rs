@@ -171,6 +171,77 @@ fn every_generated_constant_is_visible_to_swift() {
     );
 }
 
+/// The crates cbindgen reads for `#define`s, per `cbindgen.toml`.
+const BOUND_SOURCES: &[&str] = &[
+    "src",
+    "crates/markdev-md/src",
+    "crates/markdev-highlight/src",
+    "crates/markdev-html/src",
+    "crates/markdev-vault/src",
+];
+
+fn rust_files(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            rust_files(&path, out);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            out.push(path);
+        }
+    }
+}
+
+/// Two module constants with one name become one `#define`, and cbindgen
+/// keeps whichever it met last *without a warning*. That happened: a diagram
+/// limit named `MAX_SVG_BYTES` (256 KB) displaced the vector limit of the same
+/// name (1 MB), so Swift enforced a quarter of the real cap and every test of
+/// either module passed on its own. The header cannot show this — it holds one
+/// definition either way — so the check is made on the source.
+#[test]
+fn no_two_exported_constants_share_a_name() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    for dir in BOUND_SOURCES {
+        rust_files(&root.join(dir), &mut files);
+    }
+    let mut seen: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for file in &files {
+        let text = fs::read_to_string(file).unwrap();
+        for line in text.lines() {
+            // Top level only: cbindgen does not emit associated constants.
+            let Some(rest) = line.strip_prefix("pub const ") else {
+                continue;
+            };
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            let shown = file
+                .strip_prefix(&root)
+                .unwrap_or(file)
+                .display()
+                .to_string();
+            seen.entry(name).or_default().push(shown);
+        }
+    }
+    assert!(
+        seen.len() > 10,
+        "only {} constants found — the scan is wrong",
+        seen.len()
+    );
+    let clashes: Vec<String> = seen
+        .iter()
+        .filter(|(_, files)| files.len() > 1)
+        .map(|(name, files)| format!("  MD{name}: {}", files.join(", ")))
+        .collect();
+    assert!(
+        clashes.is_empty(),
+        "these constants collapse into one #define, and the header keeps only one \
+         of the values:\n{}\n\nRename one, or make it pub(crate) if Swift does not read it.",
+        clashes.join("\n")
+    );
+}
+
 #[test]
 fn the_exemption_list_names_only_constants_that_still_exist() {
     let header = header();

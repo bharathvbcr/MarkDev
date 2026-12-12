@@ -22,14 +22,20 @@ pub mod svg;
 
 use std::fmt;
 
+// Crate-private on purpose. cbindgen emits every `pub const` in this crate
+// into markdev.h as `MD<NAME>`, and these names were already taken:
+// `svg::MAX_SVG_BYTES` (the 1 MB vector limit Swift reads) and
+// `vault::graph::MAX_NODES`. Exported, the diagram limits replaced them in
+// the header and the app's SVG cap silently fell to 256 KB.
+
 /// Maximum raw Mermaid source bytes accepted for a single diagram.
-pub const MAX_INPUT_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_INPUT_BYTES: usize = 64 * 1024;
 /// Maximum nodes / participants / entities / classes / tasks in one diagram.
-pub const MAX_NODES: usize = 128;
+pub(crate) const MAX_NODES: usize = 128;
 /// Maximum edges / messages / transitions / relationships in one diagram.
-pub const MAX_EDGES: usize = 256;
+pub(crate) const MAX_EDGES: usize = 256;
 /// Maximum bytes of sanitized SVG output per diagram.
-pub const MAX_SVG_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_SVG_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiagramKind {
