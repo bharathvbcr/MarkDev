@@ -235,3 +235,25 @@ fn site_export_confines_reads_to_vault_root_and_does_not_embed_outside_files() {
         );
     }
 }
+
+#[cfg(feature = "mermaid")]
+#[test]
+fn vault_site_export_renders_mermaid_as_inline_svg_with_source_disclosure() {
+    let scratch = Scratch::new("site-mermaid");
+    let vault = Scratch::new("vault-mermaid");
+    vault.write(
+        "Architecture.md",
+        b"# Architecture\n\n```mermaid\nsequenceDiagram\n  Author->>Renderer: Export\n  Renderer-->>Author: Inline SVG\n```\n",
+    );
+
+    let out = scratch.0.join("site");
+    let report = export_site(&vault.0, &out).unwrap();
+    assert_eq!(report.pages, 1);
+
+    let html = read(&out.join("Architecture.html"));
+    assert!(html.contains("<figure class=\"mermaid-diagram\" data-mermaid-kind=\"sequence\">"));
+    assert!(html.contains("<svg xmlns=\"http://www.w3.org/2000/svg\""));
+    assert!(html.contains("<details class=\"mermaid-source\">"));
+    assert!(html.contains("default-src 'none'"));
+    assert!(!html.to_ascii_lowercase().contains("<script"));
+}
