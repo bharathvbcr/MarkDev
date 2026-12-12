@@ -824,6 +824,55 @@ fn obsidians_attachment_folder_setting_is_honoured() {
     }
 }
 
+#[test]
+fn embedded_local_svgs_are_sanitized_before_base64_encoding() {
+    let scratch = Scratch::new("svg-sanitize-embed");
+    scratch.write(
+        "assets/hostile.svg",
+        br##"<?xml version="1.0"?>
+<!DOCTYPE svg [<!ENTITY x "boom">]>
+<?xml-stylesheet href="https://evil.invalid/x.css"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" onload="alert(1)">
+  <script>alert('xss')</script>
+  <foreignObject><body><script>pwn()</script></body></foreignObject>
+  <rect width="12" height="12" fill="#123456" onclick="evil()" style="fill:url(https://evil.invalid/a)"/>
+</svg>"##,
+    );
+
+    let html = export_with_base("![Hostile](assets/hostile.svg)", &scratch);
+    let prefix = "src=\"data:image/svg+xml;base64,";
+    let start = html.find(prefix).expect("SVG should be embedded") + prefix.len();
+    let end = html[start..].find('"').unwrap() + start;
+    let b64 = &html[start..end];
+
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut decoded = Vec::new();
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for b in b64.bytes() {
+        if b == b'=' {
+            break;
+        }
+        let val = TABLE.iter().position(|&c| c == b).expect("valid base64") as u32;
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            decoded.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    let svg_text = String::from_utf8(decoded).unwrap();
+    assert!(!svg_text.contains("<script"));
+    assert!(!svg_text.contains("foreignObject"));
+    assert!(!svg_text.contains("onload"));
+    assert!(!svg_text.contains("onclick"));
+    assert!(!svg_text.contains("DOCTYPE"));
+    assert!(!svg_text.contains("xml-stylesheet"));
+    assert!(!svg_text.contains("evil.invalid"));
+    assert!(svg_text.contains("<rect width=\"12\" height=\"12\" fill=\"#123456\"/>"));
+}
+
+
 #[cfg(feature = "mermaid")]
 #[test]
 fn mermaid_fences_render_all_six_diagram_types_as_sanitized_inline_svg() {

@@ -236,6 +236,88 @@ fn site_export_confines_reads_to_vault_root_and_does_not_embed_outside_files() {
     }
 }
 
+#[test]
+fn site_export_wraps_linked_svgs_in_csp_protected_html_pages() {
+    let scratch = Scratch::new("svg-wrappers");
+    let vault_dir = scratch.0.join("vault");
+    std::fs::create_dir_all(&vault_dir).unwrap();
+    let vault = Scratch(vault_dir);
+    vault.write(".obsidian/app.json", b"{}");
+    vault.write(
+        "Home.md",
+        b"# Diagrams\n\nSee [Architecture](assets/arch.svg) and [[arch.svg]].\n\n![Inline](assets/arch.svg)\n",
+    );
+    vault.write(
+        "assets/arch.svg",
+        br##"<?xml version="1.0"?>
+<!DOCTYPE svg [<!ENTITY x "bad">]>
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" onload="alert(1)">
+  <script>alert('xss')</script>
+  <rect width="32" height="32" fill="#0969da" onclick="evil()"/>
+</svg>"##,
+    );
+
+    let out = scratch.0.join("site");
+    let report = export_site(&vault.0, &out).unwrap();
+    assert_eq!(report.pages, 1);
+
+    let home = read(&out.join("Home.html"));
+    assert!(
+        home.contains("href=\"assets/arch.svg.html\""),
+        "markdown and wiki links to .svg must point at CSP wrapper: {home}"
+    );
+    assert!(
+        !home.contains("href=\"assets/arch.svg\""),
+        "must not link directly to raw .svg file: {home}"
+    );
+
+    let wrapper_path = out.join("assets/arch.svg.html");
+    assert!(wrapper_path.exists(), "SVG wrapper page must be generated");
+    let wrapper = read(&wrapper_path);
+    assert!(
+        wrapper.contains(
+            "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src 'self' data: file:; media-src 'self' data: file:; style-src 'unsafe-inline'; font-src data:; object-src 'none'; base-uri 'none'; form-action 'none'\">"
+        ),
+        "wrapper must include full document CSP meta tag: {wrapper}"
+    );
+    assert!(
+        wrapper.contains("<img src=\"data:image/svg+xml;base64,"),
+        "wrapper must embed sanitized SVG inside <img> data URI: {wrapper}"
+    );
+    // Decode the embedded data URI and confirm unsafe constructs were stripped.
+    let prefix = "src=\"data:image/svg+xml;base64,";
+    let start = wrapper.find(prefix).unwrap() + prefix.len();
+    let end = wrapper[start..].find('"').unwrap() + start;
+    let b64 = &wrapper[start..end];
+    let decoded = decode_base64(b64);
+    let svg_text = String::from_utf8(decoded).unwrap();
+    assert!(!svg_text.contains("<script"));
+    assert!(!svg_text.contains("onload"));
+    assert!(!svg_text.contains("onclick"));
+    assert!(!svg_text.contains("DOCTYPE"));
+    assert!(svg_text.contains("<rect width=\"32\" height=\"32\" fill=\"#0969da\"/>"));
+}
+
+fn decode_base64(input: &str) -> Vec<u8> {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::new();
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for b in input.bytes() {
+        if b == b'=' {
+            break;
+        }
+        let val = TABLE.iter().position(|&c| c == b).expect("valid base64") as u32;
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    out
+}
+
 #[cfg(feature = "mermaid")]
 #[test]
 fn vault_site_export_renders_mermaid_as_inline_svg_with_source_disclosure() {

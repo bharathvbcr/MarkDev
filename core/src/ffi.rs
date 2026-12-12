@@ -29,7 +29,8 @@ use crate::highlight::{
     MAX_HIGHLIGHT_LANGUAGE_BYTES,
 };
 use crate::html::{
-    render_document, render_document_with_options, ExportOptions, FileAccess, LinkBase,
+    classify_url, render_document, render_document_with_options, sanitize_svg_checked,
+    ExportOptions, FileAccess, LinkBase, UrlPolicyClass, MAX_SVG_BYTES, MAX_URL_BYTES,
 };
 use crate::md::{
     parse_checked, BlockDescriptor, Document, ParseResult, Reparse, StyleSpan, SyntaxMarker,
@@ -399,6 +400,144 @@ pub unsafe extern "C" fn md_html_free(handle: *mut HTMLHandle) {
     if !handle.is_null() {
         drop(Box::from_raw(handle));
     }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded SVG sanitization & canonical URL scheme policy
+// ---------------------------------------------------------------------------
+
+/// Opaque, length-delimited sanitized UTF-8 SVG buffer.
+pub struct SVGHandle {
+    bytes: Box<[u8]>,
+    stripped_unsafe: bool,
+}
+
+/// Sanitizes raw SVG bytes under the canonical allowlist policy.
+///
+/// Enforces `max_bytes` (capped at [`MAX_SVG_BYTES`]) before any decoding or
+/// XML allocation occurs. Returns null on null/nonzero pointer pairs,
+/// oversized input, unsupported encodings, non-SVG roots, malformed XML, or
+/// element/attribute/depth bound violations.
+///
+/// The returned handle is owned by the caller and must be released exactly
+/// once with [`md_svg_free`].
+///
+/// # Safety
+///
+/// A non-null `bytes` must point to at least `len` readable bytes. Null is
+/// accepted only when `len` is zero.
+#[no_mangle]
+pub unsafe extern "C" fn md_svg_sanitize(
+    bytes: *const u8,
+    len: usize,
+    max_bytes: usize,
+) -> *mut SVGHandle {
+    let limit = max_bytes.min(MAX_SVG_BYTES);
+    if len == 0 || len > limit || bytes.is_null() {
+        return ptr::null_mut();
+    }
+    let slice = std::slice::from_raw_parts(bytes, len);
+    let Ok(sanitized) = sanitize_svg_checked(slice, limit) else {
+        return ptr::null_mut();
+    };
+    Box::into_raw(Box::new(SVGHandle {
+        bytes: sanitized.bytes.into_boxed_slice(),
+        stripped_unsafe: sanitized.stripped_unsafe,
+    }))
+}
+
+/// Borrows the sanitized UTF-8 SVG bytes until [`md_svg_free`] is called.
+///
+/// # Safety
+///
+/// `handle` must be live and `count` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn md_svg_bytes(handle: *const SVGHandle, count: *mut usize) -> *const u8 {
+    if count.is_null() {
+        return ptr::null();
+    }
+    let Some(handle) = handle.as_ref() else {
+        *count = 0;
+        return ptr::null();
+    };
+    *count = handle.bytes.len();
+    handle.bytes.as_ptr()
+}
+
+/// Whether [`md_svg_sanitize`] stripped any active, external, or disallowed
+/// construct (DTD, entity, processing instruction, active element, `on*`
+/// handler, inline `style`, `xml:base`/`base`, external URL, or `@import`).
+///
+/// Returns `true` (fail-closed) when `handle` is null.
+///
+/// # Safety
+///
+/// `handle` must be null or live.
+#[no_mangle]
+pub unsafe extern "C" fn md_svg_stripped_unsafe(handle: *const SVGHandle) -> bool {
+    handle.as_ref().is_none_or(|h| h.stripped_unsafe)
+}
+
+/// Releases an SVG handle. Passing null is a no-op; passing the same handle
+/// twice is undefined.
+///
+/// # Safety
+///
+/// `handle` must come from [`md_svg_sanitize`] and must not be used after.
+#[no_mangle]
+pub unsafe extern "C" fn md_svg_free(handle: *mut SVGHandle) {
+    if !handle.is_null() {
+        drop(Box::from_raw(handle));
+    }
+}
+
+/// `md_url_classify` result: unapproved, malformed, oversized, or empty URL.
+pub const URL_CLASS_DISALLOWED: u8 = 0;
+/// `md_url_classify` result: `http:` or `https:` network URL.
+pub const URL_CLASS_EXTERNAL_HTTP: u8 = 1;
+/// `md_url_classify` result: `mailto:` or `tel:` external action URL.
+pub const URL_CLASS_EXTERNAL_ACTION: u8 = 2;
+/// `md_url_classify` result: protocol-relative `//host/...` URL.
+pub const URL_CLASS_PROTOCOL_RELATIVE: u8 = 3;
+/// `md_url_classify` result: in-document `#fragment` anchor.
+pub const URL_CLASS_FRAGMENT: u8 = 4;
+/// `md_url_classify` result: scheme-less local/relative document path.
+pub const URL_CLASS_DOCUMENT_PATH: u8 = 5;
+/// `md_url_classify` result: local `file:` URL.
+pub const URL_CLASS_FILE_URL: u8 = 6;
+/// `md_url_classify` result: internal `markdev-wiki:` scheme.
+pub const URL_CLASS_INTERNAL_WIKI: u8 = 7;
+/// `md_url_classify` result: internal `markdev-footnote:` scheme.
+pub const URL_CLASS_INTERNAL_FOOTNOTE: u8 = 8;
+
+const _: () = {
+    assert!(URL_CLASS_DISALLOWED == UrlPolicyClass::Disallowed as u8);
+    assert!(URL_CLASS_EXTERNAL_HTTP == UrlPolicyClass::ExternalHttp as u8);
+    assert!(URL_CLASS_EXTERNAL_ACTION == UrlPolicyClass::ExternalAction as u8);
+    assert!(URL_CLASS_PROTOCOL_RELATIVE == UrlPolicyClass::ProtocolRelative as u8);
+    assert!(URL_CLASS_FRAGMENT == UrlPolicyClass::Fragment as u8);
+    assert!(URL_CLASS_DOCUMENT_PATH == UrlPolicyClass::DocumentPath as u8);
+    assert!(URL_CLASS_FILE_URL == UrlPolicyClass::FileUrl as u8);
+    assert!(URL_CLASS_INTERNAL_WIKI == UrlPolicyClass::InternalWiki as u8);
+    assert!(URL_CLASS_INTERNAL_FOOTNOTE == UrlPolicyClass::InternalFootnote as u8);
+};
+
+/// Classifies a UTF-8 URL or link destination under the canonical MarkDev URL
+/// scheme policy.
+///
+/// Returns [`URL_CLASS_DISALLOWED`] for null/nonzero pointer pairs, invalid
+/// UTF-8, oversized inputs (> [`MAX_URL_BYTES`]), or unapproved schemes.
+///
+/// # Safety
+///
+/// A non-null `bytes` must point to at least `len` readable bytes. Null is
+/// accepted only when `len` is zero.
+#[no_mangle]
+pub unsafe extern "C" fn md_url_classify(bytes: *const u8, len: usize) -> u8 {
+    let Some(url) = read_bounded_bytes(bytes, len, MAX_URL_BYTES) else {
+        return URL_CLASS_DISALLOWED;
+    };
+    classify_url(url) as u8
 }
 
 /// Reads a possibly-empty UTF-8 byte slice without ever forming a null slice.

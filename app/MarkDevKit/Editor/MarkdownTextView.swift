@@ -1492,6 +1492,9 @@ public final class MarkdownTextView: ScrollingTextView {
             onFollowDocumentLink?(destination)
         case .external:
             super.clicked(onLink: link, at: charIndex)
+        case .blocked:
+            // Unapproved URL schemes must never be forwarded to AppKit / NSWorkspace.
+            return
         }
     }
 

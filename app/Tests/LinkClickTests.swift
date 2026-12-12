@@ -122,4 +122,48 @@ final class LinkClickTests: XCTestCase {
                 isDirectory: false, isRegularFile: false, isMarkdown: false),
             .missing)
     }
+
+    func testUnapprovedSchemesAreBlockedByRustURLPolicy() {
+        for raw in [
+            "javascript:alert(1)",
+            "vbscript:msgbox(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "ssh://evil.example/host",
+            "smb://evil.example/share",
+            "foo:bar",
+            "file://evil.example/share/note.md",
+        ] {
+            if let url = URL(string: raw) {
+                XCTAssertEqual(LinkClick.classify(url), .blocked, "expected blocked for \(raw)")
+            }
+            XCTAssertEqual(URLPolicy.classify(raw), .disallowed, "expected disallowed for \(raw)")
+        }
+    }
+
+    func testApprovedExternalSchemesRemainExternal() {
+        for raw in [
+            "http://example.com",
+            "https://example.com/path",
+            "mailto:hello@example.com",
+            "tel:+15550100",
+        ] {
+            let url = URL(string: raw)!
+            XCTAssertEqual(LinkClick.classify(url), .external, raw)
+        }
+    }
+
+    func testClickedBlockedSchemeIsSwallowedByMarkdownTextView() {
+        let view = MarkdownTextView.make(theme: .standard)
+        var documentCalls = 0
+        var wikiCalls = 0
+        view.onFollowDocumentLink = { _ in documentCalls += 1 }
+        view.onFollowWikiLink = { _ in wikiCalls += 1 }
+
+        for raw in ["javascript:alert(1)", "foo:bar", "ssh://evil.example"] {
+            view.clicked(onLink: URL(string: raw)!, at: 0)
+        }
+
+        XCTAssertEqual(documentCalls, 0)
+        XCTAssertEqual(wikiCalls, 0)
+    }
 }

@@ -95,6 +95,10 @@ name = "html_export"
 required-features = ["ffi"]
 
 [[test]]
+name = "ffi_security"
+required-features = ["ffi"]
+
+[[test]]
 name = "parser_limits"
 required-features = ["ffi"]
 

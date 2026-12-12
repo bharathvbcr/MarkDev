@@ -1,0 +1,180 @@
+//! C FFI integration and property tests for bounded SVG sanitization and
+//! canonical URL scheme classification.
+
+use std::ptr;
+
+use proptest::prelude::*;
+
+use markdev::ffi::{
+    md_svg_bytes, md_svg_free, md_svg_sanitize, md_svg_stripped_unsafe, md_url_classify,
+};
+use markdev::html::{classify_url, sanitize_svg, UrlPolicyClass, MAX_SVG_BYTES, MAX_URL_BYTES};
+
+#[test]
+fn ffi_svg_sanitize_round_trip_cleans_unsafe_constructs_and_frees_deterministically() {
+    let hostile = br##"<?xml version="1.0"?>
+<!DOCTYPE svg [<!ENTITY x "boom">]>
+<?xml-stylesheet href="https://evil.invalid/a.css"?>
+<!-- design tool metadata -->
+<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)" viewBox="0 0 16 16">
+  <script>alert(1)</script>
+  <foreignObject><body><script>x()</script></body></foreignObject>
+  <rect width="16" height="16" fill="#0969da" onclick="evil()" style="fill:url(https://evil.invalid/x)"/>
+  <use href="https://evil.invalid/ext.svg#a"/>
+  <use href="#ok"/>
+  <text>&x;clean</text>
+</svg>"##;
+
+    unsafe {
+        let handle = md_svg_sanitize(hostile.as_ptr(), hostile.len(), MAX_SVG_BYTES);
+        assert!(
+            !handle.is_null(),
+            "hostile SVG should sanitize into clean output"
+        );
+        assert!(md_svg_stripped_unsafe(handle));
+
+        let mut count: usize = 0;
+        let ptr = md_svg_bytes(handle, &mut count);
+        assert!(!ptr.is_null());
+        assert!(count > 0);
+
+        let out = std::str::from_utf8(std::slice::from_raw_parts(ptr, count)).unwrap();
+        assert!(out.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
+        assert!(!out.contains("DOCTYPE"));
+        assert!(!out.contains("xml-stylesheet"));
+        assert!(!out.contains("onload"));
+        assert!(!out.contains("onclick"));
+        assert!(!out.contains("<script"));
+        assert!(!out.contains("foreignObject"));
+        assert!(!out.contains("evil.invalid"));
+        assert!(!out.contains("style="));
+        assert!(out.contains("<rect width=\"16\" height=\"16\" fill=\"#0969da\"/>"));
+        assert!(out.contains("href=\"#ok\""));
+        assert!(out.contains("<text>clean</text>"));
+
+        md_svg_free(handle);
+    }
+}
+
+#[test]
+fn ffi_svg_sanitize_handles_null_empty_oversized_and_malformed_inputs_safely() {
+    unsafe {
+        // Null/empty/oversized inputs return null cleanly.
+        assert!(md_svg_sanitize(ptr::null(), 0, MAX_SVG_BYTES).is_null());
+        assert!(md_svg_sanitize(ptr::null(), 10, MAX_SVG_BYTES).is_null());
+        assert!(md_svg_sanitize(b"<svg/>".as_ptr(), 6, 3).is_null());
+        assert!(md_svg_sanitize(b"<html></html>".as_ptr(), 13, MAX_SVG_BYTES).is_null());
+        assert!(md_svg_sanitize(b"<svg><rect></svg>".as_ptr(), 17, MAX_SVG_BYTES).is_null());
+
+        // Null handle queries fail closed without crashing.
+        let mut count: usize = 99;
+        assert!(md_svg_bytes(ptr::null(), &mut count).is_null());
+        assert_eq!(count, 0);
+        assert!(md_svg_bytes(ptr::null(), ptr::null_mut()).is_null());
+        assert!(md_svg_stripped_unsafe(ptr::null()));
+        md_svg_free(ptr::null_mut());
+    }
+}
+
+#[test]
+fn ffi_svg_clean_vector_reports_not_stripped_unsafe() {
+    let clean = br#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><circle cx="2" cy="2" r="2" fill="black"/></svg>"#;
+    unsafe {
+        let handle = md_svg_sanitize(clean.as_ptr(), clean.len(), MAX_SVG_BYTES);
+        assert!(!handle.is_null());
+        assert!(!md_svg_stripped_unsafe(handle));
+        let mut count: usize = 0;
+        let ptr = md_svg_bytes(handle, &mut count);
+        let out = std::str::from_utf8(std::slice::from_raw_parts(ptr, count)).unwrap();
+        assert!(out.contains("<circle cx=\"2\" cy=\"2\" r=\"2\" fill=\"black\"/>"));
+        md_svg_free(handle);
+    }
+}
+
+#[test]
+fn ffi_url_classify_matches_rust_policy_and_handles_edge_cases() {
+    let cases = [
+        ("https://example.com/path", UrlPolicyClass::ExternalHttp),
+        ("http://example.com", UrlPolicyClass::ExternalHttp),
+        ("mailto:a@example.com", UrlPolicyClass::ExternalAction),
+        ("tel:+15550100", UrlPolicyClass::ExternalAction),
+        ("//cdn.example.com/a.png", UrlPolicyClass::ProtocolRelative),
+        ("#section", UrlPolicyClass::Fragment),
+        ("./docs/note.md", UrlPolicyClass::DocumentPath),
+        ("file:///tmp/vault/Note.md", UrlPolicyClass::FileUrl),
+        ("markdev-wiki://Note", UrlPolicyClass::InternalWiki),
+        ("markdev-footnote://1", UrlPolicyClass::InternalFootnote),
+        ("javascript:alert(1)", UrlPolicyClass::Disallowed),
+        (" \tjava\nscript:alert(1)", UrlPolicyClass::Disallowed),
+        ("vbscript:msgbox(1)", UrlPolicyClass::Disallowed),
+        ("data:text/html,<script>", UrlPolicyClass::Disallowed),
+        ("ssh://evil.example", UrlPolicyClass::Disallowed),
+        ("foo:bar", UrlPolicyClass::Disallowed),
+        ("file://evil.example/share", UrlPolicyClass::Disallowed),
+    ];
+
+    for (input, expected) in cases {
+        let rust_res = classify_url(input);
+        let ffi_res = unsafe { md_url_classify(input.as_ptr(), input.len()) };
+        assert_eq!(rust_res, expected, "Rust mismatch for {input:?}");
+        assert_eq!(ffi_res, expected as u8, "FFI mismatch for {input:?}");
+    }
+
+    unsafe {
+        assert_eq!(
+            md_url_classify(ptr::null(), 0),
+            UrlPolicyClass::Disallowed as u8
+        );
+        assert_eq!(
+            md_url_classify(ptr::null(), 5),
+            UrlPolicyClass::Disallowed as u8
+        );
+        let bad_utf8 = [0xFFu8, 0xFE, 0xFD];
+        assert_eq!(
+            md_url_classify(bad_utf8.as_ptr(), bad_utf8.len()),
+            UrlPolicyClass::Disallowed as u8
+        );
+        let huge = "a".repeat(MAX_URL_BYTES + 1);
+        assert_eq!(
+            md_url_classify(huge.as_ptr(), huge.len()),
+            UrlPolicyClass::Disallowed as u8
+        );
+    }
+}
+
+proptest! {
+    #[test]
+    fn sanitized_svg_output_never_contains_active_constructs_and_is_idempotent(
+        width in 1u32..1000,
+        height in 1u32..1000,
+        payload in "[a-zA-Z0-9_ :/.?=#-]{0,40}",
+        event in prop_oneof!["onload", "onclick", "onerror", "onmouseover"],
+        tag in prop_oneof!["script", "foreignObject", "iframe", "style", "animate"],
+    ) {
+        let svg = format!(
+            "<!DOCTYPE svg><svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{height}\" {event}=\"{payload}\">\
+             <{tag}>{payload}</{tag}>\
+             <rect width=\"{width}\" height=\"{height}\" fill=\"#123456\" style=\"background:url(https://evil.invalid)\"/>\
+             </svg>"
+        );
+        let first = sanitize_svg(svg.as_bytes()).expect("valid SVG with unsafe constructs should sanitize");
+        let text = std::str::from_utf8(&first.bytes).unwrap();
+        let lower = text.to_ascii_lowercase();
+        prop_assert!(!lower.contains("<!doctype"));
+        prop_assert!(!lower.contains("<script"));
+        prop_assert!(!lower.contains("<foreignobject"));
+        prop_assert!(!lower.contains("<iframe"));
+        prop_assert!(!lower.contains("<style"));
+        prop_assert!(!lower.contains("<animate"));
+        let event_needle = format!(" {event}=");
+        let rect_needle = format!("<rect width=\"{width}\" height=\"{height}\" fill=\"#123456\"/>");
+        prop_assert!(!lower.contains(&event_needle));
+        prop_assert!(!lower.contains(" style="));
+        prop_assert!(text.contains(&rect_needle));
+
+        // Sanitizing already-sanitized output must succeed cleanly and be idempotent.
+        let second = sanitize_svg(&first.bytes).expect("sanitized SVG must re-parse cleanly");
+        prop_assert!(!second.stripped_unsafe);
+        prop_assert_eq!(first.bytes, second.bytes);
+    }
+}

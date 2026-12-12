@@ -476,8 +476,15 @@ public struct HTMLFlow: Equatable, Sendable, Hashable {
             return .miss
         }
         guard !selfClosing else { return .refuse }
+        let href: String?
+        if let rawHref = attributes["href"] {
+            guard URLPolicy.isAllowedAnchorHref(rawHref) else { return .refuse }
+            href = rawHref
+        } else {
+            href = nil
+        }
         guard let items = parseItems(
-            &scanner, href: attributes["href"], until: "a", closerRequired: true)
+            &scanner, href: href, until: "a", closerRequired: true)
         else { return .refuse }
         return .hit(items)
     }

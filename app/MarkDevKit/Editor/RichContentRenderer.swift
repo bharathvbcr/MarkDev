@@ -1769,8 +1769,25 @@ public final class RichContentRenderer {
                 key: key))
         }
 
+        // Sanitized on this side of the hand-off, so the off-main draw only
+        // ever decodes the cleaned bytes — the same ones import stored.
+        let vectorData: Data
+        if BoundedVectorImageFormat(filenameExtension: url.pathExtension) == .svg {
+            guard let sanitized = BoundedSVGValidator.sanitize(
+                snapshot.data,
+                maximumBytes: Self.maxVectorBytes)
+            else {
+                let failure = RenderFailure(reason: "Unreadable image: \(url.lastPathComponent)")
+                store(failure, for: key)
+                return .immediate(.failure(failure))
+            }
+            vectorData = sanitized
+        } else {
+            vectorData = snapshot.data
+        }
+
         return .vector(VectorJob(
-            data: snapshot.data,
+            data: vectorData,
             filename: url.lastPathComponent,
             bounded: bounded,
             requested: asked,
@@ -2427,9 +2444,9 @@ public final class RichContentRenderer {
     private static func detectedType(in data: Data, matches url: URL) -> Bool {
         let vector = BoundedVectorImageFormat(filenameExtension: url.pathExtension)
         if vector == .svg {
-            return BoundedSVGValidator.identifiesSVG(
+            return BoundedSVGValidator.sanitize(
                 data,
-                maximumBytes: maxVectorBytes)
+                maximumBytes: maxVectorBytes) != nil
         }
         let options = [kCGImageSourceShouldCache: false] as CFDictionary
         guard let source = CGImageSourceCreateWithData(data as CFData, options),

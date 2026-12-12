@@ -34,6 +34,14 @@ pub use markdev_md::SyntaxExtensions;
 #[cfg(feature = "mermaid")]
 pub mod mermaid;
 pub mod site;
+pub mod svg;
+pub mod url_policy;
+
+pub use svg::{
+    sanitize_svg, sanitize_svg_checked, SanitizedSvg, SvgError, MAX_SVG_ATTRIBUTES, MAX_SVG_BYTES,
+    MAX_SVG_DEPTH, MAX_SVG_ELEMENTS,
+};
+pub use url_policy::{classify_url, UrlPolicyClass, MAX_URL_BYTES};
 
 /// Rendering is linear but necessarily allocates output proportional to the
 /// document. Refuse pathological inputs before duplicating them across the
@@ -991,17 +999,26 @@ impl ExportContext {
         }
     }
 
-    /// How the page refers to a note: its page in the site when rendering a
-    /// vault site, else the note's own file.
+    /// How the page refers to a note or wrapped SVG asset: its page in the
+    /// site when rendering a vault site, else the file itself.
     fn note_href(&self, path: &Path) -> String {
         if let Some((vault, output)) = &self.site {
             let absolute = absolute_path(path);
-            let is_note = absolute
+            let ext = absolute
                 .extension()
-                .map(|e| e.to_string_lossy().to_ascii_lowercase())
-                .is_some_and(|e| e == "md" || e == "markdown");
-            if let (true, Ok(relative)) = (is_note, absolute.strip_prefix(vault)) {
-                return self.href_for(&output.join(relative).with_extension("html"));
+                .map(|e| e.to_string_lossy().to_ascii_lowercase());
+            if let Ok(relative) = absolute.strip_prefix(vault) {
+                if matches!(ext.as_deref(), Some("md" | "markdown")) {
+                    return self.href_for(&output.join(relative).with_extension("html"));
+                }
+                if matches!(ext.as_deref(), Some("svg")) {
+                    if let Some(admitted) = self.admit(&absolute) {
+                        if let Ok(admitted_relative) = admitted.strip_prefix(vault) {
+                            return self
+                                .href_for(&svg_wrapper_output_path(output, admitted_relative));
+                        }
+                    }
+                }
             }
         }
         self.href_for(path)
@@ -2793,21 +2810,7 @@ fn sanitize_destination<'a>(
         return destination;
     }
 
-    let lower = compact_lower(&destination);
-
-    // Protocol-relative image URLs also perform a network request. Links may
-    // navigate there only after an explicit click.
-    if !allow_remote && lower.starts_with("//") {
-        return CowStr::Borrowed("#");
-    }
-
-    let allowed = match scheme_of(&lower) {
-        None => true,
-        Some("http" | "https") => allow_remote,
-        Some("mailto" | "file") => true,
-        _ => false,
-    };
-    if allowed {
+    if url_policy::classify_url(&destination).allowed_in_html(allow_remote) {
         destination
     } else {
         CowStr::Borrowed("#")
@@ -2818,27 +2821,10 @@ fn sanitize_destination<'a>(
 /// protocol-relative `//host` — read the way [`sanitize_destination`] reads
 /// it, so the two can never disagree about what `remote_media` withheld.
 fn is_remote(destination: &str) -> bool {
-    let lower = compact_lower(destination);
-    lower.starts_with("//") || matches!(scheme_of(&lower), Some("http" | "https"))
-}
-
-/// `destination` lowercased, without the ASCII controls and whitespace a
-/// browser drops from a URL before reading its scheme.
-fn compact_lower(destination: &str) -> String {
-    destination
-        .chars()
-        .filter(|character| !character.is_ascii_control() && !character.is_ascii_whitespace())
-        .collect::<String>()
-        .to_ascii_lowercase()
-}
-
-/// The scheme of a [`compact_lower`]ed destination: what precedes the first
-/// `:`, when that comes before any `/`, `?` or `#`.
-fn scheme_of(lower: &str) -> Option<&str> {
-    lower.find(':').and_then(|colon| {
-        let boundary = lower.find(['/', '?', '#']).unwrap_or(usize::MAX);
-        (colon < boundary).then_some(&lower[..colon])
-    })
+    matches!(
+        url_policy::classify_url(destination),
+        url_policy::UrlPolicyClass::ExternalHttp | url_policy::UrlPolicyClass::ProtocolRelative
+    )
 }
 
 /// Copies local pictures into the export as `data:` URIs.
@@ -2884,12 +2870,22 @@ impl ImageEmbedder {
             return None;
         }
         let mime = sniff_image(&bytes)?;
-        self.remaining -= bytes.len();
-        let mut uri = String::with_capacity(bytes.len() / 3 * 4 + 64);
+        let payload = if mime == "image/svg+xml" {
+            let sanitized =
+                svg::sanitize_svg_checked(&bytes, limit.min(svg::MAX_SVG_BYTES)).ok()?;
+            sanitized.bytes
+        } else {
+            bytes
+        };
+        if payload.len() > limit {
+            return None;
+        }
+        self.remaining -= payload.len();
+        let mut uri = String::with_capacity(payload.len() / 3 * 4 + 64);
         uri.push_str("data:");
         uri.push_str(mime);
         uri.push_str(";base64,");
-        base64_encode_into(&bytes, &mut uri);
+        base64_encode_into(&payload, &mut uri);
         Some(uri)
     }
 }
@@ -2984,49 +2980,10 @@ pub fn sniff_image(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0, 0, 1, 0]) && bytes.len() >= 22 {
         return Some("image/x-icon");
     }
-    if looks_like_svg(bytes) {
+    if svg::sanitize_svg(bytes).is_ok() {
         return Some("image/svg+xml");
     }
     None
-}
-
-/// An SVG document is UTF-8 XML whose root element is `svg`. Skip the prolog
-/// (BOM, XML declaration, comments, doctype) and require that root.
-fn looks_like_svg(bytes: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return false;
-    };
-    let mut rest = text.trim_prefix('\u{FEFF}');
-    loop {
-        rest = rest.trim_start();
-        if let Some(after) = rest.strip_prefix("<?") {
-            let Some(end) = after.find("?>") else {
-                return false;
-            };
-            rest = &after[end + 2..];
-        } else if let Some(after) = rest.strip_prefix("<!--") {
-            let Some(end) = after.find("-->") else {
-                return false;
-            };
-            rest = &after[end + 3..];
-        } else if rest.len() >= 9 && rest[..9].eq_ignore_ascii_case("<!doctype") {
-            let Some(end) = rest.find('>') else {
-                return false;
-            };
-            rest = &rest[end + 1..];
-        } else {
-            break;
-        }
-    }
-    let Some(after) = rest.strip_prefix('<') else {
-        return false;
-    };
-    let name_end = after
-        .find(|character: char| character.is_whitespace() || character == '>' || character == '/')
-        .unwrap_or(after.len());
-    let name = &after[..name_end];
-    let local = name.rsplit(':').next().unwrap_or(name);
-    local == "svg"
 }
 
 fn base64_encode_into(bytes: &[u8], output: &mut String) {
@@ -3248,6 +3205,43 @@ sup { line-height: 0; }
 "#;
 
 const DOCUMENT_SUFFIX: &str = "</main>\n</body>\n</html>\n";
+
+/// Output path for a vault site's CSP-protected HTML wrapper around a linked
+/// `.svg` asset (`assets/diagram.svg` -> `<output>/assets/diagram.svg.html`),
+/// avoiding collisions with a sibling `diagram.md` -> `diagram.html` page.
+pub(crate) fn svg_wrapper_output_path(output: &Path, relative: &Path) -> PathBuf {
+    let mut name = relative.as_os_str().to_os_string();
+    name.push(".html");
+    output.join(name)
+}
+
+/// Renders a standalone CSP-protected HTML viewer page embedding sanitized SVG
+/// bytes inside an `<img>` `data:image/svg+xml;base64,...` URI.
+pub(crate) fn render_svg_wrapper_page(title: &str, sanitized_svg_bytes: &[u8]) -> String {
+    let mut uri = String::with_capacity(sanitized_svg_bytes.len() / 3 * 4 + 48);
+    uri.push_str("data:image/svg+xml;base64,");
+    base64_encode_into(sanitized_svg_bytes, &mut uri);
+
+    let escaped_title = escape_html(title);
+    let mut out = String::with_capacity(
+        DOCUMENT_PREFIX.len()
+            + DOCUMENT_MIDDLE.len()
+            + DOCUMENT_SUFFIX.len()
+            + uri.len()
+            + escaped_title.len() * 2
+            + 96,
+    );
+    out.push_str(DOCUMENT_PREFIX);
+    out.push_str(&escaped_title);
+    out.push_str(DOCUMENT_MIDDLE);
+    out.push_str("<figure><img src=\"");
+    out.push_str(&uri);
+    out.push_str("\" alt=\"");
+    out.push_str(&escaped_title);
+    out.push_str("\"></figure>\n");
+    out.push_str(DOCUMENT_SUFFIX);
+    out
+}
 
 #[cfg(test)]
 mod tests {
