@@ -474,8 +474,9 @@ final class BlockControlViewTests: XCTestCase {
         XCTAssertNil(head.hoveredControl)
     }
 
-    func testARenderedDiagramOffersTheZoomChipOnItsLeadingFragmentOnly() {
+    func testARenderedDiagramOffersTheZoomChipOnItsLeadingFragmentOnly() async {
         let view = view("```mermaid\nflowchart TD\nA --> B\n```\n")
+        await view.settleRasters()
         let offering = fragments(view).filter(\.offersZoom)
 
         XCTAssertEqual(offering.count, 1, "one picture, one chip")
@@ -496,8 +497,9 @@ final class BlockControlViewTests: XCTestCase {
         XCTAssertEqual(fragments(view).filter(\.offersCopy).count, 1)
     }
 
-    func testClickingTheZoomChipOpensTheViewer() throws {
+    func testClickingTheZoomChipOpensTheViewer() async throws {
         let view = view("```mermaid\nflowchart TD\nA --> B\n```\n")
+        await view.settleRasters()
         let picture = try XCTUnwrap(fragments(view).first { $0.offersZoom })
         ContentZoomViewer.shared.dismiss()
 

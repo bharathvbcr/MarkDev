@@ -181,8 +181,9 @@ final class RenderedBlockTests: XCTestCase {
         }
     }
 
-    func testAFailedDiagramExplainsItselfExactlyOnce() throws {
+    func testAFailedDiagramExplainsItselfExactlyOnce() async throws {
         let view = view("```mermaid\nthis is not any kind of diagram\n```\n\nafter\n")
+        await view.settleRasters()
         let explained = fragments(view).filter { $0.renderFailure != nil }
         XCTAssertEqual(
             explained.count, 1,
@@ -198,7 +199,7 @@ final class RenderedBlockTests: XCTestCase {
             "a collapsed failed diagram in reading mode should offer a Show source chip")
     }
 
-    func testLongFailureBannerWrapsAcrossMultipleLinesAndGrowsHeight() throws {
+    func testLongFailureBannerWrapsAcrossMultipleLinesAndGrowsHeight() async throws {
         let font =
             CTFontCreateUIFontForLanguage(.smallSystem, 11, nil)
             ?? CTFontCreateWithName("Helvetica" as CFString, 11, nil)
@@ -224,6 +225,7 @@ final class RenderedBlockTests: XCTestCase {
             "```mermaid\nthis is a deliberately long invalid mermaid header that cannot fit on a single narrow banner line\n```\n",
             mode: .reading,
             width: 240)
+        await narrow.settleRasters()
         let failed = try XCTUnwrap(fragments(narrow).first { $0.renderFailure != nil })
         let panel = try XCTUnwrap(failed.failurePanelRect)
         XCTAssertGreaterThan(failed.failureLineCount, 1)
@@ -376,7 +378,7 @@ final class RenderedBlockTests: XCTestCase {
             "the caret is still in the block, so the source stays on screen")
     }
 
-    func testClickingACollapsedDiagramLandsInsideIt() throws {
+    func testClickingACollapsedDiagramLandsInsideIt() async throws {
         // The strip and the picture are the only thing on screen for a
         // collapsed block, so a click on them is the *only* way back to the
         // source. If it resolved to the paragraph below, a diagram would be
@@ -384,6 +386,7 @@ final class RenderedBlockTests: XCTestCase {
         let source = mermaid(bodyLines: 3)
         let view = view(source, mode: .livePreview)
         view.setSelectedRange(NSRange(location: (source as NSString).range(of: "after").location, length: 0))
+        await view.settleRasters()
 
         let drawing = try XCTUnwrap(fragments(view).first { $0.decoration.rendered != nil })
         let entry = try XCTUnwrap(view.renderedBlocks.entries.first)
@@ -487,9 +490,10 @@ final class RenderedBlockTests: XCTestCase {
             "an xy-chart is a native-supported type and must draw, not sit as code")
     }
 
-    func testUnsupportedMermaidExplainsRatherThanBlanking() throws {
+    func testUnsupportedMermaidExplainsRatherThanBlanking() async throws {
         let source = "```mermaid\ngantt\n    title A gantt\n```\n"
         let view = view(source)
+        await view.settleRasters()
         let failures = fragments(view).compactMap(\.renderFailure)
         XCTAssertFalse(
             failures.isEmpty,
@@ -502,10 +506,11 @@ final class RenderedBlockTests: XCTestCase {
         XCTAssertFalse(failed.sourceToggleShowingSource)
     }
 
-    func testClickingShowAndHideSourceTogglesFailedDiagramInReadingModeWithoutMutatingText() throws {
+    func testClickingShowAndHideSourceTogglesFailedDiagramInReadingModeWithoutMutatingText() async throws {
         let source = "```mermaid\ngantt\n    title A gantt\n```\n\nafter\n"
         let view = view(source, mode: .reading)
         view.layoutSubtreeIfNeeded()
+        await view.settleRasters()
 
         // Initially collapsed to the wrapped error banner with a Show source chip.
         let collapsed = try XCTUnwrap(fragments(view).first { $0.renderFailure != nil })
@@ -547,6 +552,7 @@ final class RenderedBlockTests: XCTestCase {
         XCTAssertTrue(view.toggledFailedBlocks.isEmpty)
 
         view.textLayoutManager?.ensureLayout(for: view.textLayoutManager!.documentRange)
+        await view.settleRasters()
         XCTAssertEqual(
             fragments(view).filter { $0.renderFailure != nil }.count, 1,
             "clicking Hide source must collapse the block back to its wrapped failure banner")
