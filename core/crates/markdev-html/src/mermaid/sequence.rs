@@ -67,7 +67,7 @@ pub fn render(source: &str) -> Result<String, MermaidError> {
     let mut steps: Vec<Step> = Vec::new();
     let mut block_depth = 0usize;
 
-    for line in lines {
+    'lines: for line in lines {
         let lower = line.to_ascii_lowercase();
         if lower == "autonumber"
             || lower.starts_with("activate ")
@@ -88,18 +88,21 @@ pub fn render(source: &str) -> Result<String, MermaidError> {
         }
         if let Some(rest) = strip_prefix_ci(line, "note ") {
             let step = parse_note(rest, &mut participants, &mut p_index)?;
-            steps.push(step);
+            push_step(&mut steps, step)?;
             continue;
         }
         for kw in ["loop", "alt", "opt", "par", "critical", "break", "rect"] {
             if lower == kw || lower.starts_with(&format!("{kw} ")) {
                 let label = clean_label(line[kw.len()..].trim());
-                steps.push(Step::BlockStart {
-                    kind: kw.to_owned(),
-                    label,
-                });
+                push_step(
+                    &mut steps,
+                    Step::BlockStart {
+                        kind: kw.to_owned(),
+                        label,
+                    },
+                )?;
                 block_depth += 1;
-                continue;
+                continue 'lines;
             }
         }
         if lower == "else"
@@ -113,9 +116,12 @@ pub fn render(source: &str) -> Result<String, MermaidError> {
                 )));
             }
             let kw_len = if lower.starts_with("else") { 4 } else { 3 };
-            steps.push(Step::BlockDivider {
-                label: clean_label(line[kw_len..].trim()),
-            });
+            push_step(
+                &mut steps,
+                Step::BlockDivider {
+                    label: clean_label(line[kw_len..].trim()),
+                },
+            )?;
             continue;
         }
         if lower == "end" {
@@ -125,18 +131,13 @@ pub fn render(source: &str) -> Result<String, MermaidError> {
                 ));
             }
             block_depth -= 1;
-            steps.push(Step::BlockEnd);
+            push_step(&mut steps, Step::BlockEnd)?;
             continue;
         }
 
         // Message line: `From->>To: Label`
         let msg = parse_message(line, &mut participants, &mut p_index)?;
-        if steps.len() >= MAX_EDGES {
-            return Err(MermaidError::BudgetExceeded(format!(
-                "sequence diagram exceeds maximum of {MAX_EDGES} steps"
-            )));
-        }
-        steps.push(msg);
+        push_step(&mut steps, msg)?;
     }
 
     if block_depth > 0 {
@@ -151,6 +152,16 @@ pub fn render(source: &str) -> Result<String, MermaidError> {
     }
 
     Ok(draw_sequence(&participants, &steps))
+}
+
+fn push_step(steps: &mut Vec<Step>, step: Step) -> Result<(), MermaidError> {
+    if steps.len() >= MAX_EDGES {
+        return Err(MermaidError::BudgetExceeded(format!(
+            "sequence diagram exceeds maximum of {MAX_EDGES} steps"
+        )));
+    }
+    steps.push(step);
+    Ok(())
 }
 
 fn strip_comment(line: &str) -> &str {
@@ -395,9 +406,11 @@ fn draw_sequence(participants: &[Participant], steps: &[Step]) -> String {
             }
             Step::BlockEnd => {
                 if let Some((depth, start_y, kind, label)) = open_blocks.pop() {
-                    let inset = 14.0 + (depth as f64) * 8.0;
+                    let min_frame_w = 24.0_f64;
+                    let max_inset = ((total_w - min_frame_w) / 2.0).max(0.0);
+                    let inset = (14.0 + (depth as f64) * 8.0).min(max_inset);
                     let frame_x = inset;
-                    let frame_w = total_w - inset * 2.0;
+                    let frame_w = (total_w - inset * 2.0).max(min_frame_w);
                     let frame_h = (row_ys[idx] - start_y + 8.0).max(36.0);
                     svg.rect(frame_x, start_y, frame_w, frame_h, 6.0, "md-subgraph");
                     let badge = if label.is_empty() {

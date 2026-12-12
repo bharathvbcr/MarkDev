@@ -982,3 +982,64 @@ flowchart TD
     assert_eq!(html.matches("<figure class=\"mermaid-diagram\"").count(), 1);
     assert!(html.contains("<pre><code class=\"language-mermaid\">"));
 }
+
+#[cfg(feature = "mermaid")]
+#[test]
+fn sequence_control_blocks_and_punctuated_gantt_titles_export_to_inline_svg() {
+    let md = r#"```mermaid
+sequenceDiagram
+  Alice->>Bob: Begin
+  loop Retry
+    alt Cached
+      Bob-->>Alice: Hit
+    else Miss
+      par Query
+        Bob->>DB: Fetch
+      and Log
+        Bob->>Audit: Record
+      end
+    end
+  end
+  opt Notify
+    Alice->>Bob: Ack
+  end
+  critical Commit
+    Bob->>DB: Write
+  end
+  break Timeout
+    DB-->>Bob: Abort
+  end
+  rect rgb(200, 220, 240)
+    Bob-->>Alice: Done
+  end
+```
+
+```mermaid
+gantt
+  title Release @core `v2` \ sync data: https://example.test <script>alert(1)</script>
+  dateFormat YYYY-MM-DD
+  section Delivery
+  Parse :done, p1, 2026-01-01, 3d
+  Verify :active, v1, after p1, 2d
+```
+"#;
+
+    let html = render_document(md, "Mermaid Regressions").expect("export should succeed");
+    assert!(html.contains("default-src 'none'"));
+    assert!(!html.to_ascii_lowercase().contains("<script"));
+    assert!(!html.contains("class=\"mermaid-fallback\""));
+    assert_eq!(html.matches("<figure class=\"mermaid-diagram\"").count(), 2);
+    assert!(html.contains("data-mermaid-kind=\"sequence\""));
+    assert!(html.contains("data-mermaid-kind=\"gantt\""));
+    assert!(html.contains("loop [Retry]"));
+    assert!(html.contains("alt [Cached]"));
+    assert!(html.contains("[Miss]"));
+    assert!(html.contains("par [Query]"));
+    assert!(html.contains("[Log]"));
+    assert!(html.contains("opt [Notify]"));
+    assert!(html.contains("critical [Commit]"));
+    assert!(html.contains("break [Timeout]"));
+    assert!(html.contains("rect [rgb(200, 220, 240)]"));
+    assert!(html.contains("aria-label=\"Gantt chart with 2 tasks\""));
+    assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+}

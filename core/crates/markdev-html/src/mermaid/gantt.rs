@@ -309,11 +309,7 @@ fn draw_gantt(title: &str, tasks: &[Task]) -> String {
     let mut svg = SvgBuilder::new(
         total_w,
         total_h,
-        if title.is_empty() {
-            format!("Gantt chart with {} tasks", tasks.len())
-        } else {
-            format!("Gantt chart: {title}")
-        },
+        format!("Gantt chart with {} tasks", tasks.len()),
     );
 
     if !title.is_empty() {
