@@ -487,7 +487,7 @@ public enum MarkdownStyler {
                 paragraph.headIndent = MarkdownLayoutFragment.Metrics.panelInset
                 storage.addAttribute(.paragraphStyle, value: paragraph, range: lines)
             case .blockQuote:
-                let depth = BlockDecoration.quoteDepth(of: block, in: document.blocks)
+                let depth = max(document.quoteDepth(of: block.range), 1)
                 let indent = CGFloat(depth) * MarkdownLayoutFragment.Metrics.quoteIndentStep
                 let paragraph = NSMutableParagraphStyle()
                 paragraph.lineSpacing = theme.lineSpacing

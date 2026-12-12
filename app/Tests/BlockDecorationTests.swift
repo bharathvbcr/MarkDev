@@ -63,6 +63,34 @@ final class BlockDecorationTests: XCTestCase {
         XCTAssertEqual(deepestDepth, 3)
     }
 
+    /// The index must answer exactly what scanning every block would, for
+    /// every block: siblings that end before a probe, quotes that open at
+    /// the same offset, quotes inside lists and callouts, and text outside
+    /// any quote at all.
+    func testQuoteDepthIndexAgreesWithAScanOfEveryBlock() {
+        let sources = [
+            "> a\n> > b\n> > > c\n>\n> back to one\n\nplain\n\n> second\n> > nested again",
+            "> > > straight to three\n\n> one\n\n- item\n  > in list\n  > > deeper in list",
+            "> [!NOTE]\n> callout\n> > quote in callout\n\n> x\n>\n> > y\n>\n> z",
+            "no quotes at all\n\n- just\n- a list",
+            String(repeating: "> q\n\n", count: 50) + "> > r\n",
+        ]
+        for source in sources {
+            let document = ParsedDocument.parse(source)
+            for block in document.blocks {
+                let end = NSMaxRange(block.range)
+                let scanned = document.blocks.filter {
+                    $0.kind == .blockQuote
+                        && $0.range.location <= block.range.location
+                        && NSMaxRange($0.range) >= end
+                }.count
+                XCTAssertEqual(
+                    document.quoteDepth(of: block.range), scanned,
+                    "\(block.kind) at \(block.range) in \(source.debugDescription)")
+            }
+        }
+    }
+
     func testBlockquoteInsideListStartsAtQuoteDepthOne() {
         let source = "- list item\n  > quoted inside list"
         guard case .quote(_, let depth) = decoration(

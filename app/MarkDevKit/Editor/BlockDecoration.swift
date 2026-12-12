@@ -222,30 +222,12 @@ extension BlockDecoration {
         case .callout:
             return .callout(kind: block.calloutKind ?? .note, edge: edge)
         case .blockQuote:
-            return .quote(edge: edge, depth: quoteDepth(of: block, in: document.blocks))
+            return .quote(edge: edge, depth: max(document.quoteDepth(of: block.range), 1))
         case .rule:
             return .rule
         default:
             return .none
         }
-    }
-
-    /// Number of enclosing `.blockQuote` blocks for `block` (including itself).
-    ///
-    /// Counts only `.blockQuote` ancestors so a quote nested inside a list item
-    /// or callout starts at depth 1 rather than inheriting the outer container's
-    /// parser depth.
-    static func quoteDepth(of block: BlockDescriptor, in blocks: [BlockDescriptor]) -> Int {
-        let blockEnd = NSMaxRange(block.range)
-        var depth = 0
-        for candidate in blocks where candidate.kind == .blockQuote {
-            if candidate.range.location <= block.range.location
-                && NSMaxRange(candidate.range) >= blockEnd
-            {
-                depth += 1
-            }
-        }
-        return max(depth, 1)
     }
 
     private static func decorates(_ kind: BlockKind) -> Bool {

@@ -76,6 +76,15 @@ public struct ParsedDocument: Sendable, Equatable {
     /// span.
     private let spanPrefixMaxEnd: [Int]
 
+    /// Every `.blockQuote` in document order, with how many quotes deep each
+    /// one sits (itself included) and the index of the nearest quote around
+    /// it, or -1. Built once per parse so `quoteDepth(of:)` is a binary
+    /// search, not a scan of every block per block styled and per fragment
+    /// laid out — the quadratic `document.blocks` has already cost once.
+    private let quotes: [BlockDescriptor]
+    private let quoteDepths: [Int]
+    private let quoteParents: [Int]
+
     /// An empty result, used for empty documents and as a safe fallback when
     /// the source cannot be parsed.
     public static let empty = ParsedDocument(spans: [], markers: [], blocks: [])
@@ -104,6 +113,53 @@ public struct ParsedDocument: Sendable, Equatable {
 
         self.markerPrefixMaxEnd = Self.prefixMaximumEnds(markers)
         self.spanPrefixMaxEnd = Self.prefixMaximumEnds(spans)
+
+        // `blocks` is a pre-order walk, so a quote always precedes the quotes
+        // inside it, and the ones still open form a stack.
+        var quotes: [BlockDescriptor] = []
+        var depths: [Int] = []
+        var parents: [Int] = []
+        var open: [Int] = []
+        for block in blocks where block.kind == .blockQuote {
+            while let top = open.last, !Self.contains(quotes[top].range, block.range) {
+                open.removeLast()
+            }
+            let parent = open.last ?? -1
+            quotes.append(block)
+            depths.append(parent < 0 ? 1 : depths[parent] + 1)
+            parents.append(parent)
+            open.append(quotes.count - 1)
+        }
+        self.quotes = quotes
+        self.quoteDepths = depths
+        self.quoteParents = parents
+    }
+
+    /// How many blockquotes enclose `range` — `range` itself counted when it
+    /// is one. Other containers (lists, callouts) do not add depth.
+    ///
+    /// Every quote containing `range` starts at or before it, so each is the
+    /// last quote starting there or one of its ancestors: one binary search,
+    /// then a walk up a chain no longer than the nesting itself.
+    public func quoteDepth(of range: NSRange) -> Int {
+        var low = 0
+        var high = quotes.count
+        while low < high {
+            let mid = (low + high) / 2
+            if quotes[mid].range.location <= range.location { low = mid + 1 } else { high = mid }
+        }
+        var index = low - 1
+        while index >= 0, !Self.contains(quotes[index].range, range) {
+            index = quoteParents[index]
+        }
+        return index >= 0 ? quoteDepths[index] : 0
+    }
+
+    private static func contains(_ outer: NSRange, _ inner: NSRange) -> Bool {
+        guard let outerEnd = checkedEnd(of: outer), let innerEnd = checkedEnd(of: inner) else {
+            return false
+        }
+        return outer.location <= inner.location && outerEnd >= innerEnd
     }
 
     /// The GFM table containing `range`, found by binary search.
