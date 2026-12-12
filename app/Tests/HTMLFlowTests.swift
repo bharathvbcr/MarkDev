@@ -208,7 +208,7 @@ final class HTMLFlowTests: XCTestCase {
             #"<p><a href="https://example.com/">web</a></p>"#,
             #"<p><a href="mailto:user@example.com">mail</a></p>"#,
             #"<p><a href="tel:+15550100">call</a></p>"#,
-            #"<p><a href="#section">jump</a></p>"#,
+            ##"<p><a href="#section">jump</a></p>"##,
             #"<p><a href="docs/guide.md">doc</a></p>"#,
         ] {
             XCTAssertNotNil(HTMLFlow.parse(allowed), "approved href must parse: \(allowed)")
