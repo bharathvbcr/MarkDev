@@ -56,12 +56,16 @@ public struct OpenDocument: Identifiable, Sendable, Equatable {
     /// Stable identity of the regular file behind `url`. Paths alone cannot
     /// make a symlink and its target (or two hard links) one document.
     var fileIdentity: LocalFileIdentity?
+    /// Optional tab label for an in-memory untitled document (such as the
+    /// bundled welcome guide) when `url` is `nil`.
+    var untitledTitle: String?
 
     public init(
         id: UUID = UUID(),
         url: URL? = nil,
         text: String = "",
-        hasUnsavedChanges: Bool = false
+        hasUnsavedChanges: Bool = false,
+        untitledTitle: String? = nil
     ) {
         self.id = id
         let resolved = url.flatMap { try? LocalFileSystem.resolveExisting($0) }
@@ -81,6 +85,7 @@ public struct OpenDocument: Identifiable, Sendable, Equatable {
         self.editGeneration = DocumentEditGeneration()
         self.fileIdentity = resolved?.identity
         self.hasUnconfirmedDurability = false
+        self.untitledTitle = url == nil ? untitledTitle : nil
     }
 
     /// Builds a clean file-backed document from one descriptor-coherent read.
@@ -100,6 +105,7 @@ public struct OpenDocument: Identifiable, Sendable, Equatable {
         persistedVersion = version
         editGeneration = DocumentEditGeneration()
         fileIdentity = version.identity
+        untitledTitle = nil
     }
 
     /// Whether `text` is exactly what was last read from or written to disk.
@@ -218,7 +224,7 @@ public struct OpenDocument: Identifiable, Sendable, Equatable {
 
     /// Title for the tab. Untitled documents still need a stable label.
     public var title: String {
-        url?.deletingPathExtension().lastPathComponent ?? "Untitled"
+        url?.deletingPathExtension().lastPathComponent ?? untitledTitle ?? "Untitled"
     }
 
     public var requiresCloseReview: Bool {
@@ -1674,6 +1680,34 @@ public final class Workspace {
 
         let document = OpenDocument()
         state.documents.append(document)
+        state.selection = document.id
+        panes[pane] = state
+        return document.id
+    }
+
+    /// Opens a clean, in-memory untitled document with initial `text` in `pane`.
+    ///
+    /// Reuses the sole pristine empty tab so a fresh window or empty pane does
+    /// not leave a blank `Untitled` tab beside the opened content.
+    @discardableResult
+    public func openUntitled(
+        text: String,
+        title: String? = nil,
+        in pane: PaneID
+    ) -> OpenDocument.ID? {
+        guard var state = panes[pane] else { return nil }
+        guard MarkdownReadLimits.acceptedDocumentByteCount(text) != nil else { return nil }
+
+        let document = OpenDocument(
+            url: nil,
+            text: text,
+            hasUnsavedChanges: false,
+            untitledTitle: title)
+        if state.documents.count == 1, state.documents[0].isPristineUntitled {
+            state.documents[0] = document
+        } else {
+            state.documents.append(document)
+        }
         state.selection = document.id
         panes[pane] = state
         return document.id

@@ -67,6 +67,7 @@ final class CommandAvailabilityTests: XCTestCase {
         }
 
         XCTAssertTrue(state.allows(.newDocument))
+        XCTAssertTrue(state.allows(.openWelcomeGuide))
         XCTAssertTrue(state.allows(.openFile))
         XCTAssertTrue(state.allows(.toggleTerminal))
         XCTAssertTrue(state.allows(.moveTerminal))
@@ -94,6 +95,7 @@ final class CommandAvailabilityTests: XCTestCase {
 
         let missing = availability(hasFocusedPane: false, paneCount: 2)
         XCTAssertFalse(missing.allows(.newDocument))
+        XCTAssertFalse(missing.allows(.openWelcomeGuide))
         XCTAssertFalse(missing.allows(.splitRight))
         XCTAssertFalse(missing.allows(.closePane))
         XCTAssertFalse(missing.allows(.focusNextPane))
@@ -154,7 +156,7 @@ final class CommandAvailabilityTests: XCTestCase {
     func testDestructiveOperationRejectsEveryWorkspaceActionAndPaletteFile() {
         let state = availability(isPerformingDestructiveOperation: true)
         for action in [
-            CommandAction.newDocument, .openFile, .openVault, .saveVault, .showSavedVaults, .save, .saveAs,
+            CommandAction.newDocument, .openWelcomeGuide, .openFile, .openVault, .saveVault, .showSavedVaults, .save, .saveAs,
             .toggleCommandPalette, .toggleSidebar, .toggleInspector, .toggleTerminal,
             .toggleGraph, .splitRight, .splitDown, .closePane, .focusNextPane,
             .focusPreviousPane, .setMode(.source), .writingTools, .proofreadDocument,

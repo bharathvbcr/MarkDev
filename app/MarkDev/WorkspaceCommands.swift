@@ -189,6 +189,8 @@ struct WorkspaceCommands: Commands {
         // the Help menu is where somebody looks first, and the documentation
         // does exist.
         CommandGroup(replacing: .help) {
+            actionButton("Welcome Guide", action: .openWelcomeGuide)
+            Divider()
             Button("MarkDev Documentation") {
                 NSWorkspace.shared.open(Self.documentationURL)
             }

@@ -2631,7 +2631,30 @@ struct WorkspaceView: View {
         sessionRestored = true
         // Claimed, not merely loaded: a second window must start empty rather
         // than open the first window's tabs over its own.
-        guard let snapshot = SessionStore.claimRestore() else { return }
+        let snapshot = SessionStore.claimRestore()
+        let onboarding = FirstLaunchOnboarding.shared.claimIfEligible(
+            hasRestoredSession: snapshot != nil,
+            hasQueuedInboxDocuments: !DocumentInbox.shared.pending.isEmpty)
+        guard let snapshot else {
+            if onboarding.shouldOpenWelcomeGuide,
+                let markdown = WelcomeGuide.loadMarkdown()
+            {
+                workspace.openUntitled(
+                    text: markdown,
+                    title: WelcomeGuide.documentTitle,
+                    in: workspace.focusedPane)
+                if onboarding.shouldCollapseSidebar {
+                    var transaction = Transaction()
+                    transaction.disablesAnimations = true
+                    withTransaction(transaction) {
+                        showSidebar = false
+                        showInspector = true
+                        inspectorTab = .outline
+                    }
+                }
+            }
+            return
+        }
         let scope = WorkspaceIOLifecycle.Scope.sessionRestore
         let token = workspaceIOLifecycle.begin(scope)
         workspaceIOTasks.launch(in: scope, priority: .userInitiated) {
@@ -3092,6 +3115,11 @@ struct WorkspaceView: View {
             Command(
                 title: "Print…", symbol: "printer",
                 kind: .action(.printDocument), shortcut: "⌘P"),
+            Command(
+                title: "Open Welcome Guide",
+                subtitle: "Interactive tour of Live Preview, math, diagrams, and shortcuts",
+                symbol: "book.pages",
+                kind: .action(.openWelcomeGuide)),
         ]
 
         if workspace.layout.paneCount > 1 {
@@ -3259,7 +3287,19 @@ struct WorkspaceView: View {
             exportVaultSite()
         case .printDocument:
             printDocument()
+        case .openWelcomeGuide:
+            openWelcomeGuide()
         }
+    }
+
+    private func openWelcomeGuide() {
+        retireSessionRestore()
+        guard let markdown = WelcomeGuide.loadMarkdown() else { return }
+        workspace.openUntitled(
+            text: markdown,
+            title: WelcomeGuide.documentTitle,
+            in: workspace.focusedPane)
+        refreshVault()
     }
 
     private func exportHTML() {
