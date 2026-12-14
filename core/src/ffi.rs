@@ -1006,30 +1006,6 @@ pub unsafe extern "C" fn md_ignore_is_ignored(
     handle.engine.is_ignored(path, is_dir)
 }
 
-/// Evaluates whether `relative_path` is ignored under `handle`'s vault root.
-///
-/// # Safety
-///
-/// `handle` must be live; `relative_path` must be NUL-terminated UTF-8.
-#[no_mangle]
-pub unsafe extern "C" fn md_vault_is_ignored(
-    handle: *const VaultHandle,
-    relative_path: *const c_char,
-    is_dir: bool,
-) -> bool {
-    let Some(handle) = handle.as_ref() else {
-        return false;
-    };
-    let Some(path) = read_bounded_str(relative_path, VAULT_MAX_PATH_BYTES) else {
-        return true;
-    };
-    if !is_valid_ignore_query_path(path) {
-        return true;
-    }
-    let mut engine = IgnoreEngine::new(handle.vault.root());
-    engine.is_ignored(path, is_dir)
-}
-
 /// Drops `path` from the index after its file has left the disk.
 ///
 /// The caller deletes or trashes the file; this forgets the note so backlinks
@@ -1924,7 +1900,6 @@ mod tests {
         unsafe { md_vault_free(ptr::null_mut()) };
         assert!(unsafe { md_ignore_new(ptr::null()) }.is_null());
         assert!(!unsafe { md_ignore_is_ignored(ptr::null_mut(), ptr::null(), false) });
-        assert!(!unsafe { md_vault_is_ignored(ptr::null(), ptr::null(), false) });
         unsafe { md_ignore_free(ptr::null_mut()) };
     }
 
