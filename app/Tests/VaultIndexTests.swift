@@ -606,6 +606,39 @@ final class VaultIndexTests: XCTestCase {
             "switching vaults joined the old Rust indexing worker on the main thread")
         withExtendedLifetime(vault) {}
     }
+
+    func testDirectoryRenameStartedBeforeAVaultSwitchNeverLandsAfterIt() async throws {
+        let first = try makeDirectory()
+        let second = try makeDirectory()
+        defer {
+            try? FileManager.default.removeItem(at: first.deletingLastPathComponent())
+            try? FileManager.default.removeItem(at: second.deletingLastPathComponent())
+        }
+        let guides = first.appendingPathComponent("Guides", isDirectory: true)
+        try FileManager.default.createDirectory(at: guides, withIntermediateDirectories: true)
+        try write("# Setup\n", to: guides.appendingPathComponent("Setup.md"))
+        try write("# Other\n", to: second.appendingPathComponent("Other.md"))
+        let moved = first.appendingPathComponent("Docs/Setup.md").path
+        let gate = MutationGate()
+        VaultIndex.mutationWillReachCoreForTesting = { gate.enterAndWait() }
+        defer { VaultIndex.mutationWillReachCoreForTesting = nil }
+
+        let vault = VaultIndex()
+        vault.open(first)
+        let rename = Task { try await vault.renameDirectoryOffMain(from: "Guides", to: "Docs") }
+        try await gate.waitUntilEntered(within: .seconds(10))
+        // Released from off the main thread, which the switch may block.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) { gate.release() }
+
+        vault.open(second)
+        let movedWhenSwitchReturned = FileManager.default.fileExists(atPath: moved)
+        _ = try? await rename.value
+        let movedEventually = FileManager.default.fileExists(atPath: moved)
+
+        XCTAssertEqual(
+            movedWhenSwitchReturned, movedEventually,
+            "a rename admitted before the vault switch landed on the old vault after it")
+    }
 }
 
 /// Records which thread each call came from.
@@ -629,4 +662,32 @@ private final class ThreadProbe: @unchecked Sendable {
 
 private struct ProbeTimeout: Error, CustomStringConvertible {
     let description: String
+}
+
+/// Holds a mutation at the point it is about to reach the core.
+private final class MutationGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entered = false
+    private let released = DispatchSemaphore(value: 0)
+
+    func enterAndWait() {
+        let first = lock.withLock { () -> Bool in
+            defer { entered = true }
+            return !entered
+        }
+        if first { released.wait() }
+    }
+
+    func release() { released.signal() }
+
+    func waitUntilEntered(within limit: Duration) async throws {
+        let deadline = ContinuousClock.now + limit
+        while !lock.withLock({ entered }) {
+            guard ContinuousClock.now < deadline else {
+                XCTFail("the rename never reached the core")
+                return
+            }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
 }

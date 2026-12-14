@@ -68,9 +68,16 @@ public struct InspectorSnapshot: Sendable, Equatable {
     private final class ManagedVaultHandle: @unchecked Sendable {
         let raw: OpaquePointer
         let identity: UUID
-        /// Serializes only `md_vault_rename`'s handle-owned JSON scratch buffer.
-        /// Read queries use private `MDVaultSnapshotHandle`s and never touch this.
-        let renameScratchLock = NSLock()
+        /// Admits mutations (renames, replaces) one at a time, and only while
+        /// this is the vault the index is using. Checking the index's current
+        /// handle and then calling Rust was two steps, and a vault switch
+        /// between them let a rename land on the vault the reader had already
+        /// left. Retirement takes the same lock, so a mutation is either
+        /// admitted before the switch, and finishes before it returns, or
+        /// refused. Reads use private `MDVaultSnapshotHandle`s and never
+        /// touch this.
+        private let mutationLock = NSLock()
+        private var retired = false
 
         init(_ raw: OpaquePointer, identity: UUID = UUID()) {
             self.raw = raw
@@ -79,6 +86,23 @@ public struct InspectorSnapshot: Sendable, Equatable {
 
         func detachCallback() {
             md_vault_set_on_snapshot(raw, nil, nil, nil)
+        }
+
+        /// Runs `body` as this vault's one mutation in flight, or throws
+        /// `superseded` if the index has already moved to another vault.
+        func mutate<T>(_ body: () throws -> T) throws -> T {
+            try mutationLock.withLock {
+                guard !retired else { throw VaultIndexError.superseded }
+                VaultIndex.mutationWillReachCoreForTesting?()
+                return try body()
+            }
+        }
+
+        /// Refuses every later mutation. Waits for one already admitted, which
+        /// is what makes "after the switch" mean "after anything that started
+        /// before it".
+        func retire() {
+            mutationLock.withLock { retired = true }
         }
 
         deinit {
@@ -103,7 +127,10 @@ public struct InspectorSnapshot: Sendable, Equatable {
         }
 
         func retire() {
-            lock.withLock { handle }?.detachCallback()
+            if let retiring = lock.withLock({ handle }) {
+                retiring.retire()
+                retiring.detachCallback()
+            }
             Task.detached(priority: .utility) { [self] in
                 lock.withLock { handle = nil }
             }
@@ -1370,8 +1397,7 @@ public final class VaultIndex {
             guard let managed = currentHandle() else { throw VaultIndexError.superseded }
             let expectedIdentity = managed.identity
             let worker = Task.detached(priority: .userInitiated) { [self] in
-                try lockedReplaceInVault(
-                    payload: payload, managed: managed, expectedIdentity: expectedIdentity)
+                try lockedReplaceInVault(payload: payload, managed: managed)
             }
             let outcome = try await withTaskCancellationHandler {
                 try await worker.value
@@ -1400,15 +1426,11 @@ public final class VaultIndex {
     #if canImport(CMarkDev)
         private nonisolated func lockedReplaceInVault(
             payload: Data,
-            managed: ManagedVaultHandle,
-            expectedIdentity: UUID
+            managed: ManagedVaultHandle
         ) throws -> VaultReplaceOutcome {
             try Task.checkCancellation()
-            return try managed.renameScratchLock.withLock {
+            return try managed.mutate {
                 try Task.checkCancellation()
-                guard currentHandle()?.identity == expectedIdentity else {
-                    throw VaultIndexError.superseded
-                }
                 let decoded: VaultReplaceOutcome? = payload.withUnsafeBytes { buffer in
                     Self.decodeBorrowed(
                         md_vault_replace(
@@ -1880,13 +1902,13 @@ public final class VaultIndex {
                     to, maximumBytes: VaultBoundary.maximumPathBytes),
                 let managed = currentHandle()
             else { return nil }
-            let payload: RenameOutcomePayload? = managed.renameScratchLock.withLock {
+            let payload: RenameOutcomePayload? = try? managed.mutate {
                 from.withCString { fromPointer in
                     to.withCString { toPointer in
                         decode(md_vault_rename(managed.raw, fromPointer, toPointer))
                     }
                 }
-            }
+            } ?? nil
             guard let payload else { return nil }
             recordSyncRevision(for: managed)
             return RenameOutcome(
@@ -1919,8 +1941,7 @@ public final class VaultIndex {
                 try renameOffMain(
                     from: from,
                     to: to,
-                    managed: managed,
-                    expectedIdentity: expectedIdentity)
+                    managed: managed)
             }
             let outcome = try await withTaskCancellationHandler {
                 try await worker.value
@@ -1945,14 +1966,10 @@ public final class VaultIndex {
         private nonisolated func renameOffMain(
             from: String,
             to: String,
-            managed: ManagedVaultHandle,
-            expectedIdentity: UUID
+            managed: ManagedVaultHandle
         ) throws -> RenameOutcome {
-            try managed.renameScratchLock.withLock {
+            try managed.mutate {
                 guard !Task.isCancelled else { throw CancellationError() }
-                guard currentHandle()?.identity == expectedIdentity else {
-                    throw VaultIndexError.superseded
-                }
                 let payload: RenameOutcomePayload? = from.withCString { fromPointer in
                     to.withCString { toPointer in
                         Self.decodeBorrowed(
@@ -1978,13 +1995,13 @@ public final class VaultIndex {
                     to, maximumBytes: VaultBoundary.maximumPathBytes),
                 let managed = currentHandle()
             else { return nil }
-            let payload: RenameOutcomePayload? = managed.renameScratchLock.withLock {
+            let payload: RenameOutcomePayload? = try? managed.mutate {
                 from.withCString { fromPointer in
                     to.withCString { toPointer in
                         decode(md_vault_rename_directory(managed.raw, fromPointer, toPointer))
                     }
                 }
-            }
+            } ?? nil
             guard let payload else { return nil }
             recordSyncRevision(for: managed)
             return RenameOutcome(
@@ -2017,8 +2034,7 @@ public final class VaultIndex {
                 try renameDirectoryOffMain(
                     from: from,
                     to: to,
-                    managed: managed,
-                    expectedIdentity: expectedIdentity)
+                    managed: managed)
             }
             let outcome = try await withTaskCancellationHandler {
                 try await worker.value
@@ -2040,14 +2056,10 @@ public final class VaultIndex {
         private nonisolated func renameDirectoryOffMain(
             from: String,
             to: String,
-            managed: ManagedVaultHandle,
-            expectedIdentity: UUID
+            managed: ManagedVaultHandle
         ) throws -> RenameOutcome {
-            try managed.renameScratchLock.withLock {
+            try managed.mutate {
                 guard !Task.isCancelled else { throw CancellationError() }
-                guard currentHandle()?.identity == expectedIdentity else {
-                    throw VaultIndexError.superseded
-                }
                 let payload: RenameOutcomePayload? = from.withCString { fromPointer in
                     to.withCString { toPointer in
                         Self.decodeBorrowed(
@@ -2237,4 +2249,8 @@ extension VaultIndex {
     /// Test seam: called as a vault handle is released, with whether that is
     /// happening on the main thread. Releasing joins Rust's indexing worker.
     nonisolated(unsafe) static var handleReleasedForTesting: (@Sendable (Bool) -> Void)?
+
+    /// Test seam: called after a vault mutation has been admitted and just
+    /// before it reaches the Rust core.
+    nonisolated(unsafe) static var mutationWillReachCoreForTesting: (@Sendable () -> Void)?
 }
