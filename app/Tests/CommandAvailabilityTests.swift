@@ -56,6 +56,22 @@ final class CommandAvailabilityTests: XCTestCase {
                 .allows(.exportVaultSite))
     }
 
+    func testVaultSearchAndReplaceRequireAnOpenVaultAndWaitForDestructiveOps() {
+        XCTAssertFalse(availability().allows(.findInVault))
+        XCTAssertFalse(availability().allows(.replaceInVault))
+        XCTAssertFalse(availability().allows(.searchInVault("needle")))
+
+        let withVault = availability(hasDocument: false, hasVault: true)
+        XCTAssertTrue(withVault.allows(.findInVault))
+        XCTAssertTrue(withVault.allows(.replaceInVault))
+        XCTAssertTrue(withVault.allows(.searchInVault("needle")))
+
+        let busy = availability(isPerformingDestructiveOperation: true, hasVault: true)
+        XCTAssertFalse(busy.allows(.findInVault))
+        XCTAssertFalse(busy.allows(.replaceInVault))
+        XCTAssertFalse(busy.allows(.searchInVault("needle")))
+    }
+
     func testNoDocumentDisablesOnlyCommandsThatNeedDocumentAuthority() {
         let state = availability(hasDocument: false)
 
@@ -160,7 +176,7 @@ final class CommandAvailabilityTests: XCTestCase {
             .focusPreviousPane, .setMode(.source), .writingTools, .proofreadDocument,
             .clearProofreading, .analyzeNote, .askHarness, .openHarnessTerminal,
             .moveTerminal, .zoomIn, .zoomOut, .resetZoom, .exportHTML, .previewInBrowser,
-            .exportVaultSite, .printDocument,
+            .exportVaultSite, .findInVault, .replaceInVault, .printDocument,
         ] {
             XCTAssertFalse(state.allows(action), "\(action) must wait for the operation")
         }

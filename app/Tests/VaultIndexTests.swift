@@ -266,4 +266,98 @@ final class VaultIndexTests: XCTestCase {
         let result = await task.value
         XCTAssertTrue(result.isEmpty)
     }
+
+    func testStructuredVaultSearchOffMainSupportsOptionsFiltersAndInvalidRegex() async throws {
+        let root = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
+        let docsDir = root.appendingPathComponent("docs", isDirectory: true)
+        try FileManager.default.createDirectory(at: docsDir, withIntermediateDirectories: true)
+        try write(
+            "# Guide #work\n\n🚀 VaultIndex and vaultindex\nVaultIndexer",
+            to: docsDir.appendingPathComponent("Guide.md"))
+        try write(
+            "# Other\n\nVaultIndex elsewhere",
+            to: root.appendingPathComponent("Other.md"))
+
+        let vault = VaultIndex()
+        vault.open(root)
+
+        let query = VaultSearchQuery(
+            query: "VaultIndex",
+            caseSensitive: true,
+            wholeWord: true,
+            regex: false,
+            pathPrefix: "docs/",
+            tag: "work",
+            replaceWith: "WorkspaceIndex",
+            limit: 100)
+        let response = await vault.searchVaultOffMain(query)
+
+        XCTAssertNil(response.error)
+        XCTAssertFalse(response.truncated)
+        XCTAssertEqual(response.totalMatches, 1)
+        XCTAssertEqual(response.files.count, 1)
+        let group = try XCTUnwrap(response.files.first)
+        XCTAssertEqual(group.path, "docs/Guide.md")
+        XCTAssertEqual(group.matches.count, 1)
+        let match = try XCTUnwrap(group.matches.first)
+        XCTAssertEqual(match.line, 3)
+        XCTAssertEqual(match.replacement, "WorkspaceIndex")
+        let expectedOffset = "# Guide #work\n\n🚀 ".utf16.count
+        XCTAssertEqual(Int(match.offset), expectedOffset)
+        XCTAssertEqual(Int(match.length), "VaultIndex".utf16.count)
+
+        let invalid = await vault.searchVaultOffMain(
+            VaultSearchQuery(query: "[unclosed", regex: true))
+        XCTAssertNotNil(invalid.error)
+        XCTAssertTrue(invalid.files.isEmpty)
+    }
+
+    func testReplaceInVaultOffMainRespectsExclusionsAndUpdatesIndex() async throws {
+        let root = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
+        let alphaURL = root.appendingPathComponent("Alpha.md")
+        let betaURL = root.appendingPathComponent("Beta.md")
+        try write("old one\nold two\n", to: alphaURL)
+        try write("old beta\n", to: betaURL)
+
+        let vault = VaultIndex()
+        vault.open(root)
+
+        let preview = await vault.searchVaultOffMain(VaultSearchQuery(query: "old"))
+        let alphaFirstOffset = try XCTUnwrap(
+            preview.files.first(where: { $0.path == "Alpha.md" })?.matches.first?.offset)
+
+        let request = VaultReplaceRequest(
+            query: VaultSearchQuery(query: "old"),
+            replacement: "new",
+            excludedPaths: ["Beta.md"],
+            excludedOffsets: ["Alpha.md": [alphaFirstOffset]])
+        let outcome = await vault.replaceInVaultOffMain(request)
+
+        XCTAssertTrue(outcome.complete)
+        XCTAssertEqual(outcome.filesModified, 1)
+        XCTAssertEqual(outcome.replacements, 1)
+        XCTAssertEqual(outcome.modifiedPaths, ["Alpha.md"])
+        XCTAssertEqual(try String(contentsOf: alphaURL, encoding: .utf8), "old one\nnew two\n")
+        XCTAssertEqual(try String(contentsOf: betaURL, encoding: .utf8), "old beta\n")
+
+        let after = await vault.searchVaultOffMain(VaultSearchQuery(query: "new"))
+        XCTAssertEqual(after.totalMatches, 1)
+        XCTAssertEqual(after.files.first?.path, "Alpha.md")
+    }
+
+    func testVaultSearchFilterParsesPathPrefixAndTag() {
+        let both = VaultSearchFilter.parse("architecture/ #docs")
+        XCTAssertEqual(both.pathPrefix, "architecture/")
+        XCTAssertEqual(both.tag, "docs")
+
+        let tagOnly = VaultSearchFilter.parse("#release")
+        XCTAssertNil(tagOnly.pathPrefix)
+        XCTAssertEqual(tagOnly.tag, "release")
+
+        let empty = VaultSearchFilter.parse("   #  ")
+        XCTAssertNil(empty.pathPrefix)
+        XCTAssertNil(empty.tag)
+    }
 }

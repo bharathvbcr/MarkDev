@@ -45,6 +45,12 @@ struct WorkspaceView: View {
     @AppStorage(EditorPreferences.Key.themePreset)
     private var themePreset: EditorPreferences.ThemePreset = EditorPreferences.defaultThemePreset
     @AppStorage("shell.inspectorTab") private var inspectorTab: InspectorTab = .outline
+    @AppStorage("shell.sidebarTab") private var sidebarTab: SidebarTab = .files
+    @State private var vaultSearchQuery = ""
+    @State private var isVaultReplaceExpanded = false
+    @State private var vaultSearchFocusTrigger = 0
+    @State private var vaultReplaceStatus: String?
+    @State private var pendingVaultReplace: VaultReplacePlan?
     @AppStorage("shell.sidebarWidth") private var storedSidebarWidth =
         Double(GlassTheme.sidebar.preferred)
     @AppStorage("shell.inspectorWidth") private var storedInspectorWidth =
@@ -729,6 +735,23 @@ struct WorkspaceView: View {
             GlassTheme.motion(GlassTheme.spring, reduceMotion: reduceMotion),
             value: showTerminal)
         .onDisappear(perform: workspaceDidDisappear)
+        .alert(
+            "Replace in Vault?",
+            isPresented: Binding(
+                get: { pendingVaultReplace != nil },
+                set: { if !$0 { pendingVaultReplace = nil } }),
+            presenting: pendingVaultReplace
+        ) { plan in
+            Button("Replace All", role: .destructive) {
+                pendingVaultReplace = nil
+                executeVaultReplace(plan)
+            }
+            Button("Cancel", role: .cancel) {
+                pendingVaultReplace = nil
+            }
+        } message: { plan in
+            Text(vaultReplaceConfirmationMessage(for: plan))
+        }
     }
 
     private func updateSidebarHeaderBottom(_ bottom: CGFloat) {
@@ -1217,20 +1240,58 @@ struct WorkspaceView: View {
                 .padding(.top, sidebarHeaderInset)
                 .padding(.horizontal, GlassTheme.Spacing.snug)
 
-            NavigatorView(
-                root: workspace.vaultRoot,
-                revision: vaultRevision,
-                onOpen: { scheduleFileOpen($0) },
-                onChooseVault: { openVault() },
-                onPeek: { peek = $0 },
-                onOpenTerminal: { openTerminal(in: $0) },
-                onCreateNote: { createNote(in: $0) },
-                onRename: { renameNote(at: $0) },
-                onDelete: { trashVaultItem(at: $0) },
-                onDropNotes: { urls, folder in dropNotes(urls, into: folder) }
-            )
-            .onChange(of: vaultRevision) { _, _ in
-                refreshVault()
+            Picker("", selection: $sidebarTab) {
+                ForEach(SidebarTab.allCases, id: \.self) { tab in
+                    Label(tab.rawValue, systemImage: tab.symbol)
+                        .tag(tab)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(.horizontal, GlassTheme.Spacing.snug)
+            .padding(.top, GlassTheme.Spacing.tight)
+            .padding(.bottom, GlassTheme.Spacing.hairline)
+
+            switch sidebarTab {
+            case .files:
+                NavigatorView(
+                    root: workspace.vaultRoot,
+                    revision: vaultRevision,
+                    onOpen: { scheduleFileOpen($0) },
+                    onChooseVault: { openVault() },
+                    onPeek: { peek = $0 },
+                    onOpenTerminal: { openTerminal(in: $0) },
+                    onCreateNote: { createNote(in: $0) },
+                    onRename: { renameNote(at: $0) },
+                    onDelete: { trashVaultItem(at: $0) },
+                    onDropNotes: { urls, folder in dropNotes(urls, into: folder) }
+                )
+                .onChange(of: vaultRevision) { _, _ in
+                    refreshVault()
+                }
+            case .search:
+                VaultSearchView(
+                    vault: vault,
+                    hasVault: workspace.vaultRoot != nil,
+                    isBusy: transientPresentation.isPerformingDestructiveOperation
+                        || workspaceIOTasks.isActive(.vaultReplace),
+                    statusBanner: vaultReplaceStatus,
+                    query: $vaultSearchQuery,
+                    isReplaceExpanded: $isVaultReplaceExpanded,
+                    focusTrigger: vaultSearchFocusTrigger,
+                    onOpenMatch: { path, offset in
+                        guard let url = vault.url(for: path) else { return }
+                        scheduleFileOpen(url) { pane in
+                            reveals[pane] = RevealRequest(offset: Int(offset))
+                        }
+                    },
+                    onReplaceAll: { plan in
+                        guard !commandAvailability.isPerformingDestructiveOperation else { return }
+                        vaultReplaceStatus = nil
+                        pendingVaultReplace = plan
+                    },
+                    onChooseVault: { openVault() }
+                )
             }
 
             Divider()
@@ -3090,6 +3151,18 @@ struct WorkspaceView: View {
                 symbol: "globe",
                 kind: .action(.exportVaultSite)),
             Command(
+                title: "Find in Vault…",
+                subtitle: "Full-text search across every note in the vault",
+                symbol: "text.magnifyingglass",
+                kind: .action(.findInVault),
+                shortcut: "⇧⌘F"),
+            Command(
+                title: "Replace in Vault…",
+                subtitle: "Preview and replace text across vault notes",
+                symbol: "arrow.2.squarepath",
+                kind: .action(.replaceInVault),
+                shortcut: "⌥⇧⌘F"),
+            Command(
                 title: "Print…", symbol: "printer",
                 kind: .action(.printDocument), shortcut: "⌘P"),
         ]
@@ -3185,6 +3258,8 @@ struct WorkspaceView: View {
                         offset: Command.offset(ofLine: line, in: text))
                 }
             }
+        case .searchInVault(let query):
+            openVaultSearch(query: query, expandReplace: false)
         case .action(let action):
             run(action)
         }
@@ -3257,8 +3332,148 @@ struct WorkspaceView: View {
             previewInBrowser()
         case .exportVaultSite:
             exportVaultSite()
+        case .findInVault:
+            openVaultSearch(query: nil, expandReplace: false)
+        case .replaceInVault:
+            openVaultSearch(query: nil, expandReplace: true)
         case .printDocument:
             printDocument()
+        }
+    }
+
+    private func openVaultSearch(query: String?, expandReplace: Bool) {
+        showSidebar = true
+        preferredNarrowPanel = .sidebar
+        sidebarTab = .search
+        isVaultReplaceExpanded = expandReplace
+        if let query {
+            vaultSearchQuery = query
+        }
+        vaultReplaceStatus = nil
+        vaultSearchFocusTrigger += 1
+    }
+
+    private func dirtyOpenTabs(for affectedPaths: [String]) -> [OpenDocument] {
+        let affectedURLs = Set(affectedPaths.compactMap { vault.url(for: $0)?.standardizedFileURL })
+        var seenIDs: Set<OpenDocument.ID> = []
+        var dirty: [OpenDocument] = []
+        for pane in workspace.layout.panes {
+            for document in workspace.state(for: pane).documents {
+                guard document.hasUnsavedChanges,
+                    let url = document.url?.standardizedFileURL,
+                    affectedURLs.contains(url),
+                    seenIDs.insert(document.id).inserted
+                else { continue }
+                dirty.append(document)
+            }
+        }
+        return dirty
+    }
+
+    private func vaultReplaceConfirmationMessage(for plan: VaultReplacePlan) -> String {
+        let matchWord = plan.matchCount == 1 ? "match" : "matches"
+        let noteWord = plan.affectedPaths.count == 1 ? "note" : "notes"
+        var message =
+            "Replace \(plan.matchCount) \(matchWord) across \(plan.affectedPaths.count) \(noteWord)?"
+        let dirty = dirtyOpenTabs(for: plan.affectedPaths)
+        if !dirty.isEmpty {
+            let tabWord = dirty.count == 1 ? "open tab has" : "open tabs have"
+            message +=
+                "\n\n\(dirty.count) \(tabWord) unsaved edits that will be overwritten on disk."
+        }
+        return message
+    }
+
+    private func executeVaultReplace(_ plan: VaultReplacePlan) {
+        guard !commandAvailability.isPerformingDestructiveOperation else { return }
+        guard let vaultRoot = workspace.vaultRoot,
+            BoundedRegularFileReader.hasLocalFileAuthority(vaultRoot)
+        else { return }
+        let root = vaultRoot.standardizedFileURL
+        let scope = WorkspaceIOLifecycle.Scope.vaultReplace
+        guard !workspaceIOTasks.isActive(scope) else {
+            errorMessage = "Finish the current vault replacement before starting another."
+            return
+        }
+
+        let index = vault
+        let token = workspaceIOLifecycle.begin(scope)
+        stopWatching()
+        workspaceIOTasks.launch(in: scope, priority: .userInitiated) {
+            defer {
+                if workspaceIOLifecycle.isCurrent(token),
+                    workspace.vaultRoot?.standardizedFileURL == root,
+                    vault === index
+                {
+                    startWatching(root)
+                }
+                workspaceIOLifecycle.finish(token)
+            }
+            do {
+                let outcome = try await index.replaceInVaultOffMain(plan.request)
+                guard workspaceIOLifecycle.isCurrent(token),
+                    workspace.vaultRoot?.standardizedFileURL == root,
+                    vault === index
+                else { return }
+
+                if let error = outcome.error, outcome.replacedFiles == 0 {
+                    errorMessage = error
+                    return
+                }
+
+                var rebaseIssues = 0
+                if outcome.replacedFiles > 0 {
+                    do {
+                        let report = try await workspace.rebaseFromDiskAsync(
+                            from: root,
+                            to: root,
+                            within: root)
+                        rebaseIssues = report.staleDocumentCount
+                            + report.failedItemNames.count
+                            + report.omittedFailureCount
+                            + report.omittedDocumentCount
+                    } catch is CancellationError {
+                        return
+                    } catch {
+                        rebaseIssues = 1
+                    }
+                }
+
+                guard workspaceIOLifecycle.isCurrent(token),
+                    workspace.vaultRoot?.standardizedFileURL == root,
+                    vault === index
+                else { return }
+
+                vaultRevision += 1
+                refreshVault()
+
+                let matchWord = outcome.replacedMatches == 1 ? "match" : "matches"
+                let fileWord = outcome.replacedFiles == 1 ? "note" : "notes"
+                vaultReplaceStatus =
+                    "Replaced \(outcome.replacedMatches) \(matchWord) in \(outcome.replacedFiles) \(fileWord)."
+
+                if !outcome.complete || !outcome.failedFiles.isEmpty
+                    || !outcome.skippedFiles.isEmpty || rebaseIssues > 0
+                {
+                    var parts: [String] = []
+                    if !outcome.failedFiles.isEmpty {
+                        parts.append("\(outcome.failedFiles.count) file(s) failed to write")
+                    }
+                    if !outcome.skippedFiles.isEmpty {
+                        parts.append("\(outcome.skippedFiles.count) file(s) skipped")
+                    }
+                    if rebaseIssues > 0 {
+                        parts.append("\(rebaseIssues) open tab update(s) could not be rebased")
+                    }
+                    errorMessage =
+                        "Vault replace completed with issues: \(parts.joined(separator: ", "))."
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard workspaceIOLifecycle.isCurrent(token) else { return }
+                errorMessage = error.localizedDescription
+            }
         }
     }
 
