@@ -302,7 +302,7 @@ check: check-site check-specs test-release fmt-check lint-core test
 
 # Run full CI suite locally (matches GitHub Actions CI workflow)
 ci-core: verify-core-toolchain check-site test-release fmt-check lint-core test-core test-core-features build-core
-    host_target=$(rustc -vV | awk -F': ' '/^host:/ {print $2}') && cd core && cargo test --locked --release --target "$host_target" --test performance
+    host_target=$(rustc -vV | awk -F': ' '/^host:/ {print $2}') && cd core && cargo test --locked --release --target "$host_target" --test performance --test export_performance
 
 verify-core-toolchain:
     #!/usr/bin/env zsh

@@ -1,0 +1,102 @@
+{
+  "schema_version": 1,
+  "scaling_ratio_release_max": 8.0,
+  "scaling_ratio_debug_max": 13.0,
+  "benchmarks": {
+    "html_render_document_10k_mixed": {
+      "baseline_ms": 41.5,
+      "release_budget_ms": 180.0,
+      "debug_budget_ms": 5000.0
+    },
+    "html_render_fragment_10k_mixed": {
+      "baseline_ms": 42.6,
+      "release_budget_ms": 180.0,
+      "debug_budget_ms": 5000.0
+    },
+    "html_render_document_10k_code_heavy": {
+      "baseline_ms": 103.8,
+      "release_budget_ms": 420.0,
+      "debug_budget_ms": 10000.0
+    },
+    "html_render_fragment_10k_code_heavy": {
+      "baseline_ms": 103.8,
+      "release_budget_ms": 420.0,
+      "debug_budget_ms": 10000.0
+    },
+    "html_render_document_10k_math_heavy": {
+      "baseline_ms": 42.1,
+      "release_budget_ms": 180.0,
+      "debug_budget_ms": 5000.0
+    },
+    "html_render_fragment_10k_math_heavy": {
+      "baseline_ms": 42.1,
+      "release_budget_ms": 180.0,
+      "debug_budget_ms": 5000.0
+    },
+    "html_render_document_20_mermaid": {
+      "baseline_ms": 1.5,
+      "release_budget_ms": 15.0,
+      "debug_budget_ms": 2000.0
+    },
+    "html_render_fragment_20_mermaid": {
+      "baseline_ms": 1.5,
+      "release_budget_ms": 15.0,
+      "debug_budget_ms": 2000.0
+    },
+    "highlight_100_blocks_11_langs_utf8": {
+      "baseline_ms": 8.5,
+      "release_budget_ms": 40.0,
+      "debug_budget_ms": 3000.0
+    },
+    "highlight_100_blocks_11_langs_utf16": {
+      "baseline_ms": 8.7,
+      "release_budget_ms": 40.0,
+      "debug_budget_ms": 3000.0
+    },
+    "highlight_rust_1k_lines": {
+      "baseline_ms": 11.2,
+      "release_budget_ms": 55.0,
+      "debug_budget_ms": 3000.0
+    },
+    "highlight_rust_4k_lines": {
+      "baseline_ms": 46.9,
+      "release_budget_ms": 220.0,
+      "debug_budget_ms": 10000.0
+    },
+    "mathml_pulldown_latex_batch": {
+      "baseline_ms": 4.4,
+      "release_budget_ms": 25.0,
+      "debug_budget_ms": 2000.0
+    },
+    "mermaid_flowchart_near_limits": {
+      "baseline_ms": 1.7,
+      "release_budget_ms": 15.0,
+      "debug_budget_ms": 2000.0
+    },
+    "mermaid_sequence_near_limits": {
+      "baseline_ms": 2.8,
+      "release_budget_ms": 20.0,
+      "debug_budget_ms": 2000.0
+    },
+    "mermaid_class_near_limits": {
+      "baseline_ms": 2.4,
+      "release_budget_ms": 20.0,
+      "debug_budget_ms": 2000.0
+    },
+    "mermaid_state_near_limits": {
+      "baseline_ms": 2.5,
+      "release_budget_ms": 20.0,
+      "debug_budget_ms": 2000.0
+    },
+    "mermaid_er_near_limits": {
+      "baseline_ms": 6.4,
+      "release_budget_ms": 35.0,
+      "debug_budget_ms": 2000.0
+    },
+    "mermaid_gantt_near_limits": {
+      "baseline_ms": 1.0,
+      "release_budget_ms": 10.0,
+      "debug_budget_ms": 2000.0
+    }
+  }
+}

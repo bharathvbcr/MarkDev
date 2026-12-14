@@ -102,6 +102,10 @@ required-features = ["ffi"]
 name = "parser_limits"
 required-features = ["ffi"]
 
+[[test]]
+name = "export_performance"
+required-features = ["highlight", "mathml", "mermaid"]
+
 [profile.release]
 opt-level = 3
 lto = true
