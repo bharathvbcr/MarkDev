@@ -27,8 +27,24 @@ import Foundation
 /// text on mismatch. Drift then costs one full parse instead of silent
 /// corruption.
 public final class IncrementalDocument {
+    /// Result of applying an incremental edit to the document.
+    public enum ApplyOutcome: Equatable, Sendable {
+        /// The edit was absorbed by shifting existing offsets without a reparse.
+        case shifted
+        /// The document was reparsed in full.
+        case reparsed
+        /// The edit was rejected by the parser or boundary checks; stale handle
+        /// and parsed state have been cleared so the editor must not apply old
+        /// ranges to mutated storage.
+        case rejected(ParseError)
+    }
+
     /// The current parse.
     public private(set) var parsed: ParsedDocument = .empty
+
+    /// The error reported by the most recent rejected ``apply`` or ``rebuild``,
+    /// or `nil` when the last operation succeeded.
+    public private(set) var lastError: ParseError?
 
     /// Number of edits that avoided a reparse entirely, for diagnostics.
     public private(set) var shiftedEdits = 0
@@ -36,8 +52,7 @@ public final class IncrementalDocument {
     public private(set) var fullReparses = 0
     /// Number of times the Rust and Swift copies drifted and were resynced.
     public private(set) var resyncs = 0
-    /// Edits refused before crossing the FFI boundary because their document
-    /// or UTF-16 range was outside MarkDev's bounded 32-bit contract.
+    /// Edits refused before crossing the FFI boundary or rejected by the parser.
     public private(set) var rejectedEdits = 0
 
     #if canImport(CMarkDev)
@@ -54,6 +69,17 @@ public final class IncrementalDocument {
         #endif
     }
 
+    /// Drops the Rust incremental handle and resets ``parsed`` to ``ParsedDocument/empty``.
+    public func clear() {
+        #if canImport(CMarkDev)
+            if let handle {
+                md_document_free(handle)
+                self.handle = nil
+            }
+        #endif
+        parsed = .empty
+    }
+
     /// Applies an edit and refreshes ``parsed``.
     ///
     /// - Parameters:
@@ -61,17 +87,25 @@ public final class IncrementalDocument {
     ///     the edit.
     ///   - replacement: the text now occupying that range.
     ///   - fullText: the authoritative text after the edit, used to resync if
-    ///     the two copies disagree.
-    /// - Returns: `true` when the edit was absorbed without reparsing.
+    ///     the two copies disagree or when recovering from plain-text fallback.
+    /// - Returns: `.shifted` when offsets shifted without reparsing, `.reparsed`
+    ///   when a full reparse succeeded, or `.rejected(ParseError)` when the
+    ///   parser refused the edit (after clearing stale handle and parse state).
     @discardableResult
-    public func apply(range: NSRange, replacement: String, fullText: String) -> Bool {
+    public func apply(range: NSRange, replacement: String, fullText: String) -> ApplyOutcome {
         guard MarkdownReadLimits.acceptedDocumentByteCount(fullText) != nil,
-            MarkdownReadLimits.acceptedDocumentByteCount(replacement) != nil,
-            range.location >= 0,
-            range.length >= 0
+            MarkdownReadLimits.acceptedDocumentByteCount(replacement) != nil
         else {
+            clear()
+            lastError = .sourceTooLarge
             rejectedEdits += 1
-            return false
+            return .rejected(.sourceTooLarge)
+        }
+        guard range.location >= 0, range.length >= 0 else {
+            clear()
+            lastError = .invalidInput
+            rejectedEdits += 1
+            return .rejected(.invalidInput)
         }
         let (rangeEnd, rangeOverflow) = range.location.addingReportingOverflow(range.length)
         let fullUTF16Count = (fullText as NSString).length
@@ -80,85 +114,109 @@ public final class IncrementalDocument {
             let end = UInt32(exactly: rangeEnd),
             let fullLength = UInt32(exactly: fullUTF16Count)
         else {
+            clear()
+            lastError = .invalidInput
             rejectedEdits += 1
-            return false
+            return .rejected(.invalidInput)
         }
 
         #if canImport(CMarkDev)
             guard let handle else {
-                rebuild(from: fullText)
-                return false
+                if rebuild(from: fullText) {
+                    return .reparsed
+                }
+                let error = lastError ?? .invalidInput
+                clear()
+                lastError = error
+                return .rejected(error)
             }
             guard end <= md_document_len_utf16(handle) else {
+                clear()
+                lastError = .invalidInput
                 rejectedEdits += 1
-                return false
+                return .rejected(.invalidInput)
             }
 
             var bytes = Array(replacement.utf8)
+            var errorCode: UInt8 = UInt8(MDPARSE_ERROR_NONE)
             let outcome = bytes.withUnsafeMutableBufferPointer { buffer in
                 md_document_replace(
                     handle,
                     start,
                     end,
                     buffer.baseAddress,
-                    UInt(buffer.count)
+                    UInt(buffer.count),
+                    &errorCode
                 )
             }
 
             guard outcome == 1 || outcome == 2 else {
-                // ABI 3 guarantees rejection is atomic. Do not refresh or
-                // mistake a same-length refusal for a successful full parse.
+                // AppKit has already mutated NSTextStorage, so the old handle
+                // and parse carry pre-edit offsets. Clear both so callers
+                // enter plain-text fallback and rebuild cleanly on recovery.
+                let error = ParseError(ffiCode: errorCode)
+                clear()
+                lastError = error
                 rejectedEdits += 1
-                return false
+                return .rejected(error)
             }
 
             // The drift check. A mismatch means an edit reached the text view
             // without reaching here; rebuilding is the only safe response.
             if md_document_len_utf16(handle) != fullLength {
                 resyncs += 1
-                rebuild(from: fullText)
-                return false
+                if rebuild(from: fullText) {
+                    return .reparsed
+                }
+                let error = lastError ?? .invalidInput
+                clear()
+                lastError = error
+                return .rejected(error)
             }
 
             guard let refreshed = MarkdownBridge.document(
                 handle, documentLength: Int(fullLength))
             else {
-                // A malformed accessor result is an ABI failure, not a valid
-                // empty parse. Drop the now-untrusted incremental handle while
-                // preserving the last complete Swift value.
-                md_document_free(handle)
-                self.handle = nil
+                clear()
+                lastError = .invalidInput
                 rejectedEdits += 1
-                return false
+                return .rejected(.invalidInput)
             }
             parsed = refreshed
+            lastError = nil
             if outcome == 1 {
                 shiftedEdits += 1
-                return true
+                return .shifted
             }
             fullReparses += 1
-            return false
+            return .reparsed
         #else
-            rebuild(from: fullText)
-            return false
+            _ = rebuild(from: fullText)
+            return .reparsed
         #endif
     }
 
     /// Discards the incremental state and parses `text` from scratch.
     @discardableResult
     public func rebuild(from text: String) -> Bool {
-        guard MarkdownReadLimits.acceptedDocumentByteCount(text) != nil,
-            UInt32(exactly: (text as NSString).length) != nil
-        else {
+        guard MarkdownReadLimits.acceptedDocumentByteCount(text) != nil else {
+            lastError = .sourceTooLarge
+            rejectedEdits += 1
+            return false
+        }
+        guard UInt32(exactly: (text as NSString).length) != nil else {
+            lastError = .invalidInput
             rejectedEdits += 1
             return false
         }
         #if canImport(CMarkDev)
             var bytes = Array(text.utf8)
+            var errorCode: UInt8 = UInt8(MDPARSE_ERROR_NONE)
             let replacement = bytes.withUnsafeMutableBufferPointer { buffer in
-                md_document_new(buffer.baseAddress, UInt(buffer.count))
+                md_document_new(buffer.baseAddress, UInt(buffer.count), &errorCode)
             }
             guard let replacement else {
+                lastError = ParseError(ffiCode: errorCode)
                 rejectedEdits += 1
                 return false
             }
@@ -166,16 +224,19 @@ public final class IncrementalDocument {
                 replacement, documentLength: (text as NSString).length)
             else {
                 md_document_free(replacement)
+                lastError = .invalidInput
                 rejectedEdits += 1
                 return false
             }
             if let handle { md_document_free(handle) }
             handle = replacement
             parsed = replacementParse
+            lastError = nil
             fullReparses += 1
             return true
         #else
             parsed = .empty
+            lastError = nil
             return true
         #endif
     }

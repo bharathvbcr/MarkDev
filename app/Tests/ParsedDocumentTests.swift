@@ -386,4 +386,56 @@ final class ParsedDocumentTests: XCTestCase {
                 "an alignment case does not fit the field it is packed into")
         #endif
     }
+
+    func testOversizedLinkAndImageDestinationsDegradeToNoInfoAcrossTheFFI() {
+        let base64 = String(repeating: "A", count: 50_000)
+        let longLink = "https://example.com/" + String(repeating: "b", count: 5_000)
+        let source =
+            "# Title\n\n![pic](data:image/png;base64,\(base64))\n\n[go](\(longLink))\n\n**bold**"
+
+        guard case .parsed(let doc) = ParsedDocument.parseChecked(source) else {
+            return XCTFail("oversized link/image destinations must degrade instead of rejecting")
+        }
+        XCTAssertTrue(doc.blocks.contains { $0.kind == .heading && $0.headingLevel == 1 })
+        XCTAssertTrue(doc.spans.contains { $0.kind == .strong })
+
+        let imageSpan = doc.spans.first { $0.kind == .image }
+        XCTAssertEqual(imageSpan?.data, StyleSpan.noInfo)
+        if let imageSpan {
+            XCTAssertNil(doc.target(for: imageSpan))
+        }
+
+        let linkSpan = doc.spans.first { $0.kind == .link }
+        XCTAssertEqual(linkSpan?.data, StyleSpan.noInfo)
+        if let linkSpan {
+            XCTAssertNil(doc.target(for: linkSpan))
+        }
+    }
+
+    func testParseErrorDecodesStructuredFFICodes() {
+        #if canImport(CMarkDev)
+            XCTAssertEqual(ParseError(ffiCode: UInt8(MDPARSE_ERROR_TOO_DEEP)), .tooDeep)
+            XCTAssertEqual(ParseError(ffiCode: UInt8(MDPARSE_ERROR_INTERIOR_NUL)), .interiorNul)
+            XCTAssertEqual(
+                ParseError(ffiCode: UInt8(MDPARSE_ERROR_SOURCE_TOO_LARGE)), .sourceTooLarge)
+            XCTAssertEqual(
+                ParseError(ffiCode: UInt8(MDPARSE_ERROR_TOO_MANY_RECORDS)), .tooManyRecords)
+            XCTAssertEqual(
+                ParseError(ffiCode: UInt8(MDPARSE_ERROR_TOO_MANY_EVENTS)), .tooManyEvents)
+            XCTAssertEqual(
+                ParseError(ffiCode: UInt8(MDPARSE_ERROR_TOO_MANY_STRINGS)), .tooManyStrings)
+            XCTAssertEqual(
+                ParseError(ffiCode: UInt8(MDPARSE_ERROR_STRING_TOO_LONG)), .stringTooLong)
+            XCTAssertEqual(
+                ParseError(ffiCode: UInt8(MDPARSE_ERROR_TOO_MANY_STRING_BYTES)),
+                .tooManyStringBytes)
+            XCTAssertEqual(
+                ParseError(ffiCode: UInt8(MDPARSE_ERROR_INVALID_INPUT)), .invalidInput)
+            XCTAssertEqual(StyleSpan.noInfo, MDNO_INFO)
+        #endif
+        XCTAssertFalse(ParseError.sourceTooLarge.supportsPlainTextFallback)
+        XCTAssertTrue(ParseError.tooDeep.supportsPlainTextFallback)
+        XCTAssertTrue(ParseError.interiorNul.supportsPlainTextFallback)
+        XCTAssertTrue(ParseError.tooManyRecords.supportsPlainTextFallback)
+    }
 }

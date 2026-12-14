@@ -245,6 +245,7 @@ public struct ParsedDocument: Sendable, Equatable {
     public func target(for span: StyleSpan) -> String? {
         switch span.kind {
         case .link, .wikiLink, .image, .footnoteReference:
+            guard span.data != StyleSpan.noInfo else { return nil }
             let index = Int(span.data)
             return strings.indices.contains(index) ? strings[index] : nil
         default:
@@ -360,6 +361,97 @@ extension ParsedDocument {
     }
 }
 
+extension StyleSpan {
+    /// Sentinel value in ``data`` indicating that a span's destination string
+    /// was omitted (for example, an oversized base64 data URI or URL).
+    #if canImport(CMarkDev)
+        public static let noInfo: UInt32 = MDNO_INFO
+    #else
+        public static let noInfo: UInt32 = UInt32.max
+    #endif
+}
+
+/// Structured reason the Rust parser refused a document or incremental edit.
+///
+/// Raw values mirror `MDPARSE_ERROR_*` from `core/src/ffi.rs` (ABI v4).
+public enum ParseError: UInt8, Equatable, Sendable, Error {
+    case sourceTooLarge = 1
+    case tooManyEvents = 2
+    case tooDeep = 3
+    case tooManyRecords = 4
+    case tooManyStrings = 5
+    case stringTooLong = 6
+    case tooManyStringBytes = 7
+    case interiorNul = 8
+    case invalidInput = 9
+
+    /// Decodes a raw `MDPARSE_ERROR_*` code returned by the C FFI.
+    public init(ffiCode: UInt8) {
+        self = ParseError(rawValue: ffiCode) ?? .invalidInput
+    }
+
+    /// Whether a valid UTF-8 document within the 16 MiB size cap that triggers
+    /// this error should open in editable plain-text fallback mode instead of
+    /// leaving the editor blank.
+    public var supportsPlainTextFallback: Bool {
+        switch self {
+        case .sourceTooLarge, .invalidInput:
+            return false
+        case .tooManyEvents, .tooDeep, .tooManyRecords, .tooManyStrings, .stringTooLong,
+            .tooManyStringBytes, .interiorNul:
+            return true
+        }
+    }
+
+    /// Concise banner copy naming the exact parser limit that paused live preview.
+    public var fallbackBannerMessage: String {
+        switch self {
+        case .tooDeep:
+            return "Live preview paused: nesting exceeds 256 levels. Editing in plain text until resolved."
+        case .interiorNul:
+            return "Live preview paused: document contains a NUL byte. Editing in plain text until resolved."
+        case .tooManyRecords:
+            return "Live preview paused: document exceeds 1,000,000 structural records. Editing in plain text until resolved."
+        case .tooManyEvents:
+            return "Live preview paused: document exceeds 2,000,000 parser events. Editing in plain text until resolved."
+        case .tooManyStrings:
+            return "Live preview paused: document exceeds 65,536 interned strings. Editing in plain text until resolved."
+        case .stringTooLong:
+            return "Live preview paused: a syntax token exceeds 4 KiB. Editing in plain text until resolved."
+        case .tooManyStringBytes:
+            return "Live preview paused: interned syntax strings exceed 4 MiB. Editing in plain text until resolved."
+        case .sourceTooLarge:
+            return "This document exceeds the 16 MiB size limit."
+        case .invalidInput:
+            return "Live preview paused: document could not be parsed. Editing in plain text until resolved."
+        }
+    }
+
+    /// Detailed guidance shown in the non-blocking banner's Learn more popover.
+    public var fallbackHelpText: String {
+        switch self {
+        case .tooDeep:
+            return "MarkDev enforces a maximum nesting depth of 256 levels for blockquotes, lists, and inline constructs. Reduce the nesting depth and Live Preview will resume automatically."
+        case .interiorNul:
+            return "Markdown text cannot contain NUL (\\0) bytes during live parsing. Remove the NUL character and Live Preview will resume automatically."
+        case .tooManyRecords:
+            return "MarkDev caps combined blocks, style spans, and syntax markers at 1,000,000 records per document. Simplify or split the document and Live Preview will resume automatically."
+        case .tooManyEvents:
+            return "MarkDev caps parser events at 2,000,000 per document. Simplify or split the document and Live Preview will resume automatically."
+        case .tooManyStrings:
+            return "MarkDev caps distinct interned syntax strings at 65,536 per document. Reduce repeated syntax labels and Live Preview will resume automatically."
+        case .stringTooLong:
+            return "MarkDev caps individual interned syntax strings (such as code fence languages and callout titles) at 4 KiB. Shorten the token and Live Preview will resume automatically."
+        case .tooManyStringBytes:
+            return "MarkDev caps total interned syntax strings at 4 MiB per document. Reduce syntax metadata size and Live Preview will resume automatically."
+        case .sourceTooLarge:
+            return "MarkDev edits UTF-8 Markdown files up to 16 MiB."
+        case .invalidInput:
+            return "Edit the document back within MarkDev's parser limits and Live Preview will resume automatically."
+        }
+    }
+}
+
 #if canImport(CMarkDev)
 
     /// Asserts the Rust library matches the ABI this build expects.
@@ -369,7 +461,7 @@ extension ParsedDocument {
     /// as an error. Failing at startup makes that a build problem, not a
     /// debugging mystery.
     public enum MarkDevCore {
-        public static let expectedABIVersion: UInt32 = 3
+        public static let expectedABIVersion: UInt32 = 4
 
         public static var actualABIVersion: UInt32 { md_abi_version() }
 
@@ -536,9 +628,11 @@ extension ParsedDocument {
                     raw.depth <= maximumNesting,
                     let range = range(start: raw.start, end: raw.end, limit: documentLength)
                 else { return nil }
-                if kind == .link || kind == .wikiLink || kind == .image
-                    || kind == .footnoteReference
-                {
+                if kind == .link || kind == .image {
+                    guard raw.data == MDNO_INFO || UInt64(raw.data) < UInt64(stringCount) else {
+                        return nil
+                    }
+                } else if kind == .wikiLink || kind == .footnoteReference {
                     guard UInt64(raw.data) < UInt64(stringCount) else { return nil }
                 }
                 result.append(

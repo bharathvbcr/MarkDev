@@ -33,8 +33,8 @@ use crate::html::{
     ExportOptions, FileAccess, LinkBase, UrlPolicyClass, MAX_SVG_BYTES, MAX_URL_BYTES,
 };
 use crate::md::{
-    parse_checked, BlockDescriptor, Document, ParseResult, Reparse, StyleSpan, SyntaxMarker,
-    MAX_DOCUMENT_BYTES,
+    parse_checked, BlockDescriptor, Document, ParseError, ParseResult, Reparse, ReplaceError,
+    StyleSpan, SyntaxMarker, MAX_DOCUMENT_BYTES,
 };
 use crate::vault::{Vault, DEFAULT_MAX_NOTE_BYTES};
 
@@ -202,7 +202,7 @@ pub unsafe extern "C" fn md_string_count(handle: *const ParseHandle) -> usize {
 /// launch instead of silently misreading struct layouts.
 #[no_mangle]
 pub extern "C" fn md_abi_version() -> u32 {
-    3
+    4
 }
 
 // ---------------------------------------------------------------------------
@@ -555,6 +555,60 @@ unsafe fn read_utf8<'a>(pointer: *const u8, len: usize) -> Option<&'a str> {
 // Incremental document
 // ---------------------------------------------------------------------------
 
+/// `md_document_new` / `md_document_replace` succeeded with no error.
+pub const PARSE_ERROR_NONE: u8 = 0;
+/// Input exceeds [`MAX_DOCUMENT_BYTES`] (16 MiB).
+pub const PARSE_ERROR_SOURCE_TOO_LARGE: u8 = 1;
+/// Parser event stream exceeded `MAX_PARSE_EVENTS`.
+pub const PARSE_ERROR_TOO_MANY_EVENTS: u8 = 2;
+/// Construct nesting exceeded `MAX_PARSE_NESTING` (256 levels).
+pub const PARSE_ERROR_TOO_DEEP: u8 = 3;
+/// Combined spans, markers, and blocks exceeded `MAX_STRUCTURAL_RECORDS`.
+pub const PARSE_ERROR_TOO_MANY_RECORDS: u8 = 4;
+/// Distinct interned strings exceeded `MAX_INTERNED_STRINGS`.
+pub const PARSE_ERROR_TOO_MANY_STRINGS: u8 = 5;
+/// An interned syntax string exceeded `MAX_INTERNED_STRING_BYTES` (4 KiB).
+pub const PARSE_ERROR_STRING_TOO_LONG: u8 = 6;
+/// Combined interned string bytes exceeded `MAX_TOTAL_STRING_BYTES` (4 MiB).
+pub const PARSE_ERROR_TOO_MANY_STRING_BYTES: u8 = 7;
+/// Input contains an interior NUL (`\0`) byte.
+pub const PARSE_ERROR_INTERIOR_NUL: u8 = 8;
+/// Null handle, invalid pointer/length pair, invalid UTF-8, or invalid UTF-16 range.
+pub const PARSE_ERROR_INVALID_INPUT: u8 = 9;
+
+fn parse_error_code(error: ParseError) -> u8 {
+    match error {
+        ParseError::SourceTooLarge => PARSE_ERROR_SOURCE_TOO_LARGE,
+        ParseError::TooManyEvents => PARSE_ERROR_TOO_MANY_EVENTS,
+        ParseError::TooDeep => PARSE_ERROR_TOO_DEEP,
+        ParseError::TooManyRecords => PARSE_ERROR_TOO_MANY_RECORDS,
+        ParseError::TooManyStrings => PARSE_ERROR_TOO_MANY_STRINGS,
+        ParseError::StringTooLong => PARSE_ERROR_STRING_TOO_LONG,
+        ParseError::TooManyStringBytes => PARSE_ERROR_TOO_MANY_STRING_BYTES,
+        ParseError::InteriorNul => PARSE_ERROR_INTERIOR_NUL,
+    }
+}
+
+unsafe fn write_parse_error(error_out: *mut u8, code: u8) {
+    if !error_out.is_null() {
+        *error_out = code;
+    }
+}
+
+unsafe fn read_bounded_document_bytes<'a>(pointer: *const u8, len: usize) -> Result<&'a str, u8> {
+    if len > MAX_DOCUMENT_BYTES {
+        return Err(PARSE_ERROR_SOURCE_TOO_LARGE);
+    }
+    if len == 0 {
+        return Ok("");
+    }
+    if pointer.is_null() {
+        return Err(PARSE_ERROR_INVALID_INPUT);
+    }
+    std::str::from_utf8(std::slice::from_raw_parts(pointer, len))
+        .map_err(|_| PARSE_ERROR_INVALID_INPUT)
+}
+
 /// Opaque handle to a document that avoids reparsing when it provably can.
 ///
 /// Mirrors an `NSTextStorage` on the Swift side. The two hold independent
@@ -569,18 +623,34 @@ pub struct DocumentHandle {
 /// refused/oversized parse, or a null pointer paired with a nonzero length.
 /// Null plus zero creates an empty document.
 ///
+/// When `error_out` is non-null, writes [`PARSE_ERROR_NONE`] on success or the
+/// specific `PARSE_ERROR_*` code on refusal.
+///
 /// # Safety
 ///
 /// A non-null `bytes` must point to at least `len` readable bytes. Null is
-/// accepted only when `len` is zero.
+/// accepted only when `len` is zero. A non-null `error_out` must be writable.
 #[no_mangle]
-pub unsafe extern "C" fn md_document_new(bytes: *const u8, len: usize) -> *mut DocumentHandle {
-    let Some(text) = read_bounded_bytes(bytes, len, MAX_DOCUMENT_BYTES) else {
-        return ptr::null_mut();
+pub unsafe extern "C" fn md_document_new(
+    bytes: *const u8,
+    len: usize,
+    error_out: *mut u8,
+) -> *mut DocumentHandle {
+    let text = match read_bounded_document_bytes(bytes, len) {
+        Ok(text) => text,
+        Err(code) => {
+            write_parse_error(error_out, code);
+            return ptr::null_mut();
+        }
     };
-    let Ok(document) = Document::try_from_str(text) else {
-        return ptr::null_mut();
+    let document = match Document::try_from_str(text) {
+        Ok(document) => document,
+        Err(error) => {
+            write_parse_error(error_out, parse_error_code(error));
+            return ptr::null_mut();
+        }
     };
+    write_parse_error(error_out, PARSE_ERROR_NONE);
     Box::into_raw(Box::new(DocumentHandle { document }))
 }
 
@@ -599,12 +669,15 @@ pub unsafe extern "C" fn md_document_free(handle: *mut DocumentHandle) {
 /// Replaces the UTF-16 range `[start, end)` with `replacement`.
 ///
 /// Returns 0 when rejected without mutation, 1 when offsets shifted without a
-/// reparse, and 2 when the whole document was reparsed.
+/// reparse, and 2 when the whole document was reparsed. When `error_out` is
+/// non-null, writes [`PARSE_ERROR_NONE`] on success or the specific
+/// `PARSE_ERROR_*` code on rejection.
 ///
 /// # Safety
 ///
-/// `handle` must be live, and `replacement` must point to `replacement_len`
-/// readable bytes (or be null when the length is zero).
+/// `handle` must be live, `replacement` must point to `replacement_len`
+/// readable bytes (or be null when the length is zero), and a non-null
+/// `error_out` must be writable.
 #[no_mangle]
 pub unsafe extern "C" fn md_document_replace(
     handle: *mut DocumentHandle,
@@ -612,25 +685,47 @@ pub unsafe extern "C" fn md_document_replace(
     end: u32,
     replacement: *const u8,
     replacement_len: usize,
+    error_out: *mut u8,
 ) -> u8 {
     let Some(handle) = handle.as_mut() else {
+        write_parse_error(error_out, PARSE_ERROR_INVALID_INPUT);
         return 0;
     };
 
-    let Some(text) = read_bounded_bytes(replacement, replacement_len, MAX_DOCUMENT_BYTES) else {
-        return 0;
+    let text = match read_bounded_document_bytes(replacement, replacement_len) {
+        Ok(text) => text,
+        Err(code) => {
+            write_parse_error(error_out, code);
+            return 0;
+        }
     };
     if start > end || end > handle.document.len_utf16() {
+        write_parse_error(error_out, PARSE_ERROR_INVALID_INPUT);
         return 0;
     }
     let start_byte = handle.document.byte_offset(start);
     let end_byte = handle.document.byte_offset(end);
-    let outcome = handle.document.replace(start_byte..end_byte, text);
-
-    match outcome {
-        Reparse::Rejected => 0,
-        Reparse::Shifted(_) => 1,
-        Reparse::Full => 2,
+    match handle.document.replace_checked(start_byte..end_byte, text) {
+        Err(ReplaceError::InvalidRange) => {
+            write_parse_error(error_out, PARSE_ERROR_INVALID_INPUT);
+            0
+        }
+        Err(ReplaceError::Parse(error)) => {
+            write_parse_error(error_out, parse_error_code(error));
+            0
+        }
+        Ok(Reparse::Shifted(_)) => {
+            write_parse_error(error_out, PARSE_ERROR_NONE);
+            1
+        }
+        Ok(Reparse::Full) => {
+            write_parse_error(error_out, PARSE_ERROR_NONE);
+            2
+        }
+        Ok(Reparse::Rejected) => {
+            write_parse_error(error_out, PARSE_ERROR_INVALID_INPUT);
+            0
+        }
     }
 }
 
@@ -1447,7 +1542,7 @@ mod tests {
 
     #[test]
     fn abi_version_is_stable() {
-        assert_eq!(md_abi_version(), 3);
+        assert_eq!(md_abi_version(), 4);
     }
 
     #[test]
@@ -1470,8 +1565,10 @@ mod tests {
     #[test]
     fn document_round_trips_and_reports_length() {
         let src = "para one here\n\nplain prose paragraph\n";
-        let handle = unsafe { md_document_new(src.as_ptr(), src.len()) };
+        let mut error = u8::MAX;
+        let handle = unsafe { md_document_new(src.as_ptr(), src.len(), &mut error) };
         assert!(!handle.is_null());
+        assert_eq!(error, PARSE_ERROR_NONE);
         assert_eq!(
             unsafe { md_document_len_utf16(handle) },
             src.encode_utf16().count() as u32
@@ -1487,13 +1584,16 @@ mod tests {
     #[test]
     fn document_edit_updates_length_and_reports_its_path() {
         let src = "para one here\n\nplain prose paragraph\n";
-        let handle = unsafe { md_document_new(src.as_ptr(), src.len()) };
+        let handle = unsafe { md_document_new(src.as_ptr(), src.len(), ptr::null_mut()) };
 
         // Mid-word in plain prose: the shift-only path.
         let at = src.find("prose").expect("anchor") as u32 + 2;
         let word = "XY";
-        let shifted = unsafe { md_document_replace(handle, at, at, word.as_ptr(), word.len()) };
+        let mut error = u8::MAX;
+        let shifted =
+            unsafe { md_document_replace(handle, at, at, word.as_ptr(), word.len(), &mut error) };
         assert_eq!(shifted, 1, "typing inside plain prose should not reparse");
+        assert_eq!(error, PARSE_ERROR_NONE);
         assert_eq!(
             unsafe { md_document_len_utf16(handle) },
             (src.encode_utf16().count() + 2) as u32
@@ -1505,11 +1605,14 @@ mod tests {
     #[test]
     fn document_structural_edit_takes_the_full_path() {
         let src = "para one here\n\nplain prose paragraph\n";
-        let handle = unsafe { md_document_new(src.as_ptr(), src.len()) };
+        let handle = unsafe { md_document_new(src.as_ptr(), src.len(), ptr::null_mut()) };
         let fence = "```\n";
         let at = src.find("plain").expect("anchor") as u32;
-        let shifted = unsafe { md_document_replace(handle, at, at, fence.as_ptr(), fence.len()) };
+        let mut error = u8::MAX;
+        let shifted =
+            unsafe { md_document_replace(handle, at, at, fence.as_ptr(), fence.len(), &mut error) };
         assert_eq!(shifted, 2, "an opening fence must force a full reparse");
+        assert_eq!(error, PARSE_ERROR_NONE);
         unsafe { md_document_free(handle) };
     }
 
@@ -1517,15 +1620,18 @@ mod tests {
     fn document_handles_null_and_invalid_input() {
         // A null pointer with zero length is an empty document, not an
         // error: an empty file is a perfectly good Markdown document.
-        let empty = unsafe { md_document_new(ptr::null(), 0) };
+        let mut error = u8::MAX;
+        let empty = unsafe { md_document_new(ptr::null(), 0, &mut error) };
         assert!(!empty.is_null());
+        assert_eq!(error, PARSE_ERROR_NONE);
         assert_eq!(unsafe { md_document_len_utf16(empty) }, 0);
         unsafe { md_document_free(empty) };
         assert_eq!(unsafe { md_document_len_utf16(ptr::null()) }, 0);
         assert_eq!(
-            unsafe { md_document_replace(ptr::null_mut(), 0, 0, ptr::null(), 0) },
+            unsafe { md_document_replace(ptr::null_mut(), 0, 0, ptr::null(), 0, &mut error) },
             0
         );
+        assert_eq!(error, PARSE_ERROR_INVALID_INPUT);
         let mut count = 3usize;
         assert!(unsafe { md_document_spans(ptr::null(), &mut count) }.is_null());
         assert_eq!(count, 0);
@@ -1831,10 +1937,19 @@ mod tests {
     fn document_utf16_offsets_land_on_the_right_bytes() {
         // The conversion Swift depends on: an emoji must not shift the edit.
         let src = "intro line here\n\nplain prose paragraph\n";
-        let handle = unsafe { md_document_new(src.as_ptr(), src.len()) };
+        let handle = unsafe { md_document_new(src.as_ptr(), src.len(), ptr::null_mut()) };
         let at = src.find("prose").expect("anchor") as u32;
         let word = "Z";
-        unsafe { md_document_replace(handle, at, at + 5, word.as_ptr(), word.len()) };
+        unsafe {
+            md_document_replace(
+                handle,
+                at,
+                at + 5,
+                word.as_ptr(),
+                word.len(),
+                ptr::null_mut(),
+            )
+        };
         assert_eq!(
             unsafe { md_document_len_utf16(handle) },
             (src.encode_utf16().count() - 4) as u32
