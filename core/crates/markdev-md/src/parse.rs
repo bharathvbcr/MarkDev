@@ -171,15 +171,32 @@ pub fn options() -> Options {
 
 /// Parser options corresponding to `extensions`.
 pub fn options_for(extensions: SyntaxExtensions) -> Options {
-    let mut opts = Options::ENABLE_TABLES
-        | Options::ENABLE_FOOTNOTES
-        | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_MATH
-        | Options::ENABLE_GFM
-        | Options::ENABLE_DEFINITION_LIST
-        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
-        | Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS;
+    let mut opts = Options::empty();
+    if extensions.contains(SyntaxExtensions::TABLES) {
+        opts |= Options::ENABLE_TABLES;
+    }
+    if extensions.contains(SyntaxExtensions::FOOTNOTES) {
+        opts |= Options::ENABLE_FOOTNOTES;
+    }
+    if extensions.contains(SyntaxExtensions::STRIKETHROUGH) {
+        opts |= Options::ENABLE_STRIKETHROUGH;
+    }
+    if extensions.contains(SyntaxExtensions::TASKLISTS) {
+        opts |= Options::ENABLE_TASKLISTS;
+    }
+    if extensions.contains(SyntaxExtensions::MATH) {
+        opts |= Options::ENABLE_MATH;
+    }
+    if extensions.contains(SyntaxExtensions::GFM_ALERTS) {
+        opts |= Options::ENABLE_GFM;
+    }
+    if extensions.contains(SyntaxExtensions::DEFINITION_LISTS) {
+        opts |= Options::ENABLE_DEFINITION_LIST;
+    }
+    if extensions.contains(SyntaxExtensions::FRONTMATTER) {
+        opts |= Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
+            | Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS;
+    }
     if extensions.contains(SyntaxExtensions::WIKILINKS) {
         opts |= Options::ENABLE_WIKILINKS;
     }
@@ -540,7 +557,9 @@ pub fn parse_checked_with_extensions(
         }
     }
 
-    collect_delimited_math(source, &mapper, &mut result)?;
+    if extensions.contains(SyntaxExtensions::MATH) {
+        collect_delimited_math(source, &mapper, &mut result)?;
+    }
     collect_link_reference_definitions(source, &mapper, &mut result)?;
     collect_obsidian_extensions(source, &mapper, &mut result, extensions)?;
     if extensions.contains(SyntaxExtensions::HIGHLIGHTS) {
@@ -653,7 +672,9 @@ fn open_frame(
                     // Routed by kind so the editor never string-compares.
                     if lang.eq_ignore_ascii_case("mermaid") {
                         (BlockKind::MermaidBlock, info)
-                    } else if lang.eq_ignore_ascii_case("math") {
+                    } else if extensions.contains(SyntaxExtensions::MATH)
+                        && lang.eq_ignore_ascii_case("math")
+                    {
                         (BlockKind::MathBlock, info)
                     } else {
                         (BlockKind::CodeBlock, info)
@@ -2038,18 +2059,34 @@ fn scan_link_reference_definition(source: &str, start: usize) -> Option<usize> {
     i += 1;
     let label_start = i;
     let mut escaped = false;
+    let mut has_non_ws = false;
+    let mut label_chars = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
-        if b == b'\n' || b == b'\r' {
-            return None;
-        }
         if escaped {
+            if b == b'\n' || b == b'\r' {
+                // Backslash before newline is literal, not an escape of the newline.
+                escaped = false;
+                continue;
+            }
+            if !b.is_ascii_whitespace() {
+                has_non_ws = true;
+            }
             escaped = false;
+            label_chars += 1;
+            if label_chars > 999 {
+                return None;
+            }
             i += 1;
             continue;
         }
         if b == b'\\' {
             escaped = true;
+            has_non_ws = true;
+            label_chars += 1;
+            if label_chars > 999 {
+                return None;
+            }
             i += 1;
             continue;
         }
@@ -2059,9 +2096,32 @@ fn scan_link_reference_definition(source: &str, start: usize) -> Option<usize> {
         if b == b']' {
             break;
         }
-        i += 1;
+        if b == b'\n' || b == b'\r' {
+            let next = skip_one_newline(bytes, i);
+            let after_ws = skip_spaces(bytes, next);
+            if after_ws >= bytes.len() || bytes[after_ws] == b'\n' || bytes[after_ws] == b'\r' {
+                // Blank line inside link label is invalid per CommonMark §4.7.
+                return None;
+            }
+            label_chars += next - i;
+            if label_chars > 999 {
+                return None;
+            }
+            i = next;
+            continue;
+        }
+        if !b.is_ascii_whitespace() {
+            has_non_ws = true;
+        }
+        // Advance one UTF-8 scalar so `label_chars` counts characters, not bytes.
+        let ch_len = source[i..].chars().next().map_or(1, char::len_utf8);
+        label_chars += 1;
+        if label_chars > 999 {
+            return None;
+        }
+        i += ch_len;
     }
-    if i >= bytes.len() || bytes[i] != b']' || i == label_start {
+    if i >= bytes.len() || bytes[i] != b']' || i == label_start || !has_non_ws {
         return None;
     }
     i += 1;
@@ -2073,10 +2133,31 @@ fn scan_link_reference_definition(source: &str, start: usize) -> Option<usize> {
     if i >= bytes.len() || bytes[i] == b'\n' || bytes[i] == b'\r' {
         return None;
     }
-    // Destination: <...> or a run of non-space.
+    // Destination: <...> or a run of non-space/non-control with balanced parens.
     if bytes[i] == b'<' {
         i += 1;
-        while i < bytes.len() && bytes[i] != b'>' && bytes[i] != b'\n' {
+        let mut dest_escaped = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'\n' || b == b'\r' {
+                return None;
+            }
+            if dest_escaped {
+                dest_escaped = false;
+                i += 1;
+                continue;
+            }
+            if b == b'\\' {
+                dest_escaped = true;
+                i += 1;
+                continue;
+            }
+            if b == b'<' {
+                return None;
+            }
+            if b == b'>' {
+                break;
+            }
             i += 1;
         }
         if i >= bytes.len() || bytes[i] != b'>' {
@@ -2085,27 +2166,56 @@ fn scan_link_reference_definition(source: &str, start: usize) -> Option<usize> {
         i += 1;
     } else {
         let dest_start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+        let mut parens = 0usize;
+        let mut dest_escaped = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b.is_ascii_whitespace() || b.is_ascii_control() {
+                break;
+            }
+            if dest_escaped {
+                dest_escaped = false;
+                i += 1;
+                continue;
+            }
+            if b == b'\\' {
+                dest_escaped = true;
+                i += 1;
+                continue;
+            }
+            if b == b'(' {
+                parens += 1;
+            } else if b == b')' {
+                if parens == 0 {
+                    return None;
+                }
+                parens -= 1;
+            }
             i += 1;
         }
-        if i == dest_start {
+        if i == dest_start || parens != 0 {
             return None;
         }
     }
+    let dest_end = i;
     while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
         i += 1;
     }
-    if let Some(after_title) = scan_link_title(bytes, i) {
-        return finish_definition_line(bytes, after_title);
+    if i > dest_end {
+        if let Some(after_title) = scan_link_title(bytes, i) {
+            return finish_definition_line(bytes, after_title);
+        }
     }
-    // Optional title on the next line. If that line is not a title, the
-    // definition ended on the destination line — do not swallow the paragraph
-    // that follows.
+    // Optional title on the next line. If that line is not a valid title (or
+    // has trailing non-whitespace characters), the definition ended on the
+    // destination line — do not swallow the paragraph that follows.
     if i < bytes.len() && (bytes[i] == b'\n' || bytes[i] == b'\r') {
         let dest_line_end = skip_one_newline(bytes, i);
         let after = skip_spaces(bytes, dest_line_end);
         if let Some(after_title) = scan_link_title(bytes, after) {
-            return finish_definition_line(bytes, after_title);
+            if let Some(end) = finish_definition_line(bytes, after_title) {
+                return Some(end);
+            }
         }
         return Some(dest_line_end);
     }
@@ -2139,19 +2249,49 @@ fn scan_link_title(bytes: &[u8], mut i: usize) -> Option<usize> {
     if i >= bytes.len() {
         return None;
     }
-    let closer = match bytes[i] {
-        b'"' | b'\'' => bytes[i],
+    let opener = bytes[i];
+    let closer = match opener {
+        b'"' | b'\'' => opener,
         b'(' => b')',
         _ => return None,
     };
     i += 1;
-    while i < bytes.len() && bytes[i] != closer && bytes[i] != b'\n' && bytes[i] != b'\r' {
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            if b == b'\n' || b == b'\r' {
+                escaped = false;
+                continue;
+            }
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if b == closer {
+            return Some(skip_spaces(bytes, i + 1));
+        }
+        if opener == b'(' && b == b'(' {
+            return None;
+        }
+        if b == b'\n' || b == b'\r' {
+            let next = skip_one_newline(bytes, i);
+            let after_ws = skip_spaces(bytes, next);
+            if after_ws >= bytes.len() || bytes[after_ws] == b'\n' || bytes[after_ws] == b'\r' {
+                // Blank line inside link title is invalid per CommonMark §4.7.
+                return None;
+            }
+            i = next;
+            continue;
+        }
         i += 1;
     }
-    if i >= bytes.len() || bytes[i] != closer {
-        return None;
-    }
-    Some(skip_spaces(bytes, i + 1))
+    None
 }
 
 fn finish_definition_line(bytes: &[u8], i: usize) -> Option<usize> {
@@ -2743,8 +2883,16 @@ mod extension_tests {
         assert_eq!(count_span(&highlights, SpanKind::Highlight), 2);
         assert!(!has_span(&highlights, SpanKind::Tag));
 
-        let tasks = parse_checked_with_extensions(source, SyntaxExtensions::CUSTOM_TASKS).unwrap();
+        let tasks = parse_checked_with_extensions(
+            source,
+            SyntaxExtensions::TASKLISTS | SyntaxExtensions::CUSTOM_TASKS,
+        )
+        .unwrap();
         assert_eq!(count_span(&tasks, SpanKind::TaskMarker), 2);
+
+        let custom_tasks_only =
+            parse_checked_with_extensions(source, SyntaxExtensions::CUSTOM_TASKS).unwrap();
+        assert_eq!(count_span(&custom_tasks_only, SpanKind::TaskMarker), 1);
 
         let callouts =
             parse_checked_with_extensions(source, SyntaxExtensions::OBSIDIAN_CALLOUTS).unwrap();

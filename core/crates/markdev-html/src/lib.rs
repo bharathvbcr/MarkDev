@@ -387,7 +387,8 @@ fn prepare_source(source: &str, extensions: SyntaxExtensions) -> Prepared<'_> {
     let has_comment = extensions.contains(SyntaxExtensions::COMMENTS) && source.contains("%%");
     let has_inline_note =
         extensions.contains(SyntaxExtensions::INLINE_FOOTNOTES) && source.contains("^[");
-    let has_delimited_math = source.contains("\\(") || source.contains("\\[");
+    let has_delimited_math = extensions.contains(SyntaxExtensions::MATH)
+        && (source.contains("\\(") || source.contains("\\["));
     let has_highlight = extensions.contains(SyntaxExtensions::HIGHLIGHTS) && source.contains("==");
     let has_placeholder_chars = source.contains(PLACEHOLDERS);
     if !has_comment
@@ -1754,7 +1755,8 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                 }
             }
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(language)))
-                if language.trim().eq_ignore_ascii_case("math") =>
+                if self.context.extensions.contains(SyntaxExtensions::MATH)
+                    && language.trim().eq_ignore_ascii_case("math") =>
             {
                 let mut body: Vec<Event<'a>> = Vec::new();
                 let mut latex = String::new();
@@ -2260,28 +2262,34 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
             String::new()
         };
 
-        if obsidian::is_audio_target(destination) {
-            return format!(
-                "<audio class=\"media-embed\" controls src=\"{href}\"{withheld}{title_attr}></audio>"
-            );
-        }
-        if obsidian::is_video_target(destination) {
-            return format!(
-                "<video class=\"media-embed\" controls src=\"{href}\"{withheld}{size_attrs}{title_attr}></video>"
-            );
-        }
-        if destination
-            .to_ascii_lowercase()
-            .split('#')
-            .next()
-            .is_some_and(|d| d.ends_with(".pdf"))
+        if self
+            .context
+            .extensions
+            .contains(SyntaxExtensions::MEDIA_EMBEDS)
         {
-            let name = destination.rsplit('/').next().unwrap_or(destination);
-            let label = if alt_text.is_empty() { name } else { alt_text };
-            return format!(
-                "<a class=\"embed-link pdf-embed\" href=\"{href}\"{title_attr}>{}</a>",
-                escape_html(label)
-            );
+            if obsidian::is_audio_target(destination) {
+                return format!(
+                    "<audio class=\"media-embed\" controls src=\"{href}\"{withheld}{title_attr}></audio>"
+                );
+            }
+            if obsidian::is_video_target(destination) {
+                return format!(
+                    "<video class=\"media-embed\" controls src=\"{href}\"{withheld}{size_attrs}{title_attr}></video>"
+                );
+            }
+            if destination
+                .to_ascii_lowercase()
+                .split('#')
+                .next()
+                .is_some_and(|d| d.ends_with(".pdf"))
+            {
+                let name = destination.rsplit('/').next().unwrap_or(destination);
+                let label = if alt_text.is_empty() { name } else { alt_text };
+                return format!(
+                    "<a class=\"embed-link pdf-embed\" href=\"{href}\"{title_attr}>{}</a>",
+                    escape_html(label)
+                );
+            }
         }
 
         let src = found
