@@ -516,3 +516,148 @@ fn ffi_site_export_and_preview_configured_work_end_to_end() {
     assert!(preview_html.contains("site-nav"));
     unsafe { md_html_free(preview_handle) };
 }
+
+/// FNV-1a over the bytes: a stable, dependency-free fingerprint for the
+/// golden comparison below. `DefaultHasher` is not guaranteed stable across
+/// Rust releases, so it cannot back a committed fixture.
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+/// Every file under `root`, hidden ones included, as
+/// `relative-path<TAB>length<TAB>fnv1a64` lines in path order — so a leftover
+/// staging folder or temporary file shows up as a difference too.
+fn site_fingerprint(root: &Path) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let bytes = std::fs::read(&path).unwrap();
+            let relative = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            lines.push(format!(
+                "{relative}\t{}\t{:016x}",
+                bytes.len(),
+                fnv1a64(&bytes)
+            ));
+        }
+    }
+    lines.sort();
+    lines
+}
+
+/// A moderate vault: nested folders, wikilinks and Markdown links in both
+/// directions, frontmatter titles, an `index.md` and a `README.md`, copied
+/// attachments, an SVG and code. Modification times are pinned, because they
+/// reach `sitemap.xml` and `rss.xml`.
+fn write_golden_vault(vault: &Path) {
+    let write = |name: &str, bytes: &[u8]| {
+        let path = vault.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+    };
+    write(
+        "index.md",
+        b"# Golden Vault\n\nStart at [[README]] or [[Topic 0]].\n\n[Spec](assets/spec.pdf)\n",
+    );
+    write(
+        "README.md",
+        b"---\ntitle: Read Me First\n---\n\n# Readme\n\nSee [[index|Home]] and [[Topic 3]].\n",
+    );
+    write("assets/spec.pdf", b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n");
+    write("assets/clip.mp3", b"ID3\x03\x00\x00\x00\x00\x00\x00");
+    write(
+        "assets/mark.svg",
+        b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\"/></svg>",
+    );
+    for i in 0..60 {
+        let folder = ["", "guides/", "api/", "guides/deep/"][i % 4];
+        let next = (i + 1) % 60;
+        let previous = (i + 59) % 60;
+        let body = format!(
+            "# Topic {i}\n\nThis is topic {i} in the golden vault, with **bold**, `code`, and ==highlight==.\n\n\
+             ## Links\n\nNext: [[Topic {next}]]. Previous: [[Topic {previous}|the one before]].\n\n\
+             - item one\n- item two with [Spec](/assets/spec.pdf)\n\n\
+             ```rust\nfn topic_{i}() -> u32 {{ {i} }}\n```\n\n\
+             ![[clip.mp3]]\n\n![mark](/assets/mark.svg)\n\n> [!NOTE]\n> Callout in topic {i}.\n"
+        );
+        write(&format!("{folder}Topic {i}.md"), body.as_bytes());
+    }
+    let pinned = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_767_225_600);
+    let mut stack = vec![vault.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                stack.push(entry.path());
+            } else {
+                std::fs::File::options()
+                    .write(true)
+                    .open(entry.path())
+                    .unwrap()
+                    .set_modified(pinned)
+                    .unwrap();
+            }
+        }
+    }
+}
+
+/// The site a moderate vault exports to is pinned byte for byte, for each
+/// home-page strategy. Regenerate the fixture only for an intended output
+/// change: `MARKDEV_BLESS_SITE_GOLDEN=1 cargo test --test site_export`.
+#[test]
+fn site_export_of_a_moderate_vault_matches_the_golden_fingerprint() {
+    use markdev::site::{export_site_with_options, SiteExportOptions, SiteHomePage};
+
+    let scratch = Scratch::new("golden");
+    let vault = scratch.0.join("Golden Vault");
+    write_golden_vault(&vault);
+
+    let mut actual = Vec::new();
+    for (label, home_page) in [
+        ("preserve-index", SiteHomePage::PreserveIndex),
+        ("generate-directory", SiteHomePage::GenerateDirectory),
+        ("redirect-to-readme", SiteHomePage::RedirectToReadme),
+    ] {
+        let out = scratch.0.join(format!("site-{label}"));
+        let options = SiteExportOptions {
+            base_url: Some("https://golden.example.com".to_owned()),
+            home_page,
+            search: true,
+            ..Default::default()
+        };
+        let report = export_site_with_options(&vault, &out, &options).unwrap();
+        assert!(report.skipped.is_empty(), "{label}: {:?}", report.skipped);
+        actual.push(format!(
+            "[{label}] pages={} assets={}",
+            report.pages, report.copied_assets
+        ));
+        actual.extend(site_fingerprint(&out));
+    }
+    let actual = actual.join("\n") + "\n";
+
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/site_export_golden.txt");
+    if std::env::var_os("MARKDEV_BLESS_SITE_GOLDEN").is_some() {
+        std::fs::write(&fixture, &actual).unwrap();
+    }
+    let expected = read(&fixture);
+    assert_eq!(
+        actual, expected,
+        "site output drifted from the golden fingerprint"
+    );
+}
