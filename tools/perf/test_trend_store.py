@@ -147,5 +147,23 @@ class TrendStoreTests(unittest.TestCase):
             self.assertGreater(snap["metrics"]["keystroke_10k_lines"]["std_dev_ms"], 0.0)
 
 
+
+class CiWorkflowTests(unittest.TestCase):
+    """The PR comparison is a report, never a gate.
+
+    One snapshot of history and a +10% mean threshold are well inside a shared
+    CI runner's run-to-run noise, so a comparison allowed to fail the job would
+    fail pull requests for nothing they changed.
+    """
+
+    def test_pull_request_comparisons_do_not_fail_on_regression(self) -> None:
+        workflow = (
+            Path(__file__).resolve().parents[2] / ".github" / "workflows" / "ci.yml"
+        ).read_text(encoding="utf-8")
+        compare_steps = workflow.count("trend_store.py compare")
+        self.assertEqual(compare_steps, 2, "expected the Rust and Swift compare steps")
+        self.assertNotIn("--fail-on-regression", workflow)
+
+
 if __name__ == "__main__":
     unittest.main()
