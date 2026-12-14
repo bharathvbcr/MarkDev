@@ -7,11 +7,15 @@
 //!   `Arc<VaultSnapshot>` from the published slot and run every query (`search`,
 //!   `resolve`, `backlinks`, `links`, `unlinked_mentions`, `graph`, etc.)
 //!   concurrently without acquiring any write lock.
-//! - **Coalescing ingestion**: Burst edits (`enqueue_update`, `enqueue_remove`)
-//!   land in a per-path `HashMap` under a short-lived queue mutex that is never
-//!   held during parsing or indexing. Repeated edits to the same path collapse
-//!   before the worker wakes up, and multi-file watcher batches apply in a
-//!   single incremental snapshot publication.
+//! - **Coalescing, ordered ingestion**: Burst edits (`enqueue_update`,
+//!   `enqueue_remove`) land in a per-path `HashMap` under a short-lived queue
+//!   mutex that is never held during parsing or indexing. Repeated edits to the
+//!   same path collapse before the worker wakes up, and multi-file watcher
+//!   batches apply in a single incremental snapshot publication.
+//! - **Arrival order is preserved**: edits coalesce only with the edits queued
+//!   next to them. A synchronous request (rename, replace, batch, flush) closes
+//!   the current group, so it sees every edit enqueued before it and none
+//!   enqueued after it, and an edit enqueued after it is applied after it.
 //! - **Clean shutdown**: Dropping [`VaultService`] signals the worker, joins
 //!   the thread cleanly, and only then drops any registered notification
 //!   callback, preventing dangling pointers or stale callbacks.
@@ -85,11 +89,35 @@ enum SyncRequest {
     },
 }
 
+/// One entry of the worker's queue, in arrival order.
+enum Queued {
+    /// Edits that arrived back to back, coalesced per path.
+    Edits(HashMap<String, PendingOp>),
+    Sync(SyncRequest),
+}
+
 #[derive(Default)]
 struct IngestState {
-    pending: HashMap<String, PendingOp>,
-    sync_requests: VecDeque<SyncRequest>,
+    queue: VecDeque<Queued>,
     closed: bool,
+}
+
+impl IngestState {
+    /// Coalesces with the edits at the back of the queue, or opens a new
+    /// group behind whatever synchronous request is last.
+    fn push_edit(&mut self, path: String, op: PendingOp) {
+        if let Some(Queued::Edits(edits)) = self.queue.back_mut() {
+            edits.insert(path, op);
+            return;
+        }
+        let mut edits = HashMap::new();
+        edits.insert(path, op);
+        self.queue.push_back(Queued::Edits(edits));
+    }
+
+    fn push_sync(&mut self, request: SyncRequest) {
+        self.queue.push_back(Queued::Sync(request));
+    }
 }
 
 struct SharedState {
@@ -222,7 +250,7 @@ impl VaultService {
         if state.closed {
             return false;
         }
-        state.pending.insert(path, PendingOp::Update(text));
+        state.push_edit(path, PendingOp::Update(text));
         self.shared.wake.notify_one();
         true
     }
@@ -240,7 +268,7 @@ impl VaultService {
         if state.closed {
             return false;
         }
-        state.pending.insert(path, PendingOp::Remove);
+        state.push_edit(path, PendingOp::Remove);
         self.shared.wake.notify_one();
         true
     }
@@ -260,7 +288,7 @@ impl VaultService {
             if state.closed {
                 return UpdateOutcome::Rejected;
             }
-            state.sync_requests.push_back(SyncRequest::Update {
+            state.push_sync(SyncRequest::Update {
                 path,
                 text,
                 reply: tx,
@@ -285,9 +313,7 @@ impl VaultService {
             if state.closed {
                 return;
             }
-            state
-                .sync_requests
-                .push_back(SyncRequest::Remove { path, reply: tx });
+            state.push_sync(SyncRequest::Remove { path, reply: tx });
             self.shared.wake.notify_one();
         }
         let _ = rx.recv();
@@ -315,7 +341,7 @@ impl VaultService {
                     note_count: snap.note_count(),
                 };
             }
-            state.sync_requests.push_back(SyncRequest::Batch {
+            state.push_sync(SyncRequest::Batch {
                 updates,
                 removals,
                 reply: tx,
@@ -345,7 +371,7 @@ impl VaultService {
             if state.closed {
                 return None;
             }
-            state.sync_requests.push_back(SyncRequest::Rename {
+            state.push_sync(SyncRequest::Rename {
                 from,
                 to,
                 reply: tx,
@@ -368,7 +394,7 @@ impl VaultService {
             if state.closed {
                 return None;
             }
-            state.sync_requests.push_back(SyncRequest::RenameDirectory {
+            state.push_sync(SyncRequest::RenameDirectory {
                 from,
                 to,
                 reply: tx,
@@ -396,7 +422,7 @@ impl VaultService {
             if state.closed {
                 return refused();
             }
-            state.sync_requests.push_back(SyncRequest::Replace {
+            state.push_sync(SyncRequest::Replace {
                 request: Box::new(request),
                 reply: tx,
             });
@@ -418,9 +444,7 @@ impl VaultService {
             if state.closed {
                 return self.revision();
             }
-            state
-                .sync_requests
-                .push_back(SyncRequest::Flush { reply: tx });
+            state.push_sync(SyncRequest::Flush { reply: tx });
             self.shared.wake.notify_one();
         }
         rx.recv().unwrap_or_else(|_| self.revision())
@@ -436,7 +460,11 @@ impl Drop for VaultService {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             state.closed = true;
-            state.pending.clear();
+            // Edits nobody waits on are dropped; synchronous callers are
+            // still answered, in order.
+            state
+                .queue
+                .retain(|queued| matches!(queued, Queued::Sync(_)));
             self.shared.wake.notify_all();
         }
         if let Some(worker) = self.worker.take() {
@@ -449,42 +477,44 @@ impl Drop for VaultService {
 
 fn worker_loop(mut vault: Vault, shared: Arc<SharedState>) {
     loop {
-        let (batch, sync_req, should_exit) = {
+        let next = {
             let mut state = shared
                 .ingest
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            while state.pending.is_empty() && state.sync_requests.is_empty() && !state.closed {
+            while state.queue.is_empty() && !state.closed {
                 state = shared
                     .wake
                     .wait(state)
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
             }
-            let batch = std::mem::take(&mut state.pending);
-            let sync_req = state.sync_requests.pop_front();
-            let should_exit = state.closed && batch.is_empty() && sync_req.is_none();
-            (batch, sync_req, should_exit)
+            state.queue.pop_front()
         };
 
-        if should_exit {
+        let Some(next) = next else {
+            // Closed, and nothing left to answer.
             break;
-        }
+        };
 
-        if !batch.is_empty() {
-            let mut updates = Vec::new();
-            let mut removals = Vec::new();
-            for (path, op) in batch {
-                match op {
-                    PendingOp::Update(text) => updates.push((path, text)),
-                    PendingOp::Remove => removals.push(path),
+        let req = match next {
+            Queued::Edits(batch) => {
+                let mut updates = Vec::new();
+                let mut removals = Vec::new();
+                for (path, op) in batch {
+                    match op {
+                        PendingOp::Update(text) => updates.push((path, text)),
+                        PendingOp::Remove => removals.push(path),
+                    }
                 }
+                if vault.apply_batch(updates, removals) > 0 {
+                    shared.publish(vault.snapshot());
+                }
+                continue;
             }
-            if vault.apply_batch(updates, removals) > 0 {
-                shared.publish(vault.snapshot());
-            }
-        }
+            Queued::Sync(req) => req,
+        };
 
-        if let Some(req) = sync_req {
+        {
             match req {
                 SyncRequest::Update { path, text, reply } => {
                     let outcome = if vault.update(&path, &text) {
@@ -552,5 +582,94 @@ fn worker_loop(mut vault: Vault, shared: Arc<SharedState>) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+impl VaultService {
+    /// Synchronous requests waiting for the worker.
+    fn queued_sync_requests(&self) -> usize {
+        self.shared
+            .ingest
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .queue
+            .iter()
+            .filter(|queued| matches!(queued, Queued::Sync(_)))
+            .count()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::note::Note;
+
+    /// Parks the worker inside its first snapshot callback until released.
+    fn park_worker_on_first_publish(
+        service: &VaultService,
+    ) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
+        let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+        let parked = Mutex::new(Some((entered_tx, release_rx)));
+        service.set_on_snapshot(Some(Box::new(move |_, _| {
+            let first = parked
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            if let Some((entered, release)) = first {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
+        })));
+        (entered_rx, release_tx)
+    }
+
+    fn wait_for_queued_sync_request(service: &VaultService) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while service.queued_sync_requests() == 0 {
+            assert!(Instant::now() < deadline, "sync request never queued");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn an_edit_enqueued_after_a_sync_request_is_applied_after_it() {
+        let vault = Vault::build(
+            PathBuf::from("/markdev-service-ordering"),
+            vec![Note::parse("n.md".to_string(), "start")],
+        );
+        let service = VaultService::from_vault(vault);
+        let (entered, release) = park_worker_on_first_publish(&service);
+
+        assert!(service.enqueue_update("other.md".to_string(), "busy".to_string()));
+        entered
+            .recv_timeout(Duration::from_secs(10))
+            .expect("worker published");
+
+        std::thread::scope(|scope| {
+            let earlier =
+                scope.spawn(|| service.update_sync("n.md".to_string(), "sync".to_string()));
+            wait_for_queued_sync_request(&service);
+            // Enqueued strictly after the synchronous request above.
+            assert!(service.enqueue_update("n.md".to_string(), "later".to_string()));
+            release.send(()).expect("release worker");
+            earlier.join().expect("sync update thread");
+        });
+        service.flush();
+
+        assert_eq!(
+            service
+                .snapshot()
+                .note("n.md")
+                .map(|note| note.text.as_str()),
+            Some("later"),
+            "a later async edit must not be overtaken by an earlier queued request"
+        );
     }
 }
