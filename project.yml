@@ -157,9 +157,6 @@ targets:
         MarkDevSourceCommit: $(MARKDEV_SOURCE_COMMIT)
         CFBundlePackageType: APPL
         LSMinimumSystemVersion: "15.0"
-        SUFeedURL: "https://markdev.vbcr.dev/appcast.xml"
-        SUPublicEDKey: $(MARKDEV_SPARKLE_PUBLIC_ED_KEY)
-        SUEnableAutomaticChecks: true
         # xcodegen bakes its own CFBundleVersion of "1" unless told otherwise,
         # so bumping CURRENT_PROJECT_VERSION alone never reaches the bundle —
         # and Launch Services keeps serving the cached document icon.

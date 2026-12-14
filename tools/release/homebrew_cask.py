@@ -55,7 +55,6 @@ def render_cask(
     strategy :github_latest
   end
 
-  auto_updates true
   depends_on macos: ">= :{minimum_macos}"
 
   app "MarkDev.app"
@@ -79,7 +78,6 @@ def validate_cask(content, version, sha256, minimum_macos=DEFAULT_MINIMUM_MACOS)
         f'depends_on macos: ">= :{minimum_macos}"',
         'app "MarkDev.app"',
         'binary "#{appdir}/MarkDev.app/Contents/Resources/markdev"',
-        "auto_updates true",
     )
     for fragment in required_fragments:
         if fragment not in content:

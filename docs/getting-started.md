@@ -77,7 +77,7 @@ just build-release
 
 ### CLI Launcher (`markdev`)
 
-MarkDev bundles a `markdev` CLI launcher at `MarkDev.app/Contents/Resources/markdev` (automatically linked onto `PATH` when installed via Homebrew Cask). From any terminal:
+MarkDev bundles a `markdev` CLI launcher at `MarkDev.app/Contents/Resources/markdev`. Symlink it into a directory on your `PATH` to use it from any terminal:
 
 ```bash
 markdev README.md          # Open a file

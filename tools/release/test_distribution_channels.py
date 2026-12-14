@@ -1,4 +1,4 @@
-"""Unit tests for notarized distribution channels, Homebrew Cask, Sparkle appcast, and markdev CLI."""
+"""Unit tests for notarized distribution channels, Homebrew Cask, and markdev CLI."""
 import hashlib
 import os
 from pathlib import Path
@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from tools.release import appcast, homebrew_cask, notarize, release
+from tools.release import homebrew_cask, notarize, release
 
 REPO = Path(__file__).resolve().parents[2]
 CLI_SCRIPT = REPO / "app/MarkDev/CLI/markdev"
@@ -22,7 +22,8 @@ class HomebrewCaskTests(unittest.TestCase):
         self.assertIn('depends_on macos: ">= :sequoia"', rendered)
         self.assertIn('binary "#{appdir}/MarkDev.app/Contents/Resources/markdev"', rendered)
         self.assertIn("MarkDev-#{version}-macos.dmg", rendered)
-        self.assertIn("auto_updates true", rendered)
+        # MarkDev does not update itself, so brew must keep upgrading it.
+        self.assertNotIn("auto_updates", rendered)
 
     def test_render_cask_rejects_invalid_version_or_digest(self):
         with self.assertRaises(release.ReleaseError):
@@ -35,60 +36,6 @@ class HomebrewCaskTests(unittest.TestCase):
         rendered = homebrew_cask.render_cask("0.2.0", sha).replace("https://", "http://")
         with self.assertRaises(release.ReleaseError):
             homebrew_cask.validate_cask(rendered, "0.2.0", sha)
-
-
-class SparkleAppcastTests(unittest.TestCase):
-    def test_render_and_validate_appcast_sets_macos_15_floor(self):
-        xml_text = appcast.render_appcast(
-            version="0.2.0",
-            build="12",
-            dmg_url="https://github.com/bharathvbcr/MarkDev/releases/download/v0.2.0/MarkDev-0.2.0-macos.dmg",
-            dmg_length=42_000_000,
-            ed_signature="BASE64EDDSASIGNATURE==",
-            release_notes_url="https://github.com/bharathvbcr/MarkDev/releases/tag/v0.2.0",
-            pub_date="Sun, 13 Dec 2026 18:00:00 GMT",
-        )
-        appcast.validate_appcast(
-            xml_text,
-            expected_version="0.2.0",
-            expected_build="12",
-            expected_min_os="15.0",
-        )
-        self.assertIn("<sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>", xml_text)
-        self.assertIn('sparkle:edSignature="BASE64EDDSASIGNATURE=="', xml_text)
-
-    def test_render_appcast_rejects_http_or_missing_signature(self):
-        with self.assertRaises(release.ReleaseError):
-            appcast.render_appcast(
-                version="0.2.0",
-                build="12",
-                dmg_url="http://example.test/MarkDev.dmg",
-                dmg_length=100,
-                ed_signature="SIG",
-                release_notes_url="https://example.test/notes",
-            )
-        with self.assertRaises(release.ReleaseError):
-            appcast.render_appcast(
-                version="0.2.0",
-                build="12",
-                dmg_url="https://example.test/MarkDev.dmg",
-                dmg_length=100,
-                ed_signature="",
-                release_notes_url="https://example.test/notes",
-            )
-
-    def test_validate_appcast_rejects_wrong_minimum_os(self):
-        xml_text = appcast.render_appcast(
-            version="0.2.0",
-            build="12",
-            dmg_url="https://example.test/MarkDev.dmg",
-            dmg_length=100,
-            ed_signature="SIG",
-            release_notes_url="https://example.test/notes",
-            minimum_system_version="26.0",
-        )
-        with self.assertRaises(release.ReleaseError):
-            appcast.validate_appcast(xml_text, expected_min_os="15.0")
 
 
 class NotarizeToolingTests(unittest.TestCase):

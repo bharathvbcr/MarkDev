@@ -160,11 +160,11 @@ jobs:
 
   # Protected notarized distribution channel pipeline. Requires the
   # `release-distribution` GitHub Environment holding Apple Developer ID,
-  # App Store Connect notarization API key, and Sparkle EdDSA signing secrets.
+  # and App Store Connect notarization API key secrets.
   # It holds read-only repository credentials: what it builds is handed to
   # publish as an artifact, and publish is the only job that writes a release.
   notarize:
-    name: Sign, Notarize, Package DMG, Homebrew Cask, and Sparkle Appcast
+    name: Sign, notarize, and package the DMG and Homebrew Cask
     needs: stage
     runs-on: xcode-27
     timeout-minutes: 60
@@ -208,7 +208,6 @@ jobs:
       - name: Build Developer ID Signed Universal Release
         env:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          MARKDEV_SPARKLE_PUBLIC_ED_KEY: ${{ secrets.SPARKLE_PUBLIC_ED_KEY }}
         run: just build-release-signed "$APPLE_SIGNING_IDENTITY"
       - name: Package Signed Universal DMG
         env:
@@ -228,31 +227,10 @@ jobs:
           chmod 600 "$key_path"
           APPLE_NOTARY_KEY_PATH="$key_path" just release-notarize "$TAG"
           rm -f "$key_path"
-      - name: Generate Homebrew Cask and Sparkle Appcast
+      - name: Generate Homebrew Cask
         env:
           TAG: ${{ github.ref_name }}
-          SPARKLE_PRIVATE_ED_KEY: ${{ secrets.SPARKLE_PRIVATE_ED_KEY }}
-        run: |
-          set -euo pipefail
-          just release-cask "$TAG"
-          version="${TAG#v}"
-          dmg="dist/MarkDev-${version}-macos/MarkDev-${version}-macos.dmg"
-          ed_sig=$(python3 -c '
-import base64, hashlib, os, subprocess, sys, tempfile
-key_b64 = os.environ["SPARKLE_PRIVATE_ED_KEY"]
-dmg_path = sys.argv[1]
-with tempfile.NamedTemporaryFile(mode="wb", delete=False) as kf:
-    kf.write(base64.b64decode(key_b64))
-    key_file = kf.name
-try:
-    sig = subprocess.check_output(
-        ["openssl", "pkeyutl", "-sign", "-inkey", key_file, "-rawin", "-in", dmg_path]
-    )
-    print(base64.b64encode(sig).decode("ascii"))
-finally:
-    os.unlink(key_file)
-' "$dmg")
-          python3 tools/release/appcast.py generate "$TAG" --dmg "$dmg" --signature "$ed_sig"
+        run: just release-cask "$TAG"
       - name: Upload notarized distribution assets
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -261,7 +239,6 @@ finally:
             dist/MarkDev-*-macos/MarkDev-*-macos.dmg
             dist/MarkDev-*-macos/MarkDev-*-macos.dmg.sha256
             dist/MarkDev-*-macos/markdev.rb
-            dist/MarkDev-*-macos/appcast.xml
           retention-days: 7
           if-no-files-found: error
       - name: Clean Up Ephemeral Keychain and Temporary Secrets

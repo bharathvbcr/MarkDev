@@ -311,10 +311,6 @@ release-notarize $TAG:
 release-cask $TAG:
     python3 tools/release/homebrew_cask.py generate "$TAG"
 
-# Generate and verify the Sparkle 2 appcast.xml feed for a tagged release.
-release-appcast $TAG:
-    python3 tools/release/appcast.py generate "$TAG"
-
 test-release:
     python3 -m unittest discover -s tools/release -p 'test_*.py' -v
 

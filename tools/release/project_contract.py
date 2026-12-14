@@ -3,6 +3,8 @@ import json
 from pathlib import Path
 import plistlib
 import re
+import shutil
+import subprocess
 import unittest
 
 from release import EXPECTED_PRIVACY_MANIFEST, metadata, run
@@ -949,7 +951,7 @@ class ProjectVersionTests(unittest.TestCase):
             "justfile must export MACOSX_DEPLOYMENT_TARGET=15.0 for C/Rust builds",
         )
 
-    def test_project_bundles_markdev_cli_and_sparkle_feed_metadata(self):
+    def test_project_bundles_markdev_cli_without_an_update_feed(self):
         cli_path = Path("app/MarkDev/CLI/markdev")
         self.assertTrue(cli_path.is_file(), "markdev CLI launcher script must exist")
         project = Path("project.yml").read_text()
@@ -959,9 +961,38 @@ class ProjectVersionTests(unittest.TestCase):
             r"- path: app/MarkDev/CLI/markdev\s+buildPhase: resources",
             "MarkDev must bundle the markdev CLI launcher in Contents/Resources",
         )
-        self.assertIn("SUFeedURL:", markdev)
-        self.assertIn("SUPublicEDKey:", markdev)
-        self.assertIn("SUEnableAutomaticChecks:", markdev)
+        # No updater is linked into the app, so a feed declaration is a promise
+        # nothing keeps: Sparkle keys stay out until Sparkle itself is integrated.
+        for key in ("SUFeedURL", "SUPublicEDKey", "SUEnableAutomaticChecks"):
+            self.assertNotIn(key, project)
+
+    def test_every_workflow_parses_as_yaml(self):
+        # A line of an indented `run: |` block written at column 0 ends the block
+        # scalar and leaves the rest of the file unparseable, which disables every
+        # job in the workflow. Python carries no YAML parser; Ruby's Psych does.
+        ruby = shutil.which("ruby")
+        if ruby is None:
+            self.skipTest("ruby is not installed, so workflow YAML could not be parsed")
+        workflows = sorted(Path(".github/workflows").glob("*.yml"))
+        self.assertGreater(len(workflows), 0)
+        for path in workflows:
+            with self.subTest(workflow=str(path)):
+                result = subprocess.run(
+                    [ruby, "-ryaml", "-e", "YAML.safe_load(File.read(ARGV[0]), aliases: true)", str(path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                self.assertEqual(result.returncode, 0, f"{path} is not valid YAML: {result.stderr.strip()}")
+
+    def test_user_facing_docs_claim_no_distribution_channel_that_does_not_exist(self):
+        # No Sparkle updater is linked and no Cask is published to a tap.
+        sources = [Path("README.md"), *sorted(Path("docs").rglob("*.md")), *sorted(Path("website").glob("*.html"))]
+        for path in sources:
+            text = path.read_text(encoding="utf-8")
+            with self.subTest(path=str(path)):
+                self.assertNotRegex(text, r"(?i)sparkle|appcast|auto-?updat")
+                self.assertNotIn("brew install --cask", text)
 
     def test_ci_includes_macos_15_compatibility_job(self):
         ci_source = Path(".github/workflows/ci.yml").read_text()
@@ -991,7 +1022,8 @@ class ProjectVersionTests(unittest.TestCase):
             self.assertIn("environment:", body)
             self.assertIn("APPLE_DEVELOPER_ID_CERT_P12", body)
             self.assertIn("APPLE_NOTARY_KEY_P8", body)
-            self.assertIn("SPARKLE_PRIVATE_ED_KEY", body)
+            self.assertNotIn("SPARKLE", body)
+            self.assertNotIn("appcast", body)
             self.assertIn("if: always()", body)
             self.assertIn("delete-keychain", body)
 
