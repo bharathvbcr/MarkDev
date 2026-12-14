@@ -14,9 +14,12 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::index::{
-    normalize_markdown_target, validated_relative_path, Vault, DEFAULT_MAX_NOTE_BYTES,
+    fold_vault_path, normalize_markdown_target, parent_dir, validated_relative_path, Vault,
+    DEFAULT_MAX_NOTE_BYTES,
 };
-use super::note::{has_markdown_extension, stem, strip_markdown_extension};
+use super::note::{
+    has_markdown_extension, has_url_scheme, percent_decode_once, stem, strip_markdown_extension,
+};
 use markdev_md::model::{BlockKind, SpanKind, Utf16Mapper};
 use markdev_md::parse_checked;
 
@@ -416,7 +419,11 @@ impl Vault {
                 .unwrap_or(old_source_path);
 
             let mut resolve_wiki = |written: &str| -> Option<String> {
-                let target_index = self.lookup(written)?;
+                let Some(target_index) = self.lookup(written) else {
+                    // Not a note: a wikilink to anything else names its file
+                    // by vault path, so one under the folder moves with it.
+                    return moved_attachment_wiki_target(&root, written, from, to);
+                };
                 let new_target_path = moved_indices.get(&target_index)?;
                 let old_target_stem = stem(&self.notes[target_index].path);
                 let new_target_no_ext = without_extension(new_target_path);
@@ -439,7 +446,16 @@ impl Vault {
             };
 
             let mut resolve_markdown = |written: &str| -> Option<String> {
-                let target_index = self.lookup_from(old_source_path, written)?;
+                let Some(target_index) = self.lookup_from(old_source_path, written) else {
+                    return moved_attachment_markdown_target(
+                        &root,
+                        old_source_path,
+                        new_source_path,
+                        written,
+                        from,
+                        to,
+                    );
+                };
                 let source_moved = moved_indices.contains_key(&index);
                 let target_moved = moved_indices.contains_key(&target_index);
                 if !source_moved && !target_moved {
@@ -605,17 +621,116 @@ fn is_descendant_path_ignore_ascii_case(candidate: &str, ancestor: &str) -> bool
     starts_with_prefix_ignore_ascii_case(candidate, &prefix)
 }
 
+/// Where a vault path lands when the folder `from` becomes `to`, or `None`
+/// when it is not inside `from`. Compared ASCII-case-insensitively, as the
+/// rest of the directory rename is, because the volume usually is.
+fn moved_vault_path(path: &str, from: &str, to: &str) -> Option<String> {
+    if path.eq_ignore_ascii_case(from) {
+        return Some(to.to_string());
+    }
+    let prefix = format!("{from}/");
+    if !starts_with_prefix_ignore_ascii_case(path, &prefix) {
+        return None;
+    }
+    Some(format!("{to}/{}", &path[prefix.len()..]))
+}
+
+/// Whether `path` names something on disk inside the vault. A link to a file
+/// that is not there is left as written rather than guessed at.
+fn exists_in_vault(root: &Path, path: &str) -> bool {
+    validated_relative_path(path)
+        .is_some_and(|relative| std::fs::symlink_metadata(root.join(relative)).is_ok())
+}
+
+/// The vault path a Markdown destination written in `source_note` names,
+/// spelled as written, and whether it was written from the vault root.
+/// `None` for URLs, fragments, and anything that climbs out of the vault.
+fn markdown_vault_target(source_note: &str, written: &str) -> Option<(String, bool)> {
+    let decoded = percent_decode_once(written);
+    let trimmed = decoded.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('#')
+        || trimmed.starts_with("//")
+        || has_url_scheme(trimmed)
+    {
+        return None;
+    }
+    let (folded, rooted) = match trimmed.strip_prefix('/') {
+        Some(rest) => (fold_vault_path("", rest)?, true),
+        None => (fold_vault_path(parent_dir(source_note), trimmed)?, false),
+    };
+    (!folded.is_empty()).then_some((folded, rooted))
+}
+
+/// The rewrite for a Markdown link that names something other than a note —
+/// a picture, a PDF, the folder itself — when the folder `from` becomes `to`.
+///
+/// Two things can break such a link: its target moving (it is inside the
+/// folder), and its source moving (a relative link from a note inside the
+/// folder to a file outside it, when the move changes the folder's depth).
+fn moved_attachment_markdown_target(
+    root: &Path,
+    old_source: &str,
+    new_source: &str,
+    written: &str,
+    from: &str,
+    to: &str,
+) -> Option<String> {
+    let (old_target, rooted) = markdown_vault_target(old_source, written)?;
+    let moved_target = moved_vault_path(&old_target, from, to);
+    if moved_target.is_none() && old_source == new_source {
+        return None;
+    }
+    if !exists_in_vault(root, &old_target) {
+        return None;
+    }
+    let new_target = moved_target.unwrap_or(old_target);
+    if markdown_vault_target(new_source, written).is_some_and(|(path, _)| path == new_target) {
+        return None;
+    }
+    let replacement = if rooted {
+        format!("/{new_target}")
+    } else {
+        relative_vault_path(new_source, &new_target)
+    };
+    // A bare space ends a Markdown destination; keep the link one link.
+    if replacement.contains(' ') && !written.contains(' ') {
+        Some(replacement.replace(' ', "%20"))
+    } else {
+        Some(replacement)
+    }
+}
+
+/// The rewrite for a wikilink that names something other than a note. Its
+/// path is from the vault root, so only a target inside the folder moves.
+fn moved_attachment_wiki_target(root: &Path, written: &str, from: &str, to: &str) -> Option<String> {
+    let (path, rooted) = match written.strip_prefix('/') {
+        Some(rest) => (rest, true),
+        None => (written, false),
+    };
+    let moved = moved_vault_path(path, from, to)?;
+    if !exists_in_vault(root, path) {
+        return None;
+    }
+    Some(if rooted { format!("/{moved}") } else { moved })
+}
+
 /// Computes a source-relative Markdown path (without `.md`) from `from_note`
 /// to `to_note`.
 fn relative_markdown_target(from_note: &str, to_note: &str) -> String {
-    let to_no_ext = without_extension(to_note);
+    relative_vault_path(from_note, &without_extension(to_note))
+}
+
+/// Computes the path of `to_path` relative to the folder holding `from_note`,
+/// keeping `to_path`'s spelling (extension included).
+fn relative_vault_path(from_note: &str, to_path: &str) -> String {
     let from_dir: Vec<&str> = from_note
         .rsplit_once('/')
         .map(|(dir, _)| dir.split('/').collect())
         .unwrap_or_default();
-    let (to_dir, to_name): (Vec<&str>, &str) = match to_no_ext.rsplit_once('/') {
+    let (to_dir, to_name): (Vec<&str>, &str) = match to_path.rsplit_once('/') {
         Some((dir, name)) => (dir.split('/').collect(), name),
-        None => (Vec::new(), to_no_ext.as_str()),
+        None => (Vec::new(), to_path),
     };
     let common = from_dir
         .iter()

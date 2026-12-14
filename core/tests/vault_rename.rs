@@ -522,3 +522,74 @@ fn ffi_md_vault_rename_directory_rewrites_links_and_returns_json_outcome() {
         markdev::ffi::md_vault_free(handle);
     }
 }
+
+/// A folder holds more than notes. Its pictures and attachments are named by
+/// links too, and a rename that leaves those pointing at the old folder
+/// breaks every one of them while reporting itself complete.
+#[test]
+fn directory_rename_rewrites_links_to_attachments_under_the_folder() {
+    let mut vault = vault(&[
+        (
+            "Projects/Plan.md",
+            concat!(
+                "# Plan\n",
+                "Local ![](diagram.png) and shared ![logo](../assets/logo.png).\n",
+            ),
+        ),
+        (
+            "Ref.md",
+            concat!(
+                "Embed ![](Projects/diagram.png) and ![[Projects/diagram.png]].\n",
+                "Rooted ![](/Projects/diagram.png#frag) and [spec](Projects/spec%20v2.pdf).\n",
+                "Lookalike ![](Projects-Archive/old.png) and remote ![](https://x.test/Projects/a.png).\n",
+                "\n",
+                "```md\n",
+                "![](Projects/diagram.png)\n",
+                "```\n",
+            ),
+        ),
+        ("Projects-Archive/Keep.md", "# Keep\n"),
+    ]);
+    let root = vault.root().to_path_buf();
+    std::fs::write(root.join("Projects/diagram.png"), b"png").unwrap();
+    std::fs::write(root.join("Projects/spec v2.pdf"), b"pdf").unwrap();
+    std::fs::write(root.join("Projects-Archive/old.png"), b"png").unwrap();
+    std::fs::create_dir_all(root.join("assets")).unwrap();
+    std::fs::write(root.join("assets/logo.png"), b"png").unwrap();
+
+    let outcome = vault.rename_directory("Projects", "Archive/Done").unwrap();
+    assert!(outcome.complete);
+    assert_eq!(outcome.failed_rewrites, 0);
+
+    let reference = std::fs::read_to_string(root.join("Ref.md")).unwrap();
+    assert_eq!(vault.note("Ref.md").unwrap().text, reference);
+    assert!(
+        reference.contains("Embed ![](Archive/Done/diagram.png) and ![[Archive/Done/diagram.png]]."),
+        "{reference}"
+    );
+    assert!(
+        reference.contains("Rooted ![](/Archive/Done/diagram.png#frag)"),
+        "{reference}"
+    );
+    assert!(
+        reference.contains("[spec](Archive/Done/spec%20v2.pdf)"),
+        "{reference}"
+    );
+    assert!(
+        reference.contains("Lookalike ![](Projects-Archive/old.png) and remote ![](https://x.test/Projects/a.png)."),
+        "{reference}"
+    );
+    assert!(
+        reference.contains("```md\n![](Projects/diagram.png)\n```"),
+        "{reference}"
+    );
+
+    let plan = std::fs::read_to_string(root.join("Archive/Done/Plan.md")).unwrap();
+    assert!(plan.contains("Local ![](diagram.png)"), "{plan}");
+    assert!(
+        plan.contains("shared ![logo](../../assets/logo.png)."),
+        "{plan}"
+    );
+    assert_eq!(outcome.rewritten_links, 5, "{reference}\n{plan}");
+    assert_eq!(outcome.rewritten_notes, 2);
+}

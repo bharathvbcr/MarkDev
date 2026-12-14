@@ -968,7 +968,7 @@ pub(crate) fn normalize_markdown_target(from_path: &str, target: &str) -> Option
     Some(without_extension.to_lowercase())
 }
 
-fn parent_dir(path: &str) -> &str {
+pub(crate) fn parent_dir(path: &str) -> &str {
     match path.rsplit_once('/') {
         Some((parent, _)) => parent,
         None => "",
@@ -977,7 +977,7 @@ fn parent_dir(path: &str) -> &str {
 
 /// Joins `relative` onto `base_dir` while folding `.` / `..`. Climbing above
 /// the vault root returns `None`.
-fn fold_vault_path(base_dir: &str, relative: &str) -> Option<String> {
+pub(crate) fn fold_vault_path(base_dir: &str, relative: &str) -> Option<String> {
     let mut parts: Vec<&str> = Vec::new();
     if !base_dir.is_empty() {
         parts.extend(base_dir.split('/').filter(|part| !part.is_empty()));
