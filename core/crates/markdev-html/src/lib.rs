@@ -23,10 +23,11 @@ use pulldown_cmark::{
     html, BlockQuoteKind, CodeBlockKind, CowStr, Event, LinkType, Parser, Tag, TagEnd,
 };
 
-use markdev_md::model::{CalloutKind, CALLOUT_FOLD_COLLAPSED};
+use markdev_md::model::{BlockKind, CalloutKind, SpanKind, Utf16Mapper, CALLOUT_FOLD_COLLAPSED};
 use markdev_md::obsidian;
 use markdev_md::parse::{
-    display_math_is_valid, inline_math_is_valid, options_for, scan_html_prep_ranges, scan_tags,
+    display_math_is_valid, inline_math_is_valid, options_for, parse_checked_with_extensions,
+    scan_tags,
 };
 pub use markdev_md::SyntaxExtensions;
 
@@ -455,29 +456,37 @@ fn prepare_source(source: &str, extensions: SyntaxExtensions) -> Prepared<'_> {
 
     let mut math = Vec::new();
     if has_delimited_math || has_highlight {
-        let prep = scan_html_prep_ranges(&text, extensions, has_delimited_math, has_highlight);
-        // (range to replace, replacement): math placeholders and the
-        // delimiters of every highlight the editor draws.
-        let mut edits: Vec<(Range<usize>, String)> = Vec::new();
-        for (full, inner, display) in prep.delimited_math {
-            let token = format!("{MATH_OPEN}{}{MATH_CLOSE}", math.len());
-            math.push(MathToken {
-                latex: text[inner].to_owned(),
-                display,
-            });
-            edits.push((full, token));
-        }
-        for inner in prep.highlights {
-            if inner.start < 2
-                || text.get(inner.start - 2..inner.start) != Some("==")
-                || text.get(inner.end..inner.end + 2) != Some("==")
-            {
-                continue;
+        if let Ok(parsed) = parse_checked_with_extensions(&text, extensions) {
+            // (range to replace, replacement): math placeholders and the
+            // delimiters of every highlight the editor draws.
+            let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+            if has_delimited_math {
+                for (full, inner, display) in delimited_math_ranges(&text, &parsed) {
+                    let token = format!("{MATH_OPEN}{}{MATH_CLOSE}", math.len());
+                    math.push(MathToken {
+                        latex: text[inner].to_owned(),
+                        display,
+                    });
+                    edits.push((full, token));
+                }
             }
-            edits.push((inner.start - 2..inner.start, MARK_OPEN.to_string()));
-            edits.push((inner.end..inner.end + 2, MARK_CLOSE.to_string()));
-        }
-        if !edits.is_empty() {
+            if has_highlight {
+                let mapper = Utf16Mapper::new(&text);
+                for span in &parsed.spans {
+                    if span.kind != SpanKind::Highlight as u16 {
+                        continue;
+                    }
+                    let inner = mapper.to_byte(span.start)..mapper.to_byte(span.end);
+                    if inner.start < 2
+                        || text.get(inner.start - 2..inner.start) != Some("==")
+                        || text.get(inner.end..inner.end + 2) != Some("==")
+                    {
+                        continue;
+                    }
+                    edits.push((inner.start - 2..inner.start, MARK_OPEN.to_string()));
+                    edits.push((inner.end..inner.end + 2, MARK_CLOSE.to_string()));
+                }
+            }
             edits.sort_by_key(|(range, _)| range.start);
             let mut rewritten = String::with_capacity(text.len());
             let mut at = 0;
@@ -494,6 +503,78 @@ fn prepare_source(source: &str, extensions: SyntaxExtensions) -> Prepared<'_> {
         }
     }
     Prepared { text, math }
+}
+
+/// `\(…\)`, `\[…\]` and their Markdown-escaped `\\(…\\)` forms, exactly as
+/// the editor recognises them: full range, formula range, display.
+fn delimited_math_ranges(
+    text: &str,
+    parsed: &markdev_md::ParseResult,
+) -> Vec<(Range<usize>, Range<usize>, bool)> {
+    let mapper = Utf16Mapper::new(text);
+    let mut found: Vec<(Range<usize>, Range<usize>, bool)> = Vec::new();
+    for span in &parsed.spans {
+        if span.kind != SpanKind::InlineMath as u16 {
+            continue;
+        }
+        let inner = mapper.to_byte(span.start)..mapper.to_byte(span.end);
+        let before = &text[..inner.start];
+        let after = &text[inner.end..];
+        let open = if before.ends_with("\\\\(") {
+            3
+        } else if before.ends_with("\\(") {
+            2
+        } else {
+            continue;
+        };
+        let close = if after.starts_with("\\\\)") {
+            3
+        } else if after.starts_with("\\)") {
+            2
+        } else {
+            continue;
+        };
+        found.push((inner.start - open..inner.end + close, inner, false));
+    }
+    for block in &parsed.blocks {
+        if block.kind != BlockKind::MathBlock as u16 {
+            continue;
+        }
+        let full = mapper.to_byte(block.start)..mapper.to_byte(block.end);
+        let body = &text[full.clone()];
+        let open = if body.starts_with("\\\\[") {
+            3
+        } else if body.starts_with("\\[") {
+            2
+        } else {
+            continue;
+        };
+        let trimmed = body.trim_end();
+        let close = if trimmed.ends_with("\\\\]") {
+            3
+        } else if trimmed.ends_with("\\]") {
+            2
+        } else {
+            continue;
+        };
+        let end = full.start + trimmed.len();
+        if end < full.start + open + close {
+            continue;
+        }
+        found.push((full.start..end, full.start + open..end - close, true));
+    }
+    found.sort_by_key(|(full, _, _)| full.start);
+    let mut disjoint: Vec<(Range<usize>, Range<usize>, bool)> = Vec::new();
+    for item in found {
+        if disjoint
+            .last()
+            .is_some_and(|(last, _, _)| item.0.start < last.end)
+        {
+            continue;
+        }
+        disjoint.push(item);
+    }
+    disjoint
 }
 
 /// Largest formula typeset; longer ones stay as source.

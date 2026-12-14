@@ -115,3 +115,53 @@ fn parse_scales_linearly_not_quadratically() {
         "4x the input cost {ratio:.1}x the time — that is superlinear"
     );
 }
+
+/// A note dense with `\(…\)` formulae and `==highlights==` that cross inline
+/// markup. HTML export prepares both before rendering, and that preparation
+/// once asked "which block owns this position" by walking every block that
+/// starts before it — per candidate, so the work grew with the square of the
+/// note.
+fn math_and_highlight_document(paragraphs: usize) -> String {
+    let mut out = String::with_capacity(paragraphs * 64);
+    for i in 0..paragraphs {
+        out.push_str(&format!(
+            "Para {i} has \\(x_{{{i}}}\\) and ==a *b{i}* c== in it.\n\n"
+        ));
+    }
+    out
+}
+
+#[test]
+fn html_preparation_scales_linearly_in_math_and_highlight_candidates() {
+    use markdev::html::{render_fragment, ExportOptions};
+
+    let small = math_and_highlight_document(5_000);
+    let large = math_and_highlight_document(20_000);
+    let options = ExportOptions::default();
+    let fastest = |source: &str| {
+        let mut best = f64::INFINITY;
+        let mut worst: f64 = 0.0;
+        for _ in 0..3 {
+            let start = Instant::now();
+            let fragment = render_fragment(source, &options).expect("benchmark source renders");
+            assert!(fragment.html.contains("<mark>"));
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            best = best.min(ms);
+            worst = worst.max(ms);
+        }
+        (best, worst)
+    };
+    let (t_small, w_small) = fastest(&small);
+    let (t_large, w_large) = fastest(&large);
+    let ratio = t_large / t_small.max(0.0001);
+    println!(
+        "[perf] html prep, 4x math+highlight candidates cost {ratio:.2}x time \
+         ({t_small:.2}ms -> {t_large:.2}ms; worst {w_small:.2}ms -> {w_large:.2}ms)"
+    );
+    // Same ceilings as the parse gate above, for the same reasons.
+    let ceiling = if cfg!(debug_assertions) { 13.0 } else { 8.0 };
+    assert!(
+        ratio < ceiling,
+        "4x the candidates cost {ratio:.1}x the time — that is superlinear"
+    );
+}
