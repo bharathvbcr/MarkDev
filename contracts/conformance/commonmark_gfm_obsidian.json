@@ -1,0 +1,211 @@
+{
+  "schema_version": 1,
+  "description": "Machine-readable conformance and xfail ledger covering CommonMark, GFM, and Obsidian syntax in markdev.",
+  "cases": [
+    {
+      "id": "cm-atx-heading",
+      "suite": "commonmark",
+      "description": "ATX heading produces Heading block and hides hash markers",
+      "input": "## Section Title",
+      "check": {
+        "kind": "parse_has_block_and_revealed",
+        "block_kind": "Heading",
+        "revealed": "Section Title"
+      },
+      "status": "pass"
+    },
+    {
+      "id": "cm-emphasis-and-strong",
+      "suite": "commonmark",
+      "description": "Bold and italic inline spans preserve source and hide delimiters",
+      "input": "Mix **bold** and *italic* text.",
+      "check": {
+        "kind": "parse_has_span_and_revealed",
+        "span_kind": "Strong",
+        "revealed": "Mix bold and italic text."
+      },
+      "status": "pass"
+    },
+    {
+      "id": "cm-fenced-code-block",
+      "suite": "commonmark",
+      "description": "Fenced code block produces CodeBlock",
+      "input": "```rust\nlet x = 1;\n```",
+      "check": {
+        "kind": "parse_has_block",
+        "block_kind": "CodeBlock"
+      },
+      "status": "pass"
+    },
+    {
+      "id": "cm-smart-punctuation-disabled",
+      "suite": "commonmark",
+      "description": "Smart punctuation typographic quotes are intentionally disabled to preserve UTF-16 source offsets",
+      "input": "\"quoted\" --- dash",
+      "check": {
+        "kind": "html_contains",
+        "substring": "\u201cquoted\u201d"
+      },
+      "status": "xfail",
+      "reason": "Smart punctuation is deliberately disabled so text offsets remain faithful to Markdown source."
+    },
+    {
+      "id": "cm-raw-html-script-blocked-in-export",
+      "suite": "commonmark",
+      "description": "Raw HTML script tags are escaped rather than passed through in standalone HTML export",
+      "input": "<script>alert(1)</script>",
+      "check": {
+        "kind": "html_contains",
+        "substring": "<script>alert(1)</script>"
+      },
+      "status": "xfail",
+      "reason": "Standalone HTML export treats raw HTML as escaped text under a closed CSP."
+    },
+    {
+      "id": "gfm-table-block",
+      "suite": "gfm",
+      "description": "GFM pipe table produces Table block",
+      "input": "| Key | Value |\n| --- | --- |\n| a | 1 |",
+      "check": {
+        "kind": "parse_has_block",
+        "block_kind": "Table"
+      },
+      "status": "pass"
+    },
+    {
+      "id": "gfm-task-list",
+      "suite": "gfm",
+      "description": "GFM task list item produces TaskItem span and HTML checkbox",
+      "input": "- [x] Shipped\n- [ ] Pending",
+      "check": {
+        "kind": "html_contains",
+        "substring": "type=\"checkbox\""
+      },
+      "status": "pass"
+    },
+    {
+      "id": "gfm-strikethrough",
+      "suite": "gfm",
+      "description": "GFM strikethrough renders del in HTML export",
+      "input": "~~obsolete~~",
+      "check": {
+        "kind": "html_contains",
+        "substring": "<del>obsolete</del>"
+      },
+      "status": "pass"
+    },
+    {
+      "id": "gfm-footnotes",
+      "suite": "gfm",
+      "description": "Footnotes produce reference and definition in HTML export",
+      "input": "Claim[^1].\n\n[^1]: Evidence.",
+      "check": {
+        "kind": "html_contains",
+        "substring": "Evidence."
+      },
+      "status": "pass"
+    },
+    {
+      "id": "gfm-subscript-disabled",
+      "suite": "gfm",
+      "description": "Single-tilde subscript extension is intentionally disabled",
+      "input": "H~2~O",
+      "check": {
+        "kind": "html_contains",
+        "substring": "<sub>2</sub>"
+      },
+      "status": "xfail",
+      "reason": "Subscript is deliberately disabled so single/double tilde runs stay consistent with GFM strikethrough."
+    },
+    {
+      "id": "obsidian-wikilink",
+      "suite": "obsidian",
+      "description": "Wikilink produces WikiLink span with alias preserved",
+      "input": "See [[Architecture|Arch Doc]].",
+      "check": {
+        "kind": "parse_has_span_and_revealed",
+        "span_kind": "WikiLink",
+        "revealed": "See Arch Doc."
+      },
+      "status": "pass"
+    },
+    {
+      "id": "obsidian-callout-foldable",
+      "suite": "obsidian",
+      "description": "Foldable Obsidian callout exports as HTML details element",
+      "input": "> [!tip]- Folded Tip\n> Hidden body.",
+      "check": {
+        "kind": "html_contains",
+        "substring": "<details"
+      },
+      "status": "pass"
+    },
+    {
+      "id": "obsidian-highlight",
+      "suite": "obsidian",
+      "description": "Obsidian ==highlight== produces Highlight span and HTML mark element",
+      "input": "Keep ==important== notes.",
+      "check": {
+        "kind": "html_contains",
+        "substring": "<mark>important</mark>"
+      },
+      "status": "pass"
+    },
+    {
+      "id": "obsidian-tag",
+      "suite": "obsidian",
+      "description": "Obsidian nested #tag produces Tag span",
+      "input": "Filed under #engineering/perf.",
+      "check": {
+        "kind": "parse_has_span",
+        "span_kind": "Tag"
+      },
+      "status": "pass"
+    },
+    {
+      "id": "obsidian-comment-stripped-in-html",
+      "suite": "obsidian",
+      "description": "Obsidian %%comment%% is stripped from HTML export",
+      "input": "Visible %%secret note%% text.",
+      "check": {
+        "kind": "html_not_contains",
+        "substring": "secret note"
+      },
+      "status": "pass"
+    },
+    {
+      "id": "obsidian-inline-footnote",
+      "suite": "obsidian",
+      "description": "Obsidian inline footnote ^[text] exports as footnote content",
+      "input": "Sentence^[inline note].",
+      "check": {
+        "kind": "html_contains",
+        "substring": "inline note"
+      },
+      "status": "pass"
+    },
+    {
+      "id": "obsidian-block-id",
+      "suite": "obsidian",
+      "description": "Obsidian ^block-id creates an anchor in HTML export",
+      "input": "Anchored paragraph. ^ref-42",
+      "check": {
+        "kind": "html_contains",
+        "substring": "id=\"^ref-42\""
+      },
+      "status": "pass"
+    },
+    {
+      "id": "obsidian-dataview-query-unsupported",
+      "suite": "obsidian",
+      "description": "Dataview plugin query blocks are not executed by MarkDev",
+      "input": "```dataview\nTABLE file.mtime FROM \"notes\"\n```",
+      "check": {
+        "kind": "html_contains",
+        "substring": "class=\"dataview-result\""
+      },
+      "status": "xfail",
+      "reason": "Dataview and third-party Obsidian plugin query runtimes are out of scope."
+    }
+  ]
+}

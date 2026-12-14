@@ -322,3 +322,170 @@ fn every_relative_link_resolves() {
     );
     assert!(broken.is_empty(), "links that point at nothing: {broken:?}");
 }
+
+fn extract_managed_block(body: &str, name: &str) -> String {
+    let start = format!("<!-- BEGIN GENERATED: {name} -->\n");
+    let end = format!("\n<!-- END GENERATED: {name} -->");
+    let after_start = body
+        .split_once(&start)
+        .unwrap_or_else(|| panic!("missing start marker `{start}`"))
+        .1;
+    after_start
+        .split_once(&end)
+        .unwrap_or_else(|| panic!("missing end marker `{end}`"))
+        .0
+        .to_string()
+}
+
+fn oxford_join(items: &[String]) -> String {
+    match items.len() {
+        0 => String::new(),
+        1 => items[0].clone(),
+        2 => format!("{} and {}", items[0], items[1]),
+        _ => format!(
+            "{}, and {}",
+            items[..items.len() - 1].join(", "),
+            items[items.len() - 1]
+        ),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct MermaidContract {
+    diagrams: Vec<MermaidContractDiagram>,
+}
+
+#[derive(serde::Deserialize)]
+struct MermaidContractDiagram {
+    label: String,
+    native_editor: String,
+    html_export: String,
+}
+
+#[derive(serde::Deserialize)]
+struct PerfBaselineContract {
+    fixture: PerfFixtureContract,
+    gates: Vec<PerfGateContract>,
+}
+
+#[derive(serde::Deserialize)]
+struct PerfFixtureContract {
+    name: String,
+    lines: usize,
+    constructs: Vec<String>,
+    excluded_constructs: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct PerfGateContract {
+    subsystem: String,
+    readme_label: Option<String>,
+    target_budget: String,
+    measurement_target: String,
+    enforced_gate: String,
+    enforced_in: String,
+    historical_sample: String,
+}
+
+#[test]
+fn markdown_support_table_matches_mermaid_capability_ledger() {
+    let ledger: MermaidContract =
+        serde_json::from_str(&read("contracts/conformance/mermaid_capabilities.json"))
+            .expect("parse contracts/conformance/mermaid_capabilities.json");
+    let native: Vec<String> = ledger
+        .diagrams
+        .iter()
+        .filter(|d| d.native_editor == "supported")
+        .map(|d| d.label.clone())
+        .collect();
+    let html: Vec<String> = ledger
+        .diagrams
+        .iter()
+        .filter(|d| d.html_export == "supported")
+        .map(|d| d.label.clone())
+        .collect();
+
+    let expected_mermaid_row = format!(
+        "| Mermaid | Supported {} rendered natively; {} diagrams rendered as zero-JavaScript sanitized inline SVG in HTML export; unsupported or malformed input stays visible as a fallback notice with preserved source |",
+        oxford_join(&native),
+        oxford_join(&html)
+    );
+
+    let block = extract_managed_block(&read("docs/markdown-support.md"), "markdown-support-table");
+    let actual_row = block
+        .lines()
+        .find(|line| line.starts_with("| Mermaid |"))
+        .expect("docs/markdown-support.md managed block must contain a Mermaid row");
+    assert_eq!(
+        actual_row, expected_mermaid_row,
+        "docs/markdown-support.md Mermaid row drifted from contracts/conformance/mermaid_capabilities.json — run `just sync-docs`"
+    );
+}
+
+#[test]
+fn performance_doc_and_readme_managed_blocks_match_baseline_manifest() {
+    let baseline: PerfBaselineContract =
+        serde_json::from_str(&read("contracts/perf/baseline.json"))
+            .expect("parse contracts/perf/baseline.json");
+
+    let mut expected_perf_table = vec![
+        "| Subsystem | Measurement Target | Enforced Gate | Enforced In | Historical Local Sample |"
+            .to_string(),
+        "|---|---|---|---|---|".to_string(),
+    ];
+    for g in &baseline.gates {
+        expected_perf_table.push(format!(
+            "| **{}** | {} | {} | {} | {} |",
+            g.subsystem, g.measurement_target, g.enforced_gate, g.enforced_in, g.historical_sample
+        ));
+    }
+    let perf_doc = read("docs/performance.md");
+    assert_eq!(
+        extract_managed_block(&perf_doc, "performance-budgets-table"),
+        expected_perf_table.join("\n"),
+        "docs/performance.md budgets table drifted from contracts/perf/baseline.json — run `just sync-docs`"
+    );
+
+    let expected_fixture_desc = format!(
+        "The Rust parser benchmark parses a synthetic {}-line Markdown document (`{}`) containing {} (it intentionally omits {}, which are covered by dedicated fixtures).",
+        format_with_commas(baseline.fixture.lines),
+        baseline.fixture.name,
+        oxford_join(&baseline.fixture.constructs),
+        oxford_join(&baseline.fixture.excluded_constructs),
+    );
+    assert_eq!(
+        extract_managed_block(&perf_doc, "performance-fixture-description"),
+        expected_fixture_desc,
+        "docs/performance.md fixture description drifted from contracts/perf/baseline.json — run `just sync-docs`"
+    );
+
+    let mut expected_readme_table = vec![
+        "| Measurement | Target Budget | Enforced Gate |".to_string(),
+        "| --- | --- | --- |".to_string(),
+    ];
+    for g in &baseline.gates {
+        if let Some(label) = &g.readme_label {
+            expected_readme_table.push(format!(
+                "| **{label}** | {} | {} |",
+                g.target_budget, g.enforced_gate
+            ));
+        }
+    }
+    assert_eq!(
+        extract_managed_block(&read("README.md"), "readme-performance-table"),
+        expected_readme_table.join("\n"),
+        "README.md performance table drifted from contracts/perf/baseline.json — run `just sync-docs`"
+    );
+}
+
+fn format_with_commas(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().rev().enumerate() {
+        if i > 0 && i % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}

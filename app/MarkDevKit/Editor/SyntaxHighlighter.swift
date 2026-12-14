@@ -92,7 +92,7 @@ public final class SyntaxHighlighter {
     /// with more fences than that starts a second pass warm where a smaller
     /// one starts warm throughout — which quietly turns a scaling test into a
     /// measurement of the cache instead of the code.
-    func removeAllCachedSpans() {
+    public func removeAllCachedSpans() {
         cache.removeAll()
         order.removeAll()
         cachedByteCost = 0
