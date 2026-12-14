@@ -807,6 +807,10 @@ pub fn layout(ir: &FlowchartIr) -> String {
         }
     }
 
+    if matches!(direction, FlowDirection::Lr | FlowDirection::Rl) {
+        sequence_disconnected_groups(ir, &mut rank);
+    }
+
     let max_rank = rank.iter().copied().max().unwrap_or(0);
     let mut layers: Vec<Vec<usize>> = vec![Vec::new(); max_rank + 1];
     for (i, &r) in rank.iter().enumerate() {
@@ -1139,6 +1143,68 @@ pub fn layout(ir: &FlowchartIr) -> String {
     svg.finish()
 }
 
+/// Gives each top-level subgraph of an LR/RL flowchart its own run of ranks
+/// when nothing links one group to another.
+///
+/// Ranks come from edges alone, so groups with no edges between them all
+/// start at rank 0 and share a layer — and a layer runs *across* the flow.
+/// A `flowchart LR` README map of sibling groups then draws as one tall
+/// column. Mermaid places those groups along the declared direction, and so
+/// did `MermaidSubgraphPack` on the BeautifulMermaid path; this is the same
+/// rule, applied before layout instead of after it. Groups follow
+/// declaration order (RL reverses the layers afterwards, which reverses
+/// them too). Any edge between two groups, or a node outside every group,
+/// leaves the edge-derived ranks alone: the edges already say where things go.
+fn sequence_disconnected_groups(ir: &FlowchartIr, rank: &mut [usize]) {
+    let subgraphs = &ir.subgraphs;
+    let mut group_of = Vec::with_capacity(ir.nodes.len());
+    for node in &ir.nodes {
+        let Some(sg) = node.subgraph else {
+            return;
+        };
+        group_of.push(top_level_subgraph(sg, subgraphs));
+    }
+    let endpoint_group = |ep: FlowEndpoint| match ep {
+        FlowEndpoint::Node(i) => group_of.get(i).copied(),
+        FlowEndpoint::Subgraph(sg) => Some(top_level_subgraph(sg, subgraphs)),
+    };
+    for edge in &ir.edges {
+        let from = endpoint_group(edge.from);
+        if from.is_none() || from != endpoint_group(edge.to) {
+            return;
+        }
+    }
+    let mut groups: Vec<usize> = group_of.clone();
+    groups.sort_unstable();
+    groups.dedup();
+    if groups.len() < 2 {
+        return;
+    }
+    let mut next = 0usize;
+    for group in groups {
+        let mut last = next;
+        for (i, &g) in group_of.iter().enumerate() {
+            if g == group {
+                rank[i] += next;
+                last = last.max(rank[i]);
+            }
+        }
+        next = last + 1;
+    }
+}
+
+fn top_level_subgraph(mut sg_idx: usize, subgraphs: &[FlowSubgraph]) -> usize {
+    let mut steps = 0usize;
+    while let Some(parent) = subgraphs[sg_idx].parent {
+        sg_idx = parent;
+        steps += 1;
+        if steps > subgraphs.len() {
+            break;
+        }
+    }
+    sg_idx
+}
+
 fn subgraph_depth(mut sg_idx: usize, subgraphs: &[FlowSubgraph]) -> usize {
     let mut depth = 0usize;
     while let Some(parent) = subgraphs[sg_idx].parent {
@@ -1249,5 +1315,116 @@ flowchart TB
         assert!(svg.contains("Integrations"));
         assert!(svg.contains("Manvi"));
         assert!(svg.contains("DevCouncil"));
+    }
+
+    /// A drawn rectangle as `(x, y, width, height)`.
+    type Rect = (f64, f64, f64, f64);
+
+    /// The root canvas size and every subgraph container's `(x, y, w, h)`,
+    /// in draw order, read back from the SVG the layout produced.
+    fn canvas_and_subgraphs(svg: &str) -> ((f64, f64), Vec<Rect>) {
+        fn attr(tag: &str, name: &str) -> f64 {
+            let key = format!(" {name}=\"");
+            let start = tag.find(&key).expect("attribute present") + key.len();
+            let end = start + tag[start..].find('"').expect("attribute closed");
+            tag[start..end].parse().expect("numeric attribute")
+        }
+        let root_end = svg.find('>').expect("root tag");
+        let root = &svg[..root_end];
+        let canvas = (attr(root, "width"), attr(root, "height"));
+        let rects = svg
+            .split("<rect")
+            .skip(1)
+            .map(|rest| &rest[..rest.find("/>").expect("rect closed")])
+            .filter(|tag| tag.contains(r#"class="md-subgraph""#))
+            .map(|tag| {
+                (
+                    attr(tag, "x"),
+                    attr(tag, "y"),
+                    attr(tag, "width"),
+                    attr(tag, "height"),
+                )
+            })
+            .collect();
+        (canvas, rects)
+    }
+
+    const DISCONNECTED_GROUPS: &str = "\
+    subgraph Work[\"Work Views\"]
+        WorkTab[\"Work: worktrees, PRs, remotes and verdicts\"]
+        Files[\"Files: IDE file explorer and code viewer\"]
+        Graph[\"Graph: canvas commit graph and lanes\"]
+        Diff[\"Diff: word-level diff and selective staging\"]
+    end
+    subgraph Inspect[\"Inspect Views\"]
+        Blame[\"Blame: line authorship and heatmap\"]
+        Coverage[\"Coverage: universal scanner and gutters\"]
+        Health[\"Health: vulnerabilities and Dependabot\"]
+        Storage[\"Storage: disk usage and history trends\"]
+    end
+    subgraph System[\"System and Ops\"]
+        Terminal[\"Terminal: isolated native PTY shell\"]
+        MANVI[\"MANVI: policy gate and local AI harness\"]
+        Reflog[\"Reflog: reference history log\"]
+    end
+";
+
+    #[test]
+    fn lr_lays_disconnected_subgraphs_out_along_the_flow() {
+        // With no edges every node is rank 0, so ranking alone stacks all
+        // three groups in one layer: a column, in a diagram that says LR.
+        let ir = parse(&format!("flowchart LR\n{DISCONNECTED_GROUPS}")).expect("parses");
+        let ((w, h), groups) = canvas_and_subgraphs(&layout(&ir));
+        assert_eq!(groups.len(), 3);
+        for pair in groups.windows(2) {
+            let (left, right) = (pair[0], pair[1]);
+            assert!(
+                left.0 + left.2 <= right.0,
+                "LR groups must sit side by side in declaration order: {left:?} then {right:?}"
+            );
+            assert!(
+                (left.1 - right.1).abs() < left.3.max(right.3),
+                "LR groups share a row: {left:?} vs {right:?}"
+            );
+        }
+        assert!(w > h, "flowchart LR must read wide, got {w} x {h}");
+    }
+
+    #[test]
+    fn rl_lays_disconnected_subgraphs_out_against_declaration_order() {
+        let ir = parse(&format!("flowchart RL\n{DISCONNECTED_GROUPS}")).expect("parses");
+        let ((w, h), groups) = canvas_and_subgraphs(&layout(&ir));
+        assert_eq!(groups.len(), 3);
+        for pair in groups.windows(2) {
+            let (first, second) = (pair[0], pair[1]);
+            assert!(
+                second.0 + second.2 <= first.0,
+                "RL places later groups to the left: {first:?} then {second:?}"
+            );
+        }
+        assert!(w > h, "flowchart RL must read wide, got {w} x {h}");
+    }
+
+    #[test]
+    fn linked_lr_subgraphs_keep_their_ranks() {
+        // A cross-group edge already orders the groups; the edge, not
+        // declaration order, decides who sits where.
+        let src = "\
+flowchart LR
+    subgraph Left[\"Left\"]
+        L1[L1]
+    end
+    subgraph Right[\"Right\"]
+        R1[R1]
+    end
+    R1 --> L1
+";
+        let ir = parse(src).expect("parses");
+        let (_, groups) = canvas_and_subgraphs(&layout(&ir));
+        let (left, right) = (groups[0], groups[1]);
+        assert!(
+            right.0 + right.2 <= left.0,
+            "R1 --> L1 puts Right first: Left {left:?}, Right {right:?}"
+        );
     }
 }
