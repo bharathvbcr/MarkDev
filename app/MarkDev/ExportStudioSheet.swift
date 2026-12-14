@@ -748,9 +748,7 @@ private struct ExportPreviewWebView: NSViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeNSView(context: Context) -> WKWebView {
-        let config = WKWebViewConfiguration()
-        config.websiteDataStore = .nonPersistent()
-        let webView = WKWebView(frame: .zero, configuration: config)
+        let webView = WKWebView(frame: .zero, configuration: ExportWebViewConfiguration.make())
         webView.navigationDelegate = context.coordinator
         webView.setValue(false, forKey: "drawsBackground")
         applyAppearance(to: webView)

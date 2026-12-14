@@ -12,6 +12,23 @@ import WebKit
 
 // MARK: - Light-Mode WebKit Printer & PDF Exporter
 
+/// The one configuration every export web view is built from: the live
+/// preview in the Export Studio and the off-screen printer alike.
+///
+/// Exported pages are documents, not applications. Standalone HTML is already
+/// script-free by its CSP, but a vault-site preview or a note's raw HTML
+/// reaching WebKit must not get to run script either, and the content-level
+/// switch holds whatever the page's own policy says.
+public enum ExportWebViewConfiguration {
+    @MainActor
+    public static func make() -> WKWebViewConfiguration {
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        configuration.defaultWebpagePreferences.allowsContentJavaScript = false
+        return configuration
+    }
+}
+
 @MainActor
 public final class WebKitDocumentPrinter: NSObject, WKNavigationDelegate {
     public static let shared = WebKitDocumentPrinter()
@@ -49,8 +66,7 @@ public final class WebKitDocumentPrinter: NSObject, WKNavigationDelegate {
         baseURL: URL?,
         paperSize: ExportPaperSize
     ) async throws -> WKWebView {
-        let config = WKWebViewConfiguration()
-        config.websiteDataStore = .nonPersistent()
+        let config = ExportWebViewConfiguration.make()
         let size = paperSize.sizeInPoints
         let webView = WKWebView(
             frame: NSRect(x: 0, y: 0, width: size.width, height: size.height),
