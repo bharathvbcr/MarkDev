@@ -47,7 +47,9 @@ final class PreviewViewController: NSViewController, QLPreviewingController {
                 try Task.checkCancellation()
                 preview.show(
                     markdown,
-                    directory: committedURL.deletingLastPathComponent())
+                    directory: committedURL.deletingLastPathComponent(),
+                    vaultRoot: nil,
+                    dialectPolicy: .obsidianVault)
             })
 
         do {

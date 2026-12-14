@@ -63,6 +63,7 @@ struct WorkspaceView: View {
     @AppStorage("shell.assistEngine") private var assistEngine: AssistEngine = .apple
     @AppStorage("shell.terminalHeight") private var storedTerminalHeight =
         Double(GlassTheme.terminal.preferred)
+    @State private var exportStudioContext: ExportStudioContext?
 
     private var terminalHeight: CGFloat {
         GlassTheme.terminal.clamping(CGFloat(storedTerminalHeight))
@@ -588,6 +589,14 @@ struct WorkspaceView: View {
                 respondToVaultTrash: { promptID, action in
                     closeReviews.respond(to: promptID, with: action)
                 })
+        }
+        .sheet(item: $exportStudioContext) { context in
+            ExportStudioSheet(
+                context: context,
+                hostWindow: windowForFocus,
+                onDismiss: { exportStudioContext = nil },
+                onError: { message in errorMessage = message },
+                choosePanelURL: { panel in await chooseExportPanelURL(panel) })
         }
         .alert(
             "Couldn’t Complete Action",
@@ -1467,6 +1476,8 @@ struct WorkspaceView: View {
                 prefetchOwner: ContentPrefetcher.Owner(id: pane.id),
                 documentDirectory: workspace.document(in: pane)?.url?
                     .deletingLastPathComponent(),
+                vaultRoot: workspace.vaultRoot,
+                dialectPolicy: .obsidianVault,
                 reveal: reveals[pane],
                 onParse: { parsed in
                     guard let current = workspace.document(in: pane) else { return }
@@ -3606,6 +3617,16 @@ struct WorkspaceView: View {
                 title: "Actual Size", symbol: "1.magnifyingglass",
                 kind: .action(.resetZoom), shortcut: "⌘0"),
             Command(
+                title: "Export and Publish…",
+                subtitle: "Configure and preview PDF, HTML, or Vault Website exports",
+                symbol: "square.and.arrow.up.on.square",
+                kind: .action(.exportStudio), shortcut: "⌥⌘E"),
+            Command(
+                title: "Export as PDF…",
+                subtitle: "Paginated light-mode PDF with paper size and margin presets",
+                symbol: "doc.richtext",
+                kind: .action(.exportPDF)),
+            Command(
                 title: "Export as HTML…",
                 subtitle: "A standalone page with pictures embedded",
                 symbol: "square.and.arrow.up",
@@ -3617,7 +3638,7 @@ struct WorkspaceView: View {
                 kind: .action(.previewInBrowser), shortcut: "⌥⌘P"),
             Command(
                 title: "Export Vault as Website…",
-                subtitle: "Every note as a linked HTML page, with an index",
+                subtitle: "Every note as a linked searchable static website",
                 symbol: "globe",
                 kind: .action(.exportVaultSite)),
             Command(
@@ -3632,6 +3653,21 @@ struct WorkspaceView: View {
                 symbol: "arrow.2.squarepath",
                 kind: .action(.replaceInVault),
                 shortcut: "⌥⇧⌘F"),
+            Command(
+                title: "Copy as Rich Text",
+                subtitle: "Copy formatted text for Mail, Notes, or Docs",
+                symbol: "doc.on.clipboard",
+                kind: .action(.copyAsRichText)),
+            Command(
+                title: "Copy as HTML",
+                subtitle: "Copy standalone script-free HTML markup",
+                symbol: "chevron.left.forwardslash.chevron.right",
+                kind: .action(.copyAsHTML)),
+            Command(
+                title: "Share…",
+                subtitle: "Send formatted note via macOS Share Sheet",
+                symbol: "square.and.arrow.up",
+                kind: .action(.shareDocument)),
             Command(
                 title: "Print…", symbol: "printer",
                 kind: .action(.printDocument), shortcut: "⌘P"),
@@ -3827,16 +3863,28 @@ struct WorkspaceView: View {
             editorSurfaces.surface(in: workspace.focusedPane)?.zoomOut()
         case .resetZoom:
             editorSurfaces.surface(in: workspace.focusedPane)?.resetZoom()
+        case .exportStudio:
+            openExportStudio(
+                initialTab: workspace.document(in: workspace.focusedPane) != nil
+                    ? .pdfAndPrint : .vaultWebsite)
+        case .exportPDF:
+            openExportStudio(initialTab: .pdfAndPrint)
         case .exportHTML:
-            exportHTML()
+            openExportStudio(initialTab: .standaloneHTML)
         case .previewInBrowser:
             previewInBrowser()
         case .exportVaultSite:
-            exportVaultSite()
+            openExportStudio(initialTab: .vaultWebsite)
         case .findInVault:
             openVaultSearch(query: nil, expandReplace: false)
         case .replaceInVault:
             openVaultSearch(query: nil, expandReplace: true)
+        case .copyAsRichText:
+            copyAsRichText()
+        case .copyAsHTML:
+            copyAsHTML()
+        case .shareDocument:
+            shareDocument()
         case .printDocument:
             printDocument()
         case .showWelcome:
@@ -4006,43 +4054,6 @@ struct WorkspaceView: View {
         }
     }
 
-    private func exportHTML() {
-        Task { @MainActor in await chooseHTMLExportDestination() }
-    }
-
-    private func chooseHTMLExportDestination() async {
-        guard let doc = workspace.document(in: workspace.focusedPane) else { return }
-        guard let window = windowForFocus else {
-            errorMessage = "The Export sheet needs an open document window."
-            return
-        }
-        guard window.attachedSheet == nil else {
-            errorMessage = "Finish the current dialog before exporting HTML."
-            return
-        }
-        guard let lease = beginNativePanel() else { return }
-        let savePanel = NSSavePanel()
-        savePanel.allowedContentTypes = [.html]
-        savePanel.nameFieldStringValue = (doc.url?.deletingPathExtension().lastPathComponent ?? "Untitled") + ".html"
-        let response = await savePanel.beginSheetModal(for: window)
-        guard nativePanelIsCurrent(lease) else { return }
-        finishNativePanel(lease)
-        guard response == .OK, let url = savePanel.url else { return }
-
-        let title = doc.url?.deletingPathExtension().lastPathComponent ?? "Document"
-        let baseDirectory = doc.url?.deletingLastPathComponent()
-        let vaultRoot = workspace.vaultRoot
-        do {
-            try await Task.detached(priority: .userInitiated) {
-                try HTMLExporter.write(
-                    markdown: doc.text, title: title, baseDirectory: baseDirectory,
-                    vaultRoot: vaultRoot, to: url)
-            }.value
-        } catch {
-            errorMessage = error.localizedDescription
-        }
-    }
-
     /// Renders the focused note to a private temporary file and hands it to
     /// the default browser. Rendering and file I/O stay off the window actor.
     private func previewInBrowser() {
@@ -4056,7 +4067,7 @@ struct WorkspaceView: View {
                 let url = try await Task.detached(priority: .userInitiated) {
                     try HTMLExporter.writeBrowserPreview(
                         markdown: markdown, title: title, baseDirectory: baseDirectory,
-                        vaultRoot: vaultRoot)
+                        vaultRoot: vaultRoot, dialectPolicy: .obsidianVault)
                 }.value
                 if !NSWorkspace.shared.open(url) {
                     errorMessage = "MarkDev could not open a browser for the preview."
@@ -4067,54 +4078,126 @@ struct WorkspaceView: View {
         }
     }
 
-    /// Asks for a folder, renders the whole vault into it off the window
-    /// actor, and opens the site's index in the default browser.
-    private func exportVaultSite() {
-        Task { @MainActor in await chooseVaultSiteDestination() }
+    private func openExportStudio(initialTab: ExportStudioTab) {
+        let doc = workspace.document(in: workspace.focusedPane)
+        let title = doc?.url?.deletingPathExtension().lastPathComponent ?? "Untitled"
+        exportStudioContext = ExportStudioContext(
+            initialTab: initialTab,
+            markdown: doc?.text,
+            documentTitle: title,
+            documentURL: doc?.url,
+            baseDirectory: doc?.url?.deletingLastPathComponent(),
+            vaultRoot: workspace.vaultRoot)
     }
 
-    private func chooseVaultSiteDestination() async {
-        guard let vaultRoot = workspace.vaultRoot else { return }
-        guard let window = windowForFocus else {
-            errorMessage = "The Export sheet needs an open vault window."
-            return
+    /// Presents an Export Studio save or open panel as a sheet, under the
+    /// window's native-panel lease, never as a nested modal run loop.
+    ///
+    /// The studio is itself a sheet on this window, and AppKit queues a second
+    /// sheet on a window until the first ends — so the panel goes on the
+    /// studio's own sheet window, where the reader is looking.
+    private func chooseExportPanelURL(_ panel: NSSavePanel) async -> URL? {
+        guard let host = windowForFocus else {
+            errorMessage = "Exporting needs an open document window."
+            return nil
         }
+        let window = host.attachedSheet ?? host
         guard window.attachedSheet == nil else {
-            errorMessage = "Finish the current dialog before exporting the vault."
+            errorMessage = "Finish the current dialog before exporting."
+            return nil
+        }
+        guard let lease = beginNativePanel() else { return nil }
+        defer { finishNativePanel(lease) }
+        let response = await panel.beginSheetModal(for: window)
+        guard nativePanelIsCurrent(lease), response == .OK else { return nil }
+        return panel.url
+    }
+
+    private func copyAsRichText() {
+        guard let doc = workspace.document(in: workspace.focusedPane) else { return }
+        let title = doc.url?.deletingPathExtension().lastPathComponent ?? "Document"
+        let config = HTMLExportConfiguration(
+            baseDirectory: doc.url?.deletingLastPathComponent(),
+            vaultRoot: workspace.vaultRoot,
+            theme: .light)
+        let markdown = doc.text
+        Task { @MainActor in
+            do {
+                try await HTMLExporter.copyAsRichText(
+                    markdown: markdown, title: title, configuration: config)
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func copyAsHTML() {
+        guard let doc = workspace.document(in: workspace.focusedPane) else { return }
+        let title = doc.url?.deletingPathExtension().lastPathComponent ?? "Document"
+        let config = HTMLExportConfiguration(
+            baseDirectory: doc.url?.deletingLastPathComponent(),
+            vaultRoot: workspace.vaultRoot)
+        let markdown = doc.text
+        Task { @MainActor in
+            do {
+                try await HTMLExporter.copyAsHTML(
+                    markdown: markdown, title: title, configuration: config)
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func shareDocument() {
+        guard let doc = workspace.document(in: workspace.focusedPane) else { return }
+        guard let anchorView = windowForFocus?.contentView ?? NSApp.keyWindow?.contentView else {
             return
         }
-        guard let lease = beginNativePanel() else { return }
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.canCreateDirectories = true
-        panel.allowsMultipleSelection = false
-        panel.prompt = "Export"
-        panel.message = "Choose a folder for the website. Each note becomes a page."
-        let response = await panel.beginSheetModal(for: window)
-        guard nativePanelIsCurrent(lease) else { return }
-        finishNativePanel(lease)
-        guard response == .OK, let output = panel.url else { return }
-
-        do {
-            let report = try await Task.detached(priority: .userInitiated) {
-                try HTMLExporter.exportVaultSite(vaultRoot: vaultRoot, to: output)
-            }.value
-            if !report.skipped.isEmpty || report.truncated {
-                errorMessage =
-                    "Exported \(report.pages) notes. "
-                    + (report.truncated ? "The vault had more notes than one export includes. " : "")
-                    + (report.skipped.isEmpty ? "" : "\(report.skipped.count) could not be exported.")
-            }
-            NSWorkspace.shared.open(report.indexURL)
-        } catch {
-            errorMessage = error.localizedDescription
-        }
+        let title = doc.url?.deletingPathExtension().lastPathComponent ?? "Document"
+        let config = HTMLExportConfiguration(
+            baseDirectory: doc.url?.deletingLastPathComponent(),
+            vaultRoot: workspace.vaultRoot,
+            theme: .light)
+        let items = WebKitDocumentPrinter.makeShareItems(
+            markdown: doc.text, title: title, configuration: config)
+        guard !items.isEmpty else { return }
+        let picker = NSSharingServicePicker(items: items)
+        let anchorRect = NSRect(
+            x: anchorView.bounds.midX, y: anchorView.bounds.maxY - 44, width: 1, height: 1)
+        picker.show(relativeTo: anchorRect, of: anchorView, preferredEdge: .minY)
     }
 
     private func printDocument() {
-        guard let surface = editorSurfaces.surface(in: workspace.focusedPane) else { return }
-        surface.printView(nil)
+        guard let doc = workspace.document(in: workspace.focusedPane) else { return }
+        let markdown = doc.text
+        let title = doc.url?.deletingPathExtension().lastPathComponent ?? "Document"
+        let baseDirectory = doc.url?.deletingLastPathComponent()
+        let vaultRoot = workspace.vaultRoot
+        let window = windowForFocus ?? NSApp.keyWindow
+        Task { @MainActor in
+            let config = HTMLExportConfiguration(
+                baseDirectory: baseDirectory,
+                vaultRoot: vaultRoot,
+                fileURLs: true,
+                remoteMedia: false,
+                theme: .light,
+                paperSize: .letter,
+                margins: .default)
+            do {
+                let html = try await Task.detached(priority: .userInitiated) {
+                    try HTMLExporter.render(
+                        markdown: markdown, title: title, configuration: config)
+                }.value
+                try await WebKitDocumentPrinter.shared.print(
+                    html: html,
+                    baseURL: baseDirectory ?? vaultRoot,
+                    paperSize: .letter,
+                    margins: .default,
+                    window: window)
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
     }
 
     /// Starts a proofreading pass and shows where its results will appear.

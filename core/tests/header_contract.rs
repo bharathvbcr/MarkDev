@@ -256,3 +256,47 @@ fn the_exemption_list_names_only_constants_that_still_exist() {
         );
     }
 }
+
+#[cfg(feature = "ffi")]
+#[test]
+fn options_structs_have_expected_abi_layout_and_header_declarations() {
+    use markdev::ffi::{HTMLRenderOptions, ParseOptions, SiteExportOptions};
+    use std::mem::{align_of, size_of};
+
+    // Pin size and alignment of every C options struct so layout changes
+    // cannot slip through unnoticed.
+    assert_eq!(size_of::<ParseOptions>(), 8);
+    assert_eq!(align_of::<ParseOptions>(), 4);
+
+    // Six pointer/length words, then u32 extensions + three u8 fields + one
+    // reserved u8: an 8-byte tail with no hidden padding.
+    assert_eq!(size_of::<HTMLRenderOptions>(), 6 * size_of::<usize>() + 8);
+    assert_eq!(align_of::<HTMLRenderOptions>(), align_of::<*const u8>());
+
+    assert_eq!(size_of::<SiteExportOptions>(), 8);
+    assert_eq!(align_of::<SiteExportOptions>(), 4);
+
+    let header = header();
+    for expected in [
+        "typedef struct MDParseOptions {",
+        "typedef struct MDHTMLRenderOptions {",
+        "typedef struct MDSiteExportOptions {",
+        "MDDIALECT_MODE_EXPLICIT",
+        "MDDIALECT_MODE_AUTO_DETECT_VAULT",
+        "MDFILE_ACCESS_UNRESTRICTED",
+        "MDFILE_ACCESS_VAULT",
+        "MDFILE_ACCESS_NONE",
+        "MDSYNTAX_EXT_STRICT_GFM",
+        "MDSYNTAX_EXT_OBSIDIAN_VAULT",
+        "md_detect_obsidian_vault(",
+    ] {
+        assert!(
+            header.contains(expected),
+            "generated markdev.h is missing `{expected}`"
+        );
+    }
+    assert!(
+        !header.contains("md_html_render_with_base"),
+        "removed positional API md_html_render_with_base must not remain in markdev.h"
+    );
+}

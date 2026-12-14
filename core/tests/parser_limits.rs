@@ -37,42 +37,45 @@ fn panic_on_rejection_parse_is_not_exported_to_untrusted_callers() {
 #[test]
 fn one_shot_parse_accepts_exactly_the_limit_and_rejects_plus_one() {
     let exact = vec![b'a'; MAX_DOCUMENT_BYTES];
-    let accepted = unsafe { md_parse(exact.as_ptr(), exact.len()) };
+    let accepted = unsafe { md_parse(exact.as_ptr(), exact.len(), ptr::null()) };
     assert!(!accepted.is_null());
     unsafe { md_free(accepted) };
 
     let oversized = vec![b'a'; MAX_DOCUMENT_BYTES + 1];
-    let rejected = unsafe { md_parse(oversized.as_ptr(), oversized.len()) };
+    let rejected = unsafe { md_parse(oversized.as_ptr(), oversized.len(), ptr::null()) };
     assert!(rejected.is_null(), "a +1 document must not be parsed");
 }
 
 #[test]
 fn parse_null_pointer_is_valid_only_for_empty_input() {
-    let empty = unsafe { md_parse(ptr::null(), 0) };
+    let empty = unsafe { md_parse(ptr::null(), 0, ptr::null()) };
     assert!(
         !empty.is_null(),
         "null plus zero is the canonical empty slice"
     );
     unsafe { md_free(empty) };
 
-    assert!(unsafe { md_parse(ptr::null(), 1) }.is_null());
+    assert!(unsafe { md_parse(ptr::null(), 1, ptr::null()) }.is_null());
 }
 
 #[test]
 fn incremental_construction_rejects_invalid_pairs_and_oversized_input() {
-    assert_eq!(md_abi_version(), 4);
+    assert_eq!(md_abi_version(), 5);
 
     let mut error = u8::MAX;
-    let empty = unsafe { md_document_new(ptr::null(), 0, &mut error) };
+    let empty = unsafe { md_document_new(ptr::null(), 0, ptr::null(), &mut error) };
     assert!(!empty.is_null());
     assert_eq!(error, PARSE_ERROR_NONE);
     unsafe { md_document_free(empty) };
 
-    assert!(unsafe { md_document_new(ptr::null(), 1, &mut error) }.is_null());
+    assert!(unsafe { md_document_new(ptr::null(), 1, ptr::null(), &mut error) }.is_null());
     assert_eq!(error, PARSE_ERROR_INVALID_INPUT);
 
     let oversized = vec![b'a'; MAX_DOCUMENT_BYTES + 1];
-    assert!(unsafe { md_document_new(oversized.as_ptr(), oversized.len(), &mut error) }.is_null());
+    assert!(unsafe {
+        md_document_new(oversized.as_ptr(), oversized.len(), ptr::null(), &mut error)
+    }
+    .is_null());
     assert_eq!(error, PARSE_ERROR_SOURCE_TOO_LARGE);
 }
 
@@ -80,7 +83,7 @@ fn incremental_construction_rejects_invalid_pairs_and_oversized_input() {
 fn incremental_plus_one_edit_is_rejected_without_mutating_the_document() {
     let exact = vec![b'a'; MAX_DOCUMENT_BYTES];
     let mut error = u8::MAX;
-    let document = unsafe { md_document_new(exact.as_ptr(), exact.len(), &mut error) };
+    let document = unsafe { md_document_new(exact.as_ptr(), exact.len(), ptr::null(), &mut error) };
     assert!(!document.is_null());
     assert_eq!(error, PARSE_ERROR_NONE);
     let before = unsafe { md_document_len_utf16(document) };
@@ -110,7 +113,8 @@ fn incremental_plus_one_edit_is_rejected_without_mutating_the_document() {
 #[test]
 fn incremental_replacement_pointer_pairs_and_utf8_are_rejected_atomically() {
     let source = b"plain prose";
-    let document = unsafe { md_document_new(source.as_ptr(), source.len(), ptr::null_mut()) };
+    let document =
+        unsafe { md_document_new(source.as_ptr(), source.len(), ptr::null(), ptr::null_mut()) };
     assert!(!document.is_null());
     let before = unsafe { md_document_len_utf16(document) };
 
@@ -314,9 +318,12 @@ fn nul_in_text_or_string_bearing_construct_rejects_the_whole_parse() {
         "```ru\0st\ncode\n```",
     ] {
         assert_eq!(parse_checked(source), Err(ParseError::InteriorNul));
-        assert!(unsafe { md_parse(source.as_ptr(), source.len()) }.is_null());
+        assert!(unsafe { md_parse(source.as_ptr(), source.len(), ptr::null()) }.is_null());
         let mut error = u8::MAX;
-        assert!(unsafe { md_document_new(source.as_ptr(), source.len(), &mut error) }.is_null());
+        assert!(
+            unsafe { md_document_new(source.as_ptr(), source.len(), ptr::null(), &mut error) }
+                .is_null()
+        );
         assert_eq!(error, PARSE_ERROR_INTERIOR_NUL);
     }
 }
@@ -325,7 +332,8 @@ fn nul_in_text_or_string_bearing_construct_rejects_the_whole_parse() {
 fn incremental_parser_rejections_preserve_the_complete_previous_state() {
     let source = b"[x](safe)";
     let mut error = u8::MAX;
-    let document = unsafe { md_document_new(source.as_ptr(), source.len(), &mut error) };
+    let document =
+        unsafe { md_document_new(source.as_ptr(), source.len(), ptr::null(), &mut error) };
     assert!(!document.is_null());
     assert_eq!(error, PARSE_ERROR_NONE);
     let before_length = unsafe { md_document_len_utf16(document) };
@@ -398,7 +406,7 @@ fn incremental_parser_rejections_preserve_the_complete_previous_state() {
 #[test]
 fn output_accessors_require_writable_count_or_length_pointers() {
     let source = b"[title](destination)";
-    let handle = unsafe { md_parse(source.as_ptr(), source.len()) };
+    let handle = unsafe { md_parse(source.as_ptr(), source.len(), ptr::null()) };
     assert!(!handle.is_null());
     assert!(unsafe { md_spans(handle, ptr::null_mut()) }.is_null());
     assert!(unsafe { md_markers(handle, ptr::null_mut()) }.is_null());
@@ -420,7 +428,8 @@ fn output_accessors_require_writable_count_or_length_pointers() {
     assert_eq!(length, 0);
     unsafe { md_free(handle) };
 
-    let document = unsafe { md_document_new(source.as_ptr(), source.len(), ptr::null_mut()) };
+    let document =
+        unsafe { md_document_new(source.as_ptr(), source.len(), ptr::null(), ptr::null_mut()) };
     assert!(!document.is_null());
     assert!(unsafe { md_document_spans(document, ptr::null_mut()) }.is_null());
     assert!(unsafe { md_document_markers(document, ptr::null_mut()) }.is_null());

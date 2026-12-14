@@ -342,6 +342,10 @@ targets:
       # Exercise the extension's actual authority boundary, not a test copy.
       - path: app/MarkDevQuickLook/QuickLookFileReader.swift
       - path: app/MarkDevKit/Core/BoundedRegularFileReader.swift
+      # Shared cross-surface Markdown conformance corpus (CommonMark, GFM, Obsidian).
+      - path: core/tests/fixtures/spec_corpus
+        buildPhase: resources
+        type: folder
     dependencies:
       - target: MarkDevKit
       # SwiftMath ships its math fonts in an SPM resource bundle, which

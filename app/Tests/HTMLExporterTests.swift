@@ -163,4 +163,99 @@ final class HTMLExporterTests: XCTestCase {
             }
         }
     }
+
+    func testConfiguredHTMLRenderSupportsRemoteMediaThemeAndPrintPresets() throws {
+        let config = HTMLExportConfiguration(
+            remoteMedia: true,
+            theme: .light,
+            paperSize: .a4,
+            margins: .narrow)
+        let html = try HTMLExporter.render(
+            markdown: "# Spec\n\n![Badge](https://img.shields.io/badge/build-passing-0969da)",
+            title: "Spec",
+            configuration: config)
+
+        XCTAssertTrue(html.contains("img-src 'self' data: file: https: http:;"))
+        XCTAssertTrue(html.contains("referrerpolicy=\"no-referrer\""))
+        XCTAssertTrue(html.contains("@page { size: A4; margin: 0.4in; }"))
+        XCTAssertFalse(html.contains("script-src"))
+    }
+
+    /// The configuration Export Studio passes is the one options surface, so
+    /// it carries the dialect as well — the default being the Obsidian one.
+    func testConfiguredRenderAndSiteExportCarryTheDialectPolicy() throws {
+        let source = "Keep ==hi== and %%hidden%%."
+        let obsidian = try HTMLExporter.render(
+            markdown: source, title: "D", configuration: HTMLExportConfiguration())
+        XCTAssertTrue(obsidian.contains("<mark>hi</mark>"))
+        let strict = try HTMLExporter.render(
+            markdown: source, title: "D",
+            configuration: HTMLExportConfiguration(dialectPolicy: .strictGFM))
+        XCTAssertFalse(strict.contains("<mark>"))
+        XCTAssertTrue(strict.contains("%%hidden%%"))
+
+        let root = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("MarkDevConfiguredDialect-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let vault = root.appendingPathComponent("Vault", isDirectory: true)
+        try FileManager.default.createDirectory(at: vault, withIntermediateDirectories: true)
+        try Data(source.utf8).write(to: vault.appendingPathComponent("index.md"))
+        let report = try HTMLExporter.exportVaultSite(
+            vaultRoot: vault, to: root.appendingPathComponent("Site", isDirectory: true),
+            configuration: SiteExportConfiguration(dialectPolicy: .strictGFM))
+        let page = try String(contentsOf: report.indexURL, encoding: .utf8)
+        XCTAssertFalse(page.contains("<mark>"))
+        XCTAssertTrue(page.contains("%%hidden%%"))
+
+        let roundTripped = try JSONDecoder().decode(
+            SiteExportConfiguration.self,
+            from: JSONEncoder().encode(SiteExportConfiguration(dialectPolicy: .autoDetectVault)))
+        XCTAssertEqual(roundTripped.dialectPolicy, .autoDetectVault)
+    }
+
+    func testConfiguredVaultSiteExportPreservesIndexAndEmitsSearchAndDiscoveryFiles() throws {
+        let root = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("MarkDevConfiguredSite-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let vault = root.appendingPathComponent("Vault", isDirectory: true)
+        let guides = vault.appendingPathComponent("Guides", isDirectory: true)
+        try FileManager.default.createDirectory(at: guides, withIntermediateDirectories: true)
+        try Data("# Custom Home\n\nSee [[Start]].".utf8)
+            .write(to: vault.appendingPathComponent("index.md"))
+        try Data("# Start\n\nBack to [[index]].".utf8)
+            .write(to: guides.appendingPathComponent("Start.md"))
+        let site = root.appendingPathComponent("Site", isDirectory: true)
+
+        let config = SiteExportConfiguration(
+            remoteMedia: true,
+            baseURL: "https://docs.example.com",
+            search: true)
+        let report = try HTMLExporter.exportVaultSite(
+            vaultRoot: vault, to: site, configuration: config)
+
+        XCTAssertEqual(report.pages, 2)
+        let indexHTML = try String(contentsOf: report.indexURL, encoding: .utf8)
+        XCTAssertTrue(indexHTML.contains("Custom Home"))
+        XCTAssertTrue(indexHTML.contains("script-src 'self'"))
+        XCTAssertTrue(
+            FileManager.default.fileExists(
+                atPath: site.appendingPathComponent("search-index.json").path))
+        XCTAssertTrue(
+            FileManager.default.fileExists(
+                atPath: site.appendingPathComponent("sitemap.xml").path))
+        XCTAssertTrue(
+            FileManager.default.fileExists(
+                atPath: site.appendingPathComponent("robots.txt").path))
+        XCTAssertTrue(
+            FileManager.default.fileExists(
+                atPath: site.appendingPathComponent("llms.txt").path))
+        XCTAssertTrue(
+            FileManager.default.fileExists(
+                atPath: site.appendingPathComponent("rss.xml").path))
+
+        let preview = try HTMLExporter.renderSitePreview(
+            vaultRoot: vault, configuration: config)
+        XCTAssertTrue(preview.contains("Custom Home"))
+        XCTAssertTrue(preview.contains("site-nav"))
+    }
 }

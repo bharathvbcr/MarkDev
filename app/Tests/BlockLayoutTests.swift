@@ -276,7 +276,9 @@ final class BlockLayoutTests: XCTestCase {
     }
 
     func testHighlightAndTagArePillsNotLineSlabs() throws {
-        let view = makeView("A ==hot== word and a #tag here\n")
+        let view = MarkdownTextView.make()
+        view.dialectPolicy = .obsidianVault
+        view.setMarkdown("A ==hot== word and a #tag here\n")
         let storage = try XCTUnwrap(view.textStorage)
         let text = view.markdown as NSString
         let hot = text.range(of: "hot")

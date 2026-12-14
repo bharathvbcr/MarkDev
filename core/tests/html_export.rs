@@ -1,6 +1,9 @@
 use std::path::PathBuf;
 
-use markdev::ffi::{md_html_bytes, md_html_free, md_html_render, md_html_render_with_base};
+use markdev::ffi::{
+    md_html_bytes, md_html_free, md_html_render, HTMLRenderOptions, DIALECT_MODE_EXPLICIT,
+    FILE_ACCESS_UNRESTRICTED, SYNTAX_EXT_OBSIDIAN_VAULT,
+};
 use markdev::html::{
     render_document, render_document_with_options, slugify, sniff_image, ExportOptions,
     HTMLExportError, LinkBase, MAX_EMBEDDED_IMAGE_BYTES, MAX_SOURCE_BYTES, MAX_TITLE_BYTES,
@@ -101,8 +104,15 @@ fn an_unbounded_title_cannot_expand_the_export_without_limit() {
 fn ffi_returns_length_delimited_utf8_and_rejects_invalid_input() {
     let source = "# FFI 🧪";
     let title = "Bridge";
-    let handle =
-        unsafe { md_html_render(source.as_ptr(), source.len(), title.as_ptr(), title.len()) };
+    let handle = unsafe {
+        md_html_render(
+            source.as_ptr(),
+            source.len(),
+            title.as_ptr(),
+            title.len(),
+            std::ptr::null(),
+        )
+    };
     assert!(!handle.is_null());
 
     let mut count = 0;
@@ -115,7 +125,15 @@ fn ffi_returns_length_delimited_utf8_and_rejects_invalid_input() {
     unsafe { md_html_free(handle) };
 
     let invalid = [0xff_u8];
-    let rejected = unsafe { md_html_render(invalid.as_ptr(), invalid.len(), std::ptr::null(), 0) };
+    let rejected = unsafe {
+        md_html_render(
+            invalid.as_ptr(),
+            invalid.len(),
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+        )
+    };
     assert!(rejected.is_null());
 }
 
@@ -340,18 +358,25 @@ fn ffi_with_base_embeds_images_and_empty_base_matches_plain_render() {
     let base = scratch.0.to_str().unwrap();
 
     let render = |base: &str| unsafe {
-        let handle = md_html_render_with_base(
+        let opts = HTMLRenderOptions {
+            base: base.as_ptr(),
+            base_len: base.len(),
+            vault: std::ptr::null(),
+            vault_len: 0,
+            output: std::ptr::null(),
+            output_len: 0,
+            extensions: SYNTAX_EXT_OBSIDIAN_VAULT,
+            dialect_mode: DIALECT_MODE_EXPLICIT,
+            file_access: FILE_ACCESS_UNRESTRICTED,
+            file_urls: false,
+            _reserved: 0,
+        };
+        let handle = md_html_render(
             source.as_ptr(),
             source.len(),
             title.as_ptr(),
             title.len(),
-            base.as_ptr(),
-            base.len(),
-            std::ptr::null(),
-            0,
-            std::ptr::null(),
-            0,
-            false,
+            &opts,
         );
         assert!(!handle.is_null());
         let mut count = 0;
@@ -367,19 +392,26 @@ fn ffi_with_base_embeds_images_and_empty_base_matches_plain_render() {
     assert_eq!(render(""), render_document(source, title).unwrap());
 
     let invalid = [0xff_u8];
+    let bad_opts = HTMLRenderOptions {
+        base: invalid.as_ptr(),
+        base_len: invalid.len(),
+        vault: std::ptr::null(),
+        vault_len: 0,
+        output: std::ptr::null(),
+        output_len: 0,
+        extensions: SYNTAX_EXT_OBSIDIAN_VAULT,
+        dialect_mode: DIALECT_MODE_EXPLICIT,
+        file_access: FILE_ACCESS_UNRESTRICTED,
+        file_urls: false,
+        _reserved: 0,
+    };
     let rejected = unsafe {
-        md_html_render_with_base(
+        md_html_render(
             source.as_ptr(),
             source.len(),
             title.as_ptr(),
             title.len(),
-            invalid.as_ptr(),
-            invalid.len(),
-            std::ptr::null(),
-            0,
-            std::ptr::null(),
-            0,
-            false,
+            &bad_opts,
         )
     };
     assert!(rejected.is_null());
@@ -1042,4 +1074,166 @@ gantt
     assert!(html.contains("rect [rgb(200, 220, 240)]"));
     assert!(html.contains("aria-label=\"Gantt chart with 2 tasks\""));
     assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+}
+
+#[test]
+fn dynamic_csp_allows_opt_in_remote_media_while_staying_script_free() {
+    let md = "![Badge](https://img.shields.io/badge/build-passing-0969da)";
+    let blocked = render_document(md, "Default").expect("default render");
+    assert!(blocked.contains("img-src 'self' data: file:;"));
+    assert!(blocked.contains("src=\"#\""));
+    assert!(
+        blocked.contains("data-withheld-src=\"https://img.shields.io/badge/build-passing-0969da\"")
+    );
+    assert!(!blocked.contains("script-src"));
+
+    let allowed = render_document_with_options(
+        md,
+        "Remote",
+        &ExportOptions {
+            remote_media: true,
+            ..Default::default()
+        },
+    )
+    .expect("remote media render");
+    assert!(allowed.contains("img-src 'self' data: file: https: http:;"));
+    assert!(allowed.contains("media-src 'self' data: file: https: http:;"));
+    assert!(allowed.contains("src=\"https://img.shields.io/badge/build-passing-0969da\""));
+    assert!(allowed.contains("referrerpolicy=\"no-referrer\""));
+    assert!(!allowed.contains("script-src"));
+    assert!(!allowed.to_ascii_lowercase().contains("<script"));
+}
+
+#[test]
+fn theme_and_print_page_options_emit_expected_css_and_preserve_light_print() {
+    use markdev::html::{ExportTheme, PrintMargins, PrintPaperSize};
+
+    let dark = render_document_with_options(
+        "# Print Test",
+        "Print",
+        &ExportOptions {
+            theme: ExportTheme::Dark,
+            paper_size: Some(PrintPaperSize::A4),
+            margins: Some(PrintMargins::Narrow),
+            ..Default::default()
+        },
+    )
+    .expect("dark render");
+    assert!(dark.contains("name=\"color-scheme\" content=\"dark\""));
+    assert!(dark.contains("@media screen { :root { color-scheme: dark;"));
+    assert!(dark.contains("@media print {"));
+    assert!(dark.contains("@page { size: A4; margin: 0.4in; }"));
+
+    let light = render_document_with_options(
+        "# Light Test",
+        "Light",
+        &ExportOptions {
+            theme: ExportTheme::Light,
+            paper_size: Some(PrintPaperSize::Letter),
+            margins: Some(PrintMargins::Wide),
+            ..Default::default()
+        },
+    )
+    .expect("light render");
+    assert!(light.contains("name=\"color-scheme\" content=\"light\""));
+    assert!(light.contains("@page { size: letter; margin: 1.1in; }"));
+}
+
+#[test]
+fn ffi_configured_html_render_honors_json_options_and_rejects_malformed_json() {
+    use markdev::ffi::md_html_render_configured;
+
+    let source = "![Badge](https://img.shields.io/badge/ok-green)";
+    let title = "Configured";
+    let config = r#"{"remote_media":true,"theme":"light","paper_size":"a4","margins":"narrow"}"#;
+    let handle = unsafe {
+        md_html_render_configured(
+            source.as_ptr(),
+            source.len(),
+            title.as_ptr(),
+            title.len(),
+            config.as_ptr(),
+            config.len(),
+        )
+    };
+    assert!(!handle.is_null());
+    let mut count = 0;
+    let bytes = unsafe { md_html_bytes(handle, &mut count) };
+    let html = std::str::from_utf8(unsafe { std::slice::from_raw_parts(bytes, count) }).unwrap();
+    assert!(html.contains("img-src 'self' data: file: https: http:;"));
+    assert!(html.contains("referrerpolicy=\"no-referrer\""));
+    assert!(html.contains("@page { size: A4; margin: 0.4in; }"));
+    assert!(!html.contains("script-src"));
+    unsafe { md_html_free(handle) };
+
+    let bad = "{not json";
+    let rejected = unsafe {
+        md_html_render_configured(
+            source.as_ptr(),
+            source.len(),
+            title.as_ptr(),
+            title.len(),
+            bad.as_ptr(),
+            bad.len(),
+        )
+    };
+    assert!(rejected.is_null());
+}
+
+/// The JSON options are the one surface Export Studio uses, so they must be
+/// able to say everything the C option structs can — the dialect included.
+/// Before, an unknown `dialect_policy` key was silently ignored and every
+/// configured render came out in the Obsidian dialect whatever was asked.
+#[test]
+fn ffi_configured_renders_honor_the_dialect_policy_and_refuse_unknown_bits() {
+    use markdev::ffi::md_html_render_configured;
+
+    let render = |config: &str| -> Option<String> {
+        let source = "Keep ==hi== and %%hidden%%.";
+        let handle = unsafe {
+            md_html_render_configured(
+                source.as_ptr(),
+                source.len(),
+                b"t".as_ptr(),
+                1,
+                config.as_ptr(),
+                config.len(),
+            )
+        };
+        if handle.is_null() {
+            return None;
+        }
+        let mut count = 0;
+        let bytes = unsafe { md_html_bytes(handle, &mut count) };
+        let html = std::str::from_utf8(unsafe { std::slice::from_raw_parts(bytes, count) })
+            .unwrap()
+            .to_owned();
+        unsafe { md_html_free(handle) };
+        Some(html)
+    };
+
+    let default = render("{}").expect("default render");
+    assert!(default.contains("<mark>hi</mark>"), "{default}");
+    assert!(!default.contains("%%hidden%%"), "{default}");
+
+    let strict =
+        render(r#"{"dialect_policy":{"mode":"explicit","extensions":0}}"#).expect("strict render");
+    assert!(!strict.contains("<mark>"), "{strict}");
+    assert!(strict.contains("==hi=="), "{strict}");
+    assert!(strict.contains("%%hidden%%"), "{strict}");
+
+    let obsidian = render(&format!(
+        r#"{{"dialect_policy":{{"mode":"explicit","extensions":{SYNTAX_EXT_OBSIDIAN_VAULT}}}}}"#
+    ))
+    .expect("obsidian render");
+    assert!(obsidian.contains("<mark>hi</mark>"), "{obsidian}");
+
+    assert!(
+        render(r#"{"dialect_policy":{"mode":"explicit","extensions":262144}}"#).is_none(),
+        "unknown extension bits must be refused, not truncated"
+    );
+    assert!(
+        render(r#"{"dialect_policy":{"mode":"sometimes"}}"#).is_none(),
+        "an unknown mode must be refused"
+    );
 }

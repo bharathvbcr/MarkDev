@@ -63,14 +63,22 @@ public final class MarkdownPreviewController {
     /// Decoding falls back to Latin-1 rather than failing: a note saved by an
     /// older tool is still worth previewing, and Quick Look's alternative is a
     /// blank panel with no explanation.
-    public func load(contentsOf url: URL) throws {
+    public func load(
+        contentsOf url: URL,
+        vaultRoot: URL? = nil,
+        dialectPolicy: MarkdownDialectPolicy = .obsidianVault
+    ) throws {
         let data = try NoteTextCache.shared.read(
             url, maximumBytes: MarkdownReadLimits.maximumPreviewBytes)
         let markdown =
             String(data: data, encoding: .utf8)
             ?? String(data: data, encoding: .isoLatin1)
             ?? ""
-        show(markdown, directory: url.deletingLastPathComponent())
+        show(
+            markdown,
+            directory: url.deletingLastPathComponent(),
+            vaultRoot: vaultRoot,
+            dialectPolicy: dialectPolicy)
     }
     #endif
 
@@ -86,10 +94,18 @@ public final class MarkdownPreviewController {
         contains bytes that are not text.
         """
 
-    /// Previews `markdown`, resolving relative image paths against `directory`.
-    public func show(_ markdown: String, directory: URL?) {
-        // Set first: every embedded image resolves against it, and setting it
-        // afterwards would invalidate the layout that was just built.
+    /// Previews `markdown`, resolving relative image paths against `directory`
+    /// and dialect rules from `dialectPolicy` / `vaultRoot`.
+    public func show(
+        _ markdown: String,
+        directory: URL?,
+        vaultRoot: URL? = nil,
+        dialectPolicy: MarkdownDialectPolicy = .obsidianVault
+    ) {
+        // Set first: dialect rules and embedded images resolve against these,
+        // and setting them afterwards would reparse or invalidate the layout.
+        textView.vaultRoot = vaultRoot
+        textView.dialectPolicy = dialectPolicy
         textView.documentDirectory = directory
         if !textView.setMarkdown(markdown) {
             // `load` already goes out of its way to avoid "a blank panel with
@@ -102,6 +118,8 @@ public final class MarkdownPreviewController {
             // pointing at the refused file's folder, a relative path in the
             // notice would resolve against a stranger's documents.
             textView.documentDirectory = nil
+            textView.vaultRoot = nil
+            textView.dialectPolicy = .strictGFM
             textView.setMarkdown(Self.refusalNotice)
         }
         textView.setSelectedRange(NSRange(location: 0, length: 0))

@@ -2,7 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
-use markdev::site::{export_site, SiteExportError};
+use markdev::html::{DialectPolicy, SyntaxExtensions};
+use markdev::site::{export_site, SiteExportError, SiteExportOptions};
 
 struct Scratch(PathBuf);
 
@@ -62,7 +63,7 @@ fn every_note_becomes_a_page_linked_to_the_others() {
     vault.write(".trash/Old.md", b"hidden");
     let out = vault.0.join("_site");
 
-    let report = export_site(&vault.0, &out).unwrap();
+    let report = export_site(&vault.0, &out, &SiteExportOptions::default()).unwrap();
     assert_eq!(report.pages, 3, "{report:?}");
     assert!(report.skipped.is_empty());
     assert!(!report.truncated);
@@ -102,7 +103,7 @@ fn the_site_cannot_overwrite_the_vault() {
     let vault = Scratch::new("self");
     vault.write("Note.md", b"x");
     assert_eq!(
-        export_site(&vault.0, &vault.0),
+        export_site(&vault.0, &vault.0, &SiteExportOptions::default()),
         Err(SiteExportError::OutputIsVault)
     );
 }
@@ -112,9 +113,9 @@ fn a_second_export_replaces_pages_in_place() {
     let vault = Scratch::new("again");
     vault.write("Note.md", b"First");
     let out = vault.0.join("site");
-    export_site(&vault.0, &out).unwrap();
+    export_site(&vault.0, &out, &SiteExportOptions::default()).unwrap();
     vault.write("Note.md", b"Second");
-    let report = export_site(&vault.0, &out).unwrap();
+    let report = export_site(&vault.0, &out, &SiteExportOptions::default()).unwrap();
     assert_eq!(report.pages, 1);
     let page = read(&out.join("Note.html"));
     assert!(page.contains("Second") && !page.contains("First"));
@@ -169,7 +170,7 @@ fn site_export_confines_reads_to_vault_root_and_does_not_embed_outside_files() {
     vault.write("Note.md", note_content.as_bytes());
 
     let out = scratch.0.join("site");
-    let report = export_site(&vault.0, &out).unwrap();
+    let report = export_site(&vault.0, &out, &SiteExportOptions::default()).unwrap();
     assert_eq!(report.pages, 2);
 
     let html = read(&out.join("Note.html"));
@@ -258,7 +259,7 @@ fn site_export_wraps_linked_svgs_in_csp_protected_html_pages() {
     );
 
     let out = scratch.0.join("site");
-    let report = export_site(&vault.0, &out).unwrap();
+    let report = export_site(&vault.0, &out, &SiteExportOptions::default()).unwrap();
     assert_eq!(report.pages, 1);
 
     let home = read(&out.join("Home.html"));
@@ -329,7 +330,7 @@ fn vault_site_export_renders_mermaid_as_inline_svg_with_source_disclosure() {
     );
 
     let out = scratch.0.join("site");
-    let report = export_site(&vault.0, &out).unwrap();
+    let report = export_site(&vault.0, &out, &SiteExportOptions::default()).unwrap();
     assert_eq!(report.pages, 1);
 
     let html = read(&out.join("Architecture.html"));
@@ -338,4 +339,605 @@ fn vault_site_export_renders_mermaid_as_inline_svg_with_source_disclosure() {
     assert!(html.contains("<details class=\"mermaid-source\">"));
     assert!(html.contains("default-src 'none'"));
     assert!(!html.to_ascii_lowercase().contains("<script"));
+}
+
+#[test]
+fn site_export_preserves_index_md_bundles_assets_and_emits_nav_backlinks_search_and_discovery() {
+    use markdev::site::{export_site, render_site_preview_page, SiteExportOptions, SiteHomePage};
+
+    let scratch = Scratch::new("full-site");
+    let outside = scratch.0.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("secret.pdf"), b"%PDF-1.4 SECRET").unwrap();
+
+    let vault_dir = scratch.0.join("docs-vault");
+    std::fs::create_dir_all(&vault_dir).unwrap();
+    let vault = Scratch(vault_dir);
+    vault.write(
+        "index.md",
+        b"# MarkDev Documentation Vault\n\nCustom homepage.\n\n![Badge](https://img.shields.io/badge/build-passing-0969da)\n\nSee [[Getting Started]] and [Spec](assets/spec.pdf) and ![Audio](assets/demo.mp3) and [Outside](../outside/secret.pdf).\n",
+    );
+    vault.write(
+        "guides/Getting Started.md",
+        b"# Getting Started\n\nReturn to [[index|Overview]] or see [[CLI Commands]].\n",
+    );
+    vault.write(
+        "api/CLI Commands.md",
+        b"# CLI Commands\n\nBack to [[index|Overview]].\n",
+    );
+    vault.write("assets/spec.pdf", b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n");
+    vault.write("assets/demo.mp3", b"ID3\x03\x00\x00\x00\x00\x00\x00");
+
+    let out = scratch.0.join("site-out");
+    let opts = SiteExportOptions {
+        remote_media: true,
+        base_url: Some("https://docs.example.com/".to_owned()),
+        home_page: SiteHomePage::PreserveIndex,
+        copy_assets: true,
+        navigation: true,
+        backlinks: true,
+        search: true,
+        sitemap: true,
+        robots: true,
+        llms_txt: true,
+        rss: true,
+        ..Default::default()
+    };
+
+    let report = export_site(&vault.0, &out, &opts).unwrap();
+    assert_eq!(report.pages, 3);
+    assert_eq!(report.copied_assets, 2);
+    assert!(report.skipped.is_empty());
+
+    // 1. Custom index.md is preserved (not clobbered by directory listing)
+    let index_html = read(&out.join("index.html"));
+    assert!(index_html.contains("MarkDev Documentation Vault"));
+    assert!(index_html.contains("Custom homepage."));
+    // 2. Remote media allowed when opted in, with no-referrer
+    assert!(index_html.contains("img-src 'self' data: file: https: http:;"));
+    assert!(index_html.contains("referrerpolicy=\"no-referrer\""));
+    // 3. CSP allows only 'self' scripts, never 'unsafe-inline'
+    assert!(index_html.contains("script-src 'self'; connect-src 'self';"));
+    assert!(!index_html.contains("script-src 'unsafe-inline'"));
+    assert!(index_html.contains("<script src=\"search-index.js\" defer></script>"));
+    assert!(index_html.contains("<script src=\"search.js\" defer></script>"));
+    // 4. Folder navigation and backlinks
+    assert!(index_html.contains("<nav class=\"site-nav\""));
+    assert!(index_html.contains("<details class=\"site-nav-folder\" open>"));
+    assert!(index_html.contains("<section class=\"site-backlinks\""));
+    assert!(index_html.contains("Getting Started"));
+    assert!(index_html.contains("CLI Commands"));
+    // 5. Bundled PDF & audio assets inside output/ with local relative hrefs
+    assert!(out.join("assets/spec.pdf").exists());
+    assert!(out.join("assets/demo.mp3").exists());
+    assert!(index_html.contains("href=\"assets/spec.pdf\""));
+    assert!(index_html.contains("src=\"assets/demo.mp3\""));
+    // Outside-vault PDF must NOT be copied
+    assert!(!out.join("secret.pdf").exists());
+    assert!(!out.join("outside/secret.pdf").exists());
+
+    // Nested page has `../` root prefix for scripts, nav, and backlinks
+    let guide_html = read(&out.join("guides/Getting Started.html"));
+    assert!(guide_html.contains("data-site-root=\"../\""));
+    assert!(guide_html.contains("<script src=\"../search.js\" defer></script>"));
+    assert!(guide_html.contains("href=\"../index.html\""));
+
+    // 6. Search files
+    let search_json = read(&out.join("search-index.json"));
+    let parsed: serde_json::Value = serde_json::from_str(&search_json).expect("valid JSON");
+    let arr = parsed.as_array().expect("array of search entries");
+    assert_eq!(arr.len(), 3);
+    assert!(out.join("search-index.js").exists());
+    assert!(out.join("search.js").exists());
+
+    // 7. Discovery files with normalized base URL
+    let sitemap = read(&out.join("sitemap.xml"));
+    assert!(sitemap.contains("<loc>https://docs.example.com/index.html</loc>"));
+    assert!(sitemap.contains("<loc>https://docs.example.com/guides/Getting%20Started.html</loc>"));
+
+    let robots = read(&out.join("robots.txt"));
+    assert!(robots.contains("User-agent: *"));
+    assert!(robots.contains("Sitemap: https://docs.example.com/sitemap.xml"));
+
+    let llms = read(&out.join("llms.txt"));
+    assert!(llms.contains("# docs-vault"));
+    assert!(llms.contains("https://docs.example.com/index.html"));
+
+    let rss = read(&out.join("rss.xml"));
+    assert!(rss.contains("<rss version=\"2.0\">"));
+    assert!(rss.contains("<link>https://docs.example.com</link>"));
+    assert!(rss.contains("<title>MarkDev Documentation Vault</title>"));
+
+    // 8. In-memory site preview works without writing files
+    let preview = render_site_preview_page(&vault.0, None, &opts).unwrap();
+    assert!(preview.contains("MarkDev Documentation Vault"));
+    assert!(preview.contains("class=\"site-nav\""));
+    assert!(preview.contains("id=\"markdev-search-input\""));
+    assert!(!preview.contains("<script"));
+}
+
+#[cfg(feature = "ffi")]
+#[test]
+fn ffi_site_export_and_preview_configured_work_end_to_end() {
+    use markdev::ffi::{
+        md_html_bytes, md_html_free, md_site_export_configured, md_site_preview_configured,
+    };
+
+    let scratch = Scratch::new("ffi-site");
+    let vault = Scratch(scratch.0.join("vault"));
+    std::fs::create_dir_all(&vault.0).unwrap();
+    vault.write("index.md", b"# Home\n\nWelcome to [[Guide]].");
+    vault.write("Guide.md", b"# Guide\n\nBack to [[index]].");
+    let out = scratch.0.join("out");
+
+    let vault_s = vault.0.to_string_lossy();
+    let out_s = out.to_string_lossy();
+    let config =
+        r#"{"base_url":"https://example.org","search":true,"navigation":true,"backlinks":true}"#;
+
+    let handle = unsafe {
+        md_site_export_configured(
+            vault_s.as_ptr(),
+            vault_s.len(),
+            out_s.as_ptr(),
+            out_s.len(),
+            config.as_ptr(),
+            config.len(),
+        )
+    };
+    assert!(!handle.is_null());
+    let mut len = 0;
+    let ptr = unsafe { md_html_bytes(handle, &mut len) };
+    let json_str = std::str::from_utf8(unsafe { std::slice::from_raw_parts(ptr, len) }).unwrap();
+    let val: serde_json::Value = serde_json::from_str(json_str).unwrap();
+    assert_eq!(val["pages"], 2);
+    unsafe { md_html_free(handle) };
+
+    assert!(out.join("search-index.json").exists());
+    assert!(out.join("sitemap.xml").exists());
+
+    let preview_handle = unsafe {
+        md_site_preview_configured(
+            vault_s.as_ptr(),
+            vault_s.len(),
+            std::ptr::null(),
+            0,
+            config.as_ptr(),
+            config.len(),
+        )
+    };
+    assert!(!preview_handle.is_null());
+    let mut plen = 0;
+    let pptr = unsafe { md_html_bytes(preview_handle, &mut plen) };
+    let preview_html =
+        std::str::from_utf8(unsafe { std::slice::from_raw_parts(pptr, plen) }).unwrap();
+    assert!(preview_html.contains("Welcome to"));
+    assert!(preview_html.contains("site-nav"));
+    unsafe { md_html_free(preview_handle) };
+}
+
+/// An attachment the vault reaches only through a symlink pointing outside it
+/// is not the vault's to publish — even when a note links to it by name, which
+/// is the only way it would ever be considered for copying at all.
+#[test]
+fn site_export_copies_pdf_audio_and_video_attachments_but_never_a_symlink_escaping_the_vault() {
+    let scratch = Scratch::new("site-assets");
+    let outside = scratch.0.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    let outside_pdf = outside.join("secret.pdf");
+    std::fs::write(&outside_pdf, b"%PDF-1.4 SECRET-OUTSIDE").unwrap();
+
+    let vault_dir = scratch.0.join("vault");
+    std::fs::create_dir_all(&vault_dir).unwrap();
+    let vault = Scratch(vault_dir);
+    vault.write("docs/spec.pdf", b"%PDF-1.4 INSIDE-SPEC");
+    vault.write("media/clip.mp3", b"ID3-AUDIO-BYTES");
+    vault.write("media/demo.mp4", b"FTYP-VIDEO-BYTES");
+    vault.write(
+        "Home.md",
+        b"# Media\n\n![[spec.pdf]]\n\n![[clip.mp3]]\n\n![[demo.mp4]]\n\n[Read Spec](docs/spec.pdf)\n\n\
+          [Escape](docs/escaping.pdf)\n\n![[escaping.pdf]]\n",
+    );
+    vault.write(
+        "Sub/Nested.md",
+        b"# Nested\n\n![[spec.pdf]]\n\n[Escape again](../docs/escaping.pdf)\n",
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(&outside_pdf, vault.0.join("docs/escaping.pdf")).unwrap();
+    }
+
+    let out = scratch.0.join("site");
+    let report = export_site(&vault.0, &out, &SiteExportOptions::default()).unwrap();
+    assert_eq!(report.pages, 2);
+    assert_eq!(
+        report.copied_assets, 3,
+        "only the three in-vault attachments"
+    );
+
+    assert_eq!(
+        std::fs::read(out.join("docs/spec.pdf")).unwrap(),
+        b"%PDF-1.4 INSIDE-SPEC"
+    );
+    assert_eq!(
+        std::fs::read(out.join("media/clip.mp3")).unwrap(),
+        b"ID3-AUDIO-BYTES"
+    );
+    assert_eq!(
+        std::fs::read(out.join("media/demo.mp4")).unwrap(),
+        b"FTYP-VIDEO-BYTES"
+    );
+    assert!(
+        !out.join("docs/escaping.pdf").exists(),
+        "a referenced symlink escaping the vault must not be copied into output"
+    );
+    let mut stack = vec![out.clone()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                let bytes = std::fs::read(&path).unwrap();
+                assert!(
+                    !bytes.windows(14).any(|w| w == b"SECRET-OUTSIDE"),
+                    "outside bytes leaked into {}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    let home = read(&out.join("Home.html"));
+    assert!(
+        home.contains("href=\"docs/spec.pdf\""),
+        "Home PDF link: {home}"
+    );
+    assert!(
+        home.contains("src=\"media/clip.mp3\""),
+        "Home audio embed: {home}"
+    );
+}
+
+/// The golden fixture is the default feature set's output — the vault's code
+/// fences are highlighted only with `highlight` — so it, and the helpers that
+/// build it, are compiled under exactly that feature set.
+#[cfg(all(feature = "highlight", feature = "mathml", feature = "mermaid"))]
+mod golden {
+    use super::*;
+
+    /// FNV-1a over the bytes: a stable, dependency-free fingerprint for the
+    /// golden comparison below. `DefaultHasher` is not guaranteed stable across
+    /// Rust releases, so it cannot back a committed fixture.
+    fn fnv1a64(bytes: &[u8]) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        hash
+    }
+
+    /// Every file under `root`, hidden ones included, as
+    /// `relative-path<TAB>length<TAB>fnv1a64` lines in path order — so a leftover
+    /// staging folder or temporary file shows up as a difference too.
+    fn site_fingerprint(root: &Path) -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                if entry.file_type().unwrap().is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                let bytes = std::fs::read(&path).unwrap();
+                let relative = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                lines.push(format!(
+                    "{relative}\t{}\t{:016x}",
+                    bytes.len(),
+                    fnv1a64(&bytes)
+                ));
+            }
+        }
+        lines.sort();
+        lines
+    }
+
+    /// A moderate vault: nested folders, wikilinks and Markdown links in both
+    /// directions, frontmatter titles, an `index.md` and a `README.md`, copied
+    /// attachments, an SVG and code. Modification times are pinned, because they
+    /// reach `sitemap.xml` and `rss.xml`.
+    fn write_golden_vault(vault: &Path) {
+        let write = |name: &str, bytes: &[u8]| {
+            let path = vault.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+        };
+        write(
+            "index.md",
+            b"# Golden Vault\n\nStart at [[README]] or [[Topic 0]].\n\n[Spec](assets/spec.pdf)\n",
+        );
+        write(
+            "README.md",
+            b"---\ntitle: Read Me First\n---\n\n# Readme\n\nSee [[index|Home]] and [[Topic 3]].\n",
+        );
+        write("assets/spec.pdf", b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n");
+        write("assets/clip.mp3", b"ID3\x03\x00\x00\x00\x00\x00\x00");
+        write(
+            "assets/mark.svg",
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\"/></svg>",
+        );
+        for i in 0..60 {
+            let folder = ["", "guides/", "api/", "guides/deep/"][i % 4];
+            let next = (i + 1) % 60;
+            let previous = (i + 59) % 60;
+            let body = format!(
+                "# Topic {i}\n\nThis is topic {i} in the golden vault, with **bold**, `code`, and ==highlight==.\n\n\
+                 ## Links\n\nNext: [[Topic {next}]]. Previous: [[Topic {previous}|the one before]].\n\n\
+                 - item one\n- item two with [Spec](/assets/spec.pdf)\n\n\
+                 ```rust\nfn topic_{i}() -> u32 {{ {i} }}\n```\n\n\
+                 ![[clip.mp3]]\n\n![mark](/assets/mark.svg)\n\n> [!NOTE]\n> Callout in topic {i}.\n"
+            );
+            write(&format!("{folder}Topic {i}.md"), body.as_bytes());
+        }
+        let pinned = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_767_225_600);
+        let mut stack = vec![vault.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_dir() {
+                    stack.push(entry.path());
+                } else {
+                    std::fs::File::options()
+                        .write(true)
+                        .open(entry.path())
+                        .unwrap()
+                        .set_modified(pinned)
+                        .unwrap();
+                }
+            }
+        }
+    }
+
+    /// The site a moderate vault exports to is pinned byte for byte, for each
+    /// home-page strategy. Regenerate the fixture only for an intended output
+    /// change: `MARKDEV_BLESS_SITE_GOLDEN=1 cargo test --test site_export`.
+    #[test]
+    fn site_export_of_a_moderate_vault_matches_the_golden_fingerprint() {
+        use markdev::site::{export_site, SiteExportOptions, SiteHomePage};
+
+        let scratch = Scratch::new("golden");
+        let vault = scratch.0.join("Golden Vault");
+        write_golden_vault(&vault);
+
+        let mut actual = Vec::new();
+        for (label, home_page) in [
+            ("preserve-index", SiteHomePage::PreserveIndex),
+            ("generate-directory", SiteHomePage::GenerateDirectory),
+            ("redirect-to-readme", SiteHomePage::RedirectToReadme),
+        ] {
+            let out = scratch.0.join(format!("site-{label}"));
+            let options = SiteExportOptions {
+                base_url: Some("https://golden.example.com".to_owned()),
+                home_page,
+                search: true,
+                ..Default::default()
+            };
+            let report = export_site(&vault, &out, &options).unwrap();
+            assert!(report.skipped.is_empty(), "{label}: {:?}", report.skipped);
+            actual.push(format!(
+                "[{label}] pages={} assets={}",
+                report.pages, report.copied_assets
+            ));
+            actual.extend(site_fingerprint(&out));
+        }
+        let actual = actual.join("\n") + "\n";
+
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/site_export_golden.txt");
+        if std::env::var_os("MARKDEV_BLESS_SITE_GOLDEN").is_some() {
+            std::fs::write(&fixture, &actual).unwrap();
+        }
+        let expected = read(&fixture);
+        assert_eq!(
+            actual, expected,
+            "site output drifted from the golden fingerprint"
+        );
+    }
+}
+
+#[test]
+fn site_export_auto_detect_is_opt_in_and_never_climbs_to_a_parent_dot_obsidian() {
+    let scratch = Scratch::new("dialect-auto");
+    let outer = scratch.0.join("outer_obsidian");
+    let plain_child = outer.join("plain_docs");
+    std::fs::create_dir_all(outer.join(".obsidian")).unwrap();
+    std::fs::create_dir_all(&plain_child).unwrap();
+
+    let probe = b"Keep %%hidden%% and ==hi== and #tag and [[Wiki]].\n";
+    std::fs::write(plain_child.join("README.md"), probe).unwrap();
+
+    // Opted-in AutoDetectVault does NOT climb to `outer/.obsidian`.
+    let out_strict = scratch.0.join("site_strict");
+    let report = export_site(
+        &plain_child,
+        &out_strict,
+        &SiteExportOptions {
+            dialect_policy: DialectPolicy::AutoDetectVault,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(report.pages, 1);
+    let strict_html = read(&out_strict.join("README.html"));
+    assert!(strict_html.contains("%%hidden%%"), "{strict_html}");
+    assert!(strict_html.contains("==hi=="), "{strict_html}");
+    assert!(!strict_html.contains("<mark>"), "{strict_html}");
+    assert!(!strict_html.contains("class=\"tag\""), "{strict_html}");
+    assert!(strict_html.contains("[[Wiki]]"), "{strict_html}");
+
+    // Explicit Obsidian override enables Obsidian extensions even without `.obsidian`.
+    let out_explicit_obsidian = scratch.0.join("site_explicit_obsidian");
+    export_site(
+        &plain_child,
+        &out_explicit_obsidian,
+        &SiteExportOptions {
+            dialect_policy: DialectPolicy::Explicit(SyntaxExtensions::obsidian_vault()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let obsidian_html = read(&out_explicit_obsidian.join("README.html"));
+    assert!(!obsidian_html.contains("%%hidden%%"), "{obsidian_html}");
+    assert!(obsidian_html.contains("<mark>hi</mark>"), "{obsidian_html}");
+    assert!(obsidian_html.contains("class=\"tag\""), "{obsidian_html}");
+
+    // Explicit strict GFM override suppresses Obsidian extensions even inside a `.obsidian` vault.
+    std::fs::write(outer.join("Note.md"), probe).unwrap();
+    let out_explicit_strict = scratch.0.join("site_explicit_strict");
+    export_site(
+        &outer,
+        &out_explicit_strict,
+        &SiteExportOptions {
+            dialect_policy: DialectPolicy::Explicit(SyntaxExtensions::strict_gfm()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let forced_strict = read(&out_explicit_strict.join("Note.html"));
+    assert!(forced_strict.contains("%%hidden%%"), "{forced_strict}");
+    assert!(!forced_strict.contains("<mark>"), "{forced_strict}");
+}
+
+/// A folder of notes is an Obsidian vault to every other surface whether or
+/// not it carries `.obsidian`, so the site must render it as one too:
+/// auto-detection is opt-in, and a default that silently fell back to strict
+/// GFM published every `[[link]]` as literal brackets.
+#[test]
+fn site_export_defaults_to_the_obsidian_dialect_in_a_folder_without_dot_obsidian() {
+    assert_eq!(
+        SiteExportOptions::default().dialect_policy,
+        DialectPolicy::Explicit(SyntaxExtensions::obsidian_vault())
+    );
+
+    let scratch = Scratch::new("dialect-default");
+    let vault = Scratch(scratch.0.join("plain"));
+    std::fs::create_dir_all(&vault.0).unwrap();
+    vault.write(
+        "Home.md",
+        b"Keep %%hidden%% and ==hi== and #tag and [[Other]].\n",
+    );
+    vault.write("Other.md", b"# Other\n");
+
+    let check = |html: &str| {
+        assert!(!html.contains("%%hidden%%"), "{html}");
+        assert!(html.contains("<mark>hi</mark>"), "{html}");
+        assert!(html.contains("class=\"tag\""), "{html}");
+        assert!(!html.contains("[[Other]]"), "{html}");
+        assert!(html.contains("href=\"Other.html\""), "{html}");
+    };
+
+    let out = scratch.0.join("site");
+    export_site(&vault.0, &out, &SiteExportOptions::default()).unwrap();
+    check(&read(&out.join("Home.html")));
+
+    #[cfg(feature = "ffi")]
+    {
+        use markdev::ffi::{md_html_free, md_site_export};
+        let out_ffi = scratch.0.join("site-ffi");
+        let vault_s = vault.0.to_string_lossy();
+        let out_s = out_ffi.to_string_lossy();
+        let handle = unsafe {
+            md_site_export(
+                vault_s.as_ptr(),
+                vault_s.len(),
+                out_s.as_ptr(),
+                out_s.len(),
+                std::ptr::null(),
+            )
+        };
+        assert!(!handle.is_null());
+        unsafe { md_html_free(handle) };
+        check(&read(&out_ffi.join("Home.html")));
+    }
+}
+
+/// The configured site export reads its dialect from the same JSON options
+/// object as everything else, so Export Studio can publish a plain folder as
+/// strict GFM — or opt into detection — exactly as `md_site_export` can.
+#[cfg(feature = "ffi")]
+#[test]
+fn ffi_configured_site_export_and_preview_honor_the_dialect_policy() {
+    use markdev::ffi::{
+        md_html_bytes, md_html_free, md_site_export_configured, md_site_preview_configured,
+    };
+
+    let scratch = Scratch::new("configured-dialect");
+    let vault = Scratch(scratch.0.join("vault"));
+    std::fs::create_dir_all(&vault.0).unwrap();
+    vault.write("index.md", b"Keep ==hi== and %%hidden%%.\n");
+    let vault_s = vault.0.to_string_lossy().into_owned();
+
+    let export = |label: &str, config: &str| -> String {
+        let out = scratch.0.join(label);
+        let out_s = out.to_string_lossy().into_owned();
+        let handle = unsafe {
+            md_site_export_configured(
+                vault_s.as_ptr(),
+                vault_s.len(),
+                out_s.as_ptr(),
+                out_s.len(),
+                config.as_ptr(),
+                config.len(),
+            )
+        };
+        assert!(!handle.is_null(), "{label}");
+        unsafe { md_html_free(handle) };
+        read(&out.join("index.html"))
+    };
+    let preview = |config: &str| -> String {
+        let handle = unsafe {
+            md_site_preview_configured(
+                vault_s.as_ptr(),
+                vault_s.len(),
+                std::ptr::null(),
+                0,
+                config.as_ptr(),
+                config.len(),
+            )
+        };
+        assert!(!handle.is_null());
+        let mut len = 0;
+        let ptr = unsafe { md_html_bytes(handle, &mut len) };
+        let html = std::str::from_utf8(unsafe { std::slice::from_raw_parts(ptr, len) })
+            .unwrap()
+            .to_owned();
+        unsafe { md_html_free(handle) };
+        html
+    };
+
+    let obsidian = export("default", "{}");
+    assert!(obsidian.contains("<mark>hi</mark>"), "{obsidian}");
+
+    let strict_config = r#"{"dialect_policy":{"mode":"explicit","extensions":0}}"#;
+    let strict = export("strict", strict_config);
+    assert!(!strict.contains("<mark>"), "{strict}");
+    assert!(strict.contains("%%hidden%%"), "{strict}");
+    let strict_preview = preview(strict_config);
+    assert!(!strict_preview.contains("<mark>"), "{strict_preview}");
+    assert!(strict_preview.contains("%%hidden%%"), "{strict_preview}");
+
+    let detected = export("auto", r#"{"dialect_policy":{"mode":"auto_detect_vault"}}"#);
+    assert!(
+        !detected.contains("<mark>"),
+        "no .obsidian here: {detected}"
+    );
 }

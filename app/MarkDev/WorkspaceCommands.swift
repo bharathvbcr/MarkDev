@@ -115,11 +115,20 @@ struct WorkspaceCommands: Commands {
         }
 
         CommandGroup(after: .saveItem) {
+            actionButton(
+                "Export and Publish…", action: .exportStudio, key: "e",
+                modifiers: [.command, .option])
+            actionButton("Export as PDF…", action: .exportPDF)
             actionButton("Export as HTML…", action: .exportHTML)
+            actionButton("Export Vault as Website…", action: .exportVaultSite)
             actionButton(
                 "Preview in Browser", action: .previewInBrowser, key: "p",
                 modifiers: [.command, .option])
-            actionButton("Export Vault as Website…", action: .exportVaultSite)
+            Divider()
+            actionButton("Copy as Rich Text", action: .copyAsRichText)
+            actionButton("Copy as HTML", action: .copyAsHTML)
+            actionButton("Share…", action: .shareDocument)
+            Divider()
             actionButton("Print…", action: .printDocument, key: "p")
         }
 

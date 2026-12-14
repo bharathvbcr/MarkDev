@@ -100,7 +100,11 @@ final class CloseReviewUXContractTests: XCTestCase {
     /// event loop: doing so lets unrelated commands and teardown callbacks
     /// re-enter half-completed UI state while the modal call is on the stack.
     func testInteractivePanelsNeverUseNestedModalRunLoops() throws {
-        for path in ["app/MarkDev/WorkspaceView.swift", "app/MarkDev/SettingsView.swift"] {
+        for path in [
+            "app/MarkDev/WorkspaceView.swift",
+            "app/MarkDev/SettingsView.swift",
+            "app/MarkDev/ExportStudioSheet.swift",
+        ] {
             let source = try source(path)
             XCTAssertFalse(
                 source.contains("runModal()"),
@@ -117,17 +121,45 @@ final class CloseReviewUXContractTests: XCTestCase {
             source,
             from: "private func persistSession()",
             until: "/// Recomputes the panels")
-        let export = try slice(
-            source,
-            from: "private func exportHTML()",
-            until: "private func printDocument()")
+        // Every export the studio runs crosses off the window actor before it
+        // renders or writes: the single-note HTML and PDF exports and the
+        // whole-vault site, which is the one that can take minutes.
+        let studio = try self.source("app/MarkDev/ExportStudioSheet.swift")
+        let exports = try [
+            slice(studio, from: "private func runExportPDF()", until: "private func runExportHTML()"),
+            slice(studio, from: "private func runExportHTML()", until: "private func runExportWebsite()"),
+            slice(studio, from: "private func runExportWebsite()", until: "private func emptyPreviewHTML("),
+        ]
 
         XCTAssertFalse(source.contains("try workspace.save("))
         XCTAssertFalse(persistence.contains("workspace.autosave()"))
         XCTAssertFalse(persistence.contains("SessionStore.save("))
         XCTAssertTrue(persistence.contains("workspace.autosaveAsync()"))
         XCTAssertTrue(persistence.contains("SessionPersistenceLane.shared.save"))
-        XCTAssertTrue(export.contains("Task.detached"))
+        for export in exports {
+            XCTAssertTrue(export.contains("Task.detached"), String(export.prefix(40)))
+        }
+    }
+
+    /// Copy as HTML and Copy as Rich Text render through the Rust core, which
+    /// is unbounded work for a large note. The render must leave the main
+    /// actor; only the pasteboard write and AppKit's HTML import, which must
+    /// run there, come back to it.
+    func testClipboardExportsRenderOffTheWindowActor() throws {
+        let source = try source("app/MarkDevKit/Core/HTMLExporter.swift")
+        for (start, end) in [
+            ("public static func copyAsHTML(", "public static func copyAsRichText("),
+            ("public static func copyAsRichText(", "/// Renders every note in"),
+        ] {
+            let body = try slice(source, from: start, until: end)
+            let detached = try XCTUnwrap(
+                body.range(of: "Task.detached")?.lowerBound,
+                "\(start) must render off the main actor")
+            let render = try XCTUnwrap(body.range(of: "render(markdown:")?.lowerBound)
+            let pasteboard = try XCTUnwrap(body.range(of: "pasteboard.clearContents()")?.lowerBound)
+            XCTAssertLessThan(detached, render, "\(start) renders before leaving the main actor")
+            XCTAssertLessThan(render, pasteboard)
+        }
     }
 
     /// Tab, pane, window, and Quit must share the same persistence policy.

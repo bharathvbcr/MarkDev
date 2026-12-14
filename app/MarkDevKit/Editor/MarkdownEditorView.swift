@@ -24,6 +24,11 @@ public struct MarkdownEditorView: View {
     /// which is correct: there is nothing yet for `./shot.png` to be relative
     /// *to*.
     public var documentDirectory: URL?
+    /// Root folder of the workspace or vault, used for bounded `.obsidian`
+    /// dialect detection when ``dialectPolicy`` is `.autoDetectVault`.
+    public var vaultRoot: URL?
+    /// Dialect policy controlling which non-GFM Markdown extensions are active.
+    public var dialectPolicy: MarkdownDialectPolicy
     /// Called after each reparse — the outline and backlinks panels observe
     /// this rather than parsing the document a second time.
     public var onParse: ((ParsedDocument) -> Void)?
@@ -61,6 +66,8 @@ public struct MarkdownEditorView: View {
         theme: EditorTheme = .standard,
         prefetchOwner: ContentPrefetcher.Owner? = nil,
         documentDirectory: URL? = nil,
+        vaultRoot: URL? = nil,
+        dialectPolicy: MarkdownDialectPolicy = .obsidianVault,
         reveal: RevealRequest? = nil,
         onParse: ((ParsedDocument) -> Void)? = nil,
         onFollowWikiLink: ((String) -> Void)? = nil,
@@ -78,6 +85,8 @@ public struct MarkdownEditorView: View {
         self.theme = theme
         self.prefetchOwner = prefetchOwner
         self.documentDirectory = documentDirectory
+        self.vaultRoot = vaultRoot
+        self.dialectPolicy = dialectPolicy
         self.reveal = reveal
         self.onParse = onParse
         self.onFollowWikiLink = onFollowWikiLink
@@ -105,6 +114,8 @@ public struct MarkdownEditorView: View {
                 theme: theme,
                 prefetchOwner: prefetchOwner,
                 documentDirectory: documentDirectory,
+                vaultRoot: vaultRoot,
+                dialectPolicy: dialectPolicy,
                 reveal: reveal,
                 onParse: onParse,
                 onFollowWikiLink: onFollowWikiLink,
@@ -182,6 +193,8 @@ public struct MarkdownEditorView: View {
         var theme: EditorTheme
         var prefetchOwner: ContentPrefetcher.Owner?
         var documentDirectory: URL?
+        var vaultRoot: URL?
+        var dialectPolicy: MarkdownDialectPolicy
         var reveal: RevealRequest?
         var onParse: ((ParsedDocument) -> Void)?
         var onFollowWikiLink: ((String) -> Void)?
@@ -206,7 +219,9 @@ public struct MarkdownEditorView: View {
             // any content is loaded.
             textView.mode = mode
             // Before `setMarkdown`, so the first layout pass can already resolve
-            // embedded images instead of drawing a failure and correcting itself.
+            // embedded images and dialect rules instead of reparsing afterwards.
+            textView.vaultRoot = vaultRoot
+            textView.dialectPolicy = dialectPolicy
             textView.documentDirectory = documentDirectory
             textView.delegate = context.coordinator
             // Deferred: the first parse happens inside `setMarkdown` below, which
@@ -277,6 +292,8 @@ public struct MarkdownEditorView: View {
             // Assigning re-renders only on a genuine change; the property guards
             // itself, so a document switching folders repaints its images and one
             // that did not costs nothing.
+            textView.vaultRoot = vaultRoot
+            textView.dialectPolicy = dialectPolicy
             textView.documentDirectory = documentDirectory
 
             // Only push text in when it genuinely differs, or every keystroke

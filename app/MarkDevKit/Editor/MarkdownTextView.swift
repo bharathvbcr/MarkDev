@@ -270,6 +270,49 @@ public final class MarkdownTextView: ScrollingTextView {
         }
     }
 
+    /// Root folder of the workspace or vault, used for bounded `.obsidian`
+    /// dialect detection when ``dialectPolicy`` is `.autoDetectVault`.
+    public var vaultRoot: URL? {
+        didSet {
+            guard vaultRoot != oldValue else { return }
+            refreshDialectIfNeeded()
+        }
+    }
+
+    /// Dialect policy controlling which non-GFM Markdown extensions are active.
+    public var dialectPolicy: MarkdownDialectPolicy = .obsidianVault {
+        didSet {
+            guard dialectPolicy != oldValue else { return }
+            refreshDialectIfNeeded()
+        }
+    }
+
+    /// Effective syntax extensions resolved from ``dialectPolicy`` and ``vaultRoot``.
+    ///
+    /// Resolved when either of those changes and held, never per parse:
+    /// `.autoDetectVault` resolves by asking the filesystem whether the root
+    /// holds `.obsidian`, and every full reparse runs on the main actor — on a
+    /// network volume or iCloud Drive that is a stat per keystroke that can
+    /// stall the window.
+    public private(set) var resolvedSyntaxExtensions: MarkdownSyntaxExtensions =
+        MarkdownDialectPolicy.obsidianVault.resolve(vaultRoot: nil)
+
+    private func refreshDialectIfNeeded() {
+        resolvedSyntaxExtensions = dialectPolicy.resolve(vaultRoot: vaultRoot)
+        let target = resolvedSyntaxExtensions
+        guard target != document.extensions else { return }
+        let current = markdown
+        guard document.rebuild(from: current, extensions: target) else { return }
+        parsed = document.parsed
+        if !current.isEmpty {
+            toggledFailedBlocks.removeAll()
+            refreshRevealedBlocks()
+            restyle()
+            prefetchRenderedContent()
+            onParse?(parsed)
+        }
+    }
+
     #if !MARKDEV_QUICKLOOK
     /// Called when this view takes the keyboard.
     ///
@@ -962,7 +1005,7 @@ public final class MarkdownTextView: ScrollingTextView {
             return false
         }
 
-        let rebuilt = document.rebuild(from: markdown)
+        let rebuilt = document.rebuild(from: markdown, extensions: resolvedSyntaxExtensions)
         let parseFailure: ParseError?
         if rebuilt {
             parseFailure = nil
@@ -1090,7 +1133,7 @@ public final class MarkdownTextView: ScrollingTextView {
             case .rejected(let error):
                 rejectionError = error
             }
-        } else if !document.rebuild(from: text) {
+        } else if !document.rebuild(from: text, extensions: resolvedSyntaxExtensions) {
             let error = document.lastError ?? .invalidInput
             document.clear()
             rejectionError = error
