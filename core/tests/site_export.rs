@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use markdev::site::{export_site, SiteExportError};
+use markdev::site::{export_site, export_site_with_options, SiteExportError, SiteExportOptions};
 
 struct Scratch(PathBuf);
 
@@ -338,4 +338,139 @@ fn vault_site_export_renders_mermaid_as_inline_svg_with_source_disclosure() {
     assert!(html.contains("<details class=\"mermaid-source\">"));
     assert!(html.contains("default-src 'none'"));
     assert!(!html.to_ascii_lowercase().contains("<script"));
+}
+
+#[test]
+fn user_authored_index_md_is_preserved_and_listing_moves_to_all_notes() {
+    let vault = Scratch::new("user-index");
+    vault.write("index.md", b"# Welcome Home\n\nCustom landing page.\n");
+    vault.write("Guide.md", b"# Guide\n\nDetails.\n");
+    let out = vault.0.join("_site");
+
+    let report = export_site(&vault.0, &out).unwrap();
+    assert_eq!(report.pages, 2);
+    assert_eq!(report.index, out.join("index.html"));
+
+    let home = read(&out.join("index.html"));
+    assert!(
+        home.contains("Custom landing page."),
+        "user index.md must be preserved at output/index.html: {home}"
+    );
+
+    let listing_path = out.join("all-notes.html");
+    assert!(
+        listing_path.exists(),
+        "generated directory listing must be written to output/all-notes.html"
+    );
+    let listing = read(&listing_path);
+    assert!(listing.contains("href=\"index.html\""));
+    assert!(listing.contains("href=\"Guide.html\""));
+}
+
+#[test]
+fn site_export_copies_pdf_audio_and_video_attachments_and_keeps_links_inside_output() {
+    let scratch = Scratch::new("site-assets");
+    let outside = scratch.0.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    let outside_pdf = outside.join("secret.pdf");
+    std::fs::write(&outside_pdf, b"%PDF-1.4 SECRET-OUTSIDE").unwrap();
+
+    let vault_dir = scratch.0.join("vault");
+    std::fs::create_dir_all(&vault_dir).unwrap();
+    let vault = Scratch(vault_dir);
+    vault.write(".obsidian/app.json", b"{}");
+    vault.write("docs/spec.pdf", b"%PDF-1.4 INSIDE-SPEC");
+    vault.write("media/clip.mp3", b"ID3-AUDIO-BYTES");
+    vault.write("media/demo.mp4", b"FTYP-VIDEO-BYTES");
+    vault.write(
+        "Home.md",
+        b"# Media\n\n![[spec.pdf]]\n\n![[clip.mp3]]\n\n![[demo.mp4]]\n\n[Read Spec](docs/spec.pdf)\n",
+    );
+    vault.write(
+        "Sub/Nested.md",
+        b"# Nested\n\n![[spec.pdf]]\n\n![[clip.mp3]]\n\n![[demo.mp4]]\n",
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(&outside_pdf, vault.0.join("docs/escaping.pdf")).unwrap();
+    }
+
+    let out = scratch.0.join("site");
+    let report = export_site(&vault.0, &out).unwrap();
+    assert_eq!(report.pages, 2);
+
+    // Copied attachments exist inside output/
+    assert_eq!(
+        std::fs::read(out.join("docs/spec.pdf")).unwrap(),
+        b"%PDF-1.4 INSIDE-SPEC"
+    );
+    assert_eq!(
+        std::fs::read(out.join("media/clip.mp3")).unwrap(),
+        b"ID3-AUDIO-BYTES"
+    );
+    assert_eq!(
+        std::fs::read(out.join("media/demo.mp4")).unwrap(),
+        b"FTYP-VIDEO-BYTES"
+    );
+    // Symlink escaping the vault MUST NOT be copied
+    assert!(
+        !out.join("docs/escaping.pdf").exists(),
+        "symlink escaping vault must not be copied into output"
+    );
+
+    let home = read(&out.join("Home.html"));
+    assert!(
+        home.contains("href=\"docs/spec.pdf\""),
+        "Home PDF link: {home}"
+    );
+    assert!(
+        home.contains("src=\"media/clip.mp3\""),
+        "Home audio embed: {home}"
+    );
+    assert!(
+        home.contains("src=\"media/demo.mp4\""),
+        "Home video embed: {home}"
+    );
+    assert!(
+        !home.contains("../vault/"),
+        "Home links must stay inside output/: {home}"
+    );
+
+    let nested = read(&out.join("Sub/Nested.html"));
+    assert!(
+        nested.contains("href=\"../docs/spec.pdf\""),
+        "Nested PDF link: {nested}"
+    );
+    assert!(
+        nested.contains("src=\"../media/clip.mp3\""),
+        "Nested audio embed: {nested}"
+    );
+    assert!(
+        nested.contains("src=\"../media/demo.mp4\""),
+        "Nested video embed: {nested}"
+    );
+    assert!(
+        !nested.contains("../../vault/"),
+        "Nested links must stay inside output/: {nested}"
+    );
+}
+
+#[test]
+fn site_export_with_remote_media_updates_csp_and_keeps_remote_urls() {
+    let scratch = Scratch::new("site-remote-media");
+    let vault = Scratch::new("vault-remote-media");
+    vault.write("Home.md", b"![Badge](https://example.com/status.svg)\n");
+
+    let out = scratch.0.join("site");
+    let report =
+        export_site_with_options(&vault.0, &out, &SiteExportOptions { remote_media: true })
+            .unwrap();
+    assert_eq!(report.pages, 1);
+
+    let home = read(&out.join("Home.html"));
+    assert!(home.contains("img-src 'self' data: file: http: https:;"));
+    assert!(home.contains("media-src 'self' data: file: http: https:;"));
+    assert!(home.contains("src=\"https://example.com/status.svg\""));
 }

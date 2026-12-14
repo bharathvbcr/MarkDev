@@ -276,6 +276,7 @@ pub unsafe extern "C" fn md_html_render_with_base(
     output: *const u8,
     output_len: usize,
     file_urls: bool,
+    remote_media: bool,
 ) -> *mut HTMLHandle {
     let Some(source) = read_utf8(source, source_len) else {
         return ptr::null_mut();
@@ -309,7 +310,7 @@ pub unsafe extern "C" fn md_html_render_with_base(
         site: None,
         // The user's own vault, exported by the user: today's behaviour.
         file_access: FileAccess::Unrestricted,
-        remote_media: false,
+        remote_media,
         max_embedded_bytes: None,
         ..Default::default()
     };
@@ -336,6 +337,7 @@ pub unsafe extern "C" fn md_site_export(
     vault_len: usize,
     output: *const u8,
     output_len: usize,
+    remote_media: bool,
 ) -> *mut HTMLHandle {
     let Some(vault) = read_utf8(vault, vault_len) else {
         return ptr::null_mut();
@@ -346,7 +348,12 @@ pub unsafe extern "C" fn md_site_export(
     if vault.is_empty() || output.is_empty() || vault.contains('\0') || output.contains('\0') {
         return ptr::null_mut();
     }
-    let json = match crate::site::export_site(Path::new(vault), Path::new(output)) {
+    let options = crate::site::SiteExportOptions { remote_media };
+    let json = match crate::site::export_site_with_options(
+        Path::new(vault),
+        Path::new(output),
+        &options,
+    ) {
         Ok(report) => serde_json::to_string(&report),
         Err(error) => {
             let message = match error {

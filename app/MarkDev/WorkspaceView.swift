@@ -3080,6 +3080,11 @@ struct WorkspaceView: View {
                 symbol: "square.and.arrow.up",
                 kind: .action(.exportHTML)),
             Command(
+                title: "Export as PDF…",
+                subtitle: "Save the current document as a light-mode PDF",
+                symbol: "doc.richtext",
+                kind: .action(.exportPDF)),
+            Command(
                 title: "Preview in Browser",
                 subtitle: "Open the rendered note in your default browser",
                 symbol: "safari",
@@ -3253,6 +3258,8 @@ struct WorkspaceView: View {
             editorSurfaces.surface(in: workspace.focusedPane)?.resetZoom()
         case .exportHTML:
             exportHTML()
+        case .exportPDF:
+            exportPDF()
         case .previewInBrowser:
             previewInBrowser()
         case .exportVaultSite:
@@ -3280,11 +3287,14 @@ struct WorkspaceView: View {
         let savePanel = NSSavePanel()
         savePanel.allowedContentTypes = [.html]
         savePanel.nameFieldStringValue = (doc.url?.deletingPathExtension().lastPathComponent ?? "Untitled") + ".html"
+        let remoteMediaAccessory = makeRemoteMediaAccessoryView()
+        savePanel.accessoryView = remoteMediaAccessory.view
         let response = await savePanel.beginSheetModal(for: window)
         guard nativePanelIsCurrent(lease) else { return }
         finishNativePanel(lease)
         guard response == .OK, let url = savePanel.url else { return }
 
+        let includeRemoteMedia = remoteMediaAccessory.checkbox.state == .on
         let title = doc.url?.deletingPathExtension().lastPathComponent ?? "Document"
         let baseDirectory = doc.url?.deletingLastPathComponent()
         let vaultRoot = workspace.vaultRoot
@@ -3292,7 +3302,7 @@ struct WorkspaceView: View {
             try await Task.detached(priority: .userInitiated) {
                 try HTMLExporter.write(
                     markdown: doc.text, title: title, baseDirectory: baseDirectory,
-                    vaultRoot: vaultRoot, to: url)
+                    vaultRoot: vaultRoot, remoteMedia: includeRemoteMedia, to: url)
             }.value
         } catch {
             errorMessage = error.localizedDescription
@@ -3347,14 +3357,18 @@ struct WorkspaceView: View {
         panel.allowsMultipleSelection = false
         panel.prompt = "Export"
         panel.message = "Choose a folder for the website. Each note becomes a page."
+        let remoteMediaAccessory = makeRemoteMediaAccessoryView()
+        panel.accessoryView = remoteMediaAccessory.view
         let response = await panel.beginSheetModal(for: window)
         guard nativePanelIsCurrent(lease) else { return }
         finishNativePanel(lease)
         guard response == .OK, let output = panel.url else { return }
 
+        let includeRemoteMedia = remoteMediaAccessory.checkbox.state == .on
         do {
             let report = try await Task.detached(priority: .userInitiated) {
-                try HTMLExporter.exportVaultSite(vaultRoot: vaultRoot, to: output)
+                try HTMLExporter.exportVaultSite(
+                    vaultRoot: vaultRoot, to: output, remoteMedia: includeRemoteMedia)
             }.value
             if !report.skipped.isEmpty || report.truncated {
                 errorMessage =
@@ -3368,9 +3382,82 @@ struct WorkspaceView: View {
         }
     }
 
+    private func makeRemoteMediaAccessoryView() -> (view: NSView, checkbox: NSButton) {
+        let container = NSView()
+        let checkbox = NSButton(
+            checkboxWithTitle: "Include remote images and media",
+            target: nil,
+            action: nil)
+        checkbox.state = .off
+        checkbox.translatesAutoresizingMaskIntoConstraints = false
+
+        let caption = NSTextField(
+            wrappingLabelWithString:
+                "Allows browsers to load external http and https images with no referrer.")
+        caption.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        caption.textColor = .secondaryLabelColor
+        caption.maximumNumberOfLines = 2
+        caption.translatesAutoresizingMaskIntoConstraints = false
+
+        container.addSubview(checkbox)
+        container.addSubview(caption)
+
+        NSLayoutConstraint.activate([
+            checkbox.topAnchor.constraint(equalTo: container.topAnchor, constant: 12),
+            checkbox.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16),
+            checkbox.trailingAnchor.constraint(
+                lessThanOrEqualTo: container.trailingAnchor, constant: -16),
+
+            caption.topAnchor.constraint(equalTo: checkbox.bottomAnchor, constant: 4),
+            caption.leadingAnchor.constraint(equalTo: checkbox.leadingAnchor, constant: 20),
+            caption.trailingAnchor.constraint(
+                lessThanOrEqualTo: container.trailingAnchor, constant: -16),
+            caption.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -12),
+        ])
+
+        let size = container.fittingSize
+        container.frame = NSRect(
+            origin: .zero,
+            size: NSSize(width: max(size.width, 420), height: size.height))
+        return (container, checkbox)
+    }
+
     private func printDocument() {
         guard let surface = editorSurfaces.surface(in: workspace.focusedPane) else { return }
         surface.printView(nil)
+    }
+
+    private func exportPDF() {
+        Task { @MainActor in await choosePDFExportDestination() }
+    }
+
+    private func choosePDFExportDestination() async {
+        guard let doc = workspace.document(in: workspace.focusedPane) else { return }
+        guard editorSurfaces.surface(in: workspace.focusedPane) != nil else { return }
+        guard let window = windowForFocus else {
+            errorMessage = "The Export sheet needs an open document window."
+            return
+        }
+        guard window.attachedSheet == nil else {
+            errorMessage = "Finish the current dialog before exporting PDF."
+            return
+        }
+        guard let lease = beginNativePanel() else { return }
+        let savePanel = NSSavePanel()
+        savePanel.allowedContentTypes = [.pdf]
+        savePanel.nameFieldStringValue =
+            (doc.url?.deletingPathExtension().lastPathComponent ?? "Untitled") + ".pdf"
+        let response = await savePanel.beginSheetModal(for: window)
+        guard nativePanelIsCurrent(lease) else { return }
+        finishNativePanel(lease)
+        guard response == .OK, let url = savePanel.url else { return }
+        guard let surface = editorSurfaces.surface(in: workspace.focusedPane) else { return }
+
+        do {
+            try surface.exportPDF(to: url)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
 
     /// Starts a proofreading pass and shows where its results will appear.

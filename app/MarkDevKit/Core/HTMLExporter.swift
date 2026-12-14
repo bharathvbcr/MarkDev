@@ -54,7 +54,7 @@ public enum HTMLExporter {
     /// location.
     public static func render(
         markdown: String, title: String, baseDirectory: URL? = nil, vaultRoot: URL? = nil,
-        outputDirectory: URL? = nil, fileURLs: Bool = false
+        outputDirectory: URL? = nil, fileURLs: Bool = false, remoteMedia: Bool = false
     ) throws -> String {
         guard markdown.utf8.count <= maximumSourceBytes else {
             throw HTMLExporterError.sourceTooLarge(maximumBytes: maximumSourceBytes)
@@ -96,7 +96,7 @@ public enum HTMLExporter {
                                     baseBuffer.baseAddress, UInt(baseBuffer.count),
                                     vaultBuffer.baseAddress, UInt(vaultBuffer.count),
                                     outputBuffer.baseAddress, UInt(outputBuffer.count),
-                                    fileURLs)
+                                    fileURLs, remoteMedia)
                             }
                         }
                     }
@@ -125,7 +125,7 @@ public enum HTMLExporter {
     /// leave a plausible-looking partial export behind.
     public static func write(
         markdown: String, title: String, baseDirectory: URL? = nil, vaultRoot: URL? = nil,
-        fileURLs: Bool = false, to destination: URL
+        fileURLs: Bool = false, remoteMedia: Bool = false, to destination: URL
     ) throws {
         // `isFileURL` alone is insufficient: Foundation exposes the local
         // path of `file://remote-host/path`, and its write APIs silently use
@@ -138,7 +138,8 @@ public enum HTMLExporter {
         // away from its note still reaches the note's neighbours.
         let output = try render(
             markdown: markdown, title: title, baseDirectory: baseDirectory, vaultRoot: vaultRoot,
-            outputDirectory: destination.deletingLastPathComponent(), fileURLs: fileURLs)
+            outputDirectory: destination.deletingLastPathComponent(), fileURLs: fileURLs,
+            remoteMedia: remoteMedia)
         try output.write(to: destination, atomically: true, encoding: .utf8)
     }
 
@@ -223,9 +224,9 @@ public enum HTMLExporter {
     /// static site — each note a page at the same relative path, links
     /// between notes pointing at each other's pages, and an `index.html`
     /// listing everything. Blocking: call it off the main actor.
-    public static func exportVaultSite(vaultRoot: URL, to outputDirectory: URL) throws
-        -> VaultSiteReport
-    {
+    public static func exportVaultSite(
+        vaultRoot: URL, to outputDirectory: URL, remoteMedia: Bool = false
+    ) throws -> VaultSiteReport {
         guard BoundedRegularFileReader.hasLocalFileAuthority(vaultRoot),
             BoundedRegularFileReader.hasLocalFileAuthority(outputDirectory)
         else {
@@ -238,7 +239,8 @@ public enum HTMLExporter {
                 output.withUnsafeBufferPointer { outputBuffer in
                     md_site_export(
                         vaultBuffer.baseAddress, UInt(vaultBuffer.count),
-                        outputBuffer.baseAddress, UInt(outputBuffer.count))
+                        outputBuffer.baseAddress, UInt(outputBuffer.count),
+                        remoteMedia)
                 }
             }
             guard let handle else { throw HTMLExporterError.renderingFailed }

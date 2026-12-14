@@ -14,15 +14,27 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::{
-    encode_path_component, render_document, render_document_with_options, render_svg_wrapper_page,
-    svg, svg_wrapper_output_path, ExportOptions, FileAccess, LinkBase, SiteLayout,
-    MAX_SOURCE_BYTES,
+    encode_path_component, is_site_attachment, render_document, render_document_with_options,
+    render_svg_wrapper_page, svg, svg_wrapper_output_path, ExportOptions, FileAccess, LinkBase,
+    SiteLayout, MAX_SOURCE_BYTES,
 };
 
 /// Most notes one site export renders.
 pub const MAX_SITE_NOTES: usize = 20_000;
 /// Most directory entries one site export examines while collecting notes.
 const MAX_SITE_SCAN_ENTRIES: usize = 200_000;
+/// Largest single non-image attachment copied into a site export (64 MiB).
+pub const MAX_SITE_ASSET_BYTES: usize = 64 * 1_048_576;
+/// Total non-image attachment bytes copied by one site export (512 MiB).
+pub const MAX_SITE_ASSETS_TOTAL_BYTES: usize = 512 * 1_048_576;
+
+/// Options controlling whole-vault site export.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SiteExportOptions {
+    /// Whether exported pages allow loading remote `http:` and `https:`
+    /// images and media. Disabled by default to prevent tracking beacons.
+    pub remote_media: bool,
+}
 
 /// What a site export did.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -47,11 +59,21 @@ pub enum SiteExportError {
     OutputUnwritable(String),
 }
 
-/// Renders every note under `vault_root` into `output_root`.
+/// Renders every note under `vault_root` into `output_root` with default options.
 ///
 /// `output_root` is created if needed. It may sit inside the vault (its own
 /// pages are then skipped when collecting notes) but must not be the vault.
 pub fn export_site(vault_root: &Path, output_root: &Path) -> Result<SiteReport, SiteExportError> {
+    export_site_with_options(vault_root, output_root, &SiteExportOptions::default())
+}
+
+/// Renders every note under `vault_root` into `output_root` with explicit
+/// [`SiteExportOptions`].
+pub fn export_site_with_options(
+    vault_root: &Path,
+    output_root: &Path,
+    site_options: &SiteExportOptions,
+) -> Result<SiteReport, SiteExportError> {
     let vault = fs::canonicalize(vault_root).map_err(|_| SiteExportError::VaultUnreadable)?;
     if !vault.is_dir() {
         return Err(SiteExportError::VaultUnreadable);
@@ -64,14 +86,14 @@ pub fn export_site(vault_root: &Path, output_root: &Path) -> Result<SiteReport, 
         return Err(SiteExportError::OutputIsVault);
     }
 
-    let (notes, svgs, truncated) = collect_vault_entries(&vault, &output);
+    let entries = collect_vault_entries(&vault, &output);
     let mut report = SiteReport {
-        truncated,
+        truncated: entries.truncated,
         ..SiteReport::default()
     };
     let mut written: Vec<(PathBuf, String)> = Vec::new();
 
-    for svg_path in svgs {
+    for svg_path in entries.svgs {
         let Ok(canonical) = fs::canonicalize(&svg_path) else {
             continue;
         };
@@ -99,7 +121,34 @@ pub fn export_site(vault_root: &Path, output_root: &Path) -> Result<SiteReport, 
         let _ = write_atomically(&wrapper_path, html.as_bytes());
     }
 
-    for note in notes {
+    let mut copied_asset_bytes = 0usize;
+    for asset_path in entries.assets {
+        // Enforce `FileAccess::Vault` confinement: resolve symlinks and require
+        // the canonical path to stay inside the canonical vault root.
+        let Ok(canonical) = fs::canonicalize(&asset_path) else {
+            continue;
+        };
+        let Ok(relative) = canonical.strip_prefix(&vault) else {
+            continue;
+        };
+        let remaining = MAX_SITE_ASSETS_TOTAL_BYTES.saturating_sub(copied_asset_bytes);
+        let limit = MAX_SITE_ASSET_BYTES.min(remaining);
+        if limit == 0 {
+            break;
+        }
+        let dest = output.join(relative);
+        let Some(folder) = dest.parent() else {
+            continue;
+        };
+        if fs::create_dir_all(folder).is_err() {
+            continue;
+        }
+        if let Some(copied) = copy_bounded_atomically(&canonical, &dest, limit) {
+            copied_asset_bytes = copied_asset_bytes.saturating_add(copied);
+        }
+    }
+
+    for note in entries.notes {
         let Ok(relative) = note.strip_prefix(&vault) else {
             continue;
         };
@@ -132,7 +181,7 @@ pub fn export_site(vault_root: &Path, output_root: &Path) -> Result<SiteReport, 
                 output_root: &output,
             }),
             file_access: FileAccess::Vault,
-            remote_media: false,
+            remote_media: site_options.remote_media,
             max_embedded_bytes: None,
             ..Default::default()
         };
@@ -155,20 +204,40 @@ pub fn export_site(vault_root: &Path, output_root: &Path) -> Result<SiteReport, 
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "Vault".to_owned());
+    let has_user_index = written.iter().any(|(rel, _)| {
+        rel.parent().is_none_or(|p| p.as_os_str().is_empty())
+            && rel
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("index.html"))
+    });
     let index = output.join("index.html");
+    let listing_path = if has_user_index {
+        output.join("all-notes.html")
+    } else {
+        index.clone()
+    };
     let html = render_document(&index_markdown(&site_title, &written), &site_title)
         .map_err(|e| SiteExportError::OutputUnwritable(format!("{e:?}")))?;
-    write_atomically(&index, html.as_bytes())
+    write_atomically(&listing_path, html.as_bytes())
         .map_err(|e| SiteExportError::OutputUnwritable(e.to_string()))?;
     report.index = index;
     Ok(report)
 }
 
-/// Every Markdown note and `.svg` asset in the vault, sorted, skipping hidden
-/// folders, `node_modules`, and the site folder itself.
-fn collect_vault_entries(vault: &Path, output: &Path) -> (Vec<PathBuf>, Vec<PathBuf>, bool) {
+struct VaultEntries {
+    notes: Vec<PathBuf>,
+    svgs: Vec<PathBuf>,
+    assets: Vec<PathBuf>,
+    truncated: bool,
+}
+
+/// Every Markdown note, `.svg` asset, and non-image media attachment in the
+/// vault, sorted, skipping hidden folders, `node_modules`, and the site folder
+/// itself.
+fn collect_vault_entries(vault: &Path, output: &Path) -> VaultEntries {
     let mut notes = Vec::new();
     let mut svgs = Vec::new();
+    let mut assets = Vec::new();
     let mut queue = VecDeque::from([vault.to_path_buf()]);
     let mut seen = 0usize;
     while let Some(dir) = queue.pop_front() {
@@ -182,7 +251,13 @@ fn collect_vault_entries(vault: &Path, output: &Path) -> (Vec<PathBuf>, Vec<Path
             if seen > MAX_SITE_SCAN_ENTRIES {
                 notes.sort();
                 svgs.sort();
-                return (notes, svgs, true);
+                assets.sort();
+                return VaultEntries {
+                    notes,
+                    svgs,
+                    assets,
+                    truncated: true,
+                };
             }
             let name = entry.file_name();
             let name = name.to_string_lossy();
@@ -203,18 +278,73 @@ fn collect_vault_entries(vault: &Path, output: &Path) -> (Vec<PathBuf>, Vec<Path
                     if notes.len() >= MAX_SITE_NOTES {
                         notes.sort();
                         svgs.sort();
-                        return (notes, svgs, true);
+                        assets.sort();
+                        return VaultEntries {
+                            notes,
+                            svgs,
+                            assets,
+                            truncated: true,
+                        };
                     }
                     notes.push(path);
                 } else if lower.ends_with(".svg") && svgs.len() < MAX_SITE_NOTES {
                     svgs.push(path);
+                } else if is_site_attachment(&path) && assets.len() < MAX_SITE_NOTES {
+                    assets.push(path);
                 }
             }
         }
     }
     notes.sort();
     svgs.sort();
-    (notes, svgs, false)
+    assets.sort();
+    VaultEntries {
+        notes,
+        svgs,
+        assets,
+        truncated: false,
+    }
+}
+
+/// Copies a regular file up to `max_bytes` into a sibling temporary file and
+/// renames it into place, returning the number of bytes copied on success.
+fn copy_bounded_atomically(source: &Path, dest: &Path, max_bytes: usize) -> Option<usize> {
+    let mut input = fs::File::open(source).ok()?;
+    let metadata = input.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > max_bytes as u64 {
+        return None;
+    }
+    let name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let temporary = dest.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    let result = (|| -> std::io::Result<Option<usize>> {
+        let mut out = fs::File::create(&temporary)?;
+        let mut buf = [0u8; 64 * 1024];
+        let mut total = 0usize;
+        loop {
+            let n = input.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(n);
+            if total > max_bytes {
+                return Ok(None);
+            }
+            out.write_all(&buf[..n])?;
+        }
+        out.sync_all()?;
+        fs::rename(&temporary, dest)?;
+        Ok(Some(total))
+    })();
+    match result {
+        Ok(Some(total)) => Some(total),
+        _ => {
+            let _ = fs::remove_file(&temporary);
+            None
+        }
+    }
 }
 
 fn read_bounded_file(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {

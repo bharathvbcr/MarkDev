@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 
-use markdev::ffi::{md_html_bytes, md_html_free, md_html_render, md_html_render_with_base};
+use markdev::ffi::{
+    md_html_bytes, md_html_free, md_html_render, md_html_render_with_base, md_site_export,
+};
 use markdev::html::{
     render_document, render_document_with_options, slugify, sniff_image, ExportOptions,
     HTMLExportError, LinkBase, MAX_EMBEDDED_IMAGE_BYTES, MAX_SOURCE_BYTES, MAX_TITLE_BYTES,
@@ -352,6 +354,7 @@ fn ffi_with_base_embeds_images_and_empty_base_matches_plain_render() {
             std::ptr::null(),
             0,
             false,
+            false,
         );
         assert!(!handle.is_null());
         let mut count = 0;
@@ -380,9 +383,102 @@ fn ffi_with_base_embeds_images_and_empty_base_matches_plain_render() {
             std::ptr::null(),
             0,
             false,
+            false,
         )
     };
     assert!(rejected.is_null());
+}
+
+#[test]
+fn remote_media_option_controls_csp_and_remote_urls_across_ffi() {
+    let source = "![Build](https://img.shields.io/badge/build-passing-brightgreen)";
+    let title = "Badges";
+
+    let render_ffi = |remote_media: bool| unsafe {
+        let handle = md_html_render_with_base(
+            source.as_ptr(),
+            source.len(),
+            title.as_ptr(),
+            title.len(),
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            false,
+            remote_media,
+        );
+        assert!(!handle.is_null());
+        let mut count = 0;
+        let bytes = md_html_bytes(handle, &mut count);
+        let text = std::str::from_utf8(std::slice::from_raw_parts(bytes, count))
+            .unwrap()
+            .to_owned();
+        md_html_free(handle);
+        text
+    };
+
+    let withheld = render_ffi(false);
+    assert!(
+        withheld.contains(
+            "img-src 'self' data: file:; media-src 'self' data: file:; style-src 'unsafe-inline'"
+        ),
+        "default CSP must block remote media: {withheld}"
+    );
+    assert!(withheld.contains("src=\"#\""));
+    assert!(withheld
+        .contains("data-withheld-src=\"https://img.shields.io/badge/build-passing-brightgreen\""));
+
+    let allowed = render_ffi(true);
+    assert!(
+        allowed.contains(
+            "img-src 'self' data: file: http: https:; media-src 'self' data: file: http: https:; style-src 'unsafe-inline'"
+        ),
+        "remote_media CSP must allow http: and https: for img-src and media-src: {allowed}"
+    );
+    assert!(allowed.contains("src=\"https://img.shields.io/badge/build-passing-brightgreen\""));
+    assert!(allowed.contains("referrerpolicy=\"no-referrer\""));
+    assert!(!allowed.contains("data-withheld-src="));
+}
+
+#[test]
+fn ffi_site_export_passes_remote_media_flag() {
+    let scratch = Scratch::new("ffi-site-remote");
+    scratch.write("Readme.md", b"![Badge](https://example.com/badge.svg)\n");
+    let out_blocked = scratch.0.join("_site_blocked");
+    let out_allowed = scratch.0.join("_site_allowed");
+
+    let run = |out: &std::path::Path, remote_media: bool| unsafe {
+        let vault_str = scratch.0.to_str().unwrap();
+        let out_str = out.to_str().unwrap();
+        let handle = md_site_export(
+            vault_str.as_ptr(),
+            vault_str.len(),
+            out_str.as_ptr(),
+            out_str.len(),
+            remote_media,
+        );
+        assert!(!handle.is_null());
+        let mut count = 0;
+        let bytes = md_html_bytes(handle, &mut count);
+        let json = std::str::from_utf8(std::slice::from_raw_parts(bytes, count))
+            .unwrap()
+            .to_owned();
+        md_html_free(handle);
+        assert!(!json.contains("\"error\""), "unexpected site error: {json}");
+    };
+
+    run(&out_blocked, false);
+    run(&out_allowed, true);
+
+    let blocked_html = std::fs::read_to_string(out_blocked.join("Readme.html")).unwrap();
+    assert!(blocked_html.contains("img-src 'self' data: file:;"));
+    assert!(blocked_html.contains("src=\"#\""));
+
+    let allowed_html = std::fs::read_to_string(out_allowed.join("Readme.html")).unwrap();
+    assert!(allowed_html.contains("img-src 'self' data: file: http: https:;"));
+    assert!(allowed_html.contains("src=\"https://example.com/badge.svg\""));
 }
 
 // MARK: - Obsidian dialect

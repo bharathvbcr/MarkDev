@@ -163,4 +163,16 @@ final class HTMLExporterTests: XCTestCase {
             }
         }
     }
+
+    func testRemoteMediaFlagControlsRemoteImagesAndCSP() throws {
+        let markdown = "![Badge](https://example.com/badge.svg)"
+        let withheld = try HTMLExporter.render(markdown: markdown, title: "Badges")
+        XCTAssertTrue(withheld.contains("img-src 'self' data: file:;"))
+        XCTAssertTrue(withheld.contains("src=\"#\""))
+
+        let allowed = try HTMLExporter.render(
+            markdown: markdown, title: "Badges", remoteMedia: true)
+        XCTAssertTrue(allowed.contains("img-src 'self' data: file: http: https:;"))
+        XCTAssertTrue(allowed.contains("src=\"https://example.com/badge.svg\""))
+    }
 }

@@ -98,6 +98,7 @@ struct WorkspaceCommands: Commands {
 
         CommandGroup(after: .saveItem) {
             actionButton("Export as HTML…", action: .exportHTML)
+            actionButton("Export as PDF…", action: .exportPDF)
             actionButton(
                 "Preview in Browser", action: .previewInBrowser, key: "p",
                 modifiers: [.command, .option])

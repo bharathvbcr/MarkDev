@@ -371,6 +371,16 @@ public final class MarkdownTextView: ScrollingTextView {
     /// appearance or theme change. See ``BlockDecorationPaletteStore``.
     let paletteStore = BlockDecorationPaletteStore()
 
+    private struct PrintAppearanceSnapshot {
+        let appearance: NSAppearance?
+        let drawsBackground: Bool
+        let backgroundColor: NSColor
+        let textColor: NSColor?
+    }
+
+    private var printAppearanceDepth = 0
+    private var printAppearanceSnapshot: PrintAppearanceSnapshot?
+
     #if !MARKDEV_QUICKLOOK
     /// Tracks the pointer for the hover state above.
     var controlTracking: NSTrackingArea?
@@ -2231,19 +2241,128 @@ extension MarkdownTextView: @preconcurrency NSTextLayoutManagerDelegate {
     /// stamp compared at draw time) for everything else.
     public override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
+        refreshAppearanceDependentContent()
+    }
+
+    /// Rebuilds every colour-dependent cache against the view's current
+    /// effective appearance: diagrams, table cell strings, block decoration
+    /// palettes, rendered fragments, and inline math.
+    private func refreshAppearanceDependentContent() {
         // Diagrams are rasterised per appearance, so the warmed set belongs to
         // the palette that has just been replaced.
         prefetchRenderedContent()
-        // Table cells are styled into attributed strings, which bake their
-        // colours in — unlike the palette, they cannot be swapped on a
-        // fragment already laid out, so they are rebuilt from scratch.
-        tableLayout.flush()
-        reresolveTableFragments()
+        // Table cells and frontmatter panels bake resolved colours into their
+        // attributed strings and CGColors — unlike the palette, they cannot be
+        // swapped on a fragment already laid out, so they are rebuilt under
+        // this view's current drawing appearance.
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            tableLayout.flush()
+            reresolveTableFragments()
+        }
         paletteStore.replace(makePalette())
         reresolveRenderedContentInView()
         refreshInlineMathTypesetting()
         needsDisplay = true
     }
+
+    // MARK: - Light-Mode Printing & PDF Export
+
+    private func beginLightPrintAppearance() {
+        printAppearanceDepth += 1
+        guard printAppearanceDepth == 1 else { return }
+        printAppearanceSnapshot = PrintAppearanceSnapshot(
+            appearance: appearance,
+            drawsBackground: drawsBackground,
+            backgroundColor: backgroundColor,
+            textColor: textColor)
+        appearance = NSAppearance(named: .aqua)
+        drawsBackground = true
+        backgroundColor = .white
+        textColor = resolvedInk
+        refreshAppearanceDependentContent()
+    }
+
+    private func endLightPrintAppearance() {
+        guard printAppearanceDepth > 0 else { return }
+        printAppearanceDepth -= 1
+        guard printAppearanceDepth == 0, let snapshot = printAppearanceSnapshot else { return }
+        printAppearanceSnapshot = nil
+        appearance = snapshot.appearance
+        drawsBackground = snapshot.drawsBackground
+        backgroundColor = snapshot.backgroundColor
+        textColor = snapshot.textColor
+        refreshAppearanceDependentContent()
+    }
+
+    /// Executes `body` while the view is temporarily switched to light Aqua
+    /// appearance on a white background, restoring the live appearance afterward.
+    func performWithLightPrintAppearance<T>(_ body: () throws -> T) rethrows -> T {
+        beginLightPrintAppearance()
+        defer { endLightPrintAppearance() }
+        return try body()
+    }
+
+    public override func printView(_ sender: Any?) {
+        performWithLightPrintAppearance {
+            super.printView(sender)
+        }
+    }
+
+    public override func beginDocument() {
+        beginLightPrintAppearance()
+        super.beginDocument()
+    }
+
+    public override func endDocument() {
+        super.endDocument()
+        endLightPrintAppearance()
+    }
+
+    #if !MARKDEV_QUICKLOOK
+    public enum PDFExportError: Error, Equatable, LocalizedError {
+        case unsupportedLocation(URL)
+        case renderingFailed
+
+        public var errorDescription: String? {
+            switch self {
+            case .unsupportedLocation(let url):
+                "PDF can only be exported to a file on this Mac, not \(url.scheme ?? "that location")."
+            case .renderingFailed:
+                "MarkDev could not export this document as PDF."
+            }
+        }
+    }
+
+    /// Renders this text view into a paginated PDF at `destination` using
+    /// light Aqua appearance and a white paper background, then restores the
+    /// live editor appearance.
+    public func exportPDF(to destination: URL) throws {
+        guard BoundedRegularFileReader.hasLocalFileAuthority(destination) else {
+            throw PDFExportError.unsupportedLocation(destination)
+        }
+        try performWithLightPrintAppearance {
+            if let manager = textLayoutManager {
+                manager.ensureLayout(for: manager.documentRange)
+            }
+            layoutSubtreeIfNeeded()
+            let printInfo = (NSPrintInfo.shared.copy() as? NSPrintInfo) ?? NSPrintInfo()
+            printInfo.horizontalPagination = .fit
+            printInfo.verticalPagination = .automatic
+            printInfo.isHorizontallyCentered = false
+            printInfo.isVerticallyCentered = false
+            let operation = NSPrintOperation.pdfOperation(
+                with: self,
+                inside: bounds,
+                toPath: destination.path,
+                printInfo: printInfo)
+            operation.showsPrintPanel = false
+            operation.showsProgressPanel = false
+            guard operation.run() else {
+                throw PDFExportError.renderingFailed
+            }
+        }
+    }
+    #endif
 
     /// Re-resolves rendered content on every fragment in the current layout.
     ///

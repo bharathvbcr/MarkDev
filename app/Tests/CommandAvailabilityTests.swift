@@ -60,8 +60,9 @@ final class CommandAvailabilityTests: XCTestCase {
         let state = availability(hasDocument: false)
 
         for action in [
-            CommandAction.save, .saveAs, .exportHTML, .previewInBrowser, .printDocument,
-            .writingTools, .proofreadDocument, .clearProofreading, .analyzeNote, .askHarness,
+            CommandAction.save, .saveAs, .exportHTML, .exportPDF, .previewInBrowser,
+            .printDocument, .writingTools, .proofreadDocument, .clearProofreading, .analyzeNote,
+            .askHarness,
         ] {
             XCTAssertFalse(state.allows(action), "\(action) requires a current document")
         }
@@ -106,7 +107,7 @@ final class CommandAvailabilityTests: XCTestCase {
             hasTextSelection: false,
             hasProofreadingMarks: false)
         for action in [
-            CommandAction.zoomIn, .zoomOut, .resetZoom, .printDocument,
+            CommandAction.zoomIn, .zoomOut, .resetZoom, .printDocument, .exportPDF,
             .writingTools, .proofreadDocument, .clearProofreading, .analyzeNote, .askHarness,
         ] {
             XCTAssertFalse(noEditor.allows(action), "\(action) cannot target a missing editor")
@@ -118,6 +119,7 @@ final class CommandAvailabilityTests: XCTestCase {
             hasProofreadingMarks: true)
         XCTAssertTrue(mountedButNotAttached.allows(.zoomIn))
         XCTAssertTrue(mountedButNotAttached.allows(.printDocument))
+        XCTAssertTrue(mountedButNotAttached.allows(.exportPDF))
         XCTAssertFalse(mountedButNotAttached.allows(.writingTools))
         XCTAssertFalse(mountedButNotAttached.allows(.proofreadDocument))
         XCTAssertFalse(mountedButNotAttached.allows(.clearProofreading))
@@ -159,8 +161,8 @@ final class CommandAvailabilityTests: XCTestCase {
             .toggleGraph, .splitRight, .splitDown, .closePane, .focusNextPane,
             .focusPreviousPane, .setMode(.source), .writingTools, .proofreadDocument,
             .clearProofreading, .analyzeNote, .askHarness, .openHarnessTerminal,
-            .moveTerminal, .zoomIn, .zoomOut, .resetZoom, .exportHTML, .previewInBrowser,
-            .exportVaultSite, .printDocument,
+            .moveTerminal, .zoomIn, .zoomOut, .resetZoom, .exportHTML, .exportPDF,
+            .previewInBrowser, .exportVaultSite, .printDocument,
         ] {
             XCTAssertFalse(state.allows(action), "\(action) must wait for the operation")
         }

@@ -57,12 +57,14 @@ public enum CommandAction: Sendable, Equatable {
     case resetZoom
     /// Exports the current document as HTML.
     case exportHTML
+    /// Exports the current document as PDF.
+    case exportPDF
     /// Renders the current document as HTML and opens it in the default
     /// browser.
     case previewInBrowser
     /// Exports every note in the open vault as a linked HTML site.
     case exportVaultSite
-    /// Prints or exports the current document as PDF.
+    /// Prints the current document.
     case printDocument
 }
 
@@ -155,7 +157,7 @@ public struct CommandAvailability: Equatable, Sendable {
             return canRevealHarnessTerminal
         case .zoomIn, .zoomOut, .resetZoom:
             return hasEditorSurface
-        case .printDocument:
+        case .printDocument, .exportPDF:
             return hasDocument && hasEditorSurface
         }
     }

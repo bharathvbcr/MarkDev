@@ -260,7 +260,7 @@ pub fn render_document_with_options(
         .min(MAX_OUTPUT_BYTES);
     let mut output = BoundedHTMLWriter::new(MAX_OUTPUT_BYTES, initial_capacity);
     output
-        .write_all(DOCUMENT_PREFIX.as_bytes())
+        .write_all(document_prefix(export.remote_media).as_bytes())
         .map_err(|_| output.error())?;
     html::write_html_io(
         &mut output,
@@ -999,8 +999,9 @@ impl ExportContext {
         }
     }
 
-    /// How the page refers to a note or wrapped SVG asset: its page in the
-    /// site when rendering a vault site, else the file itself.
+    /// How the page refers to a note, wrapped SVG asset, or copied non-image
+    /// vault attachment: its path in the site when rendering a vault site,
+    /// else the file itself.
     fn note_href(&self, path: &Path) -> String {
         if let Some((vault, output)) = &self.site {
             let absolute = absolute_path(path);
@@ -1016,6 +1017,13 @@ impl ExportContext {
                         if let Ok(admitted_relative) = admitted.strip_prefix(vault) {
                             return self
                                 .href_for(&svg_wrapper_output_path(output, admitted_relative));
+                        }
+                    }
+                }
+                if is_site_attachment(&absolute) {
+                    if let Some(admitted) = self.admit(&absolute) {
+                        if let Ok(admitted_relative) = admitted.strip_prefix(vault) {
+                            return self.href_for(&output.join(admitted_relative));
                         }
                     }
                 }
@@ -2228,9 +2236,9 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
             }
         };
         let href = match (&found, &self.base) {
-            (Some(path), Some(_)) => self.context.href_for(path),
+            (Some(path), Some(_)) => self.context.note_href(path),
             (None, Some(base)) if wiki && safe.as_ref() != "#" => {
-                self.context.href_for(&base.join(destination))
+                self.context.note_href(&base.join(destination))
             }
             _ if wiki && safe.as_ref() != "#" => destination
                 .split('/')
@@ -3099,6 +3107,34 @@ const DOCUMENT_PREFIX: &str = r#"<!doctype html>
 <meta name="referrer" content="no-referrer">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data: file:; media-src 'self' data: file:; style-src 'unsafe-inline'; font-src data:; object-src 'none'; base-uri 'none'; form-action 'none'">
 <title>"#;
+
+const DOCUMENT_PREFIX_REMOTE_MEDIA: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="generator" content="MarkDev">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data: file: http: https:; media-src 'self' data: file: http: https:; style-src 'unsafe-inline'; font-src data:; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>"#;
+
+fn document_prefix(remote_media: bool) -> &'static str {
+    if remote_media {
+        DOCUMENT_PREFIX_REMOTE_MEDIA
+    } else {
+        DOCUMENT_PREFIX
+    }
+}
+
+/// Non-image media attachments (PDF, audio, video) that site export copies
+/// into the output folder so links stay self-contained inside the site root.
+pub(crate) fn is_site_attachment(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    obsidian::is_media_target(name) && !obsidian::is_image_target(name)
+}
 
 /// Plain CSS that works in every current browser engine (Safari, Chrome,
 /// Edge, Firefox) without script, fonts, or network access. Colours are
