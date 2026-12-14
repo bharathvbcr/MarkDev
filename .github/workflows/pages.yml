@@ -4,6 +4,9 @@ on:
   push:
     branches: [ "main" ]
   workflow_dispatch:
+  schedule:
+    # Daily live health check (06:00 UTC) to detect silent domain or DNS regressions.
+    - cron: "0 6 * * *"
 
 permissions:
   contents: read
@@ -15,6 +18,7 @@ concurrency:
 jobs:
   build:
     name: Validate and package website
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -23,6 +27,8 @@ jobs:
           persist-credentials: false
       - name: Validate static website
         run: python3 tools/docs/check_site.py
+      - name: Test live website verifier
+        run: python3 -m unittest discover -s tools/docs -p 'test_*.py' -v
       - name: Setup Pages
         uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
       - name: Upload Pages artifact
@@ -45,3 +51,16 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+
+  verify:
+    name: Verify live website
+    needs: deploy
+    if: ${{ !cancelled() && (github.event_name == 'schedule' || needs.deploy.result == 'success') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Verify live endpoints and MarkDev content
+        run: python3 tools/docs/verify_live_site.py --retries 6 --retry-delay 10
