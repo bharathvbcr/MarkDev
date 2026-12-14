@@ -718,4 +718,51 @@ mod tests {
         // Re-populate from empty.
         edit_and_check(&mut text, &mut cps, 0..0, "hello 𝄞 world");
     }
+
+    #[test]
+    fn randomized_checkpoint_edits_match_fresh_and_stay_bounded() {
+        // Deterministic LCG, so a failure reproduces without a seed file.
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = |bound: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((state >> 33) as usize) % bound.max(1)
+        };
+        let alphabet = ["a", "é", "日", "𝄞", "🎉", " ", "\n", "z"];
+        let mut text = "é𝄞 mixed start ".repeat(20);
+        let mut cps = Utf16Checkpoints::new(&text);
+        for _ in 0..400 {
+            let snap = |t: &str, b: usize| {
+                (0..=b.min(t.len()))
+                    .rev()
+                    .find(|&i| t.is_char_boundary(i))
+                    .unwrap()
+            };
+            let (start, end) = match next(4) {
+                // At the head of the document.
+                0 => (0, snap(&text, next(80))),
+                // At its end.
+                1 => (text.len(), text.len()),
+                // Anywhere, spanning up to a few checkpoint strides.
+                _ => {
+                    let start = snap(&text, next(text.len() + 1));
+                    (start, snap(&text, start + next(200)))
+                }
+            };
+            let replacement: String = (0..next(90))
+                .map(|_| alphabet[next(alphabet.len())])
+                .collect();
+            edit_and_check(&mut text, &mut cps, start..end, &replacement);
+            if let Some(table) = &cps.checkpoints {
+                assert!(table.len() <= Utf16Checkpoints::compaction_threshold(text.len()));
+                for pair in table.windows(2) {
+                    assert!(
+                        pair[1].0 - pair[0].0 <= (UTF16_CHECKPOINT_BYTES + 3) as u32,
+                        "a lookup would scan more than one stride"
+                    );
+                }
+            }
+        }
+    }
 }

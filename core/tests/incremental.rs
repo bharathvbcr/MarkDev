@@ -93,6 +93,43 @@ fn shifting_in_first_block_at_offset_zero_updates_block_end() {
 }
 
 #[test]
+fn shifting_after_nested_containers_keeps_preorder_blocks_exact() {
+    // `blocks` is a pre-order walk, not sorted by end: a list precedes its
+    // items and ends after them. The shift may skip a prefix of blocks only
+    // by start, bounded by the longest block; these containers are the
+    // longest blocks in the file and sit before the edit.
+    let source = "- outer item\n  - inner one\n  - inner two with caf\u{e9}\n- second outer\n\n\
+                  > quoted \u{10437} line\n> - quoted list\n\n\
+                  Plain closing paragraph with enough words to edit here.\n";
+    let at = source.find("enough").unwrap();
+    assert!(matches!(
+        check_edit(source, at..at, "many "),
+        Reparse::Shifted(_)
+    ));
+    let word = source.find("words ").unwrap();
+    assert!(matches!(
+        check_edit(source, word..word + 6, ""),
+        Reparse::Shifted(_)
+    ));
+}
+
+#[test]
+fn shifting_before_nested_containers_moves_every_nested_block() {
+    let source = "Opening plain paragraph with caf\u{e9} words to edit here.\n\n\
+                  - outer \u{10437}\n  - inner one\n    - deepest\n  - inner two\n- second outer\n\n\
+                  > quoted line\n";
+    let at = source.find("words").unwrap();
+    assert!(matches!(
+        check_edit(source, at..at, "\u{10437}\u{e9} "),
+        Reparse::Shifted(_)
+    ));
+    assert!(matches!(
+        check_edit(source, at..at + 6, ""),
+        Reparse::Shifted(_)
+    ));
+}
+
+#[test]
 fn typing_in_a_block_with_inline_constructs_falls_back() {
     // Deleting a space could match two loose `*` into emphasis, so a block
     // containing inline delimiters cannot be shifted blindly.
