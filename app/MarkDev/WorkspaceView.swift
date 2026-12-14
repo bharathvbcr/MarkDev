@@ -245,6 +245,10 @@ struct WorkspaceView: View {
     @State private var watchedRoot: URL?
     /// Bumped on every watched change, into the navigator's re-scan trigger.
     @State private var vaultRevision = 0
+    /// Edits the watcher queued on the indexing worker that no published
+    /// snapshot has carried yet; the snapshot observer bumps `vaultRevision`
+    /// for them once one does.
+    @State private var watcherChangesAwaitingSnapshot = false
     /// Open documents whose file changed underneath them, awaiting the
     /// reader's decision. Keyed by document identity; a split view showing
     /// the same note twice shows the banner once per view but decides once.
@@ -2774,17 +2778,21 @@ struct WorkspaceView: View {
                         vault === index
                     else { return }
 
-                    var didUpdateVault = false
+                    // Queued on Rust's indexing worker, never written here: a
+                    // synchronous write parks MainActor until the worker is
+                    // free. The tree and panels refresh when the worker
+                    // publishes the snapshot holding these edits (see
+                    // attachSnapshotObserver), not before.
                     for note in change.changedNotes {
-                        if index.update(path: note.relativePath, text: note.text) == .changed {
-                            didUpdateVault = true
-                        }
+                        index.enqueueUpdate(path: note.relativePath, text: note.text)
                     }
                     for path in change.missingNotePaths {
-                        index.removeNote(path)
-                        didUpdateVault = true
+                        index.enqueueRemove(path)
                     }
-                    if didUpdateVault || !change.conflictingDocumentIDs.isEmpty {
+                    if !change.changedNotes.isEmpty || !change.missingNotePaths.isEmpty {
+                        watcherChangesAwaitingSnapshot = true
+                    }
+                    if !change.conflictingDocumentIDs.isEmpty {
                         vaultRevision += 1
                     }
                     externalConflicts.formUnion(change.conflictingDocumentIDs)
@@ -3072,6 +3080,10 @@ struct WorkspaceView: View {
         detachSnapshotObserver()
         observedVault = index
         snapshotObserverToken = index.observeSnapshots { _ in
+            if watcherChangesAwaitingSnapshot {
+                watcherChangesAwaitingSnapshot = false
+                vaultRevision += 1
+            }
             refreshInspectorPanelsAsync()
         }
     }

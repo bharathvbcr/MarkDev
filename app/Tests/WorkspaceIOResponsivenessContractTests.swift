@@ -351,4 +351,38 @@ final class WorkspaceIOResponsivenessContractTests: XCTestCase {
             drop.contains("applyRename(from:"),
             "the synchronous single-item adapter self-refuses after the first loop iteration")
     }
+
+    /// The watcher hands changed notes to Rust's indexing worker rather than
+    /// writing the index synchronously, which would park MainActor on the
+    /// worker for every batch. The tree and panels must then refresh from
+    /// the snapshot the worker publishes: bumping `vaultRevision` as soon as
+    /// the edits are queued refreshes them from the snapshot before it.
+    func testWatcherQueuesIndexEditsAndRefreshesFromThePublishedSnapshot() throws {
+        let view = try code("app/MarkDev/WorkspaceView.swift")
+        let watcher = try slice(
+            view,
+            from: "private func handleWatchedPaths(",
+            until: "private func workspaceOpenDocument(")
+        let observer = try slice(
+            view,
+            from: "private func attachSnapshotObserver(",
+            until: "private func detachSnapshotObserver(")
+
+        XCTAssertTrue(
+            watcher.contains("watcherCoalescer.drain()"),
+            "the coalescing loop stays: one settled batch per burst of events")
+        XCTAssertTrue(
+            watcher.contains("index.enqueueUpdate(") && watcher.contains("index.enqueueRemove("),
+            "watched changes go through the indexing worker's queue")
+        XCTAssertFalse(
+            watcher.contains("index.update(") || watcher.contains("index.removeNote("),
+            "a synchronous index write blocks MainActor on the worker")
+        XCTAssertTrue(
+            watcher.contains("watcherChangesAwaitingSnapshot = true"),
+            "queued watcher edits must be remembered until the worker publishes them")
+        XCTAssertTrue(
+            observer.contains("watcherChangesAwaitingSnapshot")
+                && observer.contains("vaultRevision += 1"),
+            "the revision bump belongs to the snapshot observer")
+    }
 }
