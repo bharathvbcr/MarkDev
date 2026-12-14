@@ -289,6 +289,10 @@ release-verify $TAG:
 release-draft $TAG: verify-github-cli
     python3 tools/release/release.py draft "$TAG"
 
+# Publish a verified draft release as Latest after checking every uploaded asset.
+release-publish $TAG: verify-github-cli
+    python3 tools/release/release.py publish "$TAG"
+
 test-release:
     python3 -m unittest discover -s tools/release -p 'test_*.py' -v
 

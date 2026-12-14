@@ -10,6 +10,11 @@ import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[2]
 SITE = ROOT / "website"
+RELEASE_TOOLS = ROOT / "tools" / "release"
+if str(RELEASE_TOOLS) not in sys.path:
+    sys.path.insert(0, str(RELEASE_TOOLS))
+
+import release_metadata  # noqa: E402
 
 CANONICAL_HOST = "markdev.vbcr.dev"
 CANONICAL_ORIGIN = f"https://{CANONICAL_HOST}"
@@ -180,6 +185,36 @@ def check_llms(errors):
     return checked
 
 
+def check_release_metadata(errors):
+    try:
+        _manifest, website_data = release_metadata.validate_repository_consistency(ROOT)
+    except release_metadata.MetadataError as exc:
+        errors.append(f"release-metadata: {exc}")
+        return
+
+    index_path = SITE / "index.html"
+    if not index_path.is_file():
+        return
+    current_html = index_path.read_text(encoding="utf-8")
+    try:
+        expected_html = release_metadata.render_website_index(current_html, website_data)
+    except release_metadata.MetadataError as exc:
+        errors.append(f"index.html: {exc}")
+        return
+    if current_html != expected_html:
+        errors.append(
+            "index.html: baked release metadata does not match website/release.json; "
+            "run `python3 tools/release/release_metadata.py render-site`"
+        )
+
+    for rel_path in ("docs/releases/README.md", "docs/releases/v0.0.5.md"):
+        doc_path = ROOT / rel_path
+        if doc_path.is_file():
+            doc_text = doc_path.read_text(encoding="utf-8")
+            if re.search(r"\b(?:past|after)\s+tag\s+`?v0\.0\.5`?", doc_text, re.IGNORECASE):
+                errors.append(f"{rel_path}: references nonexistent Git tag v0.0.5")
+
+
 def main():
     errors = []
     pages = sorted(SITE.glob("*.html"))
@@ -233,6 +268,7 @@ def main():
     check_robots(errors)
     check_sitemap(errors)
     checked += check_llms(errors)
+    check_release_metadata(errors)
 
     if errors:
         print("\n".join(errors), file=sys.stderr)

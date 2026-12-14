@@ -3,6 +3,7 @@
 import argparse
 from contextlib import contextmanager
 import ctypes
+from datetime import datetime, timezone
 import errno
 import fcntl
 import hashlib
@@ -196,6 +197,23 @@ def preflight(tag):
     notes = Path(f"docs/releases/{tag}.md")
     if not notes.is_file() or not notes.read_text().strip():
         raise ReleaseError(f"missing release notes: {notes}")
+    manifest_path = Path("release-manifest.json")
+    if manifest_path.is_file():
+        script_dir = str(Path(__file__).resolve().parent)
+        if script_dir not in sys.path:
+            sys.path.insert(0, script_dir)
+        import release_metadata
+        try:
+            manifest = release_metadata.validate_release_manifest(
+                release_metadata.load_json_file(manifest_path, "release-manifest.json")
+            )
+        except release_metadata.MetadataError as error:
+            raise ReleaseError(str(error)) from error
+        if manifest["tag"] != tag or manifest["version"] != result["version"] or str(manifest["build"]) != result["build"]:
+            raise ReleaseError(
+                f"release-manifest.json ({manifest['tag']}, build {manifest['build']}) "
+                f"does not match {tag} / project.yml (build {result['build']})"
+            )
     return result
 
 
@@ -1591,15 +1609,100 @@ def _draft_locked(tag):
     print(f"verified draft and all {len(paths)} assets: {release['url']}")
 
 
+def publish(tag):
+    with release_lock(tag):
+        return _publish_locked(tag)
+
+
+def _publish_locked(tag):
+    expected = _verify_assets_locked(tag)
+    paths = asset_paths(tag)
+    frozen_assets = asset_snapshot(paths)
+    remote = run(
+        "git", "ls-remote", "origin", f"refs/tags/{tag}", f"refs/tags/{tag}^{{}}", timeout=120
+    ).stdout.splitlines()
+    refs = dict(line.split()[::-1] for line in remote)
+    if refs.get(f"refs/tags/{tag}^{{}}", refs.get(f"refs/tags/{tag}")) != expected["commit"]:
+        raise ReleaseError("remote release tag does not point to the staged commit")
+    release = release_view(tag, allow_missing=False)
+    verify_remote_assets(release, frozen_assets, require_all=True)
+    require_unchanged_assets(paths, frozen_assets)
+    run("gh", "release", "edit", tag, "--draft=false", "--latest", timeout=120)
+    verified = run(
+        "gh", "release", "view", tag, "--json", "tagName,isDraft,isLatest,url,publishedAt",
+        timeout=120,
+    )
+    published = json.loads(verified.stdout)
+    if published.get("tagName") != tag or published.get("isDraft") is not False:
+        raise ReleaseError(f"release {tag} did not transition out of draft state")
+    print(f"published release {tag}: {published['url']}")
+    return published
+
+
+def sync_published(tag, manifest_path=None, published_at=None):
+    asset_stem(tag)
+    script_dir = str(Path(__file__).resolve().parent)
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    import release_metadata
+
+    staged_manifest_path = Path(manifest_path) if manifest_path else asset_paths(tag)[2]
+    try:
+        staged = release_metadata.load_json_file(staged_manifest_path, "staged release manifest")
+    except release_metadata.MetadataError as error:
+        raise ReleaseError(str(error)) from error
+    if staged.get("tag") != tag:
+        raise ReleaseError(
+            f"staged release manifest tag {staged.get('tag')!r} does not match {tag!r}"
+        )
+    distribution = staged.get("distribution") or {}
+    effective_date = published_at or datetime.now(timezone.utc).date().isoformat()
+    try:
+        updated = release_metadata.sync_published_release(
+            root=Path("."),
+            tag=tag,
+            build=int(staged["build"]),
+            published_at=effective_date,
+            architectures=staged["architectures"],
+            minimum_macos=staged["minimum_macos"],
+            archive=staged["archive"],
+            signature=distribution.get("signature", "ad-hoc"),
+            hardened_runtime=distribution.get("hardened_runtime", False),
+            notarized=distribution.get("notarized", False),
+        )
+    except (KeyError, ValueError, release_metadata.MetadataError) as error:
+        raise ReleaseError(f"cannot sync published metadata: {error}") from error
+    print(f"synced published metadata for {tag} ({effective_date})")
+    return updated
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["verify-tag", "preflight", "stage", "verify-assets", "draft"])
+    parser.add_argument(
+        "command",
+        choices=["verify-tag", "preflight", "stage", "verify-assets", "draft", "publish", "sync-published"],
+    )
     parser.add_argument("tag")
+    parser.add_argument("--manifest", dest="manifest_path", default=None)
+    parser.add_argument("--published-at", dest="published_at", default=None)
     args = parser.parse_args()
-    actions = {"verify-tag": metadata, "preflight": preflight, "stage": stage,
-               "verify-assets": verify_assets, "draft": draft}
+    actions = {
+        "verify-tag": metadata,
+        "preflight": preflight,
+        "stage": stage,
+        "verify-assets": verify_assets,
+        "draft": draft,
+        "publish": publish,
+    }
     try:
-        result = actions[args.command](args.tag)
+        if args.command == "sync-published":
+            result = sync_published(
+                args.tag,
+                manifest_path=args.manifest_path,
+                published_at=args.published_at,
+            )
+        else:
+            result = actions[args.command](args.tag)
         if result is not None:
             print(json.dumps(result, sort_keys=True))
     except (ReleaseError, OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile, subprocess.TimeoutExpired) as error:

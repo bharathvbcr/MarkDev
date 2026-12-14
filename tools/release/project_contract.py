@@ -852,6 +852,71 @@ class ProjectVersionTests(unittest.TestCase):
             "teardown must invalidate every late panel completion",
         )
 
+    def test_release_manifests_and_website_metadata_are_schema_valid_and_consistent(self):
+        import release_metadata
+
+        manifest, website_data = release_metadata.validate_repository_consistency(Path("."))
+        self.assertEqual(manifest["tag"], f"v{manifest['version']}")
+        self.assertEqual(website_data["source"]["version"], manifest["version"])
+        self.assertEqual(website_data["source"]["build"], manifest["build"])
+        self.assertEqual(website_data["published"]["tag"], manifest["published"]["tag"])
+
+        index_html = Path("website/index.html").read_text(encoding="utf-8")
+        rendered_html = release_metadata.render_website_index(index_html, website_data)
+        self.assertEqual(
+            index_html,
+            rendered_html,
+            "website/index.html must carry the exact static release metadata from website/release.json",
+        )
+
+    def test_release_workflows_isolate_write_credentials_and_use_app_token_for_tags(self):
+        release_yml = Path(".github/workflows/release.yml").read_text(encoding="utf-8")
+        stage_body = self._workflow_job(release_yml, "stage")
+        self.assertIsNotNone(stage_body, "missing stage job in release.yml")
+        self.assertNotIn(
+            "contents: write",
+            stage_body,
+            "build and staging jobs must never receive write credentials",
+        )
+        publish_body = self._workflow_job(release_yml, "publish")
+        self.assertIsNotNone(publish_body, "missing publish job in release.yml")
+        self.assertIn("just release-draft", publish_body)
+        self.assertIn("just release-publish", publish_body)
+        sync_body = self._workflow_job(release_yml, "sync-website")
+        self.assertIsNotNone(sync_body, "missing sync-website job in release.yml")
+        self.assertIn("actions/create-github-app-token@", sync_body)
+        self.assertIn("tools/release/release.py sync-published", sync_body)
+
+        prep_yml = Path(".github/workflows/release-prep.yml").read_text(encoding="utf-8")
+        prep_checkouts = prep_yml.count("uses: actions/checkout@")
+        self.assertGreater(prep_checkouts, 0)
+        self.assertEqual(
+            prep_yml.count("persist-credentials: false"),
+            prep_checkouts,
+            "every release-prep checkout must disable persisted credentials",
+        )
+        tag_body = self._workflow_job(prep_yml, "tag-release")
+        self.assertIsNotNone(tag_body, "missing tag-release job in release-prep.yml")
+        self.assertIn("actions/create-github-app-token@", tag_body)
+        self.assertIn("git tag -a", tag_body)
+
+        pages_yml = Path(".github/workflows/pages.yml").read_text(encoding="utf-8")
+        self.assertIn("tools/release/release_metadata.py render-site", pages_yml)
+        self.assertLess(
+            pages_yml.index("tools/release/release_metadata.py render-site"),
+            pages_yml.index("tools/docs/check_site.py"),
+            "Pages build must bake website/release.json into website/index.html before check_site.py",
+        )
+
+    def test_release_docs_contain_no_nonexistent_v0_0_5_tag_references(self):
+        for rel_path in ("docs/releases/README.md", "docs/releases/v0.0.5.md"):
+            text = Path(rel_path).read_text(encoding="utf-8")
+            with self.subTest(path=rel_path):
+                self.assertIsNone(
+                    re.search(r"\b(?:past|after)\s+tag\s+`?v0\.0\.5`?", text, re.IGNORECASE),
+                    f"{rel_path} must not reference nonexistent Git tag v0.0.5",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
