@@ -5,7 +5,6 @@
 //  The parts that only the real model can answer.
 //
 
-import FoundationModels
 import XCTest
 
 @testable import MarkDevKit

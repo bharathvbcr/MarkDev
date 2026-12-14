@@ -69,6 +69,28 @@ public enum IntelligenceFailure: Error, Equatable, LocalizedError {
 /// this and is used for anything that transforms text the author supplied.
 /// Tasks that ask the model to *write* something new keep the default
 /// guardrails, because there the model is the author.
+@available(macOS 26.0, *)
+@MainActor
+private final class FoundationModelsRuntime {
+    let transforming: SystemLanguageModel
+    let authoring: SystemLanguageModel
+    /// Held only to keep the model's assets resident after ``prewarm()``.
+    var warmed: LanguageModelSession?
+
+    init() {
+        transforming = SystemLanguageModel(guardrails: .permissiveContentTransformations)
+        authoring = SystemLanguageModel()
+    }
+
+    func prewarm() {
+        guard warmed == nil else { return }
+        let session = LanguageModelSession(
+            model: transforming, instructions: WritingPrompt.instructions)
+        session.prewarm()
+        warmed = session
+    }
+}
+
 @MainActor
 @Observable
 public final class IntelligenceService {
@@ -86,14 +108,14 @@ public final class IntelligenceService {
     public nonisolated static let proofreadingResponseTokenBudget = 2_048
     public nonisolated static let briefResponseTokenBudget = 512
 
-    @ObservationIgnored private let transforming: SystemLanguageModel
-    @ObservationIgnored private let authoring: SystemLanguageModel
-    /// Held only to keep the model's assets resident after ``prewarm()``.
-    @ObservationIgnored private var warmed: LanguageModelSession?
+    @ObservationIgnored private let runtimeStorage: AnyObject?
 
     public init() {
-        transforming = SystemLanguageModel(guardrails: .permissiveContentTransformations)
-        authoring = SystemLanguageModel()
+        if #available(macOS 26.0, *) {
+            runtimeStorage = FoundationModelsRuntime()
+        } else {
+            runtimeStorage = nil
+        }
         state = IntelligenceAvailability.current()
     }
 
@@ -108,11 +130,10 @@ public final class IntelligenceService {
     /// Loads the model's assets so the first request is not also the first
     /// page-in. Cheap to call more than once.
     public func prewarm() {
-        guard state.isReady, warmed == nil else { return }
-        let session = LanguageModelSession(
-            model: transforming, instructions: WritingPrompt.instructions)
-        session.prewarm()
-        warmed = session
+        guard #available(macOS 26.0, *), state.isReady,
+            let runtime = runtimeStorage as? FoundationModelsRuntime
+        else { return }
+        runtime.prewarm()
     }
 
     // MARK: - Requests
@@ -129,13 +150,16 @@ public final class IntelligenceService {
         onPartial: (String) -> Void = { _ in }
     ) async throws -> String {
         try requireReady()
+        guard #available(macOS 26.0, *),
+            let runtime = runtimeStorage as? FoundationModelsRuntime
+        else { throw IntelligenceFailure.unavailable(.unsupportedOS) }
         try Self.validateInput(text)
         guard !task.directive.isEmpty,
             BoundedText.fitsUTF8(
                 task.directive, maximum: WritingTask.maximumCustomInstructionBytes)
         else { throw IntelligenceFailure.invalidInstruction }
         let session = LanguageModelSession(
-            model: task.output == .derived ? authoring : transforming,
+            model: task.output == .derived ? runtime.authoring : runtime.transforming,
             instructions: WritingPrompt.instructions)
 
         var latest = ""
@@ -164,17 +188,20 @@ public final class IntelligenceService {
     /// them, and only the first can put an underline in the right place.
     public func proofread(_ text: String) async throws -> ProofreadingBatch {
         try requireReady()
+        guard #available(macOS 26.0, *),
+            let runtime = runtimeStorage as? FoundationModelsRuntime
+        else { throw IntelligenceFailure.unavailable(.unsupportedOS) }
         try Self.validateInput(text)
         let session = LanguageModelSession(
-            model: transforming, instructions: ProofreadingPrompt.instructions)
+            model: runtime.transforming, instructions: ProofreadingPrompt.instructions)
         do {
             let response = try await session.respond(
                 to: ProofreadingPrompt.prompt(for: text),
-                generating: ProofreadingReport.self,
+                generating: GeneratedProofreadingReport.self,
                 options: GenerationOptions(
                     temperature: 0.1,
                     maximumResponseTokens: Self.proofreadingResponseTokenBudget))
-            return response.content.normalization
+            return response.content.value.normalization
         } catch {
             throw Self.describe(error)
         }
@@ -193,17 +220,20 @@ public final class IntelligenceService {
     /// worse than it reading as unimaginative.
     public func brief(_ text: String) async throws -> NoteBriefNormalization {
         try requireReady()
+        guard #available(macOS 26.0, *),
+            let runtime = runtimeStorage as? FoundationModelsRuntime
+        else { throw IntelligenceFailure.unavailable(.unsupportedOS) }
         try Self.validateInput(text)
         let session = LanguageModelSession(
-            model: authoring, instructions: NoteBriefPrompt.instructions)
+            model: runtime.authoring, instructions: NoteBriefPrompt.instructions)
         do {
             let response = try await session.respond(
                 to: NoteBriefPrompt.prompt(for: text),
-                generating: NoteBrief.self,
+                generating: GeneratedNoteBrief.self,
                 options: GenerationOptions(
                     temperature: 0.2,
                     maximumResponseTokens: Self.briefResponseTokenBudget))
-            return response.content.normalization
+            return response.content.value.normalization
         } catch {
             throw Self.describe(error)
         }
@@ -231,6 +261,7 @@ public final class IntelligenceService {
     /// Rewrites run cold — the same paragraph rewritten twice should not come
     /// back differently for no reason — while tasks that author new text get
     /// enough freedom to write a readable sentence.
+    @available(macOS 26.0, *)
     nonisolated static func options(for task: WritingTask, inputLength: Int) -> GenerationOptions {
         GenerationOptions(
             temperature: task.output == .derived ? 0.6 : 0.2,
@@ -258,29 +289,31 @@ public final class IntelligenceService {
         if error is CancellationError { return error }
         if let failure = error as? IntelligenceFailure { return failure }
 
-        guard let generation = error as? LanguageModelSession.GenerationError else {
-            return IntelligenceFailure.failed(error.localizedDescription)
+        if #available(macOS 26.0, *),
+            let generation = error as? LanguageModelSession.GenerationError
+        {
+            switch generation {
+            case .exceededContextWindowSize:
+                return IntelligenceFailure.tooMuchText
+            case .guardrailViolation, .refusal:
+                return IntelligenceFailure.refused
+            case .unsupportedLanguageOrLocale:
+                return IntelligenceFailure.unsupportedLanguage
+            case .rateLimited, .concurrentRequests:
+                return IntelligenceFailure.busy
+            case .assetsUnavailable:
+                return IntelligenceFailure.unavailable(.modelNotReady)
+            case .decodingFailure, .unsupportedGuide:
+                // The model produced something that did not fit the schema. Not
+                // actionable, but saying so beats an empty result that looks like
+                // "your document is perfect".
+                return IntelligenceFailure.invalidResponse
+            @unknown default:
+                return IntelligenceFailure.failed(
+                    generation.errorDescription ?? "Apple Intelligence couldn’t complete that.")
+            }
         }
-        switch generation {
-        case .exceededContextWindowSize:
-            return IntelligenceFailure.tooMuchText
-        case .guardrailViolation, .refusal:
-            return IntelligenceFailure.refused
-        case .unsupportedLanguageOrLocale:
-            return IntelligenceFailure.unsupportedLanguage
-        case .rateLimited, .concurrentRequests:
-            return IntelligenceFailure.busy
-        case .assetsUnavailable:
-            return IntelligenceFailure.unavailable(.modelNotReady)
-        case .decodingFailure, .unsupportedGuide:
-            // The model produced something that did not fit the schema. Not
-            // actionable, but saying so beats an empty result that looks like
-            // "your document is perfect".
-            return IntelligenceFailure.invalidResponse
-        @unknown default:
-            return IntelligenceFailure.failed(
-                generation.errorDescription ?? "Apple Intelligence couldn’t complete that.")
-        }
+        return IntelligenceFailure.failed(error.localizedDescription)
     }
 }
 

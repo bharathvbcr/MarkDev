@@ -93,8 +93,13 @@ public struct AssistInspectorView: View {
                 .font(.caption2)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            Button("Check Again") { assistant.service.refreshAvailability() }
-                .controlSize(.small)
+            if assistant.service.state == .unsupportedOS {
+                Button("Use MANVI") { engine = .harness }
+                    .controlSize(.small)
+            } else {
+                Button("Check Again") { assistant.service.refreshAvailability() }
+                    .controlSize(.small)
+            }
         }
         .assistCard()
     }

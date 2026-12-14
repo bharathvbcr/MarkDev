@@ -65,5 +65,60 @@ jobs:
         run: just verify-toolchain
       - name: Build and Test AppKit Targets
         run: just test-app
+      - name: Build Test Products for macOS 15 Compatibility Run
+        run: just build-tests-for-macos15
       - name: Build Universal Release
         run: just build-release
+      - name: Upload Test Products for macOS 15
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: macos15-test-products
+          path: build/DerivedData/Debug/Build/Products
+          retention-days: 1
+      - name: Upload Release App for macOS 15 Binary Verification
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: macos15-release-app
+          path: build/DerivedData/Release/Build/Products/Release/MarkDev.app
+          retention-days: 1
+
+  # Verify runtime compatibility on macOS 15 (Sequoia). Hosted macos-15 runners
+  # do not carry Xcode 27, so this job consumes the test products built by
+  # `macos-app` and runs `xcodebuild test-without-building` plus binary/CLI
+  # compatibility checks directly on macOS 15.
+  macos-15-compat:
+    name: macOS 15 Sequoia Compatibility Tests
+    runs-on: macos-15
+    needs: macos-app
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Download Test Products
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: macos15-test-products
+          path: build/DerivedData/Debug/Build/Products
+      - name: Download Release App
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: macos15-release-app
+          path: build/DerivedData/Release/Build/Products/Release/MarkDev.app
+      - name: Run Unit Tests on macOS 15
+        run: |
+          set -euo pipefail
+          xctestrun=$(find build/DerivedData/Debug/Build/Products -maxdepth 1 -name '*.xctestrun' | head -n 1)
+          test -n "$xctestrun"
+          xcodebuild test-without-building -xctestrun "$xctestrun"
+      - name: Verify macOS 15 Deployment Floor, Weak Links, and CLI
+        run: |
+          set -euo pipefail
+          app=build/DerivedData/Release/Build/Products/Release/MarkDev.app
+          min_os=$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$app/Contents/Info.plist")
+          test "$min_os" = "15.0"
+          vtool -show-build "$app/Contents/MacOS/MarkDev" | grep -q "minos 15.0"
+          otool -L "$app/Contents/Frameworks/MarkDevKit.framework/Versions/A/MarkDevKit" | awk '/FoundationModels/ { if (tolower($0) !~ /weak/) exit 1 }'
+          ! otool -L "$app/Contents/PlugIns/MarkDevQuickLook.appex/Contents/MacOS/MarkDevQuickLook" | grep -q "FoundationModels"
+          chmod +x "$app/Contents/Resources/markdev"
+          "$app/Contents/Resources/markdev" --version

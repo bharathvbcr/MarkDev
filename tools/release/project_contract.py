@@ -685,7 +685,7 @@ class ProjectVersionTests(unittest.TestCase):
                         self.assertEqual(build_settings["MARKETING_VERSION"], expected["version"])
                         self.assertEqual(
                             build_settings.get("MACOSX_DEPLOYMENT_TARGET"),
-                            "26.0",
+                            "15.0",
                             "every shipped Mach-O must match the manifest's minimum macOS",
                         )
                         if configuration == "Debug":
@@ -912,6 +912,88 @@ class ProjectVersionTests(unittest.TestCase):
         import release_metadata
 
         self.assertEqual(release_metadata.unreleased_tag_reference_errors(Path(".")), [])
+
+    def test_project_declares_macos_15_deployment_target_and_weak_foundation_models(self):
+        project = Path("project.yml").read_text()
+        self.assertRegex(
+            project,
+            r'(?m)^\s*macOS:\s*"15\.0"\s*$',
+            "project.yml must set the macOS deployment target floor to 15.0",
+        )
+        self.assertIn(
+            'LSMinimumSystemVersion: "15.0"',
+            project,
+            "Info.plist minimum system version must declare macOS 15.0",
+        )
+        markdev_kit = self._target_block(project, "MarkDevKit")
+        self.assertIn(
+            "-weak_framework",
+            markdev_kit,
+            "MarkDevKit must weak-link macOS 26-only frameworks for macOS 15 compatibility",
+        )
+        self.assertIn(
+            "FoundationModels",
+            markdev_kit,
+            "MarkDevKit must weak-link FoundationModels",
+        )
+        quicklook = self._target_block(project, "MarkDevQuickLook")
+        self.assertNotIn(
+            "FoundationModels",
+            quicklook,
+            "MarkDevQuickLook must remain free of FoundationModels links",
+        )
+        just_source = Path("justfile").read_text()
+        self.assertIn(
+            'export MACOSX_DEPLOYMENT_TARGET := "15.0"',
+            just_source,
+            "justfile must export MACOSX_DEPLOYMENT_TARGET=15.0 for C/Rust builds",
+        )
+
+    def test_project_bundles_markdev_cli_and_sparkle_feed_metadata(self):
+        cli_path = Path("app/MarkDev/CLI/markdev")
+        self.assertTrue(cli_path.is_file(), "markdev CLI launcher script must exist")
+        project = Path("project.yml").read_text()
+        markdev = self._target_block(project, "MarkDev")
+        self.assertRegex(
+            markdev,
+            r"- path: app/MarkDev/CLI/markdev\s+buildPhase: resources",
+            "MarkDev must bundle the markdev CLI launcher in Contents/Resources",
+        )
+        self.assertIn("SUFeedURL:", markdev)
+        self.assertIn("SUPublicEDKey:", markdev)
+        self.assertIn("SUEnableAutomaticChecks:", markdev)
+
+    def test_ci_includes_macos_15_compatibility_job(self):
+        ci_source = Path(".github/workflows/ci.yml").read_text()
+        body = self._workflow_job(ci_source, "macos-15-compat")
+        self.assertIsNotNone(body, "CI must include a macos-15-compat job")
+        if body is not None:
+            self.assertRegex(body, r"(?m)^\s*runs-on:\s*macos-15\s*$")
+            self.assertIn("test-without-building", body)
+            self.assertIn("LSMinimumSystemVersion", body)
+
+    def test_release_workflow_isolates_signing_and_notarization_secrets(self):
+        release_source = Path(".github/workflows/release.yml").read_text()
+        body = self._workflow_job(release_source, "notarize")
+        self.assertIsNotNone(
+            body,
+            "release workflow must include a notarized distribution channels job",
+        )
+        if body is not None:
+            self.assertRegex(body, r"(?m)^    needs: stage$")
+            self.assertNotIn(
+                "contents: write",
+                body,
+                "notarize builds and signs; only publish may write a release",
+            )
+            self.assertNotIn("gh release", body)
+            self.assertIn("actions/upload-artifact@", body)
+            self.assertIn("environment:", body)
+            self.assertIn("APPLE_DEVELOPER_ID_CERT_P12", body)
+            self.assertIn("APPLE_NOTARY_KEY_P8", body)
+            self.assertIn("SPARKLE_PRIVATE_ED_KEY", body)
+            self.assertIn("if: always()", body)
+            self.assertIn("delete-keychain", body)
 
 
 if __name__ == "__main__":

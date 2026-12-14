@@ -4,9 +4,16 @@
 
 ## A download does not run
 
-Check the artifact's macOS and CPU requirements in the [release index](releases/README.md). The published v0.0.3 archive is for Apple silicon and is ad-hoc signed, without notarization. A universal build setting in newer source does not add Intel support to an older archive.
+Check the artifact's macOS and CPU requirements in the [release index](releases/README.md). Current MarkDev builds target **macOS 15.0 (Sequoia) or later** as universal (`arm64` + `x86_64`) binaries and ship through the Developer ID signed, Apple-notarized DMG, Homebrew Cask (`brew install --cask markdev`), and Sparkle auto-update channels. The legacy published v0.0.3 archive was Apple silicon only, macOS 26+, ad-hoc signed, and not notarized.
 
-Report the exact version, macOS version, and visible error. Building from source is documented in [Getting started](getting-started.md); successful signing verification alone does not prove Gatekeeper acceptance.
+If macOS Gatekeeper blocks a downloaded DMG or app:
+- Confirm you downloaded a notarized release asset (universal `.dmg` with matching `.sha256` checksum) rather than an unsigned CI or legacy v0.0.3 build.
+- Verify the notarization ticket and Gatekeeper assessment locally:
+  ```sh
+  xcrun stapler validate /Applications/MarkDev.app
+  spctl --assess --type execute --verbose=4 /Applications/MarkDev.app
+  ```
+- Report the exact version, macOS version, and visible error. Building from source is documented in [Getting started](getting-started.md); ad-hoc signing alone does not provide Gatekeeper acceptance.
 
 ## A save reports a conflict or recovery problem
 
@@ -25,7 +32,7 @@ Reconnect its volume or restore access to its folder, then try the saved entry a
 
 ## Writing tools are unavailable
 
-The Apple Intelligence panel distinguishes unsupported hardware, a disabled feature, a model still preparing, an unsupported language, and an unknown availability reason. Resolve the reason shown there. The optional MANVI engine has separate executable, provider, model, and authorization settings; choosing it does not enable Apple Intelligence.
+The Apple Intelligence panel distinguishes macOS 15 (where Apple's `FoundationModels` framework is unavailable and requires macOS 26 or later), unsupported hardware, a disabled feature, a model still preparing, an unsupported language, and an unknown availability reason. On macOS 15, the inspector displays this OS requirement and offers a one-click switch to the optional MANVI engine. MANVI has separate executable, provider, model, and authorization settings; choosing it does not require Apple Intelligence or macOS 26.
 
 ## Finder preview is missing
 

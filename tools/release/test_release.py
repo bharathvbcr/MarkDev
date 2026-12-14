@@ -47,7 +47,7 @@ class ReleaseTests(unittest.TestCase):
             info = {
                 "CFBundleShortVersionString": "0.1.4", "CFBundleVersion": "9",
                 "CFBundleExecutable": executable, "CFBundleIdentifier": identifier,
-                "LSMinimumSystemVersion": "26.0",
+                "LSMinimumSystemVersion": "15.0",
                 "DTXcode": "2700",
                 "DTXcodeBuild": "27A266a",
                 "DTSDKBuild": "26A425",
@@ -182,6 +182,9 @@ class ReleaseTests(unittest.TestCase):
         main_resources = self.app / "Contents/Resources"
         for name in ("AppIcon.icns", "Assets.car", "DocumentIcon.icns"):
             (main_resources / name).write_text(f"fixture {name}\n")
+        cli_fixture = main_resources / "markdev"
+        cli_fixture.write_text("#!/usr/bin/env bash\necho markdev 0.1.4\n")
+        cli_fixture.chmod(0o755)
         swift_term = main_resources / "SwiftTerm_SwiftTerm.bundle/Contents"
         (swift_term / "Resources").mkdir(parents=True)
         (swift_term / "Info.plist").write_bytes(plistlib.dumps(
@@ -223,7 +226,7 @@ if name == "xcodebuild":
             "BUILT_PRODUCTS_DIR": str(root / "products"),
             "ONLY_ACTIVE_ARCH": state.get("only_active_arch", "NO"),
             "ARCHS": state.get("build_architectures", "arm64 x86_64"),
-            "MACOSX_DEPLOYMENT_TARGET": state.get("deployment_target", "26.0"),
+            "MACOSX_DEPLOYMENT_TARGET": state.get("deployment_target", "15.0"),
         }}]))
     else:
         print(" BUILT_PRODUCTS_DIR = " + str(root / "products"))
@@ -281,7 +284,7 @@ elif name == "vtool":
         print("      cmd LC_BUILD_VERSION")
         print("  cmdsize 32")
         print(" platform " + build_option("platform", "MACOS"))
-        print("    minos " + build_option("minos", "26.0"))
+        print("    minos " + build_option("minos", "15.0"))
         print("      sdk " + build_option("sdk", "27.0"))
         print("   ntools 1")
 elif name == "ditto":
