@@ -582,4 +582,51 @@ final class VaultIndexTests: XCTestCase {
         let updatedHits = await vault.searchOffMain("updated", limit: 5)
         XCTAssertEqual(updatedHits.map(\.path), ["Note 0.md"])
     }
+
+    func testReplacedVaultHandleIsReleasedOffTheMainThread() async throws {
+        let first = try makeDirectory()
+        let second = try makeDirectory()
+        defer {
+            try? FileManager.default.removeItem(at: first.deletingLastPathComponent())
+            try? FileManager.default.removeItem(at: second.deletingLastPathComponent())
+        }
+        try write("# A\n", to: first.appendingPathComponent("A.md"))
+        try write("# B\n", to: second.appendingPathComponent("B.md"))
+        let releases = ThreadProbe()
+        VaultIndex.handleReleasedForTesting = { onMain in releases.record(onMain) }
+        defer { VaultIndex.handleReleasedForTesting = nil }
+
+        let vault = VaultIndex()
+        vault.open(first)
+        vault.open(second)
+
+        let onMain = try await releases.first(within: .seconds(10))
+        XCTAssertFalse(
+            onMain,
+            "switching vaults joined the old Rust indexing worker on the main thread")
+        withExtendedLifetime(vault) {}
+    }
+}
+
+/// Records which thread each call came from.
+private final class ThreadProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private var calls: [Bool] = []
+
+    func record(_ onMain: Bool) {
+        lock.withLock { calls.append(onMain) }
+    }
+
+    func first(within limit: Duration) async throws -> Bool {
+        let deadline = ContinuousClock.now + limit
+        while ContinuousClock.now < deadline {
+            if let first = lock.withLock({ calls.first }) { return first }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        throw ProbeTimeout(description: "no vault handle was released within \(limit)")
+    }
+}
+
+private struct ProbeTimeout: Error, CustomStringConvertible {
+    let description: String
 }

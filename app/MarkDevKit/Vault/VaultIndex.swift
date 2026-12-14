@@ -82,8 +82,31 @@ public struct InspectorSnapshot: Sendable, Equatable {
         }
 
         deinit {
+            VaultIndex.handleReleasedForTesting?(Thread.isMainThread)
             md_vault_set_on_snapshot(raw, nil, nil, nil)
             md_vault_free(raw)
+        }
+    }
+
+    /// Takes a replaced handle out of service, then lets it go off the main
+    /// thread. Freeing a `ManagedVaultHandle` joins Rust's indexing worker,
+    /// which may be in the middle of a batch, a rename or a replace; doing that
+    /// on the main thread froze the window for as long as the work took. The
+    /// box is the only strong reference the caller keeps, so the last release
+    /// happens in the detached task, not wherever the swap happened to run.
+    private final class RetiringVaultHandle: @unchecked Sendable {
+        private let lock = NSLock()
+        private var handle: ManagedVaultHandle?
+
+        init(_ handle: ManagedVaultHandle) {
+            self.handle = handle
+        }
+
+        func retire() {
+            lock.withLock { handle }?.detachCallback()
+            Task.detached(priority: .utility) { [self] in
+                lock.withLock { handle = nil }
+            }
         }
     }
 
@@ -708,12 +731,12 @@ public final class VaultIndex {
 
     deinit {
         #if canImport(CMarkDev)
-            let old: ManagedVaultHandle? = handleLock.withLock {
+            let old = handleLock.withLock { () -> RetiringVaultHandle? in
                 let existing = managedHandle
                 managedHandle = nil
-                return existing
+                return existing.map(RetiringVaultHandle.init)
             }
-            old?.detachCallback()
+            old?.retire()
         #endif
     }
 
@@ -737,12 +760,12 @@ public final class VaultIndex {
         }
 
         private func replaceHandle(with newHandle: ManagedVaultHandle?) {
-            let old: ManagedVaultHandle? = handleLock.withLock {
+            let old = handleLock.withLock { () -> RetiringVaultHandle? in
                 let existing = managedHandle
                 managedHandle = newHandle
-                return existing
+                return existing.map(RetiringVaultHandle.init)
             }
-            old?.detachCallback()
+            old?.retire()
             if let newHandle {
                 attachSnapshotCallback(to: newHandle)
             }
@@ -2208,4 +2231,10 @@ public struct RevealRequest: Equatable, Sendable, Identifiable {
         self.id = UUID()
         self.offset = offset
     }
+}
+
+extension VaultIndex {
+    /// Test seam: called as a vault handle is released, with whether that is
+    /// happening on the main thread. Releasing joins Rust's indexing worker.
+    nonisolated(unsafe) static var handleReleasedForTesting: (@Sendable (Bool) -> Void)?
 }
