@@ -421,6 +421,17 @@ public final class MarkdownTextView: ScrollingTextView {
     /// Called whenever plain-text fallback mode is entered, updated, or cleared.
     public var onFallbackStateChanged: ((ParseError?) -> Void)?
 
+    /// How long typing in plain-text fallback waits before the document is
+    /// parsed again to see whether live preview can resume.
+    ///
+    /// The handle is gone in fallback, so every attempt is a full parse of up
+    /// to 16 MiB; one per keystroke is the shape this editor has paid for
+    /// before. Internal, for tests.
+    static let fallbackRecoveryDelay: Duration = .milliseconds(250)
+
+    /// The pending recovery parse, while typing in fallback has not paused.
+    private var fallbackRecovery: Task<Void, Never>?
+
     private func setFallbackError(_ error: ParseError?) {
         let changed = fallbackError != error
         fallbackError = error
@@ -967,6 +978,11 @@ public final class MarkdownTextView: ScrollingTextView {
             document.clear()
             parseFailure = error
         }
+        #if !MARKDEV_QUICKLOOK
+        // A recovery attempt describes the document being replaced.
+        fallbackRecovery?.cancel()
+        fallbackRecovery = nil
+        #endif
 
         #if !MARKDEV_QUICKLOOK
         invalidateAssetIngestion()
@@ -1042,6 +1058,19 @@ public final class MarkdownTextView: ScrollingTextView {
         var onlyOffsetsMoved = false
         var rejectionError: ParseError?
 
+        // Typing while the document is still past a parser limit. The
+        // incremental handle is gone, so asking the core again is a full
+        // parse of the whole note — and a rejection would then restyle the
+        // whole buffer. Style the edited line, and ask again once typing
+        // pauses.
+        if wasFallback, let edit {
+            restyle(scope: plainTextScope(for: edit))
+            scheduleFallbackRecovery()
+            return
+        }
+        fallbackRecovery?.cancel()
+        fallbackRecovery = nil
+
         if let edit {
             switch document.apply(
                 range: edit.replacedRange, replacement: edit.replacement, fullText: text)
@@ -1061,6 +1090,11 @@ public final class MarkdownTextView: ScrollingTextView {
 
         if let rejectionError {
             setFallbackError(rejectionError)
+            guard !wasFallback else {
+                // Still past a limit: the buffer is already plain text, and
+                // the recovery attempt changed nothing on screen.
+                return
+            }
             parsed = .empty
             toggledFailedBlocks.removeAll()
             revealedBlocks = []
@@ -1194,6 +1228,34 @@ public final class MarkdownTextView: ScrollingTextView {
     }
     #endif
 
+    #if !MARKDEV_QUICKLOOK
+    /// The lines an edit made in plain-text fallback touched, clamped to the
+    /// buffer.
+    private func plainTextScope(for edit: TextEdit) -> NSRange {
+        let text = markdown as NSString
+        let location = min(max(edit.range.location, 0), text.length)
+        let length = min(max(edit.range.length, 0), text.length - location)
+        return text.lineRange(for: NSRange(location: location, length: length))
+    }
+
+    /// Parses the whole document again once typing in fallback pauses.
+    private func scheduleFallbackRecovery() {
+        fallbackRecovery?.cancel()
+        let delay = Self.fallbackRecoveryDelay
+        fallbackRecovery = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: delay)
+            } catch {
+                // Cancelled: a later keystroke or a new document owns recovery.
+                return
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.fallbackRecovery = nil
+            self.reparse()
+        }
+    }
+    #endif
+
     /// What the last restyle covered, or `nil` where it covered everything.
     ///
     /// Internal, for tests. "A keystroke restyles a block, not the file" is
@@ -1224,8 +1286,11 @@ public final class MarkdownTextView: ScrollingTextView {
 
         if isInPlainTextFallback {
             hiddenRanges = .none
+            // Scoped like every other restyle: entering or leaving fallback
+            // passes `nil`, a keystroke inside it passes its own lines.
             let full = NSRange(location: 0, length: storage.length)
-            if full.length > 0 {
+            let target = scope.map { NSIntersectionRange($0, full) } ?? full
+            if target.length > 0 {
                 let paragraph = NSMutableParagraphStyle()
                 paragraph.lineSpacing = theme.lineSpacing
                 storage.beginEditing()
@@ -1235,11 +1300,11 @@ public final class MarkdownTextView: ScrollingTextView {
                         .foregroundColor: theme.textColor,
                         .paragraphStyle: paragraph,
                     ],
-                    range: full
+                    range: target
                 )
                 storage.endEditing()
             }
-            invalidateFragments(scope: nil)
+            invalidateFragments(scope: scope.map { _ in target })
             #if !MARKDEV_QUICKLOOK
             repairTypingAttributes()
             #endif
@@ -2156,7 +2221,7 @@ public final class MarkdownTextView: ScrollingTextView {
     /// turn later. Tests that inspect styling need to wait for this; the app
     /// never has to, because the turn happens before the next frame.
     var hasSettledAfterTextChanges: Bool {
-        unparsedChange == nil && !isCatchUpScheduled
+        unparsedChange == nil && !isCatchUpScheduled && fallbackRecovery == nil
     }
 
     /// Whether ``storedIssues`` changed during the in-flight edit and the

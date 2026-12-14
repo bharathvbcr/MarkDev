@@ -160,7 +160,7 @@ final class EditorRefusalTests: XCTestCase {
         XCTAssertEqual(observed, [.tooDeep, .interiorNul, nil])
     }
 
-    func testMidEditLimitHitEntersPlainTextFallbackAndRecoversAutomatically() {
+    func testMidEditLimitHitEntersPlainTextFallbackAndRecoversAutomatically() async throws {
         let (emitter, _) = harness()
         let view = editor(emitter)
 
@@ -191,6 +191,8 @@ final class EditorRefusalTests: XCTestCase {
                 range: NSRange(location: insertLocation, length: 0),
                 delta: -1,
                 replacement: ""))
+        // Recovery is attempted once typing pauses, not on the keystroke.
+        try await settle(view)
 
         XCTAssertFalse(view.isInPlainTextFallback)
         XCTAssertNil(view.fallbackError)
@@ -216,6 +218,49 @@ final class EditorRefusalTests: XCTestCase {
         if let imageSpan {
             XCTAssertNil(view.parsed.target(for: imageSpan))
         }
+    }
+
+    /// Waits for the editor's deferred work, including a pending fallback
+    /// recovery, which waits out `fallbackRecoveryDelay` by design.
+    private func settle(_ view: MarkdownTextView) async throws {
+        let deadline = Date().addingTimeInterval(5)
+        while !view.hasSettledAfterTextChanges, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(view.hasSettledAfterTextChanges, "the editor never settled")
+    }
+
+    /// Restyling is scoped, in fallback as everywhere else. Every keystroke
+    /// used to parse the whole note again and, still refused, set attributes
+    /// over the entire buffer and invalidate every fragment in it.
+    func testAKeystrokeInPlainTextFallbackRestylesItsLineNotTheDocument() async throws {
+        let (emitter, _) = harness()
+        let view = editor(emitter)
+        let body = (0..<200).map { "line \($0) of a long note" }.joined(separator: "\n")
+        XCTAssertTrue(view.setMarkdown("before\0after\n" + body))
+        XCTAssertTrue(view.isInPlainTextFallback)
+        XCTAssertNil(view.lastRestyleScope, "entering fallback styles the whole buffer, once")
+
+        let at = (view.markdown as NSString).range(of: "line 100 ").location
+        view.textStorage?.replaceCharacters(in: NSRange(location: at, length: 0), with: "x")
+        view.reparse(
+            edit: TextEdit(range: NSRange(location: at, length: 1), delta: 1, replacement: "x"))
+
+        let scope = try XCTUnwrap(
+            view.lastRestyleScope, "a keystroke in fallback must not restyle the whole buffer")
+        XCTAssertTrue(NSLocationInRange(at, scope))
+        XCTAssertLessThanOrEqual(
+            scope.length, ("xline 100 of a long note\n" as NSString).length,
+            "the keystroke's own line, and nothing else")
+        let font = view.textStorage?.attribute(.font, at: at, effectiveRange: nil) as? NSFont
+        XCTAssertEqual(font, view.theme.monoFont, "what was typed is plain text like the rest")
+
+        // The recovery attempt runs once typing pauses; still refused, it
+        // repaints nothing.
+        try await settle(view)
+        XCTAssertTrue(view.isInPlainTextFallback)
+        XCTAssertEqual(view.fallbackError, .interiorNul)
+        XCTAssertEqual(view.lastRestyleScope, scope)
     }
 
     // MARK: - The retry the bridge must not make
