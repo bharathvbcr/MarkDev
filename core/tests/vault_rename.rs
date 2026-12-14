@@ -564,7 +564,8 @@ fn directory_rename_rewrites_links_to_attachments_under_the_folder() {
     let reference = std::fs::read_to_string(root.join("Ref.md")).unwrap();
     assert_eq!(vault.note("Ref.md").unwrap().text, reference);
     assert!(
-        reference.contains("Embed ![](Archive/Done/diagram.png) and ![[Archive/Done/diagram.png]]."),
+        reference
+            .contains("Embed ![](Archive/Done/diagram.png) and ![[Archive/Done/diagram.png]]."),
         "{reference}"
     );
     assert!(

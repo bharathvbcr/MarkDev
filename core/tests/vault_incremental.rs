@@ -165,13 +165,20 @@ fn notes_on_disk(root: &Path) -> BTreeMap<String, String> {
 fn assert_matches_rebuild(snapshot: &VaultSnapshot, notes: &BTreeMap<String, String>, root: &Path) {
     let rebuilt = Vault::build(
         root.to_path_buf(),
-        notes.iter().map(|(p, t)| Note::parse(p.clone(), t)).collect(),
+        notes
+            .iter()
+            .map(|(p, t)| Note::parse(p.clone(), t))
+            .collect(),
     );
     let fresh = rebuilt.snapshot();
 
     assert_eq!(snapshot.note_paths(), fresh.note_paths(), "note set");
     assert_eq!(snapshot.tags(), fresh.tags(), "tags");
-    assert_eq!(snapshot.broken_links(), fresh.broken_links(), "broken links");
+    assert_eq!(
+        snapshot.broken_links(),
+        fresh.broken_links(),
+        "broken links"
+    );
     for tag in fresh.tags() {
         assert_eq!(
             snapshot.notes_with_tag(&tag.tag),
@@ -186,7 +193,11 @@ fn assert_matches_rebuild(snapshot: &VaultSnapshot, notes: &BTreeMap<String, Str
             fresh.note(path).map(|n| &n.text),
             "text of {path}"
         );
-        assert_eq!(snapshot.backlinks(path), fresh.backlinks(path), "backlinks of {path}");
+        assert_eq!(
+            snapshot.backlinks(path),
+            fresh.backlinks(path),
+            "backlinks of {path}"
+        );
         assert_eq!(snapshot.links(path), fresh.links(path), "links of {path}");
         assert_eq!(
             snapshot.unlinked_mentions(path),
@@ -195,7 +206,14 @@ fn assert_matches_rebuild(snapshot: &VaultSnapshot, notes: &BTreeMap<String, Str
         );
     }
     for target in [
-        "Alpha", "Beta", "Gamma", "Spec", "Plan", "Roadmap", "sub/Alpha", "Projects/Plan",
+        "Alpha",
+        "Beta",
+        "Gamma",
+        "Spec",
+        "Plan",
+        "Roadmap",
+        "sub/Alpha",
+        "Projects/Plan",
         "Archive/Plan",
     ] {
         assert_eq!(
@@ -212,7 +230,11 @@ fn assert_matches_rebuild(snapshot: &VaultSnapshot, notes: &BTreeMap<String, Str
         }
     }
     for query in ["alpha", "plan spec", "heading", "rust", "roadmap", "prose"] {
-        assert_eq!(snapshot.search(query, 50), fresh.search(query, 50), "search {query}");
+        assert_eq!(
+            snapshot.search(query, 50),
+            fresh.search(query, 50),
+            "search {query}"
+        );
     }
     let graph = Graph::build_from_snapshot(snapshot, &GraphQuery::default());
     let fresh_graph = Graph::build_from_snapshot(&fresh, &GraphQuery::default());
@@ -254,14 +276,22 @@ fn apply(vault: &mut Vault, root: &Path, op: &Op) {
             vault.rename_directory(DIRECTORIES[*from], DIRECTORIES[*to]);
         }
         Op::Replace(pair, whole_word) => {
-            vault.replace_in_vault(&previewed_replace(&vault.snapshot(), *pair, *whole_word == 1));
+            vault.replace_in_vault(&previewed_replace(
+                &vault.snapshot(),
+                *pair,
+                *whole_word == 1,
+            ));
         }
     }
 }
 
 /// A replace request as the panel sends it: carrying the fingerprint of
 /// every file its preview showed.
-fn previewed_replace(snapshot: &VaultSnapshot, pair: usize, whole_word: bool) -> VaultReplaceRequest {
+fn previewed_replace(
+    snapshot: &VaultSnapshot,
+    pair: usize,
+    whole_word: bool,
+) -> VaultReplaceRequest {
     let (find, replace) = REPLACEMENTS[pair];
     let query = VaultSearchQuery {
         query: find.to_string(),
@@ -313,8 +343,16 @@ proptest! {
 fn service_directory_rename_and_replace_publish_a_rebuilt_snapshot() {
     let vault_dir = TempVault::new();
     let root = vault_dir.0.as_path();
-    write_note(root, "Index.md", "# Index\n[[Projects/Plan]] [c](Projects/Plan.md) Alpha\n");
-    write_note(root, "Projects/Plan.md", "# Plan\n[[Alpha]] [s](deep/Spec.md)\n#rust\n");
+    write_note(
+        root,
+        "Index.md",
+        "# Index\n[[Projects/Plan]] [c](Projects/Plan.md) Alpha\n",
+    );
+    write_note(
+        root,
+        "Projects/Plan.md",
+        "# Plan\n[[Alpha]] [s](deep/Spec.md)\n#rust\n",
+    );
     write_note(root, "Projects/deep/Spec.md", "# Spec\n[[Plan]] Alpha\n");
     write_note(root, "Alpha.md", "# Alpha\n[[Spec]]\n");
     let service = VaultService::open(root);

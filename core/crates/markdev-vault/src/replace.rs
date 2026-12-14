@@ -159,7 +159,8 @@ impl Vault {
                 failed_files.push(note.path.clone());
                 continue;
             };
-            let disk_text = match read_regular_file(&disk_path, DEFAULT_MAX_NOTE_BYTES, usize::MAX) {
+            let disk_text = match read_regular_file(&disk_path, DEFAULT_MAX_NOTE_BYTES, usize::MAX)
+            {
                 Ok(ReadRegularFile::Text(text)) => text,
                 Ok(ReadRegularFile::OversizedNote | ReadRegularFile::TotalBudgetExceeded) => {
                     skipped_files.push(note.path.clone());
@@ -551,10 +552,8 @@ mod tests {
 
     #[test]
     fn replace_changes_exactly_what_the_preview_listed() {
-        let (root, mut vault) = temp_vault(&[
-            ("crlf.md", "foo\r\nbar\r\n"),
-            ("span.md", "foo\nbar\n"),
-        ]);
+        let (root, mut vault) =
+            temp_vault(&[("crlf.md", "foo\r\nbar\r\n"), ("span.md", "foo\nbar\n")]);
         let request = previewed(
             &vault,
             VaultReplaceRequest {

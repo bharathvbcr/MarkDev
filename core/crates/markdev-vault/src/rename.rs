@@ -14,8 +14,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::index::{
-    fold_vault_path, normalize_markdown_target, parent_dir, validated_relative_path, NoteId,
-    Vault, DEFAULT_MAX_NOTE_BYTES,
+    fold_vault_path, normalize_markdown_target, parent_dir, validated_relative_path, NoteId, Vault,
+    DEFAULT_MAX_NOTE_BYTES,
 };
 use super::note::{
     has_markdown_extension, has_url_scheme, percent_decode_once, stem, strip_markdown_extension,
@@ -443,7 +443,8 @@ impl Vault {
                     // unless another note shares the same stem and the folder
                     // move could change tie-breaking.
                     let stem_shared = self.snapshot.by_path.iter().any(|(other, &other_id)| {
-                        other_id != target_index && stem(other).eq_ignore_ascii_case(&old_target_stem)
+                        other_id != target_index
+                            && stem(other).eq_ignore_ascii_case(&old_target_stem)
                     });
                     if stem_shared {
                         Some(new_target_no_ext)
@@ -734,7 +735,12 @@ fn moved_attachment_markdown_target(
 
 /// The rewrite for a wikilink that names something other than a note. Its
 /// path is from the vault root, so only a target inside the folder moves.
-fn moved_attachment_wiki_target(root: &Path, written: &str, from: &str, to: &str) -> Option<String> {
+fn moved_attachment_wiki_target(
+    root: &Path,
+    written: &str,
+    from: &str,
+    to: &str,
+) -> Option<String> {
     let (path, rooted) = match written.strip_prefix('/') {
         Some(rest) => (rest, true),
         None => (written, false),
