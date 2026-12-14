@@ -406,9 +406,17 @@ fn highlight_with(
     config: &HighlightConfiguration,
     code: &str,
 ) -> Result<Vec<ByteSpan>, HighlightError> {
+    // Only Markdown resolves injections: its fences name the language of the
+    // code inside them, and its inline grammar is a second grammar of its own.
+    // Rust, JavaScript and HTML carry injection queries too (macro bodies,
+    // tagged templates, `<script>`/`<style>`), and resolving those would
+    // change what every block in those languages draws.
+    let resolves_injections = matches!(config.language_name.as_str(), "markdown" | "md");
     let events = highlighter
         .highlight(config, code.as_bytes(), None, |injection| {
-            if injection == "markdown_inline" {
+            if !resolves_injections {
+                None
+            } else if injection == "markdown_inline" {
                 markdown_inline_configuration()
             } else {
                 configurations().get(injection)
@@ -717,5 +725,79 @@ mod limit_tests {
         let recovered_rust =
             highlight_bytes_checked("rust", rust_code).expect("recovered rust highlight");
         assert_eq!(recovered_rust, expected_rust);
+    }
+}
+
+#[cfg(test)]
+mod injection_tests {
+    use super::*;
+
+    /// The same grammar configured with no injection query at all, so no
+    /// injection callback can ever be consulted for it.
+    fn without_injections(
+        language: tree_sitter::Language,
+        highlights: &str,
+        locals: &str,
+    ) -> HighlightConfiguration {
+        let mut config = HighlightConfiguration::new(language, "reference", highlights, "", locals)
+            .expect("reference grammar configures");
+        config.configure(&capture_names());
+        config
+    }
+
+    /// Injections are resolved for Markdown, whose fences name a language, and
+    /// for nothing else. Rust, JavaScript and HTML ship injection queries of
+    /// their own — macro bodies, tagged templates, `<script>` and `<style>` —
+    /// and resolving them changes what every code block in those languages
+    /// draws, which is not what adding a Markdown grammar asked for.
+    #[test]
+    fn only_markdown_resolves_injections() {
+        let cases = [
+            (
+                "rust",
+                without_injections(
+                    tree_sitter_rust::LANGUAGE.into(),
+                    tree_sitter_rust::HIGHLIGHTS_QUERY,
+                    "",
+                ),
+                "fn main() { println!(\"{}\", value); let v = vec![1, 2, 3]; }\n",
+            ),
+            (
+                "javascript",
+                without_injections(
+                    tree_sitter_javascript::LANGUAGE.into(),
+                    tree_sitter_javascript::HIGHLIGHT_QUERY,
+                    tree_sitter_javascript::LOCALS_QUERY,
+                ),
+                "const style = css`a { color: red; }`;\nconst page = html`<p>${x}</p>`;\n",
+            ),
+            (
+                "html",
+                without_injections(
+                    tree_sitter_html::LANGUAGE.into(),
+                    tree_sitter_html::HIGHLIGHTS_QUERY,
+                    "",
+                ),
+                "<script>const x = 1; function f() { return x; }</script>\n<style>a { color: red; }</style>\n",
+            ),
+        ];
+        for (language, reference, code) in cases {
+            let expected = highlight_with(&mut Highlighter::new(), &reference, code)
+                .expect("reference highlight");
+            let actual = highlight_bytes_checked(language, code).expect("highlight");
+            assert_eq!(actual, expected, "{language} output changed by injections");
+        }
+
+        // Markdown still resolves its own: a fenced block is highlighted in
+        // the fence's language.
+        let md = "# Title\n\n```rust\nfn main() {}\n```\n";
+        let spans = highlight_bytes_checked("markdown", md).expect("markdown highlight");
+        let fn_at = md.find("fn main").expect("fixture");
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.start <= fn_at && fn_at + 2 <= s.end && s.kind == HighlightKind::Keyword),
+            "{spans:?}"
+        );
     }
 }
