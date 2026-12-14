@@ -42,7 +42,7 @@
 use std::ops::Range;
 
 use super::extensions::SyntaxExtensions;
-use super::model::{ParseResult, MAX_DOCUMENT_BYTES};
+use super::model::{ParseResult, StyleSpan, SyntaxMarker, Utf16Checkpoints, MAX_DOCUMENT_BYTES};
 use super::parse::{parse_checked_with_extensions, ParseError};
 
 /// What a [`Document::replace`] actually did.
@@ -64,9 +64,59 @@ pub struct Document {
     text: String,
     result: ParseResult,
     extensions: SyntaxExtensions,
+    utf16: Utf16Checkpoints,
+    max_span_len: u32,
+    max_marker_len: u32,
+    max_block_len: u32,
+    blocks_sorted_by_start: bool,
 }
 
 impl Document {
+    fn from_parts(text: String, result: ParseResult, extensions: SyntaxExtensions) -> Self {
+        let utf16 = Utf16Checkpoints::new(&text);
+        let mut doc = Self {
+            text,
+            result,
+            extensions,
+            utf16,
+            max_span_len: 0,
+            max_marker_len: 0,
+            max_block_len: 0,
+            blocks_sorted_by_start: true,
+        };
+        doc.recompute_metadata();
+        doc
+    }
+
+    fn recompute_metadata(&mut self) {
+        self.max_span_len = self
+            .result
+            .spans
+            .iter()
+            .map(|s| s.end.saturating_sub(s.start))
+            .max()
+            .unwrap_or(0);
+        self.max_marker_len = self
+            .result
+            .markers
+            .iter()
+            .map(|m| m.end.saturating_sub(m.start))
+            .max()
+            .unwrap_or(0);
+        let mut max_block_len = 0u32;
+        let mut sorted = true;
+        let mut prev_start = 0u32;
+        for (i, b) in self.result.blocks.iter().enumerate() {
+            max_block_len = max_block_len.max(b.end.saturating_sub(b.start));
+            if i > 0 && b.start < prev_start {
+                sorted = false;
+            }
+            prev_start = b.start;
+        }
+        self.max_block_len = max_block_len;
+        self.blocks_sorted_by_start = sorted;
+    }
+
     /// Creates a known-bounded document, parsing it in full with the default
     /// [`SyntaxExtensions::obsidian_vault`] dialect.
     ///
@@ -82,11 +132,7 @@ impl Document {
         let text = text.into();
         let result = parse_checked_with_extensions(&text, extensions)
             .expect("Markdown source exceeds the parser contract");
-        Self {
-            text,
-            result,
-            extensions,
-        }
+        Self::from_parts(text, result, extensions)
     }
 
     /// Creates a document from untrusted text without allocating its owned
@@ -101,11 +147,7 @@ impl Document {
         extensions: SyntaxExtensions,
     ) -> Result<Self, ParseError> {
         let result = parse_checked_with_extensions(text, extensions)?;
-        Ok(Self {
-            text: text.to_owned(),
-            result,
-            extensions,
-        })
+        Ok(Self::from_parts(text.to_owned(), result, extensions))
     }
 
     pub fn text(&self) -> &str {
@@ -125,7 +167,7 @@ impl Document {
     /// `NSTextStorage`, say) can detect that the two have drifted apart and
     /// resynchronise rather than apply edits at wrong offsets.
     pub fn len_utf16(&self) -> u32 {
-        count_utf16(&self.text)
+        self.utf16.len_utf16()
     }
 
     /// Converts a UTF-16 offset into a byte offset.
@@ -134,17 +176,7 @@ impl Document {
     /// does; this crate slices `&str`, which is bytes. Offsets past the end
     /// clamp, so a stale offset truncates rather than panicking.
     pub fn byte_offset(&self, utf16: u32) -> usize {
-        if self.text.is_ascii() {
-            return (utf16 as usize).min(self.text.len());
-        }
-        let mut seen = 0u32;
-        for (byte, ch) in self.text.char_indices() {
-            if seen >= utf16 {
-                return byte;
-            }
-            seen += ch.len_utf16() as u32;
-        }
-        self.text.len()
+        self.utf16.to_byte(&self.text, utf16)
     }
 
     /// Replaces the bytes in `range` with `replacement`.
@@ -175,11 +207,17 @@ impl Document {
             return Reparse::Rejected;
         }
 
-        let shiftable = self.is_shiftable(&range, replacement);
+        // Capture UTF-16 offsets once against the old text using cached
+        // checkpoints instead of scanning from byte 0 repeatedly.
+        let edit_start_u16 = self.utf16.to_utf16(self.text.as_str(), range.start);
+        let edit_end_u16 = if range.start == range.end {
+            edit_start_u16
+        } else {
+            self.utf16.to_utf16(self.text.as_str(), range.end)
+        };
+        let removed_u16 = edit_end_u16.saturating_sub(edit_start_u16);
 
-        // Offsets must be captured against the old text, before it changes.
-        let edit_start_u16 = count_utf16(&self.text[..range.start]);
-        let removed_u16 = count_utf16(&self.text[range.clone()]);
+        let shiftable = self.is_shiftable(&range, replacement, edit_start_u16, edit_end_u16);
 
         if !shiftable {
             // Parse a prospective copy first. Any event, nesting, record, or
@@ -192,29 +230,47 @@ impl Document {
             };
             self.text = candidate;
             self.result = parsed;
+            self.utf16 = Utf16Checkpoints::new(&self.text);
+            self.recompute_metadata();
             return Reparse::Full;
         }
 
-        self.text.replace_range(range.clone(), replacement);
-
         let added_u16 = count_utf16(replacement);
         let delta_u16 = added_u16 as i64 - removed_u16 as i64;
-        let delta_bytes = replacement.len() as i64 - (range.end - range.start) as i64;
+        let delta_bytes = replacement.len() as i64 - removed_bytes as i64;
+        let new_end = range.start + replacement.len();
 
-        self.shift(
-            edit_start_u16,
-            removed_u16,
-            delta_u16,
+        self.text.replace_range(range.clone(), replacement);
+        self.utf16.apply_edit(
+            &self.text,
             range.start,
+            range.end,
+            new_end,
             delta_bytes,
+            delta_u16,
         );
 
-        let end = (range.start as i64 + replacement.len() as i64) as usize;
-        Reparse::Shifted(range.start..end)
+        if delta_u16 != 0 || delta_bytes != 0 {
+            self.shift(
+                edit_start_u16,
+                removed_u16,
+                delta_u16,
+                range.start,
+                delta_bytes,
+            );
+        }
+
+        Reparse::Shifted(range.start..new_end)
     }
 
     /// Whether the edit can be applied by shifting offsets alone.
-    fn is_shiftable(&self, edit: &Range<usize>, replacement: &str) -> bool {
+    fn is_shiftable(
+        &self,
+        edit: &Range<usize>,
+        replacement: &str,
+        start_u16: u32,
+        end_u16: u32,
+    ) -> bool {
         if self.result.top_level.is_empty() {
             return false;
         }
@@ -232,14 +288,16 @@ impl Document {
         }
 
         // The edit must sit strictly inside one plain-prose top-level block.
-        let Some(block) = self
+        let tl_idx = self
             .result
             .top_level
-            .iter()
-            .find(|range| range.start < edit.start && range.end > edit.end)
-        else {
+            .partition_point(|range| range.end <= edit.start);
+        let Some(block) = self.result.top_level.get(tl_idx) else {
             return false;
         };
+        if !(block.start < edit.start && block.end > edit.end) {
+            return false;
+        }
         let Some(text) = self.text.get(block.clone()) else {
             return false;
         };
@@ -254,16 +312,13 @@ impl Document {
         // *extends* that marker, so the parse genuinely changes and shifting
         // would be wrong. Requiring a one-unit gap on each side rules that
         // out without needing to reason about which markers are adjacent.
-        let start_u16 = count_utf16(&self.text[..edit.start]);
-        let end_u16 = start_u16 + count_utf16(removed);
         let low = start_u16.saturating_sub(1);
         let high = end_u16.saturating_add(1);
 
-        let touches = |s: u32, e: u32| s < high && e > low;
-        if self.result.markers.iter().any(|m| touches(m.start, m.end)) {
+        if any_marker_touches(&self.result.markers, self.max_marker_len, low, high) {
             return false;
         }
-        if self.result.spans.iter().any(|s| touches(s.start, s.end)) {
+        if any_span_touches(&self.result.spans, self.max_span_len, low, high) {
             return false;
         }
         true
@@ -297,17 +352,43 @@ impl Document {
             }
         };
 
-        for block in &mut self.result.blocks {
+        let block_start_idx = if self.blocks_sorted_by_start {
+            let min_start = edit_u16.saturating_sub(self.max_block_len);
+            self.result.blocks.partition_point(|b| b.start < min_start)
+        } else {
+            0
+        };
+        for block in &mut self.result.blocks[block_start_idx..] {
             shift_pair(&mut block.start, &mut block.end);
+            let len = block.end.saturating_sub(block.start);
+            if len > self.max_block_len {
+                self.max_block_len = len;
+            }
         }
-        for span in &mut self.result.spans {
+
+        let span_min_start = edit_u16.saturating_sub(self.max_span_len);
+        let span_start_idx = self
+            .result
+            .spans
+            .partition_point(|s| s.start < span_min_start);
+        for span in &mut self.result.spans[span_start_idx..] {
             shift_pair(&mut span.start, &mut span.end);
         }
-        for marker in &mut self.result.markers {
+
+        let marker_min_start = edit_u16.saturating_sub(self.max_marker_len);
+        let marker_start_idx = self
+            .result
+            .markers
+            .partition_point(|m| m.start < marker_min_start);
+        for marker in &mut self.result.markers[marker_start_idx..] {
             shift_pair(&mut marker.start, &mut marker.end);
         }
 
-        for range in &mut self.result.top_level {
+        let tl_start_idx = self
+            .result
+            .top_level
+            .partition_point(|r| r.end <= edit_byte);
+        for range in &mut self.result.top_level[tl_start_idx..] {
             if range.end <= edit_byte {
                 continue;
             }
@@ -319,7 +400,28 @@ impl Document {
     }
 }
 
+fn any_marker_touches(markers: &[SyntaxMarker], max_len: u32, low: u32, high: u32) -> bool {
+    let end_idx = markers.partition_point(|m| m.start < high);
+    let min_start = low.saturating_sub(max_len);
+    let start_idx = markers[..end_idx].partition_point(|m| m.start < min_start);
+    markers[start_idx..end_idx]
+        .iter()
+        .any(|m| m.start < high && m.end > low)
+}
+
+fn any_span_touches(spans: &[StyleSpan], max_len: u32, low: u32, high: u32) -> bool {
+    let end_idx = spans.partition_point(|s| s.start < high);
+    let min_start = low.saturating_sub(max_len);
+    let start_idx = spans[..end_idx].partition_point(|s| s.start < min_start);
+    spans[start_idx..end_idx]
+        .iter()
+        .any(|s| s.start < high && s.end > low)
+}
+
 fn count_utf16(s: &str) -> u32 {
+    if s.is_ascii() {
+        return s.len() as u32;
+    }
     s.encode_utf16().count() as u32
 }
 
