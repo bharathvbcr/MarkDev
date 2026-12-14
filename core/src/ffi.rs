@@ -1789,18 +1789,21 @@ pub const VAULT_MAX_REPLACE_JSON_BYTES: usize = 256 * 1024;
 /// [`VAULT_MAX_QUERY_BYTES`], [`VAULT_MAX_PATH_BYTES`], and
 /// [`VAULT_MAX_SEARCH_RESULTS`] across the FFI boundary.
 ///
+/// Runs against an immutable snapshot, so it never waits on the indexing
+/// worker and never shares an answer buffer with another caller.
+///
 /// # Safety
 ///
-/// `handle` must be live; `request_json` must address `request_len` readable
-/// UTF-8 bytes (or be null when `request_len` is zero).
+/// `snapshot` must be live; `request_json` must address `request_len`
+/// readable UTF-8 bytes (or be null when `request_len` is zero).
 #[no_mangle]
-pub unsafe extern "C" fn md_vault_search_structured(
-    handle: *mut VaultHandle,
+pub unsafe extern "C" fn md_vault_snapshot_search_structured(
+    snapshot: *mut VaultSnapshotHandle,
     request_json: *const u8,
     request_len: usize,
 ) -> *const c_char {
-    let (Some(handle), Some(raw)) = (
-        handle.as_mut(),
+    let (Some(snapshot), Some(raw)) = (
+        snapshot.as_mut(),
         read_bounded_bytes(
             request_json,
             request_len,
@@ -1833,8 +1836,8 @@ pub unsafe extern "C" fn md_vault_search_structured(
         .unwrap_or(VAULT_MAX_SEARCH_RESULTS)
         .min(VAULT_MAX_SEARCH_RESULTS);
     query.limit = Some(clamped);
-    let response = handle.service.snapshot().search_structured(&query);
-    handle.serve(&response)
+    let response = snapshot.snapshot.search_structured(&query);
+    snapshot.serve(&response)
 }
 
 /// Executes a two-phase atomic cross-file replace across the vault and returns
@@ -2628,7 +2631,10 @@ mod tests {
         assert!(unsafe { md_vault_links(ptr::null_mut(), ptr::null()) }.is_null());
         assert!(unsafe { md_vault_tags(ptr::null_mut()) }.is_null());
         assert!(unsafe { md_vault_notes_with_tag(ptr::null_mut(), ptr::null()) }.is_null());
-        assert!(unsafe { md_vault_search_structured(ptr::null_mut(), ptr::null(), 0) }.is_null());
+        assert!(
+            unsafe { md_vault_snapshot_search_structured(ptr::null_mut(), ptr::null(), 0) }
+                .is_null()
+        );
         assert!(unsafe { md_vault_replace(ptr::null_mut(), ptr::null(), 0) }.is_null());
         unsafe { md_vault_free(ptr::null_mut()) };
         assert!(unsafe { md_ignore_new(ptr::null()) }.is_null());
@@ -2690,6 +2696,8 @@ mod tests {
         let root_cstr = CString::new(dir.to_string_lossy().as_bytes()).unwrap();
         let handle = unsafe { md_vault_open(root_cstr.as_ptr()) };
         assert!(!handle.is_null());
+        let snapshot = unsafe { md_vault_snapshot(handle) };
+        assert!(!snapshot.is_null());
 
         // Oversized query (> VAULT_MAX_QUERY_BYTES) must be rejected.
         let huge_query = serde_json::json!({
@@ -2697,7 +2705,7 @@ mod tests {
         })
         .to_string();
         assert!(unsafe {
-            md_vault_search_structured(handle, huge_query.as_ptr(), huge_query.len())
+            md_vault_snapshot_search_structured(snapshot, huge_query.as_ptr(), huge_query.len())
         }
         .is_null());
 
@@ -2713,7 +2721,7 @@ mod tests {
         })
         .to_string();
         let raw_response = read(unsafe {
-            md_vault_search_structured(handle, search_json.as_ptr(), search_json.len())
+            md_vault_snapshot_search_structured(snapshot, search_json.as_ptr(), search_json.len())
         })
         .expect("structured search json");
         let parsed: crate::vault::VaultSearchResponse =
@@ -2750,6 +2758,7 @@ mod tests {
             "# Alpha\n#team\nWorkspaceIndex one\nWorkspaceIndex two\n"
         );
 
+        unsafe { md_vault_snapshot_free(snapshot) };
         unsafe { md_vault_free(handle) };
         let _ = std::fs::remove_dir_all(&dir);
     }

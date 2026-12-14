@@ -1282,7 +1282,7 @@ public final class VaultIndex {
             guard let managed = currentHandle() else { return .empty }
             let expectedIdentity = managed.identity
             let worker = Task.detached(priority: .userInitiated) { [self] in
-                lockedStructuredSearch(
+                snapshotStructuredSearch(
                     payload: payload, managed: managed, expectedIdentity: expectedIdentity)
             }
             return await withTaskCancellationHandler {
@@ -1298,24 +1298,25 @@ public final class VaultIndex {
     }
 
     #if canImport(CMarkDev)
-        private nonisolated func lockedStructuredSearch(
+        /// Runs against a private immutable snapshot: no lock is held while
+        /// Rust scans the vault, and the indexing worker is never waited on.
+        private nonisolated func snapshotStructuredSearch(
             payload: Data,
             managed: ManagedVaultHandle,
             expectedIdentity: UUID
         ) -> VaultSearchResponse {
-            guard !Task.isCancelled else { return .empty }
-            return managed.renameScratchLock.withLock {
-                guard !Task.isCancelled,
-                    currentHandle()?.identity == expectedIdentity
-                else { return .empty }
-                return payload.withUnsafeBytes { buffer in
-                    Self.decodeBorrowed(
-                        md_vault_search_structured(
-                            managed.raw,
-                            buffer.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                            UInt(buffer.count)))
-                } ?? .empty
-            }
+            guard !Task.isCancelled,
+                currentHandle()?.identity == expectedIdentity,
+                let snapshot = md_vault_snapshot(managed.raw)
+            else { return .empty }
+            defer { md_vault_snapshot_free(snapshot) }
+            return payload.withUnsafeBytes { buffer in
+                Self.decodeBorrowed(
+                    md_vault_snapshot_search_structured(
+                        snapshot,
+                        buffer.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                        UInt(buffer.count)))
+            } ?? .empty
         }
     #endif
 
