@@ -125,6 +125,16 @@ pub enum SiteExportError {
     OutputUnwritable(String),
 }
 
+/// Most plain-text bytes of one note that reach `search-index.json`.
+const SEARCH_BODY_MAX_BYTES: usize = 8 * 1024;
+
+/// What the second pass needs of a note once its body is rendered.
+///
+/// The body itself is not here. A vault may hold [`MAX_SITE_NOTES`] notes,
+/// and keeping every rendered body and its plain text until the last page is
+/// assembled held the whole site in memory at once. Pass 1 stages each body
+/// on disk ([`StagedBodies`]); this keeps only what navigation, backlinks,
+/// search and the discovery files read, each bounded.
 struct RenderedNote {
     relative_html: PathBuf,
     /// Forward-slash relative path, e.g. `Projects/Roadmap.html`.
@@ -132,12 +142,53 @@ struct RenderedNote {
     /// Forward-slash folder path, empty for root.
     folder: String,
     title: String,
-    body_html: String,
     headings: Vec<String>,
     excerpt: String,
-    plain_text: String,
+    /// The note's plain text cut to [`SEARCH_BODY_MAX_BYTES`] — all the
+    /// search index ever takes of it.
+    search_text: String,
     linked_notes: BTreeSet<String>,
     mtime_secs: Option<i64>,
+}
+
+/// Rendered note bodies parked on disk between the two passes, in a hidden
+/// folder inside the output that is removed when this is dropped — on success
+/// and on every early return alike.
+struct StagedBodies {
+    dir: PathBuf,
+}
+
+impl StagedBodies {
+    fn create(output: &Path) -> Result<Self, SiteExportError> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = output.join(format!(
+            ".markdev-site-staging-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir(&dir).map_err(|e| SiteExportError::OutputUnwritable(e.to_string()))?;
+        Ok(Self { dir })
+    }
+
+    fn path(&self, slot: usize) -> PathBuf {
+        self.dir.join(format!("{slot}.html"))
+    }
+
+    fn put(&self, slot: usize, body: &str) -> std::io::Result<()> {
+        fs::write(self.path(slot), body.as_bytes())
+    }
+
+    fn take(&self, slot: usize) -> std::io::Result<String> {
+        fs::read_to_string(self.path(slot))
+    }
+}
+
+impl Drop for StagedBodies {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -223,7 +274,9 @@ pub fn export_site_with_options(
         let _ = write_atomically(&wrapper_path, html.as_bytes());
     }
 
-    // 2. Pass 1: render note bodies, collect links and referenced assets.
+    // 2. Pass 1: render note bodies, stage them on disk, and keep only the
+    //    metadata pass 2 needs: links, titles, excerpts, and search text.
+    let staged = StagedBodies::create(&output)?;
     let mut rendered_notes: Vec<RenderedNote> = Vec::with_capacity(notes.len());
     let mut referenced_assets: BTreeSet<PathBuf> = BTreeSet::new();
 
@@ -281,6 +334,12 @@ pub fn export_site_with_options(
         let title = resolve_note_title(body.frontmatter.as_deref(), &body.headings, &stem_title);
         let plain_text = html_to_plain_text(&body.html);
         let excerpt = build_excerpt(&plain_text, 180);
+        let search_text = truncate_utf8(&plain_text, SEARCH_BODY_MAX_BYTES).to_owned();
+        drop(plain_text);
+        if let Err(error) = staged.put(rendered_notes.len(), &body.html) {
+            report.skipped.push(format!("{display}: {error}"));
+            continue;
+        }
         let headings = body.headings.into_iter().map(|h| h.text).collect();
         let linked_notes = body
             .linked_notes
@@ -294,10 +353,9 @@ pub fn export_site_with_options(
             rel_key,
             folder,
             title,
-            body_html: body.html,
             headings,
             excerpt,
-            plain_text,
+            search_text,
             linked_notes,
             mtime_secs,
         });
@@ -343,7 +401,7 @@ pub fn export_site_with_options(
 
     // 4. Pass 2: assemble full site pages and write atomically.
     let mut written_for_index: Vec<(PathBuf, String)> = Vec::new();
-    for note in &rendered_notes {
+    for (slot, note) in rendered_notes.iter().enumerate() {
         let is_index_file = note.rel_key.eq_ignore_ascii_case("index.html");
         // If user explicitly chose GenerateDirectory, skip writing index.md to index.html
         // so the generated directory takes index.html cleanly.
@@ -366,11 +424,18 @@ pub fn export_site_with_options(
             .get(&note.rel_key)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
+        let body_html = match staged.take(slot) {
+            Ok(body_html) => body_html,
+            Err(error) => {
+                report.skipped.push(format!("{}: {error}", note.rel_key));
+                continue;
+            }
+        };
         let full_html = assemble_site_page(
             &site_title,
             &note.title,
             &note.rel_key,
-            &note.body_html,
+            &body_html,
             &nav_tree,
             backlinks,
             options,
@@ -391,7 +456,11 @@ pub fn export_site_with_options(
             // Already written from the vault's `index.md` above.
         }
         SiteHomePage::RedirectToReadme if readme_index.is_some() => {
-            let readme = &rendered_notes[readme_index.unwrap()];
+            let slot = readme_index.unwrap();
+            let readme = &rendered_notes[slot];
+            let body_html = staged
+                .take(slot)
+                .map_err(|e| SiteExportError::OutputUnwritable(e.to_string()))?;
             let backlinks = backlinks_map
                 .get(&readme.rel_key)
                 .map(Vec::as_slice)
@@ -400,7 +469,7 @@ pub fn export_site_with_options(
                 &site_title,
                 &readme.title,
                 "index.html",
-                &readme.body_html,
+                &body_html,
                 &nav_tree,
                 backlinks,
                 options,
@@ -433,6 +502,7 @@ pub fn export_site_with_options(
         }
     }
     report.index = index_path;
+    drop(staged);
 
     // 6. Copy referenced admitted non-image assets into `output/` within bounds.
     if options.copy_assets {
@@ -578,10 +648,9 @@ pub fn render_site_preview_page(
             rel_key,
             folder,
             title,
-            body_html: String::new(),
             headings: Vec::new(),
             excerpt: String::new(),
-            plain_text: String::new(),
+            search_text: String::new(),
             linked_notes: BTreeSet::new(),
             mtime_secs: None,
         });
@@ -863,8 +932,8 @@ fn build_search_index_json(notes: &[RenderedNote]) -> String {
         if remaining < 256 {
             break;
         }
-        let max_body = remaining.saturating_sub(256).min(8 * 1024);
-        let body = truncate_utf8(&note.plain_text, max_body).to_owned();
+        let max_body = remaining.saturating_sub(256).min(SEARCH_BODY_MAX_BYTES);
+        let body = truncate_utf8(&note.search_text, max_body).to_owned();
         let entry = SearchEntry {
             title: note.title.clone(),
             path: encode_rel_path(&note.rel_key),
