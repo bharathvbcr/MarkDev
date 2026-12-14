@@ -3148,6 +3148,129 @@ mod tests {
         assert!(!unsafe { md_detect_obsidian_vault(b"/tmp".as_ptr(), 4, 99) });
     }
 
+    /// Every `SyntaxExtensions` flag crosses the C option structs. The core
+    /// grew from nine Obsidian flags to eighteen (GFM tables, math, footnotes
+    /// and the rest became flags), and a 16-bit field holding only the nine
+    /// refused bit 13 as unknown and sent "strict GFM" across as zero — pure
+    /// CommonMark, with no tables at all.
+    #[test]
+    fn every_syntax_extension_flag_crosses_the_parse_options() {
+        use crate::md::{BlockKind, SpanKind};
+
+        let table = "| a | b |\n|---|---|\n| 1 | 2 |\n";
+        let math = "Euler: $e^{i\\pi}$ here.\n";
+        let has_block = |source: &str, extensions: u32, kind: BlockKind| -> Option<bool> {
+            let options = ParseOptions {
+                extensions,
+                _reserved: 0,
+            };
+            let handle = unsafe { md_parse(source.as_ptr(), source.len(), &options) };
+            if handle.is_null() {
+                return None;
+            }
+            let mut count = 0usize;
+            let blocks = unsafe { md_blocks(handle, &mut count) };
+            let found = count > 0
+                && unsafe { std::slice::from_raw_parts(blocks, count) }
+                    .iter()
+                    .any(|block| block.kind == kind as u16);
+            unsafe { md_free(handle) };
+            Some(found)
+        };
+        let has_span = |source: &str, extensions: u32, kind: SpanKind| -> Option<bool> {
+            let options = ParseOptions {
+                extensions,
+                _reserved: 0,
+            };
+            let mut error = u8::MAX;
+            let handle =
+                unsafe { md_document_new(source.as_ptr(), source.len(), &options, &mut error) };
+            if handle.is_null() {
+                assert_eq!(error, PARSE_ERROR_INVALID_INPUT);
+                return None;
+            }
+            assert_eq!(error, PARSE_ERROR_NONE);
+            let mut count = 0usize;
+            let spans = unsafe { md_document_spans(handle, &mut count) };
+            let found = count > 0
+                && unsafe { std::slice::from_raw_parts(spans, count) }
+                    .iter()
+                    .any(|span| span.kind == kind as u16);
+            unsafe { md_document_free(handle) };
+            Some(found)
+        };
+
+        assert_eq!(
+            has_block(table, SYNTAX_EXT_TABLES, BlockKind::Table),
+            Some(true)
+        );
+        assert_eq!(has_block(table, 0, BlockKind::Table), Some(false));
+        assert_eq!(
+            has_block(table, SYNTAX_EXT_STRICT_GFM, BlockKind::Table),
+            Some(true),
+            "strict GFM must include GFM tables"
+        );
+        assert_eq!(
+            has_span(math, SYNTAX_EXT_MATH, SpanKind::InlineMath),
+            Some(true)
+        );
+        assert_eq!(has_span(math, 0, SpanKind::InlineMath), Some(false));
+        assert_eq!(
+            has_span(math, SYNTAX_EXT_OBSIDIAN_VAULT, SpanKind::InlineMath),
+            Some(true)
+        );
+        // The highest flag is accepted; the first bit past it is refused.
+        assert!(has_span(math, SYNTAX_EXT_MEDIA_EMBEDS, SpanKind::InlineMath).is_some());
+        assert_eq!(has_span(math, 1 << 18, SpanKind::InlineMath), None);
+        assert_eq!(has_block(table, 1 << 18, BlockKind::Table), None);
+    }
+
+    #[test]
+    fn strict_gfm_through_the_render_options_keeps_tables_and_footnotes() {
+        let source = "| a | b |\n|---|---|\n| 1 | 2 |\n\nNote.[^1] ==hi==\n\n[^1]: The footnote.\n";
+        let render = |extensions: u32| -> String {
+            let options = HTMLRenderOptions {
+                base: ptr::null(),
+                base_len: 0,
+                vault: ptr::null(),
+                vault_len: 0,
+                output: ptr::null(),
+                output_len: 0,
+                extensions,
+                dialect_mode: DIALECT_MODE_EXPLICIT,
+                file_access: FILE_ACCESS_NONE,
+                file_urls: false,
+                _reserved: 0,
+            };
+            let handle = unsafe {
+                md_html_render(source.as_ptr(), source.len(), b"t".as_ptr(), 1, &options)
+            };
+            assert!(
+                !handle.is_null(),
+                "extensions {extensions:#x} must be accepted"
+            );
+            let mut count = 0usize;
+            let bytes = unsafe { md_html_bytes(handle, &mut count) };
+            let html = std::str::from_utf8(unsafe { std::slice::from_raw_parts(bytes, count) })
+                .unwrap()
+                .to_owned();
+            unsafe { md_html_free(handle) };
+            html
+        };
+
+        let strict = render(SYNTAX_EXT_STRICT_GFM);
+        assert!(strict.contains("<table"), "{strict}");
+        assert!(strict.contains("footnote"), "{strict}");
+        assert!(!strict.contains("<mark>"), "{strict}");
+
+        let commonmark = render(0);
+        assert!(!commonmark.contains("<table"), "{commonmark}");
+
+        let vault = render(SYNTAX_EXT_OBSIDIAN_VAULT);
+        assert!(vault.contains("<table"), "{vault}");
+        assert!(vault.contains("<mark>hi</mark>"), "{vault}");
+    }
+
     // --- incremental document ---
 
     #[test]

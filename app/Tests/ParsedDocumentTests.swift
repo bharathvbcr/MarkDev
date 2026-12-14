@@ -24,6 +24,64 @@ final class ParsedDocumentTests: XCTestCase {
         )
     }
 
+    /// `MarkdownSyntaxExtensions` names every flag the core does, at the core's
+    /// bit, and both presets equal the core's. A nine-flag `UInt16` copy made
+    /// "Obsidian vault" mean no tables, math or footnotes, and "strict GFM" mean
+    /// bare CommonMark, once the core turned those into flags of their own.
+    func testSyntaxExtensionsMirrorEveryCoreFlagAndPreset() {
+        #if canImport(CMarkDev)
+            let flags: [(MarkdownSyntaxExtensions, UInt32)] = [
+                (.wikilinks, UInt32(MDSYNTAX_EXT_WIKILINKS)),
+                (.comments, UInt32(MDSYNTAX_EXT_COMMENTS)),
+                (.blockIDs, UInt32(MDSYNTAX_EXT_BLOCK_IDS)),
+                (.inlineFootnotes, UInt32(MDSYNTAX_EXT_INLINE_FOOTNOTES)),
+                (.tags, UInt32(MDSYNTAX_EXT_TAGS)),
+                (.highlights, UInt32(MDSYNTAX_EXT_HIGHLIGHTS)),
+                (.customTasks, UInt32(MDSYNTAX_EXT_CUSTOM_TASKS)),
+                (.imageSizeSyntax, UInt32(MDSYNTAX_EXT_IMAGE_SIZE_SYNTAX)),
+                (.obsidianCallouts, UInt32(MDSYNTAX_EXT_OBSIDIAN_CALLOUTS)),
+                (.tables, UInt32(MDSYNTAX_EXT_TABLES)),
+                (.strikethrough, UInt32(MDSYNTAX_EXT_STRIKETHROUGH)),
+                (.taskLists, UInt32(MDSYNTAX_EXT_TASKLISTS)),
+                (.gfmAlerts, UInt32(MDSYNTAX_EXT_GFM_ALERTS)),
+                (.math, UInt32(MDSYNTAX_EXT_MATH)),
+                (.footnotes, UInt32(MDSYNTAX_EXT_FOOTNOTES)),
+                (.definitionLists, UInt32(MDSYNTAX_EXT_DEFINITION_LISTS)),
+                (.frontmatter, UInt32(MDSYNTAX_EXT_FRONTMATTER)),
+                (.mediaEmbeds, UInt32(MDSYNTAX_EXT_MEDIA_EMBEDS)),
+            ]
+            var union: MarkdownSyntaxExtensions = []
+            for (flag, bits) in flags {
+                XCTAssertEqual(flag.rawValue, bits)
+                union.insert(flag)
+            }
+            XCTAssertEqual(union, .obsidianVault, "the vault dialect is every flag")
+            XCTAssertEqual(
+                MarkdownSyntaxExtensions.obsidianVault.rawValue,
+                UInt32(MDSYNTAX_EXT_OBSIDIAN_VAULT))
+            XCTAssertEqual(
+                MarkdownSyntaxExtensions.strictGFM.rawValue, UInt32(MDSYNTAX_EXT_STRICT_GFM))
+        #endif
+    }
+
+    func testDialectsCarryTablesAndMathAcrossTheFFI() {
+        let table = "| a | b |\n|---|---|\n| 1 | 2 |\n"
+        XCTAssertTrue(ParsedDocument.parse(table).blocks.contains { $0.kind == .table })
+        XCTAssertTrue(
+            ParsedDocument.parse(table, extensions: .strictGFM).blocks.contains { $0.kind == .table })
+        XCTAssertFalse(
+            ParsedDocument.parse(table, extensions: []).blocks.contains { $0.kind == .table },
+            "the empty set is CommonMark, which has no tables")
+
+        let math = "Euler: $e^{i\\pi}$ here.\n"
+        XCTAssertTrue(
+            IncrementalDocument(text: math).parsed.spans.contains { $0.kind == .inlineMath })
+        XCTAssertFalse(
+            IncrementalDocument(text: math, extensions: .strictGFM).parsed.spans.contains {
+                $0.kind == .inlineMath
+            })
+    }
+
     func testEmptySourceParsesToEmpty() {
         XCTAssertEqual(ParsedDocument.parse(""), .empty)
     }
