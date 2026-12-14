@@ -99,7 +99,7 @@ struct WorkspaceCommands: Commands {
                 }
             }
             .disabled(handler.map { !$0.availability.allows(.closeTab) } ?? (NSApp?.keyWindow == nil))
-            .keyboardShortcut("w")
+            .keyboardShortcut("w", modifiers: .command)
 
             Button("Close Window") {
                 NSApp?.keyWindow?.performClose(nil)

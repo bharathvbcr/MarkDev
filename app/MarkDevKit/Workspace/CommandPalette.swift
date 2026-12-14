@@ -145,7 +145,7 @@ public struct CommandAvailability: Equatable, Sendable {
         case .newFolder:
             return hasVault
         case .renameSelectedItem:
-            return canRenameSelectedItem
+            return hasVault && canRenameSelectedItem
         case .toggleCommandPalette, .openFile, .openVault, .showSavedVaults,
             .toggleSidebar, .toggleInspector, .toggleTerminal, .toggleGraph,
             .setMode, .moveTerminal:
