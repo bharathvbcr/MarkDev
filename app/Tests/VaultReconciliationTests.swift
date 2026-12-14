@@ -456,4 +456,93 @@ final class FileTreeWalkTests: XCTestCase {
         XCTAssertTrue(scan.hitTotalByteLimit)
         XCTAssertFalse(scan.isComplete)
     }
+
+    func testFileTreeChildrenAndScanRespectGitignoreWithoutConsumingEntryBudget() throws {
+        let root = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("MarkDevGitignore-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(
+            at: root.appendingPathComponent("vendor"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+            at: root.appendingPathComponent("docs"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        try "vendor/\n".write(
+            to: root.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
+        try "# Root".write(
+            to: root.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
+        try "# Guide".write(
+            to: root.appendingPathComponent("docs/Guide.md"), atomically: true, encoding: .utf8)
+        for index in 0..<40 {
+            try "# Dep".write(
+                to: root.appendingPathComponent("vendor/Dep-\(index).md"),
+                atomically: true,
+                encoding: .utf8)
+        }
+
+        let childNames = FileTree.children(of: root, vaultRoot: root).map(\.name)
+        XCTAssertFalse(childNames.contains("vendor"))
+        XCTAssertTrue(childNames.contains("docs"))
+        XCTAssertTrue(childNames.contains("README.md"))
+
+        let scan = FileTree.scanMarkdownFiles(
+            under: root,
+            limits: FileTree.ScanLimits(maxDepth: 48, maxEntries: 10))
+        XCTAssertTrue(scan.isComplete)
+        XCTAssertFalse(scan.hitEntryLimit)
+        XCTAssertEqual(scan.files.map(\.lastPathComponent).sorted(), ["Guide.md", "README.md"])
+    }
+
+    func testWatchedPathCoalescerAccumulatesRapidBatchesAndTracksOverflow() {
+        let root = URL(fileURLWithPath: "/tmp/markdev-coalescer-test")
+        let coalescer = WatchedPathCoalescer(maximumBufferedPaths: 4)
+
+        coalescer.append([root.appendingPathComponent("A.md").path], for: root)
+        coalescer.append([root.appendingPathComponent("B.md").path], for: root)
+        coalescer.append([
+            root.appendingPathComponent("C.md").path,
+            root.appendingPathComponent(".git/COMMIT.md").path,
+            root.appendingPathComponent("node_modules/pkg/README.md").path,
+        ], for: root)
+
+        let first = coalescer.drain()
+        XCTAssertFalse(first.overflowed)
+        XCTAssertEqual(first.paths.count, 3)
+        XCTAssertFalse(coalescer.hasPending)
+
+        coalescer.append((0..<6).map { root.appendingPathComponent("Note-\($0).md").path }, for: root)
+        let second = coalescer.drain()
+        XCTAssertTrue(second.overflowed)
+        XCTAssertEqual(second.paths.count, 4)
+    }
+
+    func testObserveExternalChangesDiscardsIgnoredPathsBeforeWatchedPathCap() async throws {
+        let root = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("MarkDevWatcherIgnore-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(
+            at: root.appendingPathComponent("vendor"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+            at: root.appendingPathComponent(".git"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        try "vendor/\n".write(
+            to: root.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
+        let realNote = root.appendingPathComponent("Real.md")
+        try "# Real".write(to: realNote, atomically: true, encoding: .utf8)
+
+        var paths: [String] = []
+        for index in 0..<300 {
+            paths.append(root.appendingPathComponent("vendor/Dep-\(index).md").path)
+        }
+        paths.append(root.appendingPathComponent(".git/Head.md").path)
+        paths.append(realNote.path)
+
+        let workspace = Workspace()
+        workspace.vaultRoot = root
+        let batch = try await workspace.observeExternalChangesAsync(
+            paths,
+            maximumPaths: WorkspaceIOBounds.maximumWatchedPaths)
+
+        XCTAssertEqual(batch.omittedPathCount, 0)
+        XCTAssertEqual(batch.changedNotes.map(\.relativePath), ["Real.md"])
+    }
 }

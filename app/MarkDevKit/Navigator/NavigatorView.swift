@@ -65,7 +65,9 @@ enum NavigatorTreeReloader {
                 ? $0.standardizedFileURL
                 : nil
         } == normalizedRoot
-        var budget = TreeBudget(remainingEntries: max(0, maxEntries))
+        var budget = TreeBudget(
+            remainingEntries: max(0, maxEntries),
+            ignoreMatcher: VaultIgnoreMatcher(root: normalizedRoot))
         var cache: [URL: [FileNode]] = [:]
         var nodes = cachedChildren(of: normalizedRoot, cache: &cache, budget: &budget)
         guard sameRoot else {
@@ -211,10 +213,10 @@ enum NavigatorTreeReloader {
             }
             guard values.isSymbolicLink != true else { continue }
             let isDirectory = values.isDirectory ?? false
+            guard !budget.ignoreMatcher.isIgnored(url: entry, isDirectory: isDirectory) else {
+                continue
+            }
             if isDirectory {
-                guard !FileTree.ignoredDirectories.contains(entry.lastPathComponent) else {
-                    continue
-                }
                 nodes.append(FileNode(url: entry.standardizedFileURL, isDirectory: true))
             } else {
                 guard FileTree.markdownExtensions.contains(entry.pathExtension.lowercased()) else {
@@ -235,6 +237,7 @@ enum NavigatorTreeReloader {
 
     private struct TreeBudget {
         var remainingEntries: Int
+        let ignoreMatcher: VaultIgnoreMatcher
         var hitEntryLimit = false
         var hitDepthLimit = false
         var hadReadError = false

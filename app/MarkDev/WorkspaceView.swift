@@ -25,6 +25,7 @@ struct WorkspaceView: View {
     @State private var savedVaults = SavedVaultStore.shared
     @State private var workspaceIOLifecycle = WorkspaceIOLifecycle()
     @State private var workspaceIOTasks = WorkspaceIOTaskBag()
+    @State private var watcherCoalescer = WatchedPathCoalescer()
     @State private var closeReviews = CloseReviewCoordinator()
     @State private var autosaveSuspensions = AutosaveSuspensionGate()
     @State private var transientPresentation = TransientPresentationCoordinator()
@@ -766,6 +767,7 @@ struct WorkspaceView: View {
     private func workspaceDidDisappear() {
         workspaceIOLifecycle.invalidateAll()
         workspaceIOTasks.cancelAll()
+        watcherCoalescer.reset()
         closeReviews.cancelActivePrompt()
         transientPresentation.invalidateAll()
         focusRestorer.clear()
@@ -1731,13 +1733,21 @@ struct WorkspaceView: View {
             refreshVault()
             NSDocumentController.shared.noteNewRecentDocumentURL(root)
             persistSession()
-            if presentingOutcome {
-                errorMessage = index.initialScanStatus?.isComplete == false
-                    ? "The vault opened, but some files were skipped. Check Diagnostics for coverage."
-                    : nil
-            }
-            if index.initialScanStatus?.isComplete == false {
-                emitWorkspaceIO(.workspaceIOBatchIncomplete, item: root)
+            if let status = index.initialScanStatus, !status.isComplete {
+                if presentingOutcome {
+                    errorMessage = status.incompleteSummaryMessage
+                }
+                emitWorkspaceIO(
+                    .workspaceIOBatchIncomplete,
+                    item: root,
+                    failedCount: Int(
+                        clamping: status.unreadableFiles
+                            + status.unreadableDirectories
+                            + status.unreadableEntries
+                            + status.oversizedFiles),
+                    droppedCount: Int(clamping: status.skippedFiles))
+            } else if presentingOutcome {
+                errorMessage = nil
             }
             return true
         } catch is CancellationError {
@@ -1759,6 +1769,7 @@ struct WorkspaceView: View {
         guard commandAvailability.allows(.openVault) else { return }
         workspaceIOLifecycle.invalidateAll()
         workspaceIOTasks.cancelAll()
+        watcherCoalescer.reset()
         workspaceIOTasks.launch(in: .vault, priority: .userInitiated) {
             _ = await openVaultRoot(url)
         }
@@ -1783,11 +1794,22 @@ struct WorkspaceView: View {
         }
         watchedRoot = root.standardizedFileURL
 
-        let index = vault
-        let expectedRoot = root.standardizedFileURL
+        scheduleWatchReconciliation(
+            for: vault,
+            expectedRoot: root.standardizedFileURL,
+            delay: .milliseconds(600))
+    }
+
+    private func scheduleWatchReconciliation(
+        for index: VaultIndex,
+        expectedRoot: URL,
+        delay: Duration? = nil
+    ) {
         let token = workspaceIOLifecycle.begin(.watchCatchUp)
         workspaceIOTasks.launch(in: .watchCatchUp, priority: .utility) {
-            try? await Task.sleep(for: .milliseconds(600))
+            if let delay {
+                try? await Task.sleep(for: delay)
+            }
             guard !Task.isCancelled,
                 workspaceIOLifecycle.isCurrent(token),
                 workspace.vaultRoot?.standardizedFileURL == expectedRoot,
@@ -1818,6 +1840,7 @@ struct WorkspaceView: View {
         workspaceIOLifecycle.invalidate(.watchCatchUp)
         workspaceIOTasks.cancel(.watcher)
         workspaceIOTasks.cancel(.watchCatchUp)
+        watcherCoalescer.reset()
         if let watchToken, let watchedRoot {
             VaultWatchCoordinator.shared.unsubscribe(watchToken, root: watchedRoot)
         }
@@ -2400,56 +2423,71 @@ struct WorkspaceView: View {
     /// is about to overwrite.
     private func handleWatchedPaths(_ changedPaths: [String]) {
         guard let expectedRoot = workspace.vaultRoot?.standardizedFileURL else { return }
+        watcherCoalescer.append(changedPaths, for: expectedRoot)
+        guard watcherCoalescer.hasPending else { return }
+        guard !watcherCoalescer.isProcessing else { return }
+
         let index = vault
         let scope = WorkspaceIOLifecycle.Scope.watcher
         let token = workspaceIOLifecycle.begin(scope)
         workspaceIOTasks.launch(in: scope, priority: .utility) {
+            defer { watcherCoalescer.isProcessing = false }
             do {
-                // A save from another tool often lands as several events over
-                // a few milliseconds; reacting per event would reindex once
-                // per notification instead of once per settled batch.
-                try await Task.sleep(for: .milliseconds(350))
-                let change = try await workspace.observeExternalChangesAsync(
-                    changedPaths,
-                    maximumPaths: WorkspaceIOBounds.maximumWatchedPaths)
-                guard workspaceIOLifecycle.isCurrent(token),
-                    workspace.vaultRoot?.standardizedFileURL == expectedRoot,
-                    vault === index
-                else { return }
+                while watcherCoalescer.hasPending {
+                    // A save from another tool often lands as several events over
+                    // a few milliseconds; reacting per event would reindex once
+                    // per notification instead of once per settled batch.
+                    try await Task.sleep(for: .milliseconds(350))
+                    guard workspaceIOLifecycle.isCurrent(token),
+                        workspace.vaultRoot?.standardizedFileURL == expectedRoot,
+                        vault === index
+                    else { return }
 
-                vaultRevision += 1
-                for note in change.changedNotes {
-                    _ = index.update(path: note.relativePath, text: note.text)
-                }
-                for path in change.missingNotePaths {
-                    index.removeNote(path)
-                }
-                externalConflicts.formUnion(change.conflictingDocumentIDs)
-                if !change.failedItemNames.isEmpty
-                    || change.omittedFailureCount > 0
-                    || change.omittedPathCount > 0
-                    || change.staleDocumentCount > 0
-                {
-                    emitWorkspaceIO(
-                        .workspaceIOBatchIncomplete,
-                        failedCount: change.failedItemNames.count
-                            + change.omittedFailureCount
-                            + change.staleDocumentCount,
-                        droppedCount: change.omittedPathCount)
-                    errorMessage = WorkspaceIOFailure.presentation(
-                        VaultIndexError.openFailed,
-                        operation: .watchVault,
-                        item: nil)
+                    let drained = watcherCoalescer.drain()
+                    guard !drained.paths.isEmpty || drained.overflowed else { break }
+
+                    watcherCoalescer.isProcessing = true
+                    let change = try await workspace.observeExternalChangesAsync(
+                        drained.paths,
+                        maximumPaths: WorkspaceIOBounds.maximumWatchedPaths)
+                    watcherCoalescer.isProcessing = false
+
+                    guard workspaceIOLifecycle.isCurrent(token),
+                        workspace.vaultRoot?.standardizedFileURL == expectedRoot,
+                        vault === index
+                    else { return }
+
+                    var didUpdateVault = false
+                    for note in change.changedNotes {
+                        if index.update(path: note.relativePath, text: note.text) == .changed {
+                            didUpdateVault = true
+                        }
+                    }
+                    for path in change.missingNotePaths {
+                        index.removeNote(path)
+                        didUpdateVault = true
+                    }
+                    if didUpdateVault || !change.conflictingDocumentIDs.isEmpty {
+                        vaultRevision += 1
+                    }
+                    externalConflicts.formUnion(change.conflictingDocumentIDs)
+                    if drained.overflowed
+                        || !change.failedItemNames.isEmpty
+                        || change.omittedFailureCount > 0
+                        || change.omittedPathCount > 0
+                        || change.staleDocumentCount > 0
+                    {
+                        scheduleWatchReconciliation(
+                            for: index,
+                            expectedRoot: expectedRoot)
+                    }
                 }
             } catch is CancellationError {
                 return
             } catch {
                 guard workspaceIOLifecycle.isCurrent(token) else { return }
                 emitWorkspaceIO(.workspaceExternalReadFailed)
-                errorMessage = WorkspaceIOFailure.presentation(
-                    error,
-                    operation: .watchVault,
-                    item: nil)
+                scheduleWatchReconciliation(for: index, expectedRoot: expectedRoot)
             }
             workspaceIOLifecycle.finish(token)
         }

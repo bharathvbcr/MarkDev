@@ -130,6 +130,82 @@ public enum WorkspaceIOBounds {
     public static let maximumDisplayNameBytes = 160
 }
 
+/// Bounded pending buffer that accumulates incoming FSEvents batches across the
+/// debounce window so rapid bursts never discard earlier note paths.
+@MainActor
+public final class WatchedPathCoalescer {
+    public struct DrainResult: Equatable, Sendable {
+        public let paths: [String]
+        public let overflowed: Bool
+    }
+
+    private let maximumBufferedPaths: Int
+    private var root: URL?
+    private var pendingPaths: [String] = []
+    private var seenPaths: Set<String> = []
+    private var overflowed = false
+    public var isProcessing = false
+
+    public init(maximumBufferedPaths: Int = WorkspaceIOBounds.maximumWatchedPaths * 16) {
+        self.maximumBufferedPaths = max(1, maximumBufferedPaths)
+    }
+
+    public var hasPending: Bool {
+        !pendingPaths.isEmpty || overflowed
+    }
+
+    /// Accumulates incoming paths for `vaultRoot`. Switching vaults resets any
+    /// paths buffered for the previous root.
+    public func append(_ paths: [String], for vaultRoot: URL) {
+        let normalizedRoot = vaultRoot.standardizedFileURL
+        if root != normalizedRoot {
+            reset()
+            root = normalizedRoot
+        }
+        let rootComponents = normalizedRoot.pathComponents
+        for rawPath in paths {
+            let url = URL(fileURLWithPath: rawPath).standardizedFileURL
+            let components = url.pathComponents
+            guard components.count > rootComponents.count,
+                components.prefix(rootComponents.count).elementsEqual(rootComponents),
+                FileTree.isMarkdown(url),
+                !url.hasDirectoryPath
+            else { continue }
+            let relativeComponents = components.dropFirst(rootComponents.count)
+            guard !relativeComponents.contains(where: { $0.hasPrefix(".") }) else { continue }
+            guard !relativeComponents.dropLast().contains(where: {
+                FileTree.ignoredDirectories.contains($0)
+            }) else { continue }
+
+            let key = url.path
+            if seenPaths.contains(key) { continue }
+            guard pendingPaths.count < maximumBufferedPaths else {
+                overflowed = true
+                continue
+            }
+            seenPaths.insert(key)
+            pendingPaths.append(rawPath)
+        }
+    }
+
+    /// Atomically drains accumulated paths for processing.
+    public func drain() -> DrainResult {
+        let result = DrainResult(paths: pendingPaths, overflowed: overflowed)
+        pendingPaths.removeAll(keepingCapacity: false)
+        seenPaths.removeAll(keepingCapacity: false)
+        overflowed = false
+        return result
+    }
+
+    public func reset() {
+        root = nil
+        pendingPaths.removeAll(keepingCapacity: false)
+        seenPaths.removeAll(keepingCapacity: false)
+        overflowed = false
+        isProcessing = false
+    }
+}
+
 /// A finite, stable batch of note moves accepted from one drag gesture.
 ///
 /// Duplicate providers are collapsed before mutation so the second copy cannot

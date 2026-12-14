@@ -195,6 +195,17 @@ public enum VaultUpdateResult: Equatable, Sendable {
     case changed
 }
 
+/// A top-level directory that consumed scan budget or had skipped items.
+public struct SkippedDirectoryStat: Codable, Equatable, Sendable {
+    public let path: String
+    public let count: UInt64
+
+    public init(path: String, count: UInt64) {
+        self.path = path
+        self.count = count
+    }
+}
+
 /// Exact coverage of the bounded scan performed when a Rust vault opens.
 public struct VaultInitialScanStatus: Codable, Equatable, Sendable {
     public let scanPerformed: Bool
@@ -214,11 +225,60 @@ public struct VaultInitialScanStatus: Codable, Equatable, Sendable {
     public let hitDepthLimit: Bool
     public let hitEntryLimit: Bool
     public let hitTotalByteLimit: Bool
+    public let topSkippedDirectories: [SkippedDirectoryStat]
 
     public var isComplete: Bool {
         scanPerformed && !hitDepthLimit && !hitEntryLimit && !hitTotalByteLimit
             && skippedFiles == 0 && unreadableDirectories == 0 && unreadableEntries == 0
             && unreadableFiles == 0 && oversizedFiles == 0
+    }
+
+    /// Privacy-bounded human-readable summary explaining why an initial scan
+    /// stopped short of complete coverage.
+    public var incompleteSummaryMessage: String {
+        let topNames = topSkippedDirectories.prefix(3).compactMap { stat -> String? in
+            let name = URL(fileURLWithPath: stat.path).lastPathComponent
+            guard !name.isEmpty else { return nil }
+            return WorkspaceIOFailure.safeDisplayName(URL(fileURLWithPath: name))
+        }
+        let folderHint = topNames.isEmpty
+            ? ""
+            : " (largest folders: \(topNames.joined(separator: ", ")))"
+
+        if hitEntryLimit {
+            return "The vault opened, but the scan hit the entry limit\(folderHint). Check Diagnostics for coverage."
+        }
+        if hitDepthLimit {
+            return "The vault opened, but some deeply nested folders were skipped\(folderHint). Check Diagnostics for coverage."
+        }
+        if hitTotalByteLimit || oversizedFiles > 0 {
+            return "The vault opened, but some large files were skipped\(folderHint). Check Diagnostics for coverage."
+        }
+        return "The vault opened, but some files were skipped\(folderHint). Check Diagnostics for coverage."
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        scanPerformed = try container.decode(Bool.self, forKey: .scanPerformed)
+        visitedEntries = try container.decode(UInt64.self, forKey: .visitedEntries)
+        discoveredFiles = try container.decode(UInt64.self, forKey: .discoveredFiles)
+        discoveredBytes = try container.decode(UInt64.self, forKey: .discoveredBytes)
+        selectedFiles = try container.decode(UInt64.self, forKey: .selectedFiles)
+        selectedBytes = try container.decode(UInt64.self, forKey: .selectedBytes)
+        indexedFiles = try container.decode(UInt64.self, forKey: .indexedFiles)
+        indexedBytes = try container.decode(UInt64.self, forKey: .indexedBytes)
+        skippedFiles = try container.decode(UInt64.self, forKey: .skippedFiles)
+        skippedSymlinks = try container.decode(UInt64.self, forKey: .skippedSymlinks)
+        unreadableDirectories = try container.decode(UInt64.self, forKey: .unreadableDirectories)
+        unreadableEntries = try container.decode(UInt64.self, forKey: .unreadableEntries)
+        unreadableFiles = try container.decode(UInt64.self, forKey: .unreadableFiles)
+        oversizedFiles = try container.decode(UInt64.self, forKey: .oversizedFiles)
+        hitDepthLimit = try container.decode(Bool.self, forKey: .hitDepthLimit)
+        hitEntryLimit = try container.decode(Bool.self, forKey: .hitEntryLimit)
+        hitTotalByteLimit = try container.decode(Bool.self, forKey: .hitTotalByteLimit)
+        topSkippedDirectories =
+            try container.decodeIfPresent(
+                [SkippedDirectoryStat].self, forKey: .topSkippedDirectories) ?? []
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -239,6 +299,7 @@ public struct VaultInitialScanStatus: Codable, Equatable, Sendable {
         case hitDepthLimit = "hit_depth_limit"
         case hitEntryLimit = "hit_entry_limit"
         case hitTotalByteLimit = "hit_total_byte_limit"
+        case topSkippedDirectories = "top_skipped_directories"
     }
 }
 
@@ -408,6 +469,9 @@ public final class VaultIndex {
             coreLock.unlock()
             self.root = root
             contentVersion = contentVersion.advanced()
+            if let initialScanStatus, !initialScanStatus.isComplete {
+                recordIncompleteInitialScan(initialScanStatus)
+            }
         #else
             self.root = root
             initialScanStatus = nil
@@ -447,6 +511,9 @@ public final class VaultIndex {
         self.root = prepared.root
         lastReconciliationResult = nil
         contentVersion = contentVersion.advanced()
+        if let status = initialScanStatus, !status.isComplete {
+            recordIncompleteInitialScan(status)
+        }
     }
 
     private nonisolated static func prepareOpen(_ requestedRoot: URL) throws
@@ -982,6 +1049,29 @@ public final class VaultIndex {
             recordIncompleteReconciliation(result, operationID: operationID)
         }
         return result
+    }
+
+    private func recordIncompleteInitialScan(_ status: VaultInitialScanStatus) {
+        diagnostics.emit(
+            severity: .warning,
+            subsystem: .vault,
+            code: .vaultReconciliationIncomplete,
+            operationID: DiagnosticOperationID(),
+            metadata: DiagnosticMetadata([
+                .discoveredFileCount: .integer(Int64(clamping: status.discoveredFiles)),
+                .visitedEntryCount: .integer(Int64(clamping: status.visitedEntries)),
+                .skippedSymlinkCount: .integer(Int64(clamping: status.skippedSymlinks)),
+                .unreadableDirectoryCount: .integer(
+                    Int64(clamping: status.unreadableDirectories)),
+                .unreadableEntryCount: .integer(Int64(clamping: status.unreadableEntries)),
+                .unreadableFileCount: .integer(Int64(clamping: status.unreadableFiles)),
+                .oversizedFileCount: .integer(Int64(clamping: status.oversizedFiles)),
+                .droppedCount: .integer(Int64(clamping: status.skippedFiles)),
+                .hitDepthLimit: .boolean(status.hitDepthLimit),
+                .hitEntryLimit: .boolean(status.hitEntryLimit),
+                .truncated: .boolean(
+                    status.hitEntryLimit || status.hitDepthLimit || status.hitTotalByteLimit),
+            ]))
     }
 
     private func recordIncompleteReconciliation(

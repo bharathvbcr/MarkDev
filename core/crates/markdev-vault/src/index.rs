@@ -1,10 +1,12 @@
 //! The vault: notes, the link graph between them, tags, and search.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+use super::ignore::IgnoreEngine;
 
 use super::note::{
     has_url_scheme, percent_decode_once, strip_markdown_extension, Note, NoteLinkKind, WikiLink,
@@ -117,8 +119,15 @@ impl Default for VaultScanLimits {
     }
 }
 
+/// A top-level directory that consumed scan budget or had skipped items.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedDirectoryStat {
+    pub path: String,
+    pub count: usize,
+}
+
 /// What the initial filesystem scan was actually able to cover.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultScanStatus {
     pub scan_performed: bool,
     pub visited_entries: usize,
@@ -145,6 +154,10 @@ pub struct VaultScanStatus {
     pub hit_depth_limit: bool,
     pub hit_entry_limit: bool,
     pub hit_total_byte_limit: bool,
+    /// Top directories that consumed the scan budget when the scan stopped
+    /// incomplete, ordered by descending count then ascending path.
+    #[serde(default)]
+    pub top_skipped_directories: Vec<SkippedDirectoryStat>,
 }
 
 impl VaultScanStatus {
@@ -262,7 +275,7 @@ impl Vault {
 
     /// Coverage of the filesystem walk that produced this index.
     pub fn scan_status(&self) -> VaultScanStatus {
-        self.scan_status
+        self.scan_status.clone()
     }
 
     pub fn note(&self, path: &str) -> Option<&Note> {
@@ -593,16 +606,28 @@ impl Vault {
     }
 }
 
-/// Walks the in-policy tree without following filesystem aliases.
+/// Maximum raw directory entries buffered from a single `read_dir` call so a
+/// hostile directory with millions of entries cannot cause unbounded memory
+/// allocation while sorting lexically.
+const MAX_SINGLE_DIR_READ_ENTRIES: usize = 250_000;
+
+/// Maximum entries retained in [`VaultScanStatus::top_skipped_directories`].
+const MAX_TOP_SKIPPED_DIRECTORIES: usize = 5;
+
+/// Walks the in-policy tree in lexically sorted breadth-first order without
+/// following filesystem aliases.
 fn collect(root: &Path, limits: VaultScanLimits) -> (Vec<Note>, VaultScanStatus) {
     let mut notes = Vec::new();
     let mut status = VaultScanStatus {
         scan_performed: true,
         ..VaultScanStatus::default()
     };
-    let mut pending = vec![(root.to_path_buf(), 0_usize)];
+    let mut ignore = IgnoreEngine::new(root);
+    let mut pending: VecDeque<(PathBuf, String, usize)> = VecDeque::new();
+    pending.push_back((root.to_path_buf(), String::new(), 0_usize));
+    let mut top_dir_counts: HashMap<String, usize> = HashMap::new();
 
-    'directories: while let Some((directory, depth)) = pending.pop() {
+    'directories: while let Some((directory, rel_dir, depth)) = pending.pop_front() {
         // A directory may have been replaced with a symlink after its parent
         // was listed. Resolve it immediately before use and fail closed if it
         // no longer belongs to the canonical vault.
@@ -619,25 +644,51 @@ fn collect(root: &Path, limits: VaultScanLimits) -> (Vec<Note>, VaultScanStatus)
             continue;
         }
 
-        let Ok(entries) = std::fs::read_dir(&directory) else {
+        ignore.ensure_dir_loaded(&rel_dir);
+
+        let Ok(entries_iter) = std::fs::read_dir(&directory) else {
             status.unreadable_directories = status.unreadable_directories.saturating_add(1);
             continue;
         };
 
-        for entry in entries {
+        let mut dir_entries: Vec<(std::ffi::OsString, std::fs::DirEntry)> = Vec::new();
+        let mut dir_read_errors = 0usize;
+        for entry in entries_iter {
+            if dir_entries.len().saturating_add(dir_read_errors) >= MAX_SINGLE_DIR_READ_ENTRIES {
+                status.hit_entry_limit = true;
+                break;
+            }
+            match entry {
+                Ok(entry) => dir_entries.push((entry.file_name(), entry)),
+                Err(_) => dir_read_errors = dir_read_errors.saturating_add(1),
+            }
+        }
+        dir_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let top_dir_for_parent: Option<&str> = if rel_dir.is_empty() {
+            None
+        } else {
+            rel_dir.split('/').next()
+        };
+
+        for _ in 0..dir_read_errors {
             if status.visited_entries >= limits.max_entries {
                 status.hit_entry_limit = true;
                 break 'directories;
             }
             status.visited_entries = status.visited_entries.saturating_add(1);
+            status.unreadable_entries = status.unreadable_entries.saturating_add(1);
+        }
 
-            let Ok(entry) = entry else {
-                status.unreadable_entries = status.unreadable_entries.saturating_add(1);
-                continue;
-            };
+        for (raw_name, entry) in dir_entries {
             let path = entry.path();
-            let name = entry.file_name().to_string_lossy().to_string();
+            let name = raw_name.to_string_lossy().to_string();
             let Ok(file_type) = entry.file_type() else {
+                if status.visited_entries >= limits.max_entries {
+                    status.hit_entry_limit = true;
+                    break 'directories;
+                }
+                status.visited_entries = status.visited_entries.saturating_add(1);
                 status.unreadable_entries = status.unreadable_entries.saturating_add(1);
                 continue;
             };
@@ -651,15 +702,43 @@ fn collect(root: &Path, limits: VaultScanLimits) -> (Vec<Note>, VaultScanStatus)
                 continue;
             }
 
-            if name.starts_with('.') || IGNORED.contains(&name.as_str()) {
+            if name.starts_with('.') {
                 continue;
             }
 
-            if file_type.is_dir() {
+            let entry_rel = if rel_dir.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel_dir}/{name}")
+            };
+            let is_dir = file_type.is_dir();
+
+            // Evaluate `.gitignore`, `.git/info/exclude`, `.markdevignore`,
+            // and baseline ignore rules before counting or descending into any
+            // directory so ignored trees never consume `max_entries`.
+            if ignore.is_entry_ignored(&entry_rel, is_dir) {
+                continue;
+            }
+
+            if status.visited_entries >= limits.max_entries {
+                status.hit_entry_limit = true;
+                break 'directories;
+            }
+            status.visited_entries = status.visited_entries.saturating_add(1);
+
+            if let Some(top_dir) = top_dir_for_parent {
+                let count = top_dir_counts.entry(top_dir.to_string()).or_default();
+                *count = count.saturating_add(1);
+            } else if is_dir {
+                let count = top_dir_counts.entry(name.clone()).or_default();
+                *count = count.saturating_add(1);
+            }
+
+            if is_dir {
                 if depth >= limits.max_depth {
                     status.hit_depth_limit = true;
                 } else {
-                    pending.push((path, depth + 1));
+                    pending.push_back((path, entry_rel, depth + 1));
                 }
                 continue;
             }
@@ -746,6 +825,15 @@ fn collect(root: &Path, limits: VaultScanLimits) -> (Vec<Note>, VaultScanStatus)
     }
 
     status.skipped_files = status.discovered_files.saturating_sub(status.indexed_files);
+    if !status.is_complete() && !top_dir_counts.is_empty() {
+        let mut ranked: Vec<SkippedDirectoryStat> = top_dir_counts
+            .into_iter()
+            .map(|(path, count)| SkippedDirectoryStat { path, count })
+            .collect();
+        ranked.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.path.cmp(&b.path)));
+        ranked.truncate(MAX_TOP_SKIPPED_DIRECTORIES);
+        status.top_skipped_directories = ranked;
+    }
 
     (notes, status)
 }
@@ -809,8 +897,6 @@ fn read_regular_file(
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     Ok(ReadRegularFile::Text(text))
 }
-
-const IGNORED: &[&str] = &["node_modules", "DerivedData", "target", ".build"];
 
 fn is_markdown(path: &Path) -> bool {
     matches!(
