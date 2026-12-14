@@ -409,3 +409,33 @@ fn tags_reject_issue_pairs_hex_shas_and_link_labels_in_obsidian_mode() {
         "{html}"
     );
 }
+
+/// A ```math fence is math only when MATH is on. Without it the fence is an
+/// ordinary code block in the parse and in the export, never a formula.
+#[test]
+fn math_fence_is_code_without_the_math_flag() {
+    use markdev::md::model::BlockKind;
+    use markdev::md::parse_checked_with_extensions;
+
+    let source = "```math\nx^2 + y^2\n```\n";
+    let strict = parse_checked_with_extensions(source, SyntaxExtensions::strict_gfm()).unwrap();
+    assert!(strict
+        .blocks
+        .iter()
+        .any(|b| b.kind == BlockKind::CodeBlock as u16));
+    assert!(!strict
+        .blocks
+        .iter()
+        .any(|b| b.kind == BlockKind::MathBlock as u16));
+    let html = render_with_extensions(source, SyntaxExtensions::strict_gfm());
+    assert!(html.contains("<pre"), "{html}");
+    assert!(html.contains("x^2 + y^2"), "{html}");
+    assert!(!html.contains("<math"), "{html}");
+
+    let with_math = SyntaxExtensions::strict_gfm() | SyntaxExtensions::MATH;
+    let parsed = parse_checked_with_extensions(source, with_math).unwrap();
+    assert!(parsed
+        .blocks
+        .iter()
+        .any(|b| b.kind == BlockKind::MathBlock as u16));
+}
