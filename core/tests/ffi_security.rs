@@ -254,3 +254,95 @@ fn ffi_mermaid_render_handles_gantt_dark_light_unsupported_and_errors_safely() {
         md_mermaid_free(handle);
     }
 }
+
+/// The native editor draws Mermaid through `md_mermaid_render`, so the fixes
+/// #25 made to the HTML path are asserted here on the path the app takes: a
+/// Gantt title is not carried into an `aria-label` the sanitizer refuses, and
+/// a deeply nested sequence block never asks for a frame of negative width.
+#[cfg(feature = "mermaid")]
+#[test]
+fn ffi_mermaid_renders_punctuated_gantt_titles_and_deeply_nested_sequence_blocks() {
+    use markdev::ffi::{
+        md_mermaid_error_bytes, md_mermaid_free, md_mermaid_kind, md_mermaid_render,
+        md_mermaid_svg_bytes, MERMAID_KIND_GANTT, MERMAID_KIND_SEQUENCE,
+    };
+
+    /// Renders through the FFI and returns the SVG, or panics with Rust's reason.
+    unsafe fn render(source: &str, dark: bool) -> (u8, String) {
+        let handle = md_mermaid_render(source.as_ptr(), source.len(), dark);
+        assert!(!handle.is_null(), "no handle for {source}");
+        let mut svg_len = 0usize;
+        let svg_ptr = md_mermaid_svg_bytes(handle, &mut svg_len);
+        if svg_ptr.is_null() {
+            let mut err_len = 0usize;
+            let err_ptr = md_mermaid_error_bytes(handle, &mut err_len);
+            let reason = if err_ptr.is_null() {
+                String::from("(no error recorded)")
+            } else {
+                String::from_utf8_lossy(std::slice::from_raw_parts(err_ptr, err_len)).into_owned()
+            };
+            md_mermaid_free(handle);
+            panic!("native render failed: {reason}\nsource:\n{source}");
+        }
+        let svg = std::str::from_utf8(std::slice::from_raw_parts(svg_ptr, svg_len))
+            .expect("SVG is UTF-8")
+            .to_owned();
+        let kind = md_mermaid_kind(handle);
+        md_mermaid_free(handle);
+        (kind, svg)
+    }
+
+    /// Every `width` attribute on a `<rect`, parsed as a number.
+    fn rect_widths(svg: &str) -> Vec<f64> {
+        svg.split("<rect")
+            .skip(1)
+            .map(|tail| {
+                let element = &tail[..tail.find('>').expect("rect is closed")];
+                let start = element.find(" width=\"").expect("rect has a width") + 8;
+                let rest = &element[start..];
+                let value = &rest[..rest.find('"').expect("width is quoted")];
+                value
+                    .parse::<f64>()
+                    .unwrap_or_else(|_| panic!("unparseable rect width {value:?}"))
+            })
+            .collect()
+    }
+
+    unsafe {
+        for title in [
+            "Release @team",
+            "Sync via https://example.test",
+            "Ship @core over https: and data: on the same line",
+        ] {
+            let source = format!(
+                "gantt\n  title {title}\n  dateFormat YYYY-MM-DD\n  section Core\n  Build :done, b1, 2026-01-01, 2d"
+            );
+            for dark in [false, true] {
+                let (kind, svg) = render(&source, dark);
+                assert_eq!(kind, MERMAID_KIND_GANTT, "{title}");
+                assert!(svg.contains(title), "the title must still be drawn: {svg}");
+            }
+        }
+
+        let mut nested = String::from("sequenceDiagram\n  A->>B: Start\n");
+        for level in 0..25 {
+            nested.push_str(&format!("  loop Level {level}\n"));
+        }
+        nested.push_str("  B-->>A: Inner\n");
+        for _ in 0..25 {
+            nested.push_str("  end\n");
+        }
+        for dark in [false, true] {
+            let (kind, svg) = render(&nested, dark);
+            assert_eq!(kind, MERMAID_KIND_SEQUENCE);
+            let widths = rect_widths(&svg);
+            assert!(widths.len() >= 25, "expected a frame per block: {svg}");
+            for width in widths {
+                assert!(
+                    width.is_finite() && width > 0.0,
+                    "a nested block drew a rect {width} wide: {svg}"
+                );
+            }
+        }
+    }
+}
