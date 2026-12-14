@@ -1696,6 +1696,10 @@ public final class Workspace {
         in pane: PaneID
     ) -> OpenDocument.ID? {
         guard var state = panes[pane] else { return nil }
+        // The editor and the Rust ABI refuse anything past the document byte
+        // limit; a tab holding such text would open as a page that can never
+        // be shown or saved through the normal path.
+        guard MarkdownReadLimits.acceptedDocumentByteCount(text) != nil else { return nil }
         let document = OpenDocument(
             url: nil,
             untitledTitle: title,

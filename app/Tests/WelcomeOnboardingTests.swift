@@ -225,6 +225,32 @@ final class WelcomeOnboardingTests: XCTestCase {
         XCTAssertEqual(workspace.state(for: pane).documents.count, 2)
     }
 
+    @MainActor
+    func testOpenUntitledDocumentRefusesTextBeyondTheEditingLimit() throws {
+        let workspace = Workspace()
+        let pane = workspace.focusedPane
+        let before = workspace.state(for: pane).documents.map(\.id)
+
+        let oversized = String(
+            repeating: "a",
+            count: MarkdownReadLimits.maximumDocumentBytes + 1)
+        XCTAssertNil(MarkdownReadLimits.acceptedDocumentByteCount(oversized))
+
+        let refused = workspace.openUntitledDocument(
+            title: StarterVaultInstaller.welcomeFilename,
+            text: oversized,
+            in: pane)
+        // Compared by identity: printing a 16 MiB document in a failure
+        // message is enough to wedge the test runner.
+        XCTAssertNil(refused, "text past the editing limit must not open as a tab")
+        XCTAssertEqual(workspace.state(for: pane).documents.map(\.id), before)
+
+        // Exactly at the limit is still accepted.
+        let atLimit = String(repeating: "a", count: MarkdownReadLimits.maximumDocumentBytes)
+        XCTAssertNotNil(
+            workspace.openUntitledDocument(title: nil, text: atLimit, in: pane))
+    }
+
     // MARK: - Source contracts
 
     func testWelcomeSheetMenuAndProjectResourceContracts() throws {
