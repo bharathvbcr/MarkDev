@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "version": "0.0.5",
+  "build": 11,
+  "tag": "v0.0.5",
+  "minimum_macos": "26.0",
+  "architectures": [
+    "arm64",
+    "x86_64"
+  ],
+  "published": {
+    "version": "0.0.3",
+    "tag": "v0.0.3",
+    "build": 9,
+    "published_at": "2026-09-13",
+    "minimum_macos": "26.0",
+    "architectures": [
+      "arm64"
+    ],
+    "signature": "ad-hoc",
+    "hardened_runtime": false,
+    "notarized": false,
+    "release_url": "https://github.com/bharathvbcr/MarkDev/releases/tag/v0.0.3",
+    "download_url": "https://github.com/bharathvbcr/MarkDev/releases/download/v0.0.3/MarkDev-0.0.3-macos.zip",
+    "archive": "MarkDev-0.0.3-macos.zip"
+  }
+}

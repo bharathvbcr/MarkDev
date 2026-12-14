@@ -1,0 +1,150 @@
+name: Release Prep
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    types: [ closed ]
+    branches: [ "main" ]
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Version bump strategy (auto, patch, minor, major)"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-prep-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare-release-pr:
+    name: Prepare or update Release PR
+    if: >-
+      (github.event_name == 'push' &&
+       !startsWith(github.event.head_commit.message, 'chore(release):') &&
+       !startsWith(github.event.head_commit.message, 'release:')) ||
+      github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Generate scoped Release App token
+        id: app-token
+        uses: actions/create-github-app-token@a8d616148505b5069dccd32f177bb87d7f39123b # v1.11.0
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Compute release plan and update release files
+        id: prep
+        env:
+          BUMP_MODE: ${{ inputs.bump || 'auto' }}
+        run: |
+          plan_json=$(python3 tools/release/release_prep.py prepare --bump "$BUMP_MODE")
+          echo "$plan_json"
+          prepared=$(python3 -c 'import json, sys; print(str(json.loads(sys.argv[1])["prepared"]).lower())' "$plan_json")
+          echo "prepared=$prepared" >> "$GITHUB_OUTPUT"
+          if [ "$prepared" = "true" ]; then
+            tag=$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["tag"])' "$plan_json")
+            version=$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["version"])' "$plan_json")
+            build=$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["build"])' "$plan_json")
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+            echo "version=$version" >> "$GITHUB_OUTPUT"
+            echo "build=$build" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Validate website and release metadata
+        if: steps.prep.outputs.prepared == 'true'
+        run: |
+          python3 tools/release/release_metadata.py validate
+          python3 tools/docs/check_site.py
+      - name: Push Release PR branch and open or update PR
+        if: steps.prep.outputs.prepared == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          TAG: ${{ steps.prep.outputs.tag }}
+          VERSION: ${{ steps.prep.outputs.version }}
+          BUILD: ${{ steps.prep.outputs.build }}
+        run: |
+          set -euo pipefail
+          git config user.name "markdev-release-bot[bot]"
+          git config user.email "markdev-release-bot[bot]@users.noreply.github.com"
+          git checkout -B release/next
+          git add release-manifest.json project.yml core/Cargo.toml core/Cargo.lock \
+            "docs/releases/${TAG}.md" docs/releases/README.md website/release.json website/index.html
+          if git diff --cached --quiet; then
+            echo "No release changes to commit."
+            exit 0
+          fi
+          git commit -m "chore(release): prepare ${TAG} (build ${BUILD})"
+          auth_header=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth_header}" \
+            push --force-with-lease origin release/next
+
+          title="chore(release): prepare ${TAG} (build ${BUILD})"
+          body="Automated Release PR for **${TAG}** (version \`${VERSION}\`, build \`${BUILD}\`).\n\nMerging this PR creates the annotated \`${TAG}\` tag, triggers \`.github/workflows/release.yml\` to build and verify the universal (\`arm64\` + \`x86_64\`) macOS release, publishes it as Latest on GitHub Releases, and updates \`website/release.json\` and \`website/index.html\`."
+
+          existing_pr=$(gh pr list --base main --head release/next --state open --json number --jq '.[0].number // ""')
+          gh label create release --description "Automated Release PR" --color "0E8A16" --force >/dev/null 2>&1 || true
+          if [ -n "$existing_pr" ]; then
+            gh pr edit "$existing_pr" --title "$title" --body "$(printf '%b' "$body")" --add-label release
+          else
+            gh pr create --base main --head release/next --title "$title" --body "$(printf '%b' "$body")" --label release
+          fi
+
+  tag-release:
+    name: Create and push annotated release tag
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.action == 'closed' &&
+      github.event.pull_request.merged == true &&
+      (github.event.pull_request.head.ref == 'release/next' ||
+       contains(github.event.pull_request.labels.*.name, 'release'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Generate scoped Release App token
+        id: app-token
+        uses: actions/create-github-app-token@a8d616148505b5069dccd32f177bb87d7f39123b # v1.11.0
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify release metadata and create annotated tag
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          info=$(python3 tools/release/release_prep.py verify-tag-target)
+          echo "$info"
+          status=$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["status"])' "$info")
+          tag=$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["tag"])' "$info")
+          build=$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["build"])' "$info")
+          if [ "$status" = "already_tagged" ]; then
+            echo "Tag ${tag} already points to HEAD; nothing to push."
+            exit 0
+          fi
+          git config user.name "markdev-release-bot[bot]"
+          git config user.email "markdev-release-bot[bot]@users.noreply.github.com"
+          git tag -a "$tag" -m "MarkDev ${tag} (build ${build})"
+          auth_header=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth_header}" \
+            push origin "refs/tags/${tag}"

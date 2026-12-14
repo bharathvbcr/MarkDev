@@ -2,18 +2,20 @@
 
 [Documentation](README.md) / Release process
 
-The [justfile](../justfile), [release helper](../tools/release/release.py), and [release workflow](../.github/workflows/release.yml) own this process. Use their commands rather than manually assembling an archive. Publishing a website is separate; see [website maintenance](../website/README.md).
+The canonical [`release-manifest.json`](../release-manifest.json), [justfile](../justfile), [release prep helper](../tools/release/release_prep.py), [release helper](../tools/release/release.py), [release-prep workflow](../.github/workflows/release-prep.yml), and [release workflow](../.github/workflows/release.yml) own this process. Use the automated Release PR pipeline or these commands rather than manually assembling an archive. Publishing the product website is handled by [`.github/workflows/pages.yml`](../.github/workflows/pages.yml); see [website maintenance](../website/README.md).
 
-## Prepare a coherent source revision
+## Automated Release PR pipeline
 
-1. Update `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION` in `project.yml` and the matching release notes. Distinguish shipped changes from source-only work.
-2. Regenerate inputs through `just generate`. Review the source and lockfile changes, then commit the intended release revision.
-3. Run `just ci-local` on that revision. It verifies the pinned toolchain, release contracts, core configurations and performance, Swift tests, and universal Release build. Record actual results and any external validation still required.
-4. Create the matching annotated version tag on the tested commit. Do not tag unrelated dirty work.
+1. **Automatic Release PR on `main` pushes (`.github/workflows/release-prep.yml`)**: When commits land on `main`, `tools/release/release_prep.py prepare` computes the next semantic version and monotonic build number, updates `release-manifest.json`, `project.yml`, `core/Cargo.toml`, `core/Cargo.lock`, `docs/releases/vX.Y.Z.md`, `docs/releases/README.md`, `website/release.json`, and `website/index.html`, and opens or updates a Release PR on branch `release/next`.
+2. **Annotated tag on Release PR merge**: Merging the Release PR triggers the isolated `tag-release` job, which validates repository metadata consistency and pushes an annotated `vX.Y.Z` tag using a scoped GitHub App token (`RELEASE_APP_ID` / `RELEASE_APP_PRIVATE_KEY` secrets) so `.github/workflows/release.yml` triggers automatically.
+3. **Build, verify, publish, and sync website (`.github/workflows/release.yml`)**:
+   - `preflight`, `checks`, and `stage` run with read-only `contents: read` permissions (no write credentials on build or test jobs), verify the pinned toolchain (`just verify-release-toolchain`), build the universal (`arm64` + `x86_64`) archive, and verify all bundles and checksums.
+   - `publish` downloads the verified staged artifact, attaches assets to the draft release (`just release-draft`), and publishes it as Latest on GitHub Releases (`just release-publish`).
+   - `sync-website` commits the published release metadata back to `main` (`release-manifest.json`, `website/release.json`, `website/index.html`, `docs/releases/README.md`), triggering `.github/workflows/pages.yml` to deploy the updated static website.
 
-## Stage and verify
+## Local stage and verify
 
-With the intended tag, run the canonical sequence (replace `vX.Y.Z` with the actual version):
+With an annotated tag on a clean checkout, you can still run the canonical verification sequence locally (replace `vX.Y.Z` with the actual version):
 
 ```sh
 just release-preflight vX.Y.Z
@@ -24,13 +26,7 @@ just release-verify vX.Y.Z
 
 Staging requires a clean checkout and checks source/tag identity, owned bundles, architectures, versions, extracted content, and checksums. Release output includes the zip, SHA-256 checksum, and source manifest.
 
-## Upload, inspect, then publish
-
-Push the intended branch and tag only after local validation and staging. The tag workflow repeats its gates and uploads a **draft**; it does not publish automatically. Inspect the workflow result and downloaded artifacts before publishing the draft.
-
-`just release-draft vX.Y.Z` can resume missing uploads with the pinned GitHub CLI. It refuses observed published releases and mismatched existing assets. Do not publish concurrently with a retry: GitHub does not provide a transaction spanning the draft-state check and later upload/edit.
-
-After publication, verify the public artifact list and update the [release index](releases/README.md), README, and website download status. Confirm CPU requirements from the actual archive rather than from current build settings.
+`just release-draft vX.Y.Z` and `just release-publish vX.Y.Z` use the pinned GitHub CLI (`verify-github-cli`), refuse observed published releases during draft upload, and verify every remote asset digest before publishing.
 
 ## Signing and installation
 

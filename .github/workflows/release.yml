@@ -36,7 +36,7 @@ jobs:
     runs-on: xcode-27
     timeout-minutes: 60
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -58,8 +58,93 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
         run: just release-stage "$TAG"
+      - name: Upload staged release assets
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-assets-${{ github.ref_name }}
+          path: dist/
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    name: Verify and publish GitHub Release
+    needs: stage
+    runs-on: macos-26
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Download staged release assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-assets-${{ github.ref_name }}
+          path: dist
+      - name: Install pinned release CLI tools
+        run: bash tools/ci/install-pinned-tools.sh release
+      - name: Verify GitHub CLI
+        run: just verify-github-cli
       - name: Attach and verify draft release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: just release-draft "$TAG"
+      - name: Publish verified release as Latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: just release-publish "$TAG"
+
+  sync-website:
+    name: Sync published release metadata to main
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Generate scoped Release App token
+        id: app-token
+        uses: actions/create-github-app-token@a8d616148505b5069dccd32f177bb87d7f39123b # v1.11.0
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Download staged release assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-assets-${{ github.ref_name }}
+          path: dist
+      - name: Update release-manifest.json, website/release.json, website/index.html, and docs/releases/README.md
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 tools/release/release.py sync-published "$TAG"
+          python3 tools/release/release_metadata.py validate
+          python3 tools/docs/check_site.py
+      - name: Commit and push published release metadata
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          git config user.name "markdev-release-bot[bot]"
+          git config user.email "markdev-release-bot[bot]@users.noreply.github.com"
+          git add release-manifest.json website/release.json website/index.html docs/releases/README.md
+          if git diff --cached --quiet; then
+            echo "Website release metadata already up to date."
+            exit 0
+          fi
+          git commit -m "chore(release): sync published metadata for ${TAG}"
+          auth_header=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth_header}" \
+            push origin HEAD:main

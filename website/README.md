@@ -76,9 +76,7 @@ copy of the documentation. New guide destinations become publicly available
 when the corresponding repository changes are published. Review link targets
 against the final branch before publishing this site.
 
-When a release is published, update the download note alongside the root README
-and `docs/releases/README.md`. Confirm the artifact's CPU requirements and
-signing status. Do not describe a source version as a downloadable release.
+When a release is published, `.github/workflows/release.yml` updates `release-manifest.json`, `website/release.json`, `website/index.html`, and `docs/releases/README.md`. During the GitHub Pages build (`.github/workflows/pages.yml`), `python3 tools/release/release_metadata.py render-site` bakes `website/release.json` directly into `website/index.html` before `tools/docs/check_site.py` runs, keeping the download notes functional without JavaScript. Do not describe a source version as a downloadable release.
 
 The header pairs the Folded `M↓` mark (`favicon.svg`, generated via `just brand`)
 with the MarkDev wordmark. Native app, document, and standalone brand geometry
