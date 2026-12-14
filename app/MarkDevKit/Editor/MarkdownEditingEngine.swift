@@ -943,36 +943,64 @@ public enum MarkdownEditingEngine {
         }
     }
 
+    /// Wraps the lines the selection touches in a fence, or unwraps them when
+    /// they already are one.
+    ///
+    /// A fence is only a fence at the start of its own line, so this works on
+    /// whole lines: wrapping the bare selection put a fence in the middle of
+    /// "hello world" and left stray backticks in a paragraph.
     private static func toggleCodeBlock(
         in text: NSString,
         selection: NSRange
     ) -> MarkdownEditResult {
-        if selection.length == 0 {
-            let snippet = "```\n\n```"
-            return MarkdownEditResult(
-                replacementRange: selection,
-                replacementText: snippet,
-                selectedRange: NSRange(location: selection.location + 4, length: 0)
-            )
+        let lines = coveredLines(in: text, selection: selection)
+        guard let first = lines.first, let last = lines.last else {
+            return .select(selection)
         }
+        let blockRange = NSRange(location: first.start, length: last.contentsEnd - first.start)
 
-        let selected = text.substring(with: selection)
-        if selected.hasPrefix("```\n") && selected.hasSuffix("\n```") && selection.length >= 8 {
-            let innerRange = NSRange(location: 4, length: selection.length - 8)
-            let inner = (selected as NSString).substring(with: innerRange)
+        if lines.count >= 2,
+            isFenceOpener(text.substring(with: first.contentRange)),
+            isFenceCloser(text.substring(with: last.contentRange))
+        {
+            let inner: String
+            if lines.count == 2 {
+                inner = ""
+            } else {
+                let innerStart = lines[1].start
+                let innerEnd = lines[lines.count - 2].contentsEnd
+                inner = text.substring(
+                    with: NSRange(location: innerStart, length: innerEnd - innerStart))
+            }
             return MarkdownEditResult(
-                replacementRange: selection,
+                replacementRange: blockRange,
                 replacementText: inner,
-                selectedRange: NSRange(location: selection.location, length: innerRange.length)
+                selectedRange: NSRange(location: first.start, length: (inner as NSString).length)
             )
         }
 
-        let wrapped = "```\n\(selected)\n```"
+        let body = text.substring(with: blockRange)
+        let wrapped = "```\n\(body)\n```"
         return MarkdownEditResult(
-            replacementRange: selection,
+            replacementRange: blockRange,
             replacementText: wrapped,
-            selectedRange: NSRange(location: selection.location + 4, length: selection.length)
+            selectedRange: NSRange(location: first.start + 4, length: blockRange.length)
         )
+    }
+
+    /// A backtick fence opener: up to three spaces, then three or more
+    /// backticks, optionally followed by an info string.
+    private static func isFenceOpener(_ line: String) -> Bool {
+        let body = line.drop { $0 == " " }
+        return line.count - body.count <= 3 && body.hasPrefix("```")
+    }
+
+    /// A backtick fence closer: up to three spaces, three or more backticks,
+    /// and nothing after them but spaces.
+    private static func isFenceCloser(_ line: String) -> Bool {
+        let body = line.drop { $0 == " " }
+        let fence = body.trimmingCharacters(in: .whitespaces)
+        return line.count - body.count <= 3 && fence.count >= 3 && fence.allSatisfy { $0 == "`" }
     }
 
     // MARK: - UTF-16 Line & Range Helpers

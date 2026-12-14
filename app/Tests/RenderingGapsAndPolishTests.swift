@@ -513,6 +513,47 @@ final class RenderingGapsAndPolishTests: XCTestCase {
         XCTAssertEqual(view.markdown, "hello world")
     }
 
+    /// A fence is only a fence at the start of its own line. Wrapping the
+    /// bare selection put one mid-paragraph and left stray backticks.
+    func testCodeBlockFromAMidLineSelectionIsARealFencedBlock() {
+        let doc = "intro\nhello world\noutro"
+        let world = (doc as NSString).range(of: "world")
+        let wrap = MarkdownEditingEngine.apply(
+            .codeBlock, to: doc, selection: world, parsed: ParsedDocument.parse(doc))
+        let wrapped = wrap.applying(to: doc)
+        XCTAssertEqual(wrapped, "intro\n```\nhello world\n```\noutro")
+
+        let parsed = ParsedDocument.parse(wrapped)
+        let code = parsed.blocks.filter { $0.kind == .codeBlock }
+        XCTAssertEqual(code.count, 1, "exactly one fenced block")
+        let fenced = (wrapped as NSString).range(of: "```\nhello world\n```")
+        XCTAssertEqual(code.first.map { NSIntersectionRange($0.range, fenced).length }, fenced.length)
+        XCTAssertNotNil(parsed.codeBlock(containing: (wrapped as NSString).range(of: "hello world")))
+        XCTAssertNil(parsed.codeBlock(containing: (wrapped as NSString).range(of: "intro")))
+        XCTAssertNil(parsed.codeBlock(containing: (wrapped as NSString).range(of: "outro")))
+        XCTAssertEqual(
+            (wrapped as NSString).substring(with: wrap.selectedRange), "hello world")
+
+        // Toggling again from inside restores the original text.
+        let unwrap = MarkdownEditingEngine.apply(
+            .codeBlock, to: wrapped,
+            selection: NSRange(
+                location: (wrapped as NSString).range(of: "```").location,
+                length: fenced.length),
+            parsed: parsed)
+        XCTAssertEqual(unwrap.applying(to: wrapped), doc)
+
+        // A bare caret mid-line fences its line, not the caret position.
+        let caret = MarkdownEditingEngine.apply(
+            .codeBlock, to: "hello world", selection: NSRange(location: 5, length: 0),
+            parsed: ParsedDocument.parse("hello world"))
+        let caretText = caret.applying(to: "hello world")
+        XCTAssertEqual(caretText, "```\nhello world\n```")
+        XCTAssertFalse(
+            ParsedDocument.parse(caretText).blocks.contains { $0.kind == .paragraph },
+            "no backtick may be left behind as prose")
+    }
+
     // MARK: - Frontmatter panel, checked tasks, images
 
     func testYamlFrontmatterDrawsKeysAndListItemsNotTheFence() {
