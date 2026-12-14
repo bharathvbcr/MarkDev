@@ -1,8 +1,9 @@
 //! The vault: notes, the link graph between them, tags, and search.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -11,7 +12,14 @@ use super::ignore::{IgnoreEngine, IgnoreOptions};
 use super::note::{
     has_url_scheme, percent_decode_once, strip_markdown_extension, Note, NoteLinkKind, WikiLink,
 };
-use super::search::SearchIndex;
+use super::search::{note_tokens, SearchIndex};
+
+/// Stable slot identifier for a note inside a [`VaultSnapshot`].
+///
+/// Unlike a dense `Vec` index, a `NoteId` never shifts when other notes are
+/// inserted or removed, so postings and backlinks stay valid under incremental
+/// updates without renumbering the vault.
+pub(crate) type NoteId = u32;
 
 /// A link pointing at a note, with the line it came from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -211,22 +219,431 @@ pub struct Resolution {
     pub offset: Option<u32>,
 }
 
-/// An indexed vault.
+type BacklinkList = Arc<Vec<(NoteId, usize)>>;
+type BacklinkMap = Arc<HashMap<NoteId, BacklinkList>>;
+
+/// An immutable, structurally-shared point-in-time snapshot of an indexed vault.
+///
+/// Readers clone an `Arc<VaultSnapshot>` and run queries (`search`, `resolve`,
+/// `backlinks`, `links`, `unlinked_mentions`, `graph`, etc.) concurrently
+/// without holding any write lock. Unchanged notes (`Arc<Note>`), unchanged
+/// posting buckets, and unchanged posting/backlink lists are shared across
+/// consecutive snapshots via copy-on-write (`Arc::make_mut`).
+#[derive(Debug, Clone)]
+pub struct VaultSnapshot {
+    pub(crate) root: Arc<PathBuf>,
+    revision: u64,
+    scan_status: VaultScanStatus,
+    /// Notes in canonical vault-relative path order.
+    sorted_notes: Arc<Vec<Arc<Note>>>,
+    /// Notes indexed by stable `NoteId`.
+    pub(crate) notes_by_id: Arc<Vec<Option<Arc<Note>>>>,
+    /// Vault-relative path to stable `NoteId`.
+    pub(crate) by_path: Arc<BTreeMap<Arc<str>, NoteId>>,
+    /// Lowercased name (stem, title, alias, or extensionless path) to `NoteId`s.
+    by_name: Arc<HashMap<Arc<str>, Arc<Vec<NoteId>>>>,
+    /// Target `NoteId` to incoming `(source_id, link_index)` sorted in vault order.
+    backlinks: BacklinkMap,
+    search: SearchIndex,
+}
+
+impl Default for VaultSnapshot {
+    fn default() -> Self {
+        Self {
+            root: Arc::new(PathBuf::new()),
+            revision: 0,
+            scan_status: VaultScanStatus::default(),
+            sorted_notes: Arc::new(Vec::new()),
+            notes_by_id: Arc::new(Vec::new()),
+            by_path: Arc::new(BTreeMap::new()),
+            by_name: Arc::new(HashMap::new()),
+            backlinks: Arc::new(HashMap::new()),
+            search: SearchIndex::default(),
+        }
+    }
+}
+
+impl VaultSnapshot {
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Monotonic revision bumped whenever a mutation changes indexed content.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn notes(&self) -> &[Arc<Note>] {
+        &self.sorted_notes
+    }
+
+    pub fn note_count(&self) -> usize {
+        self.sorted_notes.len()
+    }
+
+    pub fn scan_status(&self) -> VaultScanStatus {
+        self.scan_status.clone()
+    }
+
+    pub fn note(&self, path: &str) -> Option<&Note> {
+        let &id = self.by_path.get(path)?;
+        self.note_by_id(id)
+    }
+
+    /// Number of search posting buckets structurally shared (`Arc::ptr_eq`)
+    /// with `other`.
+    pub fn shared_search_buckets(&self, other: &VaultSnapshot) -> usize {
+        self.search.shared_bucket_count(&other.search)
+    }
+
+    /// Exposes the underlying `Arc<Note>` for structural-sharing assertions.
+    pub fn note_arc(&self, path: &str) -> Option<&Arc<Note>> {
+        let &id = self.by_path.get(path)?;
+        self.notes_by_id.get(id as usize)?.as_ref()
+    }
+
+    /// Exposes the search index for structural-sharing assertions.
+    pub fn search_index(&self) -> &SearchIndex {
+        &self.search
+    }
+
+    pub(crate) fn note_by_id(&self, id: NoteId) -> Option<&Note> {
+        self.notes_by_id.get(id as usize)?.as_deref()
+    }
+
+    /// Every note path in canonical vault order.
+    pub fn note_paths(&self) -> Vec<&str> {
+        self.sorted_notes
+            .iter()
+            .map(|note| note.path.as_str())
+            .collect()
+    }
+
+    /// Stable `NoteId` of the note a wiki / name target names.
+    ///
+    /// Ambiguity resolves to the shallowest path, then alphabetically — the
+    /// same rule Obsidian uses, so a vault moved between the two behaves the
+    /// same way. Returning "the first match found" instead would make link
+    /// resolution depend on directory iteration order.
+    pub(crate) fn lookup(&self, target: &str) -> Option<NoteId> {
+        let key = target.trim().trim_start_matches("./").to_lowercase();
+        if key.is_empty() {
+            return None;
+        }
+        let candidates = self
+            .by_name
+            .get(key.as_str())
+            .or_else(|| self.by_name.get(format!("{key}.md").as_str()))?;
+
+        candidates.iter().copied().min_by_key(|&id| {
+            let path = self.note_by_id(id).map_or("", |note| note.path.as_str());
+            (path.matches('/').count(), path)
+        })
+    }
+
+    /// Source-relative resolution for a Markdown note destination.
+    ///
+    /// No global stem fallback: `[x](CONTRIBUTING.md)` from `docs/` does not
+    /// open root `CONTRIBUTING.md` when the sibling is missing.
+    pub(crate) fn lookup_from(&self, from_path: &str, target: &str) -> Option<NoteId> {
+        let key = normalize_markdown_target(from_path, target)?;
+        // `by_name` holds the path-without-extension spelling registered at
+        // index time, which is exactly this key for a vault-relative path.
+        let candidates = self.by_name.get(key.as_str())?;
+        if key.contains('/') {
+            // A path-shaped key must name that path, not a same-stem note
+            // elsewhere that also answered to a shorter name.
+            candidates.iter().copied().find(|&id| {
+                self.note_by_id(id).is_some_and(|note| {
+                    strip_markdown_extension(&note.path).eq_ignore_ascii_case(&key)
+                })
+            })
+        } else {
+            candidates.iter().copied().min_by_key(|&id| {
+                let path = self.note_by_id(id).map_or("", |note| note.path.as_str());
+                (path.matches('/').count(), path)
+            })
+        }
+    }
+
+    /// Resolves one indexed link under the rules for its kind.
+    pub(crate) fn resolve_link_index(&self, source_path: &str, link: &WikiLink) -> Option<NoteId> {
+        match link.kind {
+            NoteLinkKind::Wiki => self.lookup(&link.target),
+            NoteLinkKind::Markdown => self.lookup_from(source_path, &link.target),
+        }
+    }
+
+    /// Resolves a link the same way backlinks, the graph, and `links()` do.
+    pub fn resolve_link(&self, source_path: &str, link: &WikiLink) -> Option<Resolution> {
+        let id = self.resolve_link_index(source_path, link)?;
+        self.resolution_at(id, link.anchor.as_deref())
+    }
+
+    /// Resolves a `[[wikilink]]` target, with its heading anchor if any.
+    pub fn resolve(&self, target: &str, anchor: Option<&str>) -> Option<Resolution> {
+        let id = self.lookup(target)?;
+        self.resolution_at(id, anchor)
+    }
+
+    /// Resolves a Markdown destination relative to `from_path`.
+    pub fn resolve_from(
+        &self,
+        from_path: &str,
+        target: &str,
+        anchor: Option<&str>,
+    ) -> Option<Resolution> {
+        let id = self.lookup_from(from_path, target)?;
+        self.resolution_at(id, anchor)
+    }
+
+    fn resolution_at(&self, id: NoteId, anchor: Option<&str>) -> Option<Resolution> {
+        let note = self.note_by_id(id)?;
+        let offset = anchor.and_then(|anchor| {
+            let anchor = anchor.trim();
+            // `[[Note#^block-id]]` names a block, not a heading.
+            if let Some(block_id) = anchor.strip_prefix('^') {
+                return block_offset(&note.text, block_id);
+            }
+            // Exact text first, then Obsidian's nested `Heading#Subheading`
+            // path and punctuation-insensitive spelling.
+            if let Some(heading) = note
+                .headings
+                .iter()
+                .find(|heading| heading.text.eq_ignore_ascii_case(anchor))
+            {
+                return Some(heading.offset);
+            }
+            let outline: Vec<(u8, &str)> = note
+                .headings
+                .iter()
+                .map(|heading| (heading.level, heading.text.as_str()))
+                .collect();
+            markdev_md::obsidian::heading_path_index(&outline, anchor)
+                .map(|index| note.headings[index].offset)
+        });
+        Some(Resolution {
+            path: note.path.clone(),
+            offset,
+        })
+    }
+
+    /// The links `path` points out at, in the order they appear in the note.
+    pub fn links(&self, path: &str) -> Vec<OutgoingLink> {
+        let Some(&id) = self.by_path.get(path) else {
+            return Vec::new();
+        };
+        let Some(source) = self.note_by_id(id) else {
+            return Vec::new();
+        };
+        source
+            .links
+            .iter()
+            .map(|link| OutgoingLink {
+                target: link.target.clone(),
+                anchor: link.anchor.clone(),
+                display: link.display.clone(),
+                line: link.line,
+                offset: link.offset,
+                path: self
+                    .resolve_link_index(&source.path, link)
+                    .and_then(|target_id| self.note_by_id(target_id))
+                    .map(|target| target.path.clone()),
+            })
+            .collect()
+    }
+
+    /// Links pointing at `path`, in canonical vault order.
+    pub fn backlinks(&self, path: &str) -> Vec<Backlink> {
+        let Some(&target) = self.by_path.get(path) else {
+            return Vec::new();
+        };
+        let Some(sources) = self.backlinks.get(&target) else {
+            return Vec::new();
+        };
+
+        sources
+            .iter()
+            .filter_map(|&(source_id, link_index)| {
+                let source = self.note_by_id(source_id)?;
+                let link = source.links.get(link_index)?;
+                Some(Backlink {
+                    path: source.path.clone(),
+                    title: source.title.clone(),
+                    context: line_text(&source.text, link.line),
+                    line: link.line,
+                    offset: link.offset,
+                })
+            })
+            .collect()
+    }
+
+    /// Notes that mention this note's name in prose without linking to it.
+    ///
+    /// Pre-filtered via the snapshot's search postings so only notes containing
+    /// the name's tokens pay the Unicode whole-word scan, while preserving
+    /// exact whole-word Unicode offsets and canonical vault ordering.
+    pub fn unlinked_mentions(&self, path: &str) -> Vec<UnlinkedMention> {
+        let Some(&target) = self.by_path.get(path) else {
+            return Vec::new();
+        };
+        let Some(target_note) = self.note_by_id(target) else {
+            return Vec::new();
+        };
+
+        let linked: HashSet<NoteId> = self
+            .backlinks
+            .get(&target)
+            .map(|sources| sources.iter().map(|&(id, _)| id).collect())
+            .unwrap_or_default();
+
+        let names = target_note.names();
+        if names.is_empty() {
+            return Vec::new();
+        }
+
+        // Gather union of posting-prefiltered candidates across all names.
+        // If any name cannot be safely pre-filtered (e.g. CJK-only,
+        // punctuation-only, or combining-mark edge cases), fall back to
+        // scanning all unlinked notes so zero valid mentions are ever missed.
+        let mut candidate_set: Option<HashSet<NoteId>> = Some(HashSet::new());
+        for name in &names {
+            match self.search.mention_candidates(name) {
+                Some(ids) => {
+                    if let Some(set) = candidate_set.as_mut() {
+                        set.extend(ids);
+                    }
+                }
+                None => {
+                    candidate_set = None;
+                    break;
+                }
+            }
+        }
+
+        let mut mentions = Vec::new();
+        let mut check_note = |id: NoteId, note: &Note| {
+            if id == target || linked.contains(&id) {
+                return;
+            }
+            for name in &names {
+                if let Some(offset) = find_whole_word(&note.text, name) {
+                    let line = line_number(&note.text, offset);
+                    mentions.push(UnlinkedMention {
+                        path: note.path.clone(),
+                        title: note.title.clone(),
+                        context: line_text(&note.text, line),
+                        line,
+                        // The editor consumes UTF-16; the search runs in bytes.
+                        offset: super::note::utf16_offset(&note.text, offset),
+                    });
+                    break;
+                }
+            }
+        };
+
+        match candidate_set {
+            Some(candidates) => {
+                // Sort candidates by vault-relative path to preserve exact
+                // vault order regardless of NoteId allocation order.
+                let mut ordered: Vec<(NoteId, &Note)> = candidates
+                    .into_iter()
+                    .filter(|&id| id != target && !linked.contains(&id))
+                    .filter_map(|id| self.note_by_id(id).map(|note| (id, note)))
+                    .collect();
+                ordered.sort_by(|a, b| a.1.path.cmp(&b.1.path));
+                for (id, note) in ordered {
+                    check_note(id, note);
+                }
+            }
+            None => {
+                for note in self.sorted_notes.iter() {
+                    if let Some(&id) = self.by_path.get(note.path.as_str()) {
+                        check_note(id, note);
+                    }
+                }
+            }
+        }
+
+        mentions
+    }
+
+    /// Full-text search across the vault.
+    pub fn search(&self, query: &str, limit: usize) -> Vec<SearchHit> {
+        self.search.query(query, &self.notes_by_id, limit)
+    }
+
+    /// Structured full-text search returning file-grouped matches with UTF-16 offsets.
+    pub fn search_structured(
+        &self,
+        query: &super::search::VaultSearchQuery,
+    ) -> super::search::VaultSearchResponse {
+        self.search.query_structured(query, &self.sorted_notes)
+    }
+
+    /// Every tag with the number of notes carrying it, most used first.
+    pub fn tags(&self) -> Vec<TagCount> {
+        let mut counts: BTreeMap<&str, u32> = BTreeMap::new();
+        for note in self.sorted_notes.iter() {
+            for tag in &note.tags {
+                *counts.entry(tag.as_str()).or_default() += 1;
+            }
+        }
+        let mut tags: Vec<TagCount> = counts
+            .into_iter()
+            .map(|(tag, count)| TagCount {
+                tag: tag.to_string(),
+                count,
+            })
+            .collect();
+        tags.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.tag.cmp(&b.tag)));
+        tags
+    }
+
+    /// Notes carrying `tag`.
+    pub fn notes_with_tag(&self, tag: &str) -> Vec<String> {
+        self.sorted_notes
+            .iter()
+            .filter(|note| note.tags.iter().any(|existing| existing == tag))
+            .map(|note| note.path.clone())
+            .collect()
+    }
+
+    /// Link targets that resolve to nothing, so broken links can be surfaced.
+    pub fn broken_links(&self) -> Vec<(String, String)> {
+        let mut broken = Vec::new();
+        for note in self.sorted_notes.iter() {
+            for link in &note.links {
+                if self.resolve_link_index(&note.path, link).is_none() {
+                    broken.push((note.path.clone(), link.target.clone()));
+                }
+            }
+        }
+        broken
+    }
+}
+
+/// An indexed vault with incremental updates and immutable snapshot publication.
 #[derive(Debug, Default)]
 pub struct Vault {
-    // `pub(crate)`: rename.rs is part of this vault's own machinery — moving
-    // a note means touching its file, every link that resolved to it, and
-    // then the index, which no public accessor sequence can express.
-    pub(crate) root: PathBuf,
-    pub(crate) notes: Vec<Note>,
-    /// Vault-relative path to index in `notes`.
-    pub(crate) by_path: HashMap<String, usize>,
-    /// Lowercased name (stem, title, or alias) to the notes answering to it.
-    by_name: HashMap<String, Vec<usize>>,
-    /// Target note index to the links pointing at it.
-    backlinks: HashMap<usize, Vec<(usize, usize)>>,
-    search: SearchIndex,
-    scan_status: VaultScanStatus,
+    /// Current published snapshot; cloned via `Arc::clone` for readers and
+    /// mutated copy-on-write via `Arc::make_mut` on updates.
+    pub(crate) snapshot: Arc<VaultSnapshot>,
+    /// Recycled `NoteId`s from removed notes.
+    free_ids: Vec<NoteId>,
+    /// Cached sorted tokens per `NoteId` for incremental `SearchIndex` diffing.
+    note_tokens: Vec<Option<Arc<[Arc<str>]>>>,
+    /// Cached lowercased name keys per `NoteId` for incremental `by_name` diffing.
+    note_names: Vec<Option<Vec<Arc<str>>>>,
+    /// Cached normalized outgoing link target keys per `NoteId`.
+    note_link_keys: Vec<Option<Vec<Arc<str>>>>,
+    /// Reverse index: normalized link target key -> source `NoteId`s containing
+    /// a link with that key. Used when `by_name` changes to re-resolve only
+    /// affected notes rather than scanning the entire vault.
+    links_by_target_key: HashMap<Arc<str>, Vec<NoteId>>,
+    /// Distinct target `NoteId`s that each source `NoteId` currently contributes
+    /// backlinks to.
+    outgoing_targets: Vec<Vec<NoteId>>,
 }
 
 impl Vault {
@@ -257,186 +674,502 @@ impl Vault {
         let requested_root = root.as_ref().to_path_buf();
         let Ok(root) = std::fs::canonicalize(&requested_root) else {
             let mut vault = Vault::build(requested_root, Vec::new());
-            vault.scan_status.scan_performed = true;
-            vault.scan_status.unreadable_directories = 1;
+            Arc::make_mut(&mut vault.snapshot).scan_status = VaultScanStatus {
+                scan_performed: true,
+                unreadable_directories: 1,
+                ..VaultScanStatus::default()
+            };
             return vault;
         };
 
         let (notes, scan_status) = collect(&root, limits, ignore);
         let mut vault = Vault::build(root, notes);
-        vault.scan_status = scan_status;
+        Arc::make_mut(&mut vault.snapshot).scan_status = scan_status;
         vault
     }
 
     /// Builds a vault from notes already in memory. Used by tests, and by
     /// callers that have the text but not the files.
-    pub fn build(root: PathBuf, notes: Vec<Note>) -> Vault {
-        let mut vault = Vault {
-            root,
-            notes,
-            ..Default::default()
+    pub fn build(root: PathBuf, mut notes: Vec<Note>) -> Vault {
+        notes.sort_by(|a, b| a.path.cmp(&b.path));
+        // If duplicate paths were passed, keep the last occurrence so `by_path`
+        // and `sorted_notes` remain 1-to-1.
+        let mut deduped: Vec<Note> = Vec::with_capacity(notes.len());
+        for note in notes {
+            if deduped.last().is_some_and(|prev| prev.path == note.path) {
+                *deduped.last_mut().unwrap() = note;
+            } else {
+                deduped.push(note);
+            }
+        }
+
+        let count = deduped.len();
+        let sorted_notes: Vec<Arc<Note>> = deduped.into_iter().map(Arc::new).collect();
+        let mut notes_by_id: Vec<Option<Arc<Note>>> = Vec::with_capacity(count);
+        let mut by_path: BTreeMap<Arc<str>, NoteId> = BTreeMap::new();
+        let mut raw_by_name: HashMap<Arc<str>, Vec<NoteId>> = HashMap::new();
+        let mut note_names: Vec<Option<Vec<Arc<str>>>> = Vec::with_capacity(count);
+        let mut note_link_keys: Vec<Option<Vec<Arc<str>>>> = Vec::with_capacity(count);
+        let mut links_by_target_key: HashMap<Arc<str>, Vec<NoteId>> = HashMap::new();
+
+        for (index, note) in sorted_notes.iter().enumerate() {
+            let id = index as NoteId;
+            notes_by_id.push(Some(Arc::clone(note)));
+            by_path.insert(Arc::from(note.path.as_str()), id);
+
+            let names = note_name_keys(note);
+            for key in &names {
+                raw_by_name.entry(Arc::clone(key)).or_default().push(id);
+            }
+            note_names.push(Some(names));
+
+            let link_keys = link_target_keys(&note.path, &note.links);
+            for key in &link_keys {
+                links_by_target_key
+                    .entry(Arc::clone(key))
+                    .or_default()
+                    .push(id);
+            }
+            note_link_keys.push(Some(link_keys));
+        }
+
+        for targets in raw_by_name.values_mut() {
+            targets.sort_unstable();
+            targets.dedup();
+        }
+        for linkers in links_by_target_key.values_mut() {
+            linkers.sort_unstable();
+            linkers.dedup();
+        }
+
+        let by_name: HashMap<Arc<str>, Arc<Vec<NoteId>>> = raw_by_name
+            .into_iter()
+            .map(|(k, v)| (k, Arc::new(v)))
+            .collect();
+
+        let (search, indexed_tokens) = SearchIndex::build_indexed(
+            sorted_notes
+                .iter()
+                .enumerate()
+                .map(|(i, n)| (i as NoteId, n.as_ref())),
+        );
+        let mut note_tokens_vec: Vec<Option<Arc<[Arc<str>]>>> = vec![None; count];
+        for (id, tokens) in indexed_tokens {
+            note_tokens_vec[id as usize] = Some(tokens);
+        }
+
+        let mut snapshot = VaultSnapshot {
+            root: Arc::new(root),
+            revision: 0,
+            scan_status: VaultScanStatus::default(),
+            sorted_notes: Arc::new(sorted_notes),
+            notes_by_id: Arc::new(notes_by_id),
+            by_path: Arc::new(by_path),
+            by_name: Arc::new(by_name),
+            backlinks: Arc::new(HashMap::new()),
+            search,
         };
-        vault.reindex();
+
+        let mut raw_backlinks: HashMap<NoteId, Vec<(NoteId, usize)>> = HashMap::new();
+        let mut outgoing_targets: Vec<Vec<NoteId>> = vec![Vec::new(); count];
+
+        for (index, note) in snapshot.sorted_notes.iter().enumerate() {
+            let source_id = index as NoteId;
+            let mut targets_for_source: Vec<NoteId> = Vec::new();
+            for (link_index, link) in note.links.iter().enumerate() {
+                if let Some(target_id) = snapshot.resolve_link_index(&note.path, link) {
+                    raw_backlinks
+                        .entry(target_id)
+                        .or_default()
+                        .push((source_id, link_index));
+                    targets_for_source.push(target_id);
+                }
+            }
+            targets_for_source.sort_unstable();
+            targets_for_source.dedup();
+            outgoing_targets[index] = targets_for_source;
+        }
+
+        // `sorted_notes` is already in path order and `link_index` is ascending,
+        // so each `raw_backlinks` list is already in canonical vault order.
+        snapshot.backlinks = Arc::new(
+            raw_backlinks
+                .into_iter()
+                .map(|(k, v)| (k, Arc::new(v)))
+                .collect(),
+        );
+
+        Vault {
+            snapshot: Arc::new(snapshot),
+            free_ids: Vec::new(),
+            note_tokens: note_tokens_vec,
+            note_names,
+            note_link_keys,
+            links_by_target_key,
+            outgoing_targets,
+        }
+    }
+
+    /// Reconstructs a mutable `Vault` from an existing `VaultSnapshot`.
+    pub fn from_snapshot(snapshot: &VaultSnapshot) -> Vault {
+        let notes: Vec<Note> = snapshot
+            .sorted_notes
+            .iter()
+            .map(|note| (**note).clone())
+            .collect();
+        let mut vault = Vault::build(snapshot.root().to_path_buf(), notes);
+        let snap = Arc::make_mut(&mut vault.snapshot);
+        snap.scan_status = snapshot.scan_status.clone();
+        snap.revision = snapshot.revision;
         vault
     }
 
-    pub fn root(&self) -> &Path {
-        &self.root
+    /// Returns the latest immutable snapshot handle (O(1) `Arc::clone`).
+    pub fn snapshot(&self) -> Arc<VaultSnapshot> {
+        Arc::clone(&self.snapshot)
     }
 
-    pub fn notes(&self) -> &[Note] {
-        &self.notes
+    pub fn root(&self) -> &Path {
+        self.snapshot.root()
+    }
+
+    pub fn notes(&self) -> &[Arc<Note>] {
+        self.snapshot.notes()
     }
 
     /// Coverage of the filesystem walk that produced this index.
     pub fn scan_status(&self) -> VaultScanStatus {
-        self.scan_status.clone()
+        self.snapshot.scan_status()
     }
 
     pub fn note(&self, path: &str) -> Option<&Note> {
-        self.by_path.get(path).map(|&index| &self.notes[index])
+        self.snapshot.note(path)
     }
 
-    /// Replaces one note's content and rebuilds the derived indexes.
-    ///
-    /// The link graph is global — editing one note can create or break
-    /// backlinks anywhere — so the graph is rebuilt rather than patched. At
-    /// personal-vault scale that is microseconds, and it removes a whole
-    /// class of stale-edge bugs.
+    /// Replaces one note's content and incrementally updates the derived indexes.
     pub fn update(&mut self, path: &str, source: &str) -> bool {
         if validated_relative_path(path).is_none() {
             return false;
         }
         if self
-            .by_path
-            .get(path)
-            .is_some_and(|&index| self.notes[index].text == source)
+            .snapshot
+            .note(path)
+            .is_some_and(|existing| existing.text == source)
         {
             return false;
         }
-        let note = Note::parse(path.to_string(), source);
-        match self.by_path.get(path) {
-            Some(&index) => self.notes[index] = note,
-            None => self.notes.push(note),
-        }
-        self.reindex();
-        true
+        self.apply_batch(vec![(path.to_string(), source.to_string())], Vec::new()) > 0
     }
 
+    /// Removes a note by vault-relative path, incrementally updating all indexes.
     pub fn remove(&mut self, path: &str) {
-        self.notes.retain(|note| note.path != path);
-        self.reindex();
+        if self.snapshot.by_path.contains_key(path) {
+            self.apply_batch(Vec::new(), vec![path.to_string()]);
+        }
     }
 
-    pub(crate) fn reindex(&mut self) {
-        self.notes.sort_by(|a, b| a.path.cmp(&b.path));
+    /// Coalesces and applies a batch of note updates and removals in a single
+    /// incremental snapshot publication.
+    ///
+    /// Returns the number of notes that actually changed (added, modified, or
+    /// removed). When zero notes change, the snapshot and revision are left
+    /// untouched.
+    pub fn apply_batch(&mut self, updates: Vec<(String, String)>, removals: Vec<String>) -> usize {
+        enum BatchOp {
+            Update(String),
+            Remove,
+        }
 
-        self.by_path = self
-            .notes
-            .iter()
-            .enumerate()
-            .map(|(index, note)| (note.path.clone(), index))
-            .collect();
-
-        self.by_name.clear();
-        for (index, note) in self.notes.iter().enumerate() {
-            for name in note.names() {
-                self.by_name
-                    .entry(name.to_lowercase())
-                    .or_default()
-                    .push(index);
+        let mut coalesced: BTreeMap<String, BatchOp> = BTreeMap::new();
+        for (path, text) in updates {
+            if validated_relative_path(&path).is_some() {
+                coalesced.insert(path, BatchOp::Update(text));
             }
-            // The relative path without its extension also resolves, so
-            // `[[Projects/Roadmap]]` works alongside `[[Roadmap]]`.
-            let without_extension = strip_markdown_extension(&note.path).to_string();
-            self.by_name
-                .entry(without_extension.to_lowercase())
-                .or_default()
-                .push(index);
         }
-        for targets in self.by_name.values_mut() {
-            targets.sort_unstable();
-            targets.dedup();
+        for path in removals {
+            if validated_relative_path(&path).is_some() {
+                coalesced.insert(path, BatchOp::Remove);
+            }
         }
 
-        self.backlinks.clear();
-        for (source_index, note) in self.notes.iter().enumerate() {
-            for (link_index, link) in note.links.iter().enumerate() {
-                if let Some(target) = self.resolve_link_index(&note.path, link) {
-                    self.backlinks
-                        .entry(target)
-                        .or_default()
-                        .push((source_index, link_index));
+        // Filter out no-ops before copying the snapshot struct.
+        let mut effective_updates: Vec<(String, String)> = Vec::new();
+        let mut effective_removals: Vec<String> = Vec::new();
+        for (path, op) in coalesced {
+            match op {
+                BatchOp::Update(text) => {
+                    if self
+                        .snapshot
+                        .note(&path)
+                        .is_some_and(|existing| existing.text == text)
+                    {
+                        continue;
+                    }
+                    effective_updates.push((path, text));
+                }
+                BatchOp::Remove => {
+                    if self.snapshot.by_path.contains_key(path.as_str()) {
+                        effective_removals.push(path);
+                    }
                 }
             }
         }
 
-        self.search = SearchIndex::build(&self.notes);
+        let changed_count = effective_updates.len() + effective_removals.len();
+        if changed_count == 0 {
+            return 0;
+        }
+
+        let snap = Arc::make_mut(&mut self.snapshot);
+        let mut changed_name_keys: BTreeSet<Arc<str>> = BTreeSet::new();
+        let mut sources_to_recompute: BTreeSet<NoteId> = BTreeSet::new();
+
+        // Phase 1a: Removals.
+        for path in effective_removals {
+            let Some(id) = Arc::make_mut(&mut snap.by_path).remove(path.as_str()) else {
+                continue;
+            };
+            let sorted = Arc::make_mut(&mut snap.sorted_notes);
+            if let Ok(pos) = sorted.binary_search_by(|note| note.path.as_str().cmp(path.as_str())) {
+                sorted.remove(pos);
+            }
+
+            // Clear outgoing backlinks contributed by this note.
+            let old_targets = std::mem::take(&mut self.outgoing_targets[id as usize]);
+            if !old_targets.is_empty() {
+                let backlinks_map = Arc::make_mut(&mut snap.backlinks);
+                for target_id in old_targets {
+                    remove_source_from_backlinks(backlinks_map, target_id, id);
+                }
+            }
+            // Drop any backlinks list keyed by this deleted note.
+            if snap.backlinks.contains_key(&id) {
+                Arc::make_mut(&mut snap.backlinks).remove(&id);
+            }
+
+            // Remove from reverse link-target index.
+            if let Some(old_link_keys) = self.note_link_keys[id as usize].take() {
+                for key in old_link_keys {
+                    remove_id_from_vec_map(&mut self.links_by_target_key, &key, id);
+                }
+            }
+
+            // Remove from `by_name` and mark those keys dirty so any linkers
+            // targeting those names re-resolve.
+            if let Some(old_names) = self.note_names[id as usize].take() {
+                let by_name = Arc::make_mut(&mut snap.by_name);
+                for key in old_names {
+                    remove_id_from_arc_vec_map(by_name, &key, id);
+                    changed_name_keys.insert(key);
+                }
+            }
+
+            // Remove from `SearchIndex`.
+            if let Some(old_tokens) = self.note_tokens[id as usize].take() {
+                snap.search.remove_note(id, &old_tokens);
+            }
+
+            Arc::make_mut(&mut snap.notes_by_id)[id as usize] = None;
+            self.free_ids.push(id);
+        }
+
+        // Phase 1b: Updates and additions.
+        for (path, text) in effective_updates {
+            let new_note = Arc::new(Note::parse(path.clone(), &text));
+            let new_tokens = note_tokens(&new_note);
+            let new_names = note_name_keys(&new_note);
+            let new_link_keys = link_target_keys(&new_note.path, &new_note.links);
+
+            if let Some(&id) = snap.by_path.get(path.as_str()) {
+                let idx = id as usize;
+                let links_changed = snap.notes_by_id[idx]
+                    .as_ref()
+                    .is_none_or(|old| old.links != new_note.links);
+
+                Arc::make_mut(&mut snap.notes_by_id)[idx] = Some(Arc::clone(&new_note));
+                let sorted = Arc::make_mut(&mut snap.sorted_notes);
+                if let Ok(pos) =
+                    sorted.binary_search_by(|note| note.path.as_str().cmp(path.as_str()))
+                {
+                    sorted[pos] = Arc::clone(&new_note);
+                }
+
+                // Diff names incrementally.
+                let old_names = self.note_names[idx].take().unwrap_or_default();
+                if old_names != new_names {
+                    let by_name = Arc::make_mut(&mut snap.by_name);
+                    diff_sorted_arc_keys(&old_names, &new_names, |diff| match diff {
+                        KeyDiff::Removed(removed) => {
+                            remove_id_from_arc_vec_map(by_name, removed, id);
+                            changed_name_keys.insert(Arc::clone(removed));
+                        }
+                        KeyDiff::Added(added) => {
+                            insert_id_into_arc_vec_map(by_name, Arc::clone(added), id);
+                            changed_name_keys.insert(Arc::clone(added));
+                        }
+                    });
+                }
+                self.note_names[idx] = Some(new_names);
+
+                // Diff reverse link-target keys incrementally.
+                let old_link_keys = self.note_link_keys[idx].take().unwrap_or_default();
+                if old_link_keys != new_link_keys {
+                    diff_sorted_arc_keys(&old_link_keys, &new_link_keys, |diff| match diff {
+                        KeyDiff::Removed(removed) => {
+                            remove_id_from_vec_map(&mut self.links_by_target_key, removed, id);
+                        }
+                        KeyDiff::Added(added) => {
+                            insert_id_into_vec_map(
+                                &mut self.links_by_target_key,
+                                Arc::clone(added),
+                                id,
+                            );
+                        }
+                    });
+                }
+                self.note_link_keys[idx] = Some(new_link_keys);
+
+                // Diff search postings incrementally.
+                let old_tokens = self.note_tokens[idx].take();
+                snap.search
+                    .update_note(id, old_tokens.as_deref().unwrap_or(&[]), &new_tokens);
+                self.note_tokens[idx] = Some(new_tokens);
+
+                if links_changed {
+                    sources_to_recompute.insert(id);
+                }
+            } else {
+                // New note: reuse a freed ID or allocate at the tail.
+                let id = match self.free_ids.pop() {
+                    Some(reused) => reused,
+                    None => {
+                        let next = snap.notes_by_id.len() as NoteId;
+                        Arc::make_mut(&mut snap.notes_by_id).push(None);
+                        self.note_tokens.push(None);
+                        self.note_names.push(None);
+                        self.note_link_keys.push(None);
+                        self.outgoing_targets.push(Vec::new());
+                        next
+                    }
+                };
+                let idx = id as usize;
+
+                Arc::make_mut(&mut snap.notes_by_id)[idx] = Some(Arc::clone(&new_note));
+                Arc::make_mut(&mut snap.by_path).insert(Arc::from(path.as_str()), id);
+                let sorted = Arc::make_mut(&mut snap.sorted_notes);
+                let insert_pos = sorted
+                    .binary_search_by(|note| note.path.as_str().cmp(path.as_str()))
+                    .unwrap_or_else(|pos| pos);
+                sorted.insert(insert_pos, Arc::clone(&new_note));
+
+                let by_name = Arc::make_mut(&mut snap.by_name);
+                for key in &new_names {
+                    insert_id_into_arc_vec_map(by_name, Arc::clone(key), id);
+                    changed_name_keys.insert(Arc::clone(key));
+                }
+                self.note_names[idx] = Some(new_names);
+
+                for key in &new_link_keys {
+                    insert_id_into_vec_map(&mut self.links_by_target_key, Arc::clone(key), id);
+                }
+                self.note_link_keys[idx] = Some(new_link_keys);
+
+                snap.search.update_note(id, &[], &new_tokens);
+                self.note_tokens[idx] = Some(new_tokens);
+
+                sources_to_recompute.insert(id);
+            }
+        }
+
+        // Phase 2: Re-resolve outgoing edges for notes whose links changed or
+        // that link to a name whose candidate set changed.
+        for key in &changed_name_keys {
+            if let Some(linkers) = self.links_by_target_key.get(key) {
+                sources_to_recompute.extend(linkers.iter().copied());
+            }
+        }
+
+        if !sources_to_recompute.is_empty() {
+            // Collect new resolved targets before taking mutable borrow of
+            // `snap.backlinks`, since `resolve_link_index` reads `snap`.
+            let mut resolved_edges: Vec<(NoteId, Vec<(NoteId, usize)>)> =
+                Vec::with_capacity(sources_to_recompute.len());
+            for &source_id in &sources_to_recompute {
+                let mut edges = Vec::new();
+                if let Some(source_note) = snap.note_by_id(source_id) {
+                    for (link_index, link) in source_note.links.iter().enumerate() {
+                        if let Some(target_id) = snap.resolve_link_index(&source_note.path, link) {
+                            edges.push((target_id, link_index));
+                        }
+                    }
+                }
+                resolved_edges.push((source_id, edges));
+            }
+
+            let notes_by_id = Arc::clone(&snap.notes_by_id);
+            let backlinks_map = Arc::make_mut(&mut snap.backlinks);
+            let mut touched_targets: BTreeSet<NoteId> = BTreeSet::new();
+
+            for (source_id, edges) in resolved_edges {
+                let old_targets = std::mem::take(&mut self.outgoing_targets[source_id as usize]);
+                for old_target in old_targets {
+                    remove_source_from_backlinks(backlinks_map, old_target, source_id);
+                }
+
+                let mut new_targets: Vec<NoteId> = Vec::with_capacity(edges.len());
+                for (target_id, link_index) in edges {
+                    let entry = backlinks_map
+                        .entry(target_id)
+                        .or_insert_with(|| Arc::new(Vec::new()));
+                    Arc::make_mut(entry).push((source_id, link_index));
+                    touched_targets.insert(target_id);
+                    new_targets.push(target_id);
+                }
+                new_targets.sort_unstable();
+                new_targets.dedup();
+                self.outgoing_targets[source_id as usize] = new_targets;
+            }
+
+            // Keep every modified target's backlinks sorted in canonical vault
+            // order: `(source_note.path, link_index)`.
+            for target_id in touched_targets {
+                if let Some(entry) = backlinks_map.get_mut(&target_id) {
+                    let list = Arc::make_mut(entry);
+                    list.sort_by(|&(a_id, a_link), &(b_id, b_link)| {
+                        let a_path = notes_by_id
+                            .get(a_id as usize)
+                            .and_then(|n| n.as_deref())
+                            .map_or("", |n| n.path.as_str());
+                        let b_path = notes_by_id
+                            .get(b_id as usize)
+                            .and_then(|n| n.as_deref())
+                            .map_or("", |n| n.path.as_str());
+                        a_path.cmp(b_path).then_with(|| a_link.cmp(&b_link))
+                    });
+                }
+            }
+        }
+
+        snap.revision = snap.revision.saturating_add(1);
+        changed_count
     }
 
-    /// Index of the note a wiki / name target names.
-    ///
-    /// Ambiguity resolves to the shallowest path, then alphabetically — the
-    /// same rule Obsidian uses, so a vault moved between the two behaves the
-    /// same way. Returning "the first match found" instead would make link
-    /// resolution depend on directory iteration order.
-    pub(crate) fn lookup(&self, target: &str) -> Option<usize> {
-        let key = target.trim().trim_start_matches("./").to_lowercase();
-        if key.is_empty() {
-            return None;
-        }
-        let candidates = self
-            .by_name
-            .get(&key)
-            .or_else(|| self.by_name.get(&format!("{key}.md")))?;
-
-        candidates.iter().copied().min_by_key(|&index| {
-            let path = &self.notes[index].path;
-            (path.matches('/').count(), path.clone())
-        })
+    pub(crate) fn lookup(&self, target: &str) -> Option<NoteId> {
+        self.snapshot.lookup(target)
     }
 
-    /// Source-relative resolution for a Markdown note destination.
-    ///
-    /// No global stem fallback: `[x](CONTRIBUTING.md)` from `docs/` does not
-    /// open root `CONTRIBUTING.md` when the sibling is missing.
-    pub(crate) fn lookup_from(&self, from_path: &str, target: &str) -> Option<usize> {
-        let key = normalize_markdown_target(from_path, target)?;
-        // `by_name` holds the path-without-extension spelling registered in
-        // `reindex`, which is exactly this key for a vault-relative path.
-        let candidates = self.by_name.get(&key)?;
-        if key.contains('/') {
-            // A path-shaped key must name that path, not a same-stem note
-            // elsewhere that also answered to a shorter name.
-            candidates.iter().copied().find(|&index| {
-                strip_markdown_extension(&self.notes[index].path).eq_ignore_ascii_case(&key)
-            })
-        } else {
-            candidates.iter().copied().min_by_key(|&index| {
-                let path = &self.notes[index].path;
-                (path.matches('/').count(), path.clone())
-            })
-        }
-    }
-
-    /// Resolves one indexed link under the rules for its kind.
-    pub(crate) fn resolve_link_index(&self, source_path: &str, link: &WikiLink) -> Option<usize> {
-        match link.kind {
-            NoteLinkKind::Wiki => self.lookup(&link.target),
-            NoteLinkKind::Markdown => self.lookup_from(source_path, &link.target),
-        }
+    pub(crate) fn lookup_from(&self, from_path: &str, target: &str) -> Option<NoteId> {
+        self.snapshot.lookup_from(from_path, target)
     }
 
     /// Resolves a link the same way backlinks, the graph, and `links()` do.
     pub fn resolve_link(&self, source_path: &str, link: &WikiLink) -> Option<Resolution> {
-        let index = self.resolve_link_index(source_path, link)?;
-        self.resolution_at(index, link.anchor.as_deref())
+        self.snapshot.resolve_link(source_path, link)
     }
 
     /// Resolves a `[[wikilink]]` target, with its heading anchor if any.
     pub fn resolve(&self, target: &str, anchor: Option<&str>) -> Option<Resolution> {
-        let index = self.lookup(target)?;
-        self.resolution_at(index, anchor)
+        self.snapshot.resolve(target, anchor)
     }
 
     /// Resolves a Markdown destination relative to `from_path`.
@@ -446,137 +1179,27 @@ impl Vault {
         target: &str,
         anchor: Option<&str>,
     ) -> Option<Resolution> {
-        let index = self.lookup_from(from_path, target)?;
-        self.resolution_at(index, anchor)
-    }
-
-    fn resolution_at(&self, index: usize, anchor: Option<&str>) -> Option<Resolution> {
-        let note = self.notes.get(index)?;
-        let offset = anchor.and_then(|anchor| {
-            let anchor = anchor.trim();
-            // `[[Note#^block-id]]` names a block, not a heading.
-            if let Some(id) = anchor.strip_prefix('^') {
-                return block_offset(&note.text, id);
-            }
-            // Exact text first, then Obsidian's nested `Heading#Subheading`
-            // path and punctuation-insensitive spelling.
-            if let Some(heading) = note
-                .headings
-                .iter()
-                .find(|heading| heading.text.eq_ignore_ascii_case(anchor))
-            {
-                return Some(heading.offset);
-            }
-            let outline: Vec<(u8, &str)> = note
-                .headings
-                .iter()
-                .map(|heading| (heading.level, heading.text.as_str()))
-                .collect();
-            markdev_md::obsidian::heading_path_index(&outline, anchor)
-                .map(|index| note.headings[index].offset)
-        });
-        Some(Resolution {
-            path: note.path.clone(),
-            offset,
-        })
+        self.snapshot.resolve_from(from_path, target, anchor)
     }
 
     /// The links `path` points out at, in the order they appear in the note.
-    ///
-    /// Duplicates are kept — a note may link the same target three times, and
-    /// which occurrence a caller cares about is the caller's business.
     pub fn links(&self, path: &str) -> Vec<OutgoingLink> {
-        let Some(&index) = self.by_path.get(path) else {
-            return Vec::new();
-        };
-        let source_path = &self.notes[index].path;
-        self.notes[index]
-            .links
-            .iter()
-            .map(|link| OutgoingLink {
-                target: link.target.clone(),
-                anchor: link.anchor.clone(),
-                display: link.display.clone(),
-                line: link.line,
-                offset: link.offset,
-                path: self
-                    .resolve_link_index(source_path, link)
-                    .map(|target| self.notes[target].path.clone()),
-            })
-            .collect()
+        self.snapshot.links(path)
     }
 
-    /// Links pointing at `path`, newest-path-first is not meaningful here so
-    /// they come in vault order.
+    /// Links pointing at `path`, in canonical vault order.
     pub fn backlinks(&self, path: &str) -> Vec<Backlink> {
-        let Some(&target) = self.by_path.get(path) else {
-            return Vec::new();
-        };
-        let Some(sources) = self.backlinks.get(&target) else {
-            return Vec::new();
-        };
-
-        sources
-            .iter()
-            .map(|&(source_index, link_index)| {
-                let source = &self.notes[source_index];
-                let link = &source.links[link_index];
-                Backlink {
-                    path: source.path.clone(),
-                    title: source.title.clone(),
-                    context: line_text(&source.text, link.line),
-                    line: link.line,
-                    offset: link.offset,
-                }
-            })
-            .collect()
+        self.snapshot.backlinks(path)
     }
 
     /// Notes that mention this note's name in prose without linking to it.
-    ///
-    /// Only whole-word, case-insensitive matches count. Substring matching
-    /// would report "Roadmap" inside "Roadmapping" and fill the panel with
-    /// noise, which is how this feature usually gets turned off.
     pub fn unlinked_mentions(&self, path: &str) -> Vec<UnlinkedMention> {
-        let Some(&target) = self.by_path.get(path) else {
-            return Vec::new();
-        };
-
-        let linked: HashSet<usize> = self
-            .backlinks
-            .get(&target)
-            .map(|sources| sources.iter().map(|&(index, _)| index).collect())
-            .unwrap_or_default();
-
-        let names = self.notes[target].names();
-        let mut mentions = Vec::new();
-
-        for (index, note) in self.notes.iter().enumerate() {
-            if index == target || linked.contains(&index) {
-                continue;
-            }
-            for name in &names {
-                if let Some(offset) = find_whole_word(&note.text, name) {
-                    let line = line_number(&note.text, offset);
-                    mentions.push(UnlinkedMention {
-                        path: note.path.clone(),
-                        title: note.title.clone(),
-                        context: line_text(&note.text, line),
-                        line,
-                        // The editor consumes UTF-16; the search runs in bytes.
-                        offset: super::note::utf16_offset(&note.text, offset),
-                    });
-                    break;
-                }
-            }
-        }
-
-        mentions
+        self.snapshot.unlinked_mentions(path)
     }
 
     /// Full-text search across the vault.
     pub fn search(&self, query: &str, limit: usize) -> Vec<SearchHit> {
-        self.search.query(query, &self.notes, limit)
+        self.snapshot.search(query, limit)
     }
 
     /// Structured full-text search returning file-grouped matches with UTF-16 offsets.
@@ -584,48 +1207,179 @@ impl Vault {
         &self,
         query: &super::search::VaultSearchQuery,
     ) -> super::search::VaultSearchResponse {
-        self.search.query_structured(query, &self.notes)
+        self.snapshot.search_structured(query)
     }
 
     /// Every tag with the number of notes carrying it, most used first.
     pub fn tags(&self) -> Vec<TagCount> {
-        let mut counts: BTreeMap<&str, u32> = BTreeMap::new();
-        for note in &self.notes {
-            for tag in &note.tags {
-                *counts.entry(tag.as_str()).or_default() += 1;
-            }
-        }
-        let mut tags: Vec<TagCount> = counts
-            .into_iter()
-            .map(|(tag, count)| TagCount {
-                tag: tag.to_string(),
-                count,
-            })
-            .collect();
-        tags.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.tag.cmp(&b.tag)));
-        tags
+        self.snapshot.tags()
     }
 
     /// Notes carrying `tag`.
     pub fn notes_with_tag(&self, tag: &str) -> Vec<String> {
-        self.notes
-            .iter()
-            .filter(|note| note.tags.iter().any(|existing| existing == tag))
-            .map(|note| note.path.clone())
-            .collect()
+        self.snapshot.notes_with_tag(tag)
     }
 
     /// Link targets that resolve to nothing, so broken links can be surfaced.
     pub fn broken_links(&self) -> Vec<(String, String)> {
-        let mut broken = Vec::new();
-        for note in &self.notes {
-            for link in &note.links {
-                if self.resolve_link_index(&note.path, link).is_none() {
-                    broken.push((note.path.clone(), link.target.clone()));
+        self.snapshot.broken_links()
+    }
+}
+
+/// Sorted, deduplicated lowercased names by which `note` can be targeted.
+fn note_name_keys(note: &Note) -> Vec<Arc<str>> {
+    let mut keys: Vec<Arc<str>> = note
+        .names()
+        .into_iter()
+        .map(|name| Arc::from(name.to_lowercase()))
+        .collect();
+    let without_extension = strip_markdown_extension(&note.path).to_lowercase();
+    keys.push(Arc::from(without_extension));
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+/// Sorted, deduplicated normalized target keys consulted when resolving `links`.
+fn link_target_keys(source_path: &str, links: &[WikiLink]) -> Vec<Arc<str>> {
+    let mut keys: Vec<Arc<str>> = Vec::new();
+    for link in links {
+        match link.kind {
+            NoteLinkKind::Wiki => {
+                let key = link.target.trim().trim_start_matches("./").to_lowercase();
+                if !key.is_empty() {
+                    let with_md = format!("{key}.md");
+                    keys.push(Arc::from(key));
+                    keys.push(Arc::from(with_md));
+                }
+            }
+            NoteLinkKind::Markdown => {
+                if let Some(key) = normalize_markdown_target(source_path, &link.target) {
+                    keys.push(Arc::from(key));
                 }
             }
         }
-        broken
+    }
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+enum KeyDiff<T> {
+    Removed(T),
+    Added(T),
+}
+
+fn diff_sorted_arc_keys(
+    old: &[Arc<str>],
+    new: &[Arc<str>],
+    mut on_diff: impl FnMut(KeyDiff<&Arc<str>>),
+) {
+    let (mut i, mut j) = (0, 0);
+    while i < old.len() && j < new.len() {
+        match old[i].cmp(&new[j]) {
+            std::cmp::Ordering::Equal => {
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Less => {
+                on_diff(KeyDiff::Removed(&old[i]));
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                on_diff(KeyDiff::Added(&new[j]));
+                j += 1;
+            }
+        }
+    }
+    while i < old.len() {
+        on_diff(KeyDiff::Removed(&old[i]));
+        i += 1;
+    }
+    while j < new.len() {
+        on_diff(KeyDiff::Added(&new[j]));
+        j += 1;
+    }
+}
+
+fn insert_id_into_vec_map(map: &mut HashMap<Arc<str>, Vec<NoteId>>, key: Arc<str>, id: NoteId) {
+    let list = map.entry(key).or_default();
+    if let Err(pos) = list.binary_search(&id) {
+        list.insert(pos, id);
+    }
+}
+
+fn remove_id_from_vec_map(map: &mut HashMap<Arc<str>, Vec<NoteId>>, key: &str, id: NoteId) {
+    let remove_key = if let Some(list) = map.get_mut(key) {
+        if let Ok(pos) = list.binary_search(&id) {
+            list.remove(pos);
+        }
+        list.is_empty()
+    } else {
+        false
+    };
+    if remove_key {
+        map.remove(key);
+    }
+}
+
+fn insert_id_into_arc_vec_map(
+    map: &mut HashMap<Arc<str>, Arc<Vec<NoteId>>>,
+    key: Arc<str>,
+    id: NoteId,
+) {
+    let entry = map
+        .entry(key)
+        .or_insert_with(|| Arc::new(Vec::with_capacity(1)));
+    if entry.binary_search(&id).is_err() {
+        let list = Arc::make_mut(entry);
+        if let Err(pos) = list.binary_search(&id) {
+            list.insert(pos, id);
+        }
+    }
+}
+
+fn remove_id_from_arc_vec_map(
+    map: &mut HashMap<Arc<str>, Arc<Vec<NoteId>>>,
+    key: &str,
+    id: NoteId,
+) {
+    let remove_key = if let Some(entry) = map.get_mut(key) {
+        if entry.binary_search(&id).is_ok() {
+            let list = Arc::make_mut(entry);
+            if let Ok(pos) = list.binary_search(&id) {
+                list.remove(pos);
+            }
+            list.is_empty()
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if remove_key {
+        map.remove(key);
+    }
+}
+
+fn remove_source_from_backlinks(
+    map: &mut HashMap<NoteId, Arc<Vec<(NoteId, usize)>>>,
+    target_id: NoteId,
+    source_id: NoteId,
+) {
+    let remove_key = if let Some(entry) = map.get_mut(&target_id) {
+        if entry.iter().any(|&(src, _)| src == source_id) {
+            let list = Arc::make_mut(entry);
+            list.retain(|&(src, _)| src != source_id);
+            list.is_empty()
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if remove_key {
+        map.remove(&target_id);
     }
 }
 

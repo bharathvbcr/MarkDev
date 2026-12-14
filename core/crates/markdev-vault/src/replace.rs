@@ -22,7 +22,6 @@ use std::ops::ControlFlow;
 use super::index::{
     read_regular_file, validated_relative_path, ReadRegularFile, Vault, DEFAULT_MAX_NOTE_BYTES,
 };
-use super::note::Note;
 use super::rename::{commit_staged_write, existing_regular_file, stage_atomic_write};
 use super::search::{
     compile_matcher, expand_replacement, for_each_line_match, note_matches_filters,
@@ -68,7 +67,6 @@ pub struct VaultReplaceOutcome {
 }
 
 struct StagedReplace {
-    index: usize,
     relative_path: String,
     disk_path: PathBuf,
     temporary: PathBuf,
@@ -107,7 +105,7 @@ impl Vault {
             }
         };
 
-        let Ok(root) = std::fs::canonicalize(&self.root) else {
+        let Ok(root) = std::fs::canonicalize(self.snapshot.root()) else {
             return VaultReplaceOutcome {
                 complete: false,
                 error: Some("The vault folder could not be resolved.".to_string()),
@@ -133,12 +131,12 @@ impl Vault {
 
         // Phase 1a: read each previewed file from disk, prove it is still the
         // text the preview searched, and compute its replacements from that.
-        let mut planned: Vec<(usize, String, PathBuf, String, u32)> = Vec::new();
+        let mut planned: Vec<(String, PathBuf, String, u32)> = Vec::new();
         let mut skipped_files: Vec<String> = Vec::new();
         let mut stale_files: Vec<String> = Vec::new();
         let mut failed_files: Vec<String> = Vec::new();
 
-        for (index, note) in self.notes.iter().enumerate() {
+        for note in self.snapshot.notes() {
             if excluded.contains(note.path.as_str()) {
                 continue;
             }
@@ -150,7 +148,7 @@ impl Vault {
             let Some(expected) = request.expected_fingerprints.get(&note.path) else {
                 continue;
             };
-            if !note_matches_filters(note, &request.query) {
+            if !note_matches_filters(note.as_ref(), &request.query) {
                 continue;
             }
             let Some(relative) = validated_relative_path(&note.path) else {
@@ -197,7 +195,7 @@ impl Vault {
                 skipped_files.push(note.path.clone());
                 continue;
             }
-            planned.push((index, note.path.clone(), disk_path, new_text, count));
+            planned.push((note.path.clone(), disk_path, new_text, count));
         }
 
         if !failed_files.is_empty() {
@@ -214,11 +212,10 @@ impl Vault {
 
         // Phase 1b: stage every write to a unique sibling temporary before committing any.
         let mut staged: Vec<StagedReplace> = Vec::with_capacity(planned.len());
-        for (index, relative_path, disk_path, text, matches) in planned {
+        for (relative_path, disk_path, text, matches) in planned {
             match stage_atomic_write(&disk_path, &text) {
                 Ok(temporary) => {
                     staged.push(StagedReplace {
-                        index,
                         relative_path,
                         disk_path,
                         temporary,
@@ -259,6 +256,7 @@ impl Vault {
             error: None,
         };
 
+        let mut index_updates: Vec<(String, String)> = Vec::with_capacity(staged.len());
         for item in staged {
             if let Err(error) = commit(&item.temporary, &item.disk_path) {
                 eprintln!(
@@ -270,14 +268,14 @@ impl Vault {
                 outcome.complete = false;
                 continue;
             }
-            self.notes[item.index] = Note::parse(item.relative_path, &item.text);
+            index_updates.push((item.relative_path, item.text));
             outcome.replaced_files = outcome.replaced_files.saturating_add(1);
             outcome.replaced_matches = outcome.replaced_matches.saturating_add(item.matches);
         }
 
-        if outcome.replaced_files > 0 {
-            self.reindex();
-        }
+        // Through the batch path, which re-parses each note and keeps the
+        // reverse indexes consistent; a note's text is never swapped in place.
+        self.apply_batch(index_updates, Vec::new());
         if !outcome.skipped_files.is_empty() || !outcome.stale_files.is_empty() {
             outcome.complete = false;
         }

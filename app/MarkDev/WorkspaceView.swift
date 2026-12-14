@@ -198,6 +198,9 @@ struct WorkspaceView: View {
     /// windows on one folder used to re-walk and hold the whole corpus twice.
     /// Swapped when the open vault changes; every reader below keeps working.
     @State private var vault = VaultIndex()
+    @State private var observedVault: VaultIndex?
+    @State private var snapshotObserverToken: UUID?
+    @State private var inspectorRefreshTask: Task<Void, Never>?
 
     /// Reads ahead along the focused note's links. Owned beside the index it
     /// asks, and for the same reason: one window, one read-ahead.
@@ -711,7 +714,10 @@ struct WorkspaceView: View {
             updateWindowMinimumGeometry()
         }
         .onChange(of: showSidebar) { _, _ in updateWindowMinimumGeometry() }
-        .onChange(of: showInspector) { _, _ in updateWindowMinimumGeometry() }
+        .onChange(of: showInspector) { _, visible in
+            updateWindowMinimumGeometry()
+            if visible { refreshInspectorPanelsAsync() }
+        }
         .onChange(of: closeReviews.prompt) { oldPrompt, newPrompt in
             closeReviewPromptChanged(from: oldPrompt, to: newPrompt)
         }
@@ -777,6 +783,7 @@ struct WorkspaceView: View {
 
     private func workspaceDidAppear() {
         writingTools.harness.refreshAvailability()
+        attachSnapshotObserver(to: vault)
         restoreSessionOnce()
         if let inboxRegistration { DocumentInbox.shared.unregister(inboxRegistration) }
         inboxRegistration = DocumentInbox.shared.register(
@@ -797,6 +804,9 @@ struct WorkspaceView: View {
         _ = autosaveSuspensions.invalidateAll()
         autosaveTask?.cancel()
         autosaveTask = nil
+        inspectorRefreshTask?.cancel()
+        inspectorRefreshTask = nil
+        detachSnapshotObserver()
         if let inboxRegistration {
             DocumentInbox.shared.unregister(inboxRegistration)
         }
@@ -1382,7 +1392,7 @@ struct WorkspaceView: View {
                         if let refusal = workspace.apply(text: $0, in: pane).readerMessage {
                             errorMessage = refusal
                         }
-                        if pane == workspace.focusedPane { refreshVault() }
+                        if pane == workspace.focusedPane { enqueueEditorUpdate(in: pane) }
                         scheduleAutosave()
                     }
                 ),
@@ -1812,6 +1822,7 @@ struct WorkspaceView: View {
             workspace.vaultRoot = root
             selectedNavigatorURL = nil
             vault = index
+            attachSnapshotObserver(to: index)
             startWatching(root)
             refreshVault()
             NSDocumentController.shared.noteNewRecentDocumentURL(root)
@@ -3057,12 +3068,43 @@ struct WorkspaceView: View {
         }
     }
 
+    private func attachSnapshotObserver(to index: VaultIndex) {
+        detachSnapshotObserver()
+        observedVault = index
+        snapshotObserverToken = index.observeSnapshots { _ in
+            refreshInspectorPanelsAsync()
+        }
+    }
+
+    private func detachSnapshotObserver() {
+        if let observedVault, let snapshotObserverToken {
+            observedVault.removeSnapshotObserver(snapshotObserverToken)
+        }
+        observedVault = nil
+        snapshotObserverToken = nil
+    }
+
+    /// Enqueues the focused editor's text into Rust's background coalescing
+    /// channel without blocking `@MainActor` on parsing or indexing. Visible
+    /// inspector panels and the read-ahead warmer refresh asynchronously when
+    /// the new immutable snapshot revision is published.
+    private func enqueueEditorUpdate(in pane: PaneID) {
+        guard let document = workspace.document(in: pane),
+            let url = document.url,
+            let path = vault.relativePath(for: url)
+        else { return }
+        vault.enqueueUpdate(path: path, text: document.text)
+    }
+
     /// Recomputes the panels for whatever the focused pane is showing.
     ///
-    /// The index is updated from the editor's text rather than the file on
-    /// disk, so backlinks reflect what is on screen instead of the last save.
+    /// The index is updated from the editor's text via the non-blocking
+    /// background ingestion channel, and inspector queries execute off
+    /// `@MainActor` against the latest immutable snapshot.
     private func refreshVault() {
         guard let document = workspace.document(in: workspace.focusedPane) else {
+            inspectorRefreshTask?.cancel()
+            inspectorRefreshTask = nil
             outline = []
             backlinks = []
             mentions = []
@@ -3084,6 +3126,8 @@ struct WorkspaceView: View {
         writingTools.harness.vaultURL = workspace.vaultRoot
 
         guard let url = document.url, let path = vault.relativePath(for: url) else {
+            inspectorRefreshTask?.cancel()
+            inspectorRefreshTask = nil
             backlinks = []
             mentions = []
             outgoingLinks = []
@@ -3091,16 +3135,45 @@ struct WorkspaceView: View {
             return
         }
 
-        vault.update(path: path, text: document.text)
-        backlinks = vault.backlinks(for: path)
-        mentions = vault.unlinkedMentions(for: path)
-        outgoingLinks = vault.links(for: path)
-        // After the update, so a link typed a moment ago is one this can see.
-        // Debounced inside the warmer: this runs on every keystroke.
-        warmer.warm(
-            from: url,
-            in: vault,
-            owner: ContentPrefetcher.Owner(id: workspace.focusedPane.id))
+        vault.enqueueUpdate(path: path, text: document.text)
+        refreshInspectorPanelsAsync()
+    }
+
+    /// Refreshes visible inspector panels and the connected-note warmer off
+    /// `@MainActor` against the latest immutable vault snapshot.
+    private func refreshInspectorPanelsAsync() {
+        inspectorRefreshTask?.cancel()
+        inspectorRefreshTask = nil
+
+        let currentVault = vault
+        guard let document = workspace.document(in: workspace.focusedPane),
+            let url = document.url,
+            let path = currentVault.relativePath(for: url)
+        else {
+            backlinks = []
+            mentions = []
+            outgoingLinks = []
+            warmer.cancel()
+            return
+        }
+
+        let owner = ContentPrefetcher.Owner(id: workspace.focusedPane.id)
+        warmer.warm(from: url, in: currentVault, owner: owner)
+
+        guard showInspector else { return }
+
+        let targetURL = url.standardizedFileURL
+        inspectorRefreshTask = Task {
+            let snapshot = await currentVault.inspectorSnapshotOffMain(for: path)
+            guard !Task.isCancelled,
+                vault === currentVault,
+                workspace.document(in: workspace.focusedPane)?.url?.standardizedFileURL
+                    == targetURL
+            else { return }
+            backlinks = snapshot.backlinks
+            mentions = snapshot.unlinkedMentions
+            outgoingLinks = snapshot.outgoingLinks
+        }
     }
 
     /// Publishes cheap parse-derived state immediately and schedules the

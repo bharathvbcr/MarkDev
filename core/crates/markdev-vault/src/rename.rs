@@ -14,8 +14,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::index::{
-    fold_vault_path, normalize_markdown_target, parent_dir, validated_relative_path, Vault,
-    DEFAULT_MAX_NOTE_BYTES,
+    fold_vault_path, normalize_markdown_target, parent_dir, validated_relative_path, NoteId,
+    Vault, DEFAULT_MAX_NOTE_BYTES,
 };
 use super::note::{
     has_markdown_extension, has_url_scheme, percent_decode_once, stem, strip_markdown_extension,
@@ -117,7 +117,7 @@ pub struct RenameOutcome {
 }
 
 struct StagedRewrite {
-    index: usize,
+    note_path: String,
     path: PathBuf,
     temporary: PathBuf,
     text: String,
@@ -149,16 +149,18 @@ impl Vault {
     {
         let from_relative = validated_relative_path(from)?;
         let to_relative = validated_relative_path(to)?;
-        let source_index = *self.by_path.get(from)?;
+        let source_id = *self.snapshot.by_path.get(from)?;
+        let source_text = self.snapshot.note_by_id(source_id)?.text.clone();
         if from == to
             || self
+                .snapshot
                 .by_path
                 .iter()
-                .any(|(path, &index)| index != source_index && path.eq_ignore_ascii_case(to))
+                .any(|(path, &id)| id != source_id && path.eq_ignore_ascii_case(to))
         {
             return None;
         }
-        let root = std::fs::canonicalize(&self.root).ok()?;
+        let root = std::fs::canonicalize(self.snapshot.root()).ok()?;
         if !std::fs::symlink_metadata(&root)
             .ok()
             .is_some_and(|metadata| metadata.file_type().is_dir())
@@ -201,22 +203,27 @@ impl Vault {
         // readers at whichever note resolution happens to prefer. Such links
         // are rewritten to the destination's full path instead — longer, but
         // unambiguous by construction.
-        let stem_ambushed = self.notes.iter().enumerate().any(|(index, note)| {
-            index != source_index && stem(&note.path).eq_ignore_ascii_case(&new_stem)
-        });
+        let stem_ambushed = self
+            .snapshot
+            .by_path
+            .iter()
+            .any(|(path, &id)| id != source_id && stem(path).eq_ignore_ascii_case(&new_stem));
 
         // Collected first against immutable state, applied after: the
         // rewrite consults `lookup`, which reads this very index, and a
         // mutation mid-scan would be the index answering questions about a
         // half-renamed world.
-        let mut edits: Vec<(usize, PathBuf, String, u32)> = Vec::new();
-        for (index, note) in self.notes.iter().enumerate() {
-            if index == source_index {
+        let mut edits: Vec<(String, PathBuf, String, u32)> = Vec::new();
+        for note in self.snapshot.notes() {
+            let Some(&id) = self.snapshot.by_path.get(note.path.as_str()) else {
+                continue;
+            };
+            if id == source_id {
                 continue;
             }
 
             let mut resolve_wiki = |written: &str| -> Option<String> {
-                if self.lookup(written) != Some(source_index) {
+                if self.lookup(written) != Some(source_id) {
                     return None;
                 }
                 if written.eq_ignore_ascii_case(&old_stem) {
@@ -233,7 +240,7 @@ impl Vault {
                 // Same source-relative rules as the index — never a global
                 // name lookup that would rewrite a sibling path into a
                 // different note's spelling.
-                if self.lookup_from(&source_note_path, written) != Some(source_index) {
+                if self.lookup_from(&source_note_path, written) != Some(source_id) {
                     return None;
                 }
                 Some(new_path.clone())
@@ -261,7 +268,7 @@ impl Vault {
                 // rewrite before moving the source.
                 let relative = validated_relative_path(&note.path)?;
                 let path = existing_regular_file(&root, relative)?;
-                edits.push((index, path, text, links as u32));
+                edits.push((note.path.clone(), path, text, links as u32));
             }
         }
 
@@ -269,7 +276,7 @@ impl Vault {
         // and stale-temp failures therefore leave the rename wholly refused;
         // only a final atomic replacement can produce a truthful partial.
         let mut staged = Vec::with_capacity(edits.len());
-        for (index, path, text, links) in edits {
+        for (note_path, path, text, links) in edits {
             let temporary = match stage_atomic_write(&path, &text) {
                 Ok(temporary) => temporary,
                 Err(error) => {
@@ -282,7 +289,7 @@ impl Vault {
                 }
             };
             staged.push(StagedRewrite {
-                index,
+                note_path,
                 path,
                 temporary,
                 text,
@@ -309,6 +316,7 @@ impl Vault {
             failed_rewrites: 0,
             complete: true,
         };
+        let mut batch_updates: Vec<(String, String)> = Vec::with_capacity(staged.len() + 1);
         for rewrite in staged {
             // Atomic replace, matching what the app's own saves do: a crash
             // mid-write must leave the old note, never a truncated one.
@@ -322,13 +330,13 @@ impl Vault {
                 outcome.complete = false;
                 continue;
             }
-            self.notes[rewrite.index].text = rewrite.text;
+            batch_updates.push((rewrite.note_path, rewrite.text));
             outcome.rewritten_notes = outcome.rewritten_notes.saturating_add(1);
             outcome.rewritten_links = outcome.rewritten_links.saturating_add(rewrite.links);
         }
 
-        self.notes[source_index].path = to.to_string();
-        self.reindex();
+        batch_updates.push((to.to_string(), source_text));
+        self.apply_batch(batch_updates, vec![from.to_string()]);
 
         Some(outcome)
     }
@@ -358,7 +366,7 @@ impl Vault {
             return None;
         }
 
-        let root = std::fs::canonicalize(&self.root).ok()?;
+        let root = std::fs::canonicalize(self.snapshot.root()).ok()?;
         if !std::fs::symlink_metadata(&root)
             .ok()
             .is_some_and(|metadata| metadata.file_type().is_dir())
@@ -371,18 +379,18 @@ impl Vault {
         let from_prefix = format!("{from}/");
         let to_prefix = format!("{to}/");
 
-        let mut moved_indices: HashMap<usize, String> = HashMap::new();
-        for (index, note) in self.notes.iter().enumerate() {
-            if let Some(rest) = note.path.strip_prefix(&from_prefix) {
-                moved_indices.insert(index, format!("{to_prefix}{rest}"));
+        let mut moved_ids: HashMap<NoteId, String> = HashMap::new();
+        for (path, &id) in self.snapshot.by_path.iter() {
+            if let Some(rest) = path.strip_prefix(&from_prefix) {
+                moved_ids.insert(id, format!("{to_prefix}{rest}"));
             }
         }
 
         // Refuse if any non-moved indexed note lives at or under `to`
         // (case-insensitively), or if any moved note's new path collides with
         // an unrelated indexed note.
-        if self.by_path.iter().any(|(path, &index)| {
-            !moved_indices.contains_key(&index)
+        if self.snapshot.by_path.iter().any(|(path, &id)| {
+            !moved_ids.contains_key(&id)
                 && (path.eq_ignore_ascii_case(to)
                     || starts_with_prefix_ignore_ascii_case(path, &to_prefix))
         }) {
@@ -410,10 +418,13 @@ impl Vault {
         };
 
         // Plan link rewrites against the immutable pre-move index.
-        let mut edits: Vec<(usize, PathBuf, Option<PathBuf>, String, u32)> = Vec::new();
-        for (index, note) in self.notes.iter().enumerate() {
+        let mut edits: Vec<(NoteId, PathBuf, Option<PathBuf>, String, u32)> = Vec::new();
+        for note in self.snapshot.notes() {
+            let Some(&index) = self.snapshot.by_path.get(note.path.as_str()) else {
+                continue;
+            };
             let old_source_path = note.path.as_str();
-            let new_source_path = moved_indices
+            let new_source_path = moved_ids
                 .get(&index)
                 .map(String::as_str)
                 .unwrap_or(old_source_path);
@@ -424,16 +435,15 @@ impl Vault {
                     // by vault path, so one under the folder moves with it.
                     return moved_attachment_wiki_target(&root, written, from, to);
                 };
-                let new_target_path = moved_indices.get(&target_index)?;
-                let old_target_stem = stem(&self.notes[target_index].path);
+                let new_target_path = moved_ids.get(&target_index)?;
+                let old_target_stem = stem(&self.snapshot.note_by_id(target_index)?.path);
                 let new_target_no_ext = without_extension(new_target_path);
                 if written.eq_ignore_ascii_case(&old_target_stem) {
                     // Bare stems do not name the folder. Keep them untouched
                     // unless another note shares the same stem and the folder
                     // move could change tie-breaking.
-                    let stem_shared = self.notes.iter().enumerate().any(|(other_idx, other)| {
-                        other_idx != target_index
-                            && stem(&other.path).eq_ignore_ascii_case(&old_target_stem)
+                    let stem_shared = self.snapshot.by_path.iter().any(|(other, &other_id)| {
+                        other_id != target_index && stem(other).eq_ignore_ascii_case(&old_target_stem)
                     });
                     if stem_shared {
                         Some(new_target_no_ext)
@@ -456,15 +466,15 @@ impl Vault {
                         to,
                     );
                 };
-                let source_moved = moved_indices.contains_key(&index);
-                let target_moved = moved_indices.contains_key(&target_index);
+                let source_moved = moved_ids.contains_key(&index);
+                let target_moved = moved_ids.contains_key(&target_index);
                 if !source_moved && !target_moved {
                     return None;
                 }
-                let new_target_path = moved_indices
-                    .get(&target_index)
-                    .map(String::as_str)
-                    .unwrap_or(&self.notes[target_index].path);
+                let new_target_path = match moved_ids.get(&target_index) {
+                    Some(path) => path.as_str(),
+                    None => self.snapshot.note_by_id(target_index)?.path.as_str(),
+                };
                 let expected_key = without_extension(new_target_path).to_lowercase();
                 if normalize_markdown_target(new_source_path, written)
                     .is_some_and(|key| key == expected_key)
@@ -493,7 +503,7 @@ impl Vault {
                 }
                 let relative = validated_relative_path(&note.path)?;
                 let pre_move_path = existing_regular_file(&root, relative)?;
-                let post_move_path = moved_indices
+                let post_move_path = moved_ids
                     .get(&index)
                     .and_then(|new_rel| validated_relative_path(new_rel))
                     .map(|new_rel| root.join(new_rel));
@@ -506,7 +516,7 @@ impl Vault {
         // `from_disk` moves to `to_disk`, their staged temporary and target
         // paths follow into `to_disk`.
         struct DirectoryStagedRewrite {
-            index: usize,
+            index: NoteId,
             pre_move_temporary: PathBuf,
             post_move_temporary: PathBuf,
             post_move_path: PathBuf,
@@ -572,6 +582,11 @@ impl Vault {
             failed_rewrites: 0,
             complete: true,
         };
+        // Index changes go through `apply_batch`, never by writing a note's
+        // text or path in place: notes are shared `Arc<Note>`s behind
+        // reverse indexes (by name, by link target, backlinks) that only the
+        // batch path keeps consistent.
+        let mut rewritten_text: HashMap<NoteId, String> = HashMap::new();
         for rewrite in staged {
             if let Err(error) = commit(&rewrite.post_move_temporary, &rewrite.post_move_path) {
                 eprintln!(
@@ -583,15 +598,31 @@ impl Vault {
                 outcome.complete = false;
                 continue;
             }
-            self.notes[rewrite.index].text = rewrite.text;
+            rewritten_text.insert(rewrite.index, rewrite.text);
             outcome.rewritten_notes = outcome.rewritten_notes.saturating_add(1);
             outcome.rewritten_links = outcome.rewritten_links.saturating_add(rewrite.links);
         }
 
-        for (index, new_path) in moved_indices {
-            self.notes[index].path = new_path;
+        let mut batch_updates: Vec<(String, String)> = Vec::new();
+        let mut batch_removals: Vec<String> = Vec::new();
+        for (path, &id) in self.snapshot.by_path.iter() {
+            let moved_to = moved_ids.get(&id);
+            let new_text = rewritten_text.remove(&id);
+            if moved_to.is_none() && new_text.is_none() {
+                continue;
+            }
+            let Some(note) = self.snapshot.note_by_id(id) else {
+                continue;
+            };
+            let text = new_text.unwrap_or_else(|| note.text.clone());
+            if let Some(new_path) = moved_to {
+                batch_removals.push(path.to_string());
+                batch_updates.push((new_path.clone(), text));
+            } else {
+                batch_updates.push((path.to_string(), text));
+            }
         }
-        self.reindex();
+        self.apply_batch(batch_updates, batch_removals);
 
         Some(outcome)
     }

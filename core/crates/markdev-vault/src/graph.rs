@@ -15,7 +15,7 @@
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use super::index::Vault;
+use super::index::{Vault, VaultSnapshot};
 
 /// One note, placed.
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -85,8 +85,13 @@ const ITERATIONS: usize = 220;
 const EXTENT: f32 = 1000.0;
 
 impl Graph {
-    /// Builds and lays out the graph for `query`.
+    /// Builds and lays out the graph for `query` against a live `Vault`.
     pub fn build(vault: &Vault, query: &GraphQuery) -> Graph {
+        Self::build_from_snapshot(&vault.snapshot(), query)
+    }
+
+    /// Builds and lays out the graph for `query` against an immutable snapshot.
+    pub fn build_from_snapshot(vault: &VaultSnapshot, query: &GraphQuery) -> Graph {
         let total_notes = vault.notes().len() as u32;
 
         // Resolved adjacency over the whole vault first: a local view is a
@@ -181,7 +186,7 @@ impl Graph {
 
 /// The note indices the query admits, and how far each is from the focus.
 fn select(
-    vault: &Vault,
+    vault: &VaultSnapshot,
     query: &GraphQuery,
     adjacency: &[Vec<usize>],
 ) -> (Vec<usize>, HashMap<usize, u32>) {

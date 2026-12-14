@@ -512,4 +512,74 @@ final class VaultIndexTests: XCTestCase {
         XCTAssertEqual(narrowed.request.expectedFingerprints, ["A.md": "fp-A.md"])
         XCTAssertTrue(narrowed.request.excludedPaths.contains("B.md"))
     }
+
+    func testBackgroundEnqueueCoalescesAndNotifiesObserversOnMainActor() async throws {
+        let root = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
+        try write("# Alpha\n\nBody.", to: root.appendingPathComponent("Alpha.md"))
+        try write("# Beta\n\nBody.", to: root.appendingPathComponent("Beta.md"))
+
+        let vault = VaultIndex()
+        vault.open(root)
+
+        var observedRevisions: [UInt64] = []
+        let token = vault.observeSnapshots { revision in
+            observedRevisions.append(revision)
+        }
+        defer { vault.removeSnapshotObserver(token) }
+
+        for i in 0..<25 {
+            vault.enqueueUpdate(
+                path: "Beta.md",
+                text: "# Beta rev \(i)\n\nLinks to [[Alpha]] and mentions Beta token rev\(i).")
+        }
+        let published = await vault.flushAsync()
+
+        XCTAssertGreaterThan(published, 0)
+        XCTAssertEqual(vault.snapshotRevision, published)
+        XCTAssertTrue(observedRevisions.contains(published))
+
+        let inspector = await vault.inspectorSnapshotOffMain(for: "Alpha.md")
+        XCTAssertEqual(inspector.revision, published)
+        XCTAssertEqual(inspector.backlinks.map(\.path), ["Beta.md"])
+
+        let hits = await vault.searchOffMain("rev24", limit: 5)
+        XCTAssertEqual(hits.map(\.path), ["Beta.md"])
+
+        vault.enqueueRemove("Beta.md")
+        let afterRemove = await vault.flushAsync()
+        XCTAssertGreaterThan(afterRemove, published)
+        XCTAssertEqual(vault.noteCount, 1)
+        XCTAssertTrue(vault.backlinks(for: "Alpha.md").isEmpty)
+    }
+
+    func testConcurrentOffMainReadsWorkAlongsideBackgroundUpdates() async throws {
+        let root = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
+        for i in 0..<20 {
+            try write(
+                "# Note \(i)\n\nLinks to [[Note \((i + 1) % 20)]] and shared keyword.",
+                to: root.appendingPathComponent("Note \(i).md"))
+        }
+
+        let vault = VaultIndex()
+        vault.open(root)
+
+        async let searchHits = vault.searchOffMain("shared", limit: 20)
+        async let graph = vault.graphOffMain()
+        async let inspector = vault.inspectorSnapshotOffMain(for: "Note 0.md")
+
+        vault.enqueueUpdate(
+            path: "Note 0.md",
+            text: "# Note 0\n\nLinks to [[Note 1]] and updated keyword.")
+
+        let (hits, graphResult, inspectorResult) = await (searchHits, graph, inspector)
+        XCTAssertFalse(hits.isEmpty)
+        XCTAssertEqual(graphResult.nodes.count, 20)
+        XCTAssertFalse(inspectorResult.backlinks.isEmpty)
+
+        _ = await vault.flushAsync()
+        let updatedHits = await vault.searchOffMain("updated", limit: 5)
+        XCTAssertEqual(updatedHits.map(\.path), ["Note 0.md"])
+    }
 }
