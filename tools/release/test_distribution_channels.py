@@ -185,7 +185,9 @@ class MarkDevCLITests(unittest.TestCase):
         self.assertIn("Usage: markdev", help_result.stdout)
 
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            # The launcher resolves its own location with `cd -P`, and macOS's
+            # temporary directory sits behind the /var -> /private/var symlink.
+            root = Path(tmp).resolve()
             app = root / "MarkDev.app"
             resources = app / "Contents/Resources"
             resources.mkdir(parents=True)
