@@ -121,17 +121,24 @@ final class CloseReviewUXContractTests: XCTestCase {
             source,
             from: "private func persistSession()",
             until: "/// Recomputes the panels")
-        let export = try slice(
-            source,
-            from: "private func exportHTML()",
-            until: "private func printDocument()")
+        // Every export the studio runs crosses off the window actor before it
+        // renders or writes: the single-note HTML and PDF exports and the
+        // whole-vault site, which is the one that can take minutes.
+        let studio = try self.source("app/MarkDev/ExportStudioSheet.swift")
+        let exports = try [
+            slice(studio, from: "private func runExportPDF()", until: "private func runExportHTML()"),
+            slice(studio, from: "private func runExportHTML()", until: "private func runExportWebsite()"),
+            slice(studio, from: "private func runExportWebsite()", until: "private func emptyPreviewHTML("),
+        ]
 
         XCTAssertFalse(source.contains("try workspace.save("))
         XCTAssertFalse(persistence.contains("workspace.autosave()"))
         XCTAssertFalse(persistence.contains("SessionStore.save("))
         XCTAssertTrue(persistence.contains("workspace.autosaveAsync()"))
         XCTAssertTrue(persistence.contains("SessionPersistenceLane.shared.save"))
-        XCTAssertTrue(export.contains("Task.detached"))
+        for export in exports {
+            XCTAssertTrue(export.contains("Task.detached"), String(export.prefix(40)))
+        }
     }
 
     /// Tab, pane, window, and Quit must share the same persistence policy.
