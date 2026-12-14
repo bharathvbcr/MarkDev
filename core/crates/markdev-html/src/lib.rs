@@ -23,11 +23,10 @@ use pulldown_cmark::{
     html, BlockQuoteKind, CodeBlockKind, CowStr, Event, LinkType, Parser, Tag, TagEnd,
 };
 
-use markdev_md::model::{BlockKind, CalloutKind, SpanKind, Utf16Mapper, CALLOUT_FOLD_COLLAPSED};
+use markdev_md::model::{CalloutKind, CALLOUT_FOLD_COLLAPSED};
 use markdev_md::obsidian;
 use markdev_md::parse::{
-    display_math_is_valid, inline_math_is_valid, options_for, parse_checked_with_extensions,
-    scan_tags,
+    display_math_is_valid, inline_math_is_valid, options_for, scan_html_prep_ranges, scan_tags,
 };
 pub use markdev_md::SyntaxExtensions;
 
@@ -387,7 +386,8 @@ fn prepare_source(source: &str, extensions: SyntaxExtensions) -> Prepared<'_> {
     let has_comment = extensions.contains(SyntaxExtensions::COMMENTS) && source.contains("%%");
     let has_inline_note =
         extensions.contains(SyntaxExtensions::INLINE_FOOTNOTES) && source.contains("^[");
-    let has_delimited_math = source.contains("\\(") || source.contains("\\[");
+    let has_delimited_math = extensions.contains(SyntaxExtensions::MATH)
+        && (source.contains("\\(") || source.contains("\\["));
     let has_highlight = extensions.contains(SyntaxExtensions::HIGHLIGHTS) && source.contains("==");
     let has_placeholder_chars = source.contains(PLACEHOLDERS);
     if !has_comment
@@ -455,37 +455,29 @@ fn prepare_source(source: &str, extensions: SyntaxExtensions) -> Prepared<'_> {
 
     let mut math = Vec::new();
     if has_delimited_math || has_highlight {
-        if let Ok(parsed) = parse_checked_with_extensions(&text, extensions) {
-            // (range to replace, replacement): math placeholders and the
-            // delimiters of every highlight the editor draws.
-            let mut edits: Vec<(Range<usize>, String)> = Vec::new();
-            if has_delimited_math {
-                for (full, inner, display) in delimited_math_ranges(&text, &parsed) {
-                    let token = format!("{MATH_OPEN}{}{MATH_CLOSE}", math.len());
-                    math.push(MathToken {
-                        latex: text[inner].to_owned(),
-                        display,
-                    });
-                    edits.push((full, token));
-                }
+        let prep = scan_html_prep_ranges(&text, extensions, has_delimited_math, has_highlight);
+        // (range to replace, replacement): math placeholders and the
+        // delimiters of every highlight the editor draws.
+        let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+        for (full, inner, display) in prep.delimited_math {
+            let token = format!("{MATH_OPEN}{}{MATH_CLOSE}", math.len());
+            math.push(MathToken {
+                latex: text[inner].to_owned(),
+                display,
+            });
+            edits.push((full, token));
+        }
+        for inner in prep.highlights {
+            if inner.start < 2
+                || text.get(inner.start - 2..inner.start) != Some("==")
+                || text.get(inner.end..inner.end + 2) != Some("==")
+            {
+                continue;
             }
-            if has_highlight {
-                let mapper = Utf16Mapper::new(&text);
-                for span in &parsed.spans {
-                    if span.kind != SpanKind::Highlight as u16 {
-                        continue;
-                    }
-                    let inner = mapper.to_byte(span.start)..mapper.to_byte(span.end);
-                    if inner.start < 2
-                        || text.get(inner.start - 2..inner.start) != Some("==")
-                        || text.get(inner.end..inner.end + 2) != Some("==")
-                    {
-                        continue;
-                    }
-                    edits.push((inner.start - 2..inner.start, MARK_OPEN.to_string()));
-                    edits.push((inner.end..inner.end + 2, MARK_CLOSE.to_string()));
-                }
-            }
+            edits.push((inner.start - 2..inner.start, MARK_OPEN.to_string()));
+            edits.push((inner.end..inner.end + 2, MARK_CLOSE.to_string()));
+        }
+        if !edits.is_empty() {
             edits.sort_by_key(|(range, _)| range.start);
             let mut rewritten = String::with_capacity(text.len());
             let mut at = 0;
@@ -502,78 +494,6 @@ fn prepare_source(source: &str, extensions: SyntaxExtensions) -> Prepared<'_> {
         }
     }
     Prepared { text, math }
-}
-
-/// `\(…\)`, `\[…\]` and their Markdown-escaped `\\(…\\)` forms, exactly as
-/// the editor recognises them: full range, formula range, display.
-fn delimited_math_ranges(
-    text: &str,
-    parsed: &markdev_md::ParseResult,
-) -> Vec<(Range<usize>, Range<usize>, bool)> {
-    let mapper = Utf16Mapper::new(text);
-    let mut found: Vec<(Range<usize>, Range<usize>, bool)> = Vec::new();
-    for span in &parsed.spans {
-        if span.kind != SpanKind::InlineMath as u16 {
-            continue;
-        }
-        let inner = mapper.to_byte(span.start)..mapper.to_byte(span.end);
-        let before = &text[..inner.start];
-        let after = &text[inner.end..];
-        let open = if before.ends_with("\\\\(") {
-            3
-        } else if before.ends_with("\\(") {
-            2
-        } else {
-            continue;
-        };
-        let close = if after.starts_with("\\\\)") {
-            3
-        } else if after.starts_with("\\)") {
-            2
-        } else {
-            continue;
-        };
-        found.push((inner.start - open..inner.end + close, inner, false));
-    }
-    for block in &parsed.blocks {
-        if block.kind != BlockKind::MathBlock as u16 {
-            continue;
-        }
-        let full = mapper.to_byte(block.start)..mapper.to_byte(block.end);
-        let body = &text[full.clone()];
-        let open = if body.starts_with("\\\\[") {
-            3
-        } else if body.starts_with("\\[") {
-            2
-        } else {
-            continue;
-        };
-        let trimmed = body.trim_end();
-        let close = if trimmed.ends_with("\\\\]") {
-            3
-        } else if trimmed.ends_with("\\]") {
-            2
-        } else {
-            continue;
-        };
-        let end = full.start + trimmed.len();
-        if end < full.start + open + close {
-            continue;
-        }
-        found.push((full.start..end, full.start + open..end - close, true));
-    }
-    found.sort_by_key(|(full, _, _)| full.start);
-    let mut disjoint: Vec<(Range<usize>, Range<usize>, bool)> = Vec::new();
-    for item in found {
-        if disjoint
-            .last()
-            .is_some_and(|(last, _, _)| item.0.start < last.end)
-        {
-            continue;
-        }
-        disjoint.push(item);
-    }
-    disjoint
 }
 
 /// Largest formula typeset; longer ones stay as source.
@@ -1420,6 +1340,8 @@ struct ExportEvents<'a, 'c> {
     outline: Vec<FragmentHeading>,
     /// The text of the note's first frontmatter block.
     frontmatter: Option<String>,
+    /// Depth of enclosing Markdown links so link labels never become `#tag` pills.
+    in_link: usize,
 }
 
 impl<'a, 'c> ExportEvents<'a, 'c> {
@@ -1446,6 +1368,7 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
             skip: None,
             outline: Vec::new(),
             frontmatter: None,
+            in_link: 0,
         }
     }
 
@@ -1721,6 +1644,7 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                 title,
                 id,
             }) => {
+                self.in_link += 1;
                 let dest_url = if matches!(link_type, LinkType::WikiLink { .. }) {
                     CowStr::Boxed(self.wikilink_href(&dest_url).into_boxed_str())
                 } else {
@@ -1736,6 +1660,10 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                     title,
                     id,
                 }));
+            }
+            Event::End(TagEnd::Link) => {
+                self.in_link = self.in_link.saturating_sub(1);
+                self.pending.push_back(Event::End(TagEnd::Link));
             }
             Event::InlineMath(latex) => {
                 // The editor's currency rules decide, not pulldown's: `$5 and
@@ -1983,16 +1911,21 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
         } else {
             (text, None)
         };
+        let allow_tags = extensions.contains(SyntaxExtensions::TAGS) && self.in_link == 0;
         let has_math = body.contains(MATH_OPEN);
         let has_highlight = extensions.contains(SyntaxExtensions::HIGHLIGHTS)
             && body.contains([MARK_OPEN, MARK_CLOSE]);
-        let has_tag = extensions.contains(SyntaxExtensions::TAGS)
-            && body.contains('#')
-            && !scan_tags(body).is_empty();
+        let has_tag = allow_tags && body.contains('#') && !scan_tags(body).is_empty();
         if !has_math && !has_highlight && !has_tag && block_id.is_none() {
             self.pending.push_back(Event::Text(value));
             return;
         }
+
+        let effective_ext = if allow_tags {
+            extensions
+        } else {
+            extensions - SyntaxExtensions::TAGS
+        };
 
         let mut pieces: Vec<Event<'a>> = Vec::new();
         let mut rest = body;
@@ -2005,7 +1938,7 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                 .parse::<usize>()
                 .ok()
                 .and_then(|index| self.math.get(index));
-            push_rich(&rest[..open], &mut pieces, extensions);
+            push_rich(&rest[..open], &mut pieces, effective_ext);
             match token {
                 Some(token) => pieces.push(Event::Html(CowStr::Boxed(
                     math_html(&token.latex, token.display).into_boxed_str(),
@@ -2016,7 +1949,7 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
             }
             rest = &after[close + MATH_CLOSE.len_utf8()..];
         }
-        push_rich(rest, &mut pieces, extensions);
+        push_rich(rest, &mut pieces, effective_ext);
         if let Some(id) = block_id {
             // Ids are `[A-Za-z0-9-]`, safe inside the attribute as written.
             pieces.push(Event::Html(CowStr::Boxed(

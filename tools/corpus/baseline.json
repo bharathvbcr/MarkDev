@@ -1,0 +1,184 @@
+{
+  "roots": [
+    {
+      "name": "MarkDev",
+      "files": 38,
+      "bytes": 171414,
+      "lines": 2426
+    },
+    {
+      "name": "GitPulse",
+      "files": 148,
+      "bytes": 3692661,
+      "lines": 45038
+    }
+  ],
+  "summary": {
+    "files_scanned": 186,
+    "total_bytes": 3864075,
+    "total_lines": 47464,
+    "fallback_syntect_enabled": true,
+    "obsidian": {
+      "parse_errors": 0,
+      "html_errors": 0,
+      "inline_math_spans": 2,
+      "display_math_blocks": 1,
+      "tag_spans": 2,
+      "total_parse_ms": 168.97,
+      "p95_parse_ms": 3.11,
+      "max_parse_ms": 25.59,
+      "total_html_ms": 534.28,
+      "p95_html_ms": 4.34,
+      "max_html_ms": 299.23
+    },
+    "strict_gfm": {
+      "parse_errors": 0,
+      "html_errors": 0,
+      "inline_math_spans": 0,
+      "display_math_blocks": 0,
+      "tag_spans": 0,
+      "total_parse_ms": 116.5,
+      "p95_parse_ms": 2.26,
+      "max_parse_ms": 20.73,
+      "total_html_ms": 98.75,
+      "p95_html_ms": 2.2,
+      "max_html_ms": 13.43
+    },
+    "code_blocks": {
+      "total_fenced_non_text": 181,
+      "highlighted": 181,
+      "unhighlighted": 0,
+      "unhighlighted_by_language": {},
+      "by_language": {
+        "bash": {
+          "total": 75,
+          "highlighted": 75,
+          "unhighlighted": 0
+        },
+        "js": {
+          "total": 1,
+          "highlighted": 1,
+          "unhighlighted": 0
+        },
+        "json": {
+          "total": 6,
+          "highlighted": 6,
+          "unhighlighted": 0
+        },
+        "kotlin": {
+          "total": 1,
+          "highlighted": 1,
+          "unhighlighted": 0
+        },
+        "markdown": {
+          "total": 2,
+          "highlighted": 2,
+          "unhighlighted": 0
+        },
+        "nix": {
+          "total": 1,
+          "highlighted": 1,
+          "unhighlighted": 0
+        },
+        "powershell": {
+          "total": 8,
+          "highlighted": 8,
+          "unhighlighted": 0
+        },
+        "rs": {
+          "total": 1,
+          "highlighted": 1,
+          "unhighlighted": 0
+        },
+        "rust": {
+          "total": 12,
+          "highlighted": 12,
+          "unhighlighted": 0
+        },
+        "scheme": {
+          "total": 1,
+          "highlighted": 1,
+          "unhighlighted": 0
+        },
+        "sh": {
+          "total": 65,
+          "highlighted": 65,
+          "unhighlighted": 0
+        },
+        "shell": {
+          "total": 1,
+          "highlighted": 1,
+          "unhighlighted": 0
+        },
+        "sql": {
+          "total": 2,
+          "highlighted": 2,
+          "unhighlighted": 0
+        },
+        "swift": {
+          "total": 1,
+          "highlighted": 1,
+          "unhighlighted": 0
+        },
+        "toml": {
+          "total": 3,
+          "highlighted": 3,
+          "unhighlighted": 0
+        },
+        "ts": {
+          "total": 1,
+          "highlighted": 1,
+          "unhighlighted": 0
+        }
+      }
+    }
+  },
+  "slowest_files": [
+    {
+      "root": "GitPulse",
+      "path": "src-tauri/framework/wry/README.md",
+      "bytes": 10518,
+      "obsidian_parse_ms": 0.23,
+      "obsidian_html_ms": 299.23,
+      "strict_gfm_parse_ms": 0.17,
+      "strict_gfm_html_ms": 7.52
+    },
+    {
+      "root": "GitPulse",
+      "path": "docs/INSTALLATION.md",
+      "bytes": 23659,
+      "obsidian_parse_ms": 0.88,
+      "obsidian_html_ms": 57.08,
+      "strict_gfm_parse_ms": 0.71,
+      "strict_gfm_html_ms": 1.3
+    },
+    {
+      "root": "GitPulse",
+      "path": "src-tauri/framework/tauri/CHANGELOG.md",
+      "bytes": 492886,
+      "obsidian_parse_ms": 25.59,
+      "obsidian_html_ms": 47.37,
+      "strict_gfm_parse_ms": 20.73,
+      "strict_gfm_html_ms": 13.43
+    },
+    {
+      "root": "GitPulse",
+      "path": "src-tauri/framework/wry/MOBILE.md",
+      "bytes": 10747,
+      "obsidian_parse_ms": 0.21,
+      "obsidian_html_ms": 27.46,
+      "strict_gfm_parse_ms": 0.22,
+      "strict_gfm_html_ms": 5.98
+    },
+    {
+      "root": "GitPulse",
+      "path": "CHANGELOG.md",
+      "bytes": 494755,
+      "obsidian_parse_ms": 25.24,
+      "obsidian_html_ms": 10.19,
+      "strict_gfm_parse_ms": 11.78,
+      "strict_gfm_html_ms": 5.85
+    }
+  ],
+  "errors": []
+}

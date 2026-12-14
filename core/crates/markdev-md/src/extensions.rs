@@ -16,9 +16,10 @@ use serde::{Deserialize, Serialize};
 /// Bitflags selecting which non-GFM Markdown syntax extensions are active.
 ///
 /// Standard CommonMark + GFM constructs (tables, footnotes, strikethrough,
-/// standard `- [ ]`/`- [x]` task lists, math, GFM alerts, definition lists,
+/// standard `- [ ]`/`- [x]` task lists, GFM alerts, definition lists,
 /// and frontmatter) are always parsed; these flags govern Obsidian-specific
-/// extensions that may otherwise rewrite portable Markdown prose.
+/// and optional extensions (including math) that may otherwise rewrite
+/// portable Markdown prose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct SyntaxExtensions(u16);
@@ -45,6 +46,12 @@ impl SyntaxExtensions {
     /// Standard GitHub alerts (`> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`,
     /// `> [!WARNING]`, `> [!CAUTION]`) remain active even when this flag is off.
     pub const OBSIDIAN_CALLOUTS: Self = Self(1 << 8);
+    /// Inline (`$...$`, `\(...\)`) and display (`$$...$$`, `\[...\]`) math.
+    ///
+    /// Enabled by [`Self::obsidian_vault`] and disabled by [`Self::strict_gfm`]
+    /// so portable GitHub Markdown changelogs and shell prose with `$` are
+    /// never mutated into formulas.
+    pub const MATH: Self = Self(1 << 9);
 
     const ALL_BITS: u16 = Self::WIKILINKS.0
         | Self::COMMENTS.0
@@ -54,7 +61,8 @@ impl SyntaxExtensions {
         | Self::HIGHLIGHTS.0
         | Self::CUSTOM_TASKS.0
         | Self::IMAGE_SIZE_SYNTAX.0
-        | Self::OBSIDIAN_CALLOUTS.0;
+        | Self::OBSIDIAN_CALLOUTS.0
+        | Self::MATH.0;
 
     /// Returns an empty flag set with all Obsidian extensions disabled.
     #[inline]

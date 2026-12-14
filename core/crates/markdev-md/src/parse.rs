@@ -175,11 +175,13 @@ pub fn options_for(extensions: SyntaxExtensions) -> Options {
         | Options::ENABLE_FOOTNOTES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_MATH
         | Options::ENABLE_GFM
         | Options::ENABLE_DEFINITION_LIST
         | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
         | Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS;
+    if extensions.contains(SyntaxExtensions::MATH) {
+        opts |= Options::ENABLE_MATH;
+    }
     if extensions.contains(SyntaxExtensions::WIKILINKS) {
         opts |= Options::ENABLE_WIKILINKS;
     }
@@ -308,6 +310,9 @@ pub fn parse_checked_with_extensions(
     // contents arrive as `Text` events but must not be scanned for `#tag` or
     // `==highlight==` — a `#` inside a code fence is code, not a tag.
     let mut verbatim: usize = 0;
+    // Depth of enclosing Markdown links. Link labels like `[#a169b67](url)`
+    // are link text, not Obsidian tags.
+    let mut link_depth: usize = 0;
     let mut tables = TableState::default();
     let mut event_count = 0usize;
 
@@ -320,6 +325,9 @@ pub fn parse_checked_with_extensions(
                 }
                 if is_verbatim_tag(&tag) {
                     verbatim += 1;
+                }
+                if matches!(tag, Tag::Link { .. }) {
+                    link_depth += 1;
                 }
                 let frame = open_frame(
                     &tag,
@@ -359,6 +367,9 @@ pub fn parse_checked_with_extensions(
             Event::End(end) => {
                 if is_verbatim_end(&end) {
                     verbatim = verbatim.saturating_sub(1);
+                }
+                if end == TagEnd::Link {
+                    link_depth = link_depth.saturating_sub(1);
                 }
                 if end == TagEnd::Table {
                     tables.close();
@@ -516,6 +527,7 @@ pub fn parse_checked_with_extensions(
                         &mut result,
                         &block_stack,
                         extensions,
+                        link_depth > 0,
                     )?;
                 }
                 cover(&mut stack, range);
@@ -540,7 +552,9 @@ pub fn parse_checked_with_extensions(
         }
     }
 
-    collect_delimited_math(source, &mapper, &mut result)?;
+    if extensions.contains(SyntaxExtensions::MATH) {
+        collect_delimited_math(source, &mapper, &mut result)?;
+    }
     collect_link_reference_definitions(source, &mapper, &mut result)?;
     collect_obsidian_extensions(source, &mapper, &mut result, extensions)?;
     if extensions.contains(SyntaxExtensions::HIGHLIGHTS) {
@@ -936,10 +950,68 @@ pub fn inline_math_is_valid(source: &str, range: &Range<usize>) -> bool {
     {
         return false;
     }
+    // Shell / JS template interpolation (`${var}...$` or `${a} to ${b}`):
+    // a `{` right after the closer is the next `${...}`, and `${ident}` at
+    // the opener whose `}` is not followed by LaTeX `^` or `_` is variable
+    // expansion rather than math.
+    if bytes.get(range.end) == Some(&b'{') {
+        return false;
+    }
+    if bytes[opener + 1] == b'{' && is_template_interpolation(bytes, opener + 1, closer) {
+        return false;
+    }
+    // Regex end-of-line anchor followed by regex flags (`$/g`, `$/gi`, `$/gm`, ...).
+    if is_regex_flag_suffix(&bytes[range.end..]) {
+        return false;
+    }
     if crosses_link_destination(bytes, opener + 1..closer) {
         return false;
     }
     true
+}
+
+/// Whether `bytes[brace..closer]` starts with a shell/JS `${ident}` interpolation
+/// rather than a LaTeX grouped expression like `${x}^2$` or `${a + b}$`.
+fn is_template_interpolation(bytes: &[u8], brace: usize, closer: usize) -> bool {
+    let mut j = brace + 1;
+    while j < closer && bytes[j] != b'}' {
+        let b = bytes[j];
+        if !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b':')) {
+            return false;
+        }
+        j += 1;
+    }
+    if j == brace + 1 || j >= closer || bytes[j] != b'}' {
+        return false;
+    }
+    // In `${x}^2$` or `${x}_i$`, `}` is immediately followed by `^` or `_`.
+    // In `${distDir}/index.html ...`, `}` is followed by `/`, whitespace, or
+    // other prose before the closing `$`.
+    j + 1 < closer && !matches!(bytes[j + 1], b'^' | b'_')
+}
+
+/// Whether `after` starts with `/<flags>` where `<flags>` is one or more
+/// JavaScript/PCRE regex flag letters (`g`, `i`, `m`, `s`, `u`, `v`, `y`, `d`)
+/// ending at a non-word boundary.
+fn is_regex_flag_suffix(after: &[u8]) -> bool {
+    if after.first() != Some(&b'/') {
+        return false;
+    }
+    let mut i = 1;
+    while i < after.len()
+        && matches!(
+            after[i],
+            b'g' | b'i' | b'm' | b's' | b'u' | b'v' | b'y' | b'd'
+        )
+    {
+        i += 1;
+    }
+    if i == 1 {
+        return false;
+    }
+    after
+        .get(i)
+        .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
 }
 
 /// Whether a `$`/`$$` pair spans from a Markdown label into its destination.
@@ -1253,6 +1325,11 @@ fn collect_delimited_math(
     if !bytes.contains(&b'\\') {
         return Ok(());
     }
+    let has_display_close = bytes.windows(2).any(|w| w == b"\\]");
+    let has_inline_close = bytes.windows(2).any(|w| w == b"\\)");
+    if !has_display_close && !has_inline_close {
+        return Ok(());
+    }
     let occupied = occupied_byte_ranges(mapper, result);
     let mut innermost = InnermostCursor::new(result);
     let mut i = 0;
@@ -1276,6 +1353,8 @@ fn collect_delimited_math(
             &mut innermost,
             i,
             &mut added_block,
+            has_display_close,
+            has_inline_close,
         )?;
         i = if taken > i { taken } else { i + 1 };
     }
@@ -1285,6 +1364,7 @@ fn collect_delimited_math(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn take_delimited_math(
     source: &str,
     mapper: &Utf16Mapper,
@@ -1293,6 +1373,8 @@ fn take_delimited_math(
     innermost: &mut InnermostCursor,
     i: usize,
     added_block: &mut bool,
+    has_display_close: bool,
+    has_inline_close: bool,
 ) -> Result<usize, ParseError> {
     let bytes = source.as_bytes();
     // Longer openers first so `\\[` is not eaten as `\[` starting one later.
@@ -1303,6 +1385,9 @@ fn take_delimited_math(
         (b"\\(", b"\\)", false),
     ];
     for &(opener, closer, display) in &candidates {
+        if (display && !has_display_close) || (!display && !has_inline_close) {
+            continue;
+        }
         if !bytes[i..].starts_with(opener) {
             continue;
         }
@@ -2244,9 +2329,9 @@ fn scan_text_extensions(
     result: &mut ParseAccumulator,
     block_stack: &[usize],
     extensions: SyntaxExtensions,
+    in_link: bool,
 ) -> Result<(), ParseError> {
     let text = &source[range.clone()];
-    let bytes = text.as_bytes();
     let base = range.start;
 
     // ==highlight==
@@ -2283,24 +2368,17 @@ fn scan_text_extensions(
         }
     }
 
-    // #tag — must start a word, and needs at least one non-digit so that
-    // "#1" reads as a number rather than a tag.
-    if extensions.contains(SyntaxExtensions::TAGS) {
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'#' && (i == 0 || is_boundary(bytes[i - 1])) {
-                let start = i + 1;
-                let mut j = start;
-                while j < bytes.len() && is_tag_byte(bytes[j]) {
-                    j += 1;
-                }
-                if j > start && text[start..j].bytes().any(|b| !b.is_ascii_digit()) {
-                    push_span(result, mapper, &(base + i..base + j), SpanKind::Tag, 0, 0)?;
-                    i = j;
-                    continue;
-                }
-            }
-            i += 1;
+    // #tag — unified onto `scan_tags`, skipping Markdown link labels.
+    if extensions.contains(SyntaxExtensions::TAGS) && !in_link {
+        for tag in scan_tags(text) {
+            push_span(
+                result,
+                mapper,
+                &(base + tag.start..base + tag.end),
+                SpanKind::Tag,
+                0,
+                0,
+            )?;
         }
     }
     Ok(())
@@ -2377,9 +2455,10 @@ fn highlight_is_valid(text: &str, open: usize, close: usize) -> bool {
 
 /// Byte ranges of `#tag` occurrences in `text`.
 ///
-/// Shared with the vault indexer so a tag means the same thing in the editor
-/// and in the tag browser. Two implementations would drift the moment either
-/// gained a rule.
+/// Shared with the parser, HTML renderer, and vault indexer so a tag means the
+/// same thing everywhere. A tag must contain at least one Unicode letter,
+/// must not end with `/`, and must not be a 7+ character lowercase hex commit
+/// SHA (e.g. `#a169b67`).
 pub fn scan_tags(text: &str) -> Vec<Range<usize>> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
@@ -2391,15 +2470,28 @@ pub fn scan_tags(text: &str) -> Vec<Range<usize>> {
             while j < bytes.len() && is_tag_byte(bytes[j]) {
                 j += 1;
             }
-            if j > start && text[start..j].bytes().any(|b| !b.is_ascii_digit()) {
-                out.push(i..j);
-                i = j;
-                continue;
+            if j > start {
+                let candidate = &text[start..j];
+                if !candidate.ends_with('/')
+                    && candidate.chars().any(char::is_alphabetic)
+                    && !is_lowercase_hex_sha(candidate)
+                {
+                    out.push(i..j);
+                    i = j;
+                    continue;
+                }
             }
         }
         i += 1;
     }
     out
+}
+
+fn is_lowercase_hex_sha(candidate: &str) -> bool {
+    candidate.len() >= 7
+        && candidate
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn is_boundary(b: u8) -> bool {
@@ -2408,6 +2500,362 @@ fn is_boundary(b: u8) -> bool {
 
 fn is_tag_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'/' || !b.is_ascii()
+}
+
+/// Delimited math (`\(…\)`, `\[…\]`, `\\(…\\)`, `\\[…\\]`) and `==highlight==`
+/// byte ranges extracted in a single lightweight `pulldown-cmark` pass.
+///
+/// Used by `markdev-html::prepare_source` so HTML export and fragment rendering
+/// do not invoke a redundant full [`parse_checked_with_extensions`] pass.
+#[derive(Debug, Default)]
+pub struct HtmlPrepRanges {
+    /// `(full_range, inner_formula_range, is_display)` sorted by `full.start`, disjoint.
+    pub delimited_math: Vec<(Range<usize>, Range<usize>, bool)>,
+    /// Inner byte ranges of `==highlight==` (both per-run and cross-run),
+    /// where `source[inner.start - 2..inner.start] == "=="` and
+    /// `source[inner.end..inner.end + 2] == "=="`.
+    pub highlights: Vec<Range<usize>>,
+}
+
+/// Scans `source` in a single lightweight `pulldown-cmark` pass for delimited
+/// math and/or `==highlight==` byte ranges without constructing a full
+/// [`ParseResult`] or [`Utf16Mapper`].
+pub fn scan_html_prep_ranges(
+    source: &str,
+    extensions: SyntaxExtensions,
+    need_delimited_math: bool,
+    need_highlights: bool,
+) -> HtmlPrepRanges {
+    let mut out = HtmlPrepRanges::default();
+    if (!need_delimited_math && !need_highlights) || source.is_empty() {
+        return out;
+    }
+
+    let mut occupied: Vec<(usize, usize)> = Vec::new();
+    let mut blocks: Vec<(usize, usize)> = Vec::new();
+    let mut inline_spans: Vec<(usize, usize)> = Vec::new();
+    // Stack of open inline tags tracking `(min_child_start, max_child_end)` so
+    // `inline_spans` records the exact inner span (matching `parse.rs`), not
+    // the outer delimiter range.
+    let mut inline_stack: Vec<Option<(usize, usize)>> = Vec::new();
+    let mut cross_run_candidates: Vec<usize> = Vec::new();
+    let mut verbatim: usize = 0;
+
+    let cover_inline = |stack: &mut [Option<(usize, usize)>], r: &Range<usize>| {
+        if let Some(top) = stack.last_mut() {
+            match top {
+                Some((s, e)) => {
+                    *s = (*s).min(r.start);
+                    *e = (*e).max(r.end);
+                }
+                None => *top = Some((r.start, r.end)),
+            }
+        }
+    };
+
+    for (event, range) in Parser::new_ext(source, options_for(extensions)).into_offset_iter() {
+        match event {
+            Event::Start(tag) => {
+                if is_verbatim_tag(&tag) {
+                    verbatim += 1;
+                    if need_delimited_math && range.end > range.start {
+                        occupied.push((range.start, range.end));
+                    }
+                }
+                if is_prep_block_tag(&tag) {
+                    blocks.push((range.start, range.end));
+                } else if is_prep_inline_tag(&tag) {
+                    if need_highlights {
+                        inline_stack.push(None);
+                    }
+                    if need_delimited_math && matches!(tag, Tag::Link { .. } | Tag::Image { .. }) {
+                        occupied.push((range.start, range.end));
+                    }
+                }
+            }
+            Event::End(end) => {
+                if is_verbatim_end(&end) {
+                    verbatim = verbatim.saturating_sub(1);
+                }
+                if need_highlights && is_prep_inline_end(&end) {
+                    if let Some(Some((s, e))) = inline_stack.pop() {
+                        if e > s {
+                            inline_spans.push((s, e));
+                        }
+                    }
+                    cover_inline(&mut inline_stack, &range);
+                }
+            }
+            Event::Code(_) | Event::InlineHtml(_) => {
+                if need_delimited_math && range.end > range.start {
+                    occupied.push((range.start, range.end));
+                }
+                if need_highlights && range.end > range.start {
+                    inline_spans.push((range.start, range.end));
+                    cover_inline(&mut inline_stack, &range);
+                }
+            }
+            Event::InlineMath(_) => {
+                if inline_math_is_valid(source, &range) {
+                    if need_delimited_math && range.end > range.start {
+                        occupied.push((range.start, range.end));
+                    }
+                    if need_highlights && range.end > range.start {
+                        inline_spans.push((range.start + 1, range.end.saturating_sub(1)));
+                        cover_inline(&mut inline_stack, &range);
+                    }
+                } else if need_highlights {
+                    cover_inline(&mut inline_stack, &range);
+                }
+            }
+            Event::DisplayMath(_) => {
+                if display_math_is_valid(source, &range) && range.end > range.start {
+                    if need_delimited_math {
+                        occupied.push((range.start, range.end));
+                    }
+                    blocks.push((range.start, range.end));
+                }
+            }
+            Event::FootnoteReference(_) | Event::TaskListMarker(_) => {
+                if need_highlights && range.end > range.start {
+                    inline_spans.push((range.start, range.end));
+                    cover_inline(&mut inline_stack, &range);
+                }
+            }
+            Event::Rule => {
+                blocks.push((range.start, range.end));
+            }
+            Event::Text(_) if need_highlights => {
+                cover_inline(&mut inline_stack, &range);
+                if verbatim == 0 {
+                    let text = &source[range.clone()];
+                    if text.contains("==") {
+                        let per_run = scan_highlights(text);
+                        let mut consumed: Vec<Range<usize>> = Vec::with_capacity(per_run.len());
+                        for inner in per_run {
+                            let abs_inner = range.start + inner.start..range.start + inner.end;
+                            out.highlights.push(abs_inner);
+                            consumed.push(inner.start - 2..inner.end + 2);
+                        }
+                        // Collect any remaining `==` in this text run as cross-run candidates.
+                        let bytes = text.as_bytes();
+                        let mut i = 0;
+                        while i + 1 < bytes.len() {
+                            if bytes[i] == b'=' && bytes[i + 1] == b'=' {
+                                let in_consumed =
+                                    consumed.iter().any(|c| i >= c.start && i < c.end);
+                                if !in_consumed {
+                                    cross_run_candidates.push(range.start + i);
+                                }
+                                i += 2;
+                            } else {
+                                i += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            Event::SoftBreak | Event::HardBreak if need_highlights => {
+                cover_inline(&mut inline_stack, &range);
+            }
+            _ => {}
+        }
+    }
+
+    if need_delimited_math && source.as_bytes().contains(&b'\\') {
+        occupied = merge_byte_pairs(occupied);
+        blocks.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+        out.delimited_math = scan_delimited_math_bytes(source, &occupied, &blocks);
+    }
+
+    if need_highlights && cross_run_candidates.len() >= 2 && !blocks.is_empty() {
+        if !need_delimited_math {
+            blocks.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+        }
+        inline_spans.sort_unstable();
+        let owners: Vec<Option<usize>> = cross_run_candidates
+            .iter()
+            .map(|&pos| innermost_block_byte(&blocks, pos))
+            .collect();
+        let mut k = 0;
+        while k + 1 < cross_run_candidates.len() {
+            let (open, close) = (cross_run_candidates[k], cross_run_candidates[k + 1]);
+            let owner = owners[k];
+            let valid = owner.is_some()
+                && owners[k + 1] == owner
+                && highlight_is_valid(source, open, close)
+                && !source[open..close].contains("\n\n")
+                && !source[open..close].contains("\r\n\r\n")
+                && {
+                    let block_start = owner.map_or(0, |o| blocks[o].0);
+                    let (inner_start, inner_end) = (open + 2, close);
+                    let from = inline_spans.partition_point(|&(s, _)| s < block_start);
+                    let to = inline_spans.partition_point(|&(s, _)| s < inner_end);
+                    inline_spans[from..to].iter().all(|&(s, e)| {
+                        let inside = s >= inner_start && e <= inner_end;
+                        let around = s <= open && e >= close + 2;
+                        let apart = e <= inner_start || s >= inner_end;
+                        inside || around || apart
+                    })
+                };
+            if valid {
+                out.highlights.push(open + 2..close);
+                k += 2;
+            } else {
+                k += 1;
+            }
+        }
+    }
+
+    out
+}
+
+fn is_prep_block_tag(tag: &Tag) -> bool {
+    matches!(
+        tag,
+        Tag::Paragraph
+            | Tag::Heading { .. }
+            | Tag::BlockQuote(_)
+            | Tag::CodeBlock(_)
+            | Tag::HtmlBlock
+            | Tag::List(_)
+            | Tag::Item
+            | Tag::FootnoteDefinition(_)
+            | Tag::DefinitionList
+            | Tag::DefinitionListTitle
+            | Tag::DefinitionListDefinition
+            | Tag::Table(_)
+            | Tag::TableHead
+            | Tag::TableRow
+            | Tag::TableCell
+            | Tag::MetadataBlock(_)
+    )
+}
+
+fn is_prep_inline_tag(tag: &Tag) -> bool {
+    matches!(
+        tag,
+        Tag::Emphasis
+            | Tag::Strong
+            | Tag::Strikethrough
+            | Tag::Superscript
+            | Tag::Subscript
+            | Tag::Link { .. }
+            | Tag::Image { .. }
+    )
+}
+
+fn is_prep_inline_end(end: &TagEnd) -> bool {
+    matches!(
+        end,
+        TagEnd::Emphasis
+            | TagEnd::Strong
+            | TagEnd::Strikethrough
+            | TagEnd::Superscript
+            | TagEnd::Subscript
+            | TagEnd::Link
+            | TagEnd::Image
+    )
+}
+
+fn merge_byte_pairs(mut v: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    if v.len() < 2 {
+        return v;
+    }
+    v.sort_unstable();
+    let mut out = Vec::with_capacity(v.len());
+    for (start, end) in v {
+        if let Some((_, last_end)) = out.last_mut() {
+            if start <= *last_end {
+                if end > *last_end {
+                    *last_end = end;
+                }
+                continue;
+            }
+        }
+        out.push((start, end));
+    }
+    out
+}
+
+fn innermost_block_byte(blocks: &[(usize, usize)], pos: usize) -> Option<usize> {
+    let limit = blocks.partition_point(|&(s, _)| s <= pos);
+    let mut best: Option<(usize, usize)> = None;
+    for (idx, &(s, e)) in blocks[..limit].iter().enumerate() {
+        if pos < e {
+            let len = e - s;
+            if best.is_none_or(|(_, best_len)| len <= best_len) {
+                best = Some((idx, len));
+            }
+        }
+    }
+    best.map(|(idx, _)| idx)
+}
+
+fn blocks_cross_boundary(blocks: &[(usize, usize)], start: usize, end: usize) -> bool {
+    let limit = blocks.partition_point(|&(s, _)| s < end);
+    blocks[..limit]
+        .iter()
+        .any(|&(s, e)| (s < start && start < e && e < end) || (start < s && s < end && end < e))
+}
+
+fn scan_delimited_math_bytes(
+    source: &str,
+    occupied: &[(usize, usize)],
+    blocks: &[(usize, usize)],
+) -> Vec<(Range<usize>, Range<usize>, bool)> {
+    let bytes = source.as_bytes();
+    let has_display_close = bytes.windows(2).any(|w| w == b"\\]");
+    let has_inline_close = bytes.windows(2).any(|w| w == b"\\)");
+    if !has_display_close && !has_inline_close {
+        return Vec::new();
+    }
+    let candidates: [(&[u8], &[u8], bool); 4] = [
+        (b"\\\\[", b"\\\\]", true),
+        (b"\\\\(", b"\\\\)", false),
+        (b"\\[", b"\\]", true),
+        (b"\\(", b"\\)", false),
+    ];
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' || range_is_occupied(occupied, i) || (i > 0 && bytes[i - 1] == b'\\') {
+            i += 1;
+            continue;
+        }
+        let mut matched_end = None;
+        for &(opener, closer, display) in &candidates {
+            if (display && !has_display_close) || (!display && !has_inline_close) {
+                continue;
+            }
+            if !bytes[i..].starts_with(opener) {
+                continue;
+            }
+            let inner_start = i + opener.len();
+            let Some(close) = find_math_closer(bytes, inner_start, closer, display) else {
+                continue;
+            };
+            let inner_end = close;
+            let full_end = close + closer.len();
+            if inner_end <= inner_start {
+                continue;
+            }
+            if range_is_occupied(occupied, i) || range_overlaps(occupied, i, full_end) {
+                continue;
+            }
+            if crosses_link_destination(bytes, inner_start..inner_end) {
+                continue;
+            }
+            if blocks_cross_boundary(blocks, i, full_end) {
+                continue;
+            }
+            found.push((i..full_end, inner_start..inner_end, display));
+            matched_end = Some(full_end);
+            break;
+        }
+        i = matched_end.unwrap_or(i + 1);
+    }
+    found
 }
 
 /// Blocks whose text content is literal and must not be scanned for MarkDev's
@@ -2819,5 +3267,24 @@ Visible ==hi== #tag %%secret #hidden ==nope==%% ^blk
                 assert_eq!(count_span(&parsed, SpanKind::Tag), 2, "mask={mask}");
             }
         }
+    }
+
+    #[test]
+    fn scan_tags_rejects_trailing_slash_no_letters_and_hex_shas() {
+        assert!(scan_tags("xterm.js #5847/#5883").is_empty());
+        assert!(scan_tags("trailing #foo/ slash").is_empty());
+        assert!(scan_tags("commit #a169b67 and #deadbeef01").is_empty());
+        assert!(scan_tags("#123-456 #___ #///").is_empty());
+        let valid = scan_tags("keep #tag #nested/tag #2024/q1 #日本語 #facade");
+        assert_eq!(valid.len(), 5);
+    }
+
+    #[test]
+    fn parse_skips_tags_inside_markdown_link_labels() {
+        let src =
+            "See [#a169b67](https://example.com) and [#release](https://example.com) and #real.";
+        let parsed =
+            parse_checked_with_extensions(src, SyntaxExtensions::obsidian_vault()).unwrap();
+        assert_eq!(count_span(&parsed, SpanKind::Tag), 1);
     }
 }

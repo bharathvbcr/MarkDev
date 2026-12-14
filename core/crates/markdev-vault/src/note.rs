@@ -240,11 +240,12 @@ impl Note {
                         }
                         if link_open.is_some() {
                             link_text.push_str(&text);
-                        }
-                        for span in scan_tags(&text) {
-                            // Stored without the leading `#`, which is
-                            // presentation rather than identity.
-                            tags.push(text[span.start + 1..span.end].to_string());
+                        } else {
+                            for span in scan_tags(&text) {
+                                // Stored without the leading `#`, which is
+                                // presentation rather than identity.
+                                tags.push(text[span.start + 1..span.end].to_string());
+                            }
                         }
                     }
                 }
