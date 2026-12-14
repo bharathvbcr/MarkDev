@@ -320,3 +320,205 @@ fn markdown_suffix_and_alias_shapes_survive_a_rewrite() {
     assert!(rewritten.contains("(New/Spot) "), "{rewritten}");
     assert!(rewritten.contains("(New/Spot.md#anchor)"), "{rewritten}");
 }
+
+// MARK: - Directory rename
+
+#[test]
+fn renaming_a_directory_moves_descendants_and_rewrites_wiki_and_markdown_links() {
+    let mut vault = vault(&[
+        (
+            "Projects/Roadmap.md",
+            "# Roadmap\nSee [[Projects/Architecture]] and [Arch](Architecture.md).\n",
+        ),
+        ("Projects/Architecture.md", "# Architecture\n"),
+        (
+            "Projects/Sub/Spec.md",
+            "# Spec\nBack to [Roadmap](../Roadmap.md).\n",
+        ),
+        (
+            "Welcome.md",
+            concat!(
+                "Wiki: [[Projects/Roadmap|plan]], [[Projects/Sub/Spec#goals]], [[Roadmap]].\n",
+                "Markdown: [map](Projects/Roadmap.md#q3) and [spec](Projects/Sub/Spec.md).\n",
+            ),
+        ),
+        (
+            "Docs/Index.md",
+            "Relative: [map](../Projects/Roadmap.md).\n",
+        ),
+        ("Projects-Archive/Keep.md", "# Keep\n"),
+    ]);
+
+    let outcome = vault.rename_directory("Projects", "Active").unwrap();
+    assert!(outcome.complete);
+    assert_eq!(outcome.failed_rewrites, 0);
+    assert!(outcome.rewritten_notes >= 3);
+    assert!(outcome.rewritten_links >= 5);
+
+    assert!(!std::fs::exists(vault.root().join("Projects")).unwrap());
+    assert!(std::fs::exists(vault.root().join("Active/Roadmap.md")).unwrap());
+    assert!(std::fs::exists(vault.root().join("Active/Sub/Spec.md")).unwrap());
+    // Sibling folder with shared prefix is untouched.
+    assert!(std::fs::exists(vault.root().join("Projects-Archive/Keep.md")).unwrap());
+    assert!(vault.note("Projects-Archive/Keep.md").is_some());
+
+    let welcome = vault.note("Welcome.md").unwrap().text.clone();
+    assert!(welcome.contains("[[Active/Roadmap|plan]]"), "{welcome}");
+    assert!(welcome.contains("[[Active/Sub/Spec#goals]]"), "{welcome}");
+    // Bare unique stem stays concise.
+    assert!(welcome.contains("[[Roadmap]]"), "{welcome}");
+    assert!(welcome.contains("[map](Active/Roadmap.md#q3)"), "{welcome}");
+    assert!(welcome.contains("[spec](Active/Sub/Spec.md)"), "{welcome}");
+
+    let docs_index = vault.note("Docs/Index.md").unwrap().text.clone();
+    assert!(
+        docs_index.contains("[map](../Active/Roadmap.md)"),
+        "{docs_index}"
+    );
+
+    let roadmap = vault.note("Active/Roadmap.md").unwrap().text.clone();
+    assert!(roadmap.contains("[[Active/Architecture]]"), "{roadmap}");
+    // Sibling Markdown link still resolves without needing rewrite.
+    assert!(roadmap.contains("[Arch](Architecture.md)"), "{roadmap}");
+}
+
+#[test]
+fn directory_rename_preserves_protected_code_and_frontmatter_ranges() {
+    let mut vault = vault(&[
+        ("Projects/Guide.md", "# Guide\n"),
+        (
+            "Doc.md",
+            concat!(
+                "---\n",
+                "related: \"[[Projects/Guide]]\"\n",
+                "---\n",
+                "Live [[Projects/Guide]] and [live](Projects/Guide.md).\n",
+                "\n",
+                "```md\n",
+                "Frozen [[Projects/Guide]] and [sample](Projects/Guide.md)\n",
+                "```\n",
+                "\n",
+                "Inline `[[Projects/Guide]]` stays literal.\n",
+            ),
+        ),
+    ]);
+
+    let outcome = vault.rename_directory("Projects", "Guides").unwrap();
+    assert!(outcome.complete);
+    let doc = vault.note("Doc.md").unwrap().text.clone();
+    assert!(doc.contains("related: \"[[Projects/Guide]]\""), "{doc}");
+    assert!(
+        doc.contains("Live [[Guides/Guide]] and [live](Guides/Guide.md)."),
+        "{doc}"
+    );
+    assert!(
+        doc.contains("Frozen [[Projects/Guide]] and [sample](Projects/Guide.md)"),
+        "{doc}"
+    );
+    assert!(doc.contains("Inline `[[Projects/Guide]]`"), "{doc}");
+}
+
+#[test]
+fn directory_rename_handles_empty_folders() {
+    let mut vault = vault(&[("Welcome.md", "# Welcome\n")]);
+    std::fs::create_dir_all(vault.root().join("Empty")).unwrap();
+
+    let outcome = vault.rename_directory("Empty", "RenamedEmpty").unwrap();
+    assert!(outcome.complete);
+    assert_eq!(outcome.rewritten_notes, 0);
+    assert_eq!(outcome.rewritten_links, 0);
+    assert!(!std::fs::exists(vault.root().join("Empty")).unwrap());
+    assert!(std::fs::exists(vault.root().join("RenamedEmpty")).unwrap());
+}
+
+#[test]
+fn directory_rename_rejects_collisions_and_self_descendants_and_traversal() {
+    let mut vault = vault(&[
+        ("Projects/Roadmap.md", "# Roadmap\n"),
+        ("archive/Old.md", "# Old\n"),
+    ]);
+
+    // Case-insensitive collision with existing `archive/`
+    assert!(vault.rename_directory("Projects", "Archive").is_none());
+    // Moving into itself
+    assert!(vault.rename_directory("Projects", "Projects/Sub").is_none());
+    assert!(vault.rename_directory("Projects", "projects/Sub").is_none());
+    // Same path
+    assert!(vault.rename_directory("Projects", "Projects").is_none());
+    // Path traversal
+    assert!(vault.rename_directory("Projects", "../Outside").is_none());
+    assert!(vault.rename_directory("../Projects", "Active").is_none());
+    // Regular file cannot be renamed with rename_directory
+    assert!(vault
+        .rename_directory("Projects/Roadmap.md", "Active")
+        .is_none());
+
+    assert!(std::fs::exists(vault.root().join("Projects/Roadmap.md")).unwrap());
+    assert!(std::fs::exists(vault.root().join("archive/Old.md")).unwrap());
+}
+
+#[test]
+fn directory_rename_allows_case_only_self_rename() {
+    let mut vault = vault(&[
+        ("Projects/Roadmap.md", "# Roadmap\n"),
+        ("Welcome.md", "See [[Projects/Roadmap]].\n"),
+    ]);
+
+    let outcome = vault.rename_directory("Projects", "projects");
+    assert!(outcome.is_some(), "case-only self-rename must succeed");
+    assert!(vault.note("projects/Roadmap.md").is_some());
+    assert!(vault.note("Projects/Roadmap.md").is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn directory_rename_rejects_symlinked_directory() {
+    use std::os::unix::fs::symlink;
+
+    let outside = std::env::temp_dir().join(format!(
+        "markdev-outside-dir-{}",
+        DIRECTORY.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_dir_all(&outside);
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("Secret.md"), "# Secret").unwrap();
+
+    let mut vault = vault(&[("Welcome.md", "# Welcome\n")]);
+    symlink(&outside, vault.root().join("Escape")).unwrap();
+
+    assert!(vault.rename_directory("Escape", "Captured").is_none());
+    assert!(std::fs::exists(outside.join("Secret.md")).unwrap());
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[cfg(feature = "ffi")]
+#[test]
+fn ffi_md_vault_rename_directory_rewrites_links_and_returns_json_outcome() {
+    use std::ffi::{CStr, CString};
+
+    let vault_model = vault(&[
+        ("Projects/Roadmap.md", "# Roadmap\n"),
+        ("Welcome.md", "See [[Projects/Roadmap]].\n"),
+    ]);
+    let root_c = CString::new(vault_model.root().to_str().unwrap()).unwrap();
+    let from_c = CString::new("Projects").unwrap();
+    let to_c = CString::new("Initiatives").unwrap();
+
+    unsafe {
+        let handle = markdev::ffi::md_vault_open(root_c.as_ptr());
+        assert!(!handle.is_null());
+
+        let result_ptr =
+            markdev::ffi::md_vault_rename_directory(handle, from_c.as_ptr(), to_c.as_ptr());
+        assert!(!result_ptr.is_null());
+        let json = CStr::from_ptr(result_ptr).to_str().unwrap();
+        assert!(json.contains("\"complete\":true"), "{json}");
+        assert!(json.contains("\"rewritten_notes\":1"), "{json}");
+        assert!(json.contains("\"rewritten_links\":1"), "{json}");
+
+        let welcome = std::fs::read_to_string(vault_model.root().join("Welcome.md")).unwrap();
+        assert_eq!(welcome, "See [[Initiatives/Roadmap]].\n");
+
+        markdev::ffi::md_vault_free(handle);
+    }
+}

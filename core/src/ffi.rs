@@ -1062,6 +1062,37 @@ pub unsafe extern "C" fn md_vault_rename(
     }
 }
 
+/// Moves the directory at `from` to `to`, rewriting every link affected by the
+/// move, and answers JSON `{rewritten_notes, rewritten_links, failed_rewrites,
+/// complete}`.
+///
+/// The directory itself is moved by this call. Null comes back when the move
+/// was refused — unknown source, destination collision, symlink escape, or a
+/// file error. A non-null response with `complete: false` means the directory
+/// moved but at least one staged link rewrite could not be committed.
+///
+/// # Safety
+///
+/// `handle` must be live; `from` and `to` must be NUL-terminated UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn md_vault_rename_directory(
+    handle: *mut VaultHandle,
+    from: *const c_char,
+    to: *const c_char,
+) -> *const c_char {
+    let (Some(handle), Some(from), Some(to)) = (
+        handle.as_mut(),
+        read_bounded_str(from, VAULT_MAX_PATH_BYTES),
+        read_bounded_str(to, VAULT_MAX_PATH_BYTES),
+    ) else {
+        return ptr::null();
+    };
+    match handle.vault.rename_directory(from, to) {
+        Some(outcome) => handle.serve(&outcome),
+        None => ptr::null(),
+    }
+}
+
 /// JSON array of backlinks for `path`.
 ///
 /// The returned pointer is owned by the handle and stays valid until the next

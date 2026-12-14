@@ -13,7 +13,7 @@ import Foundation
 /// is written to user defaults: an integer raw value would silently change
 /// meaning if a case were ever inserted, quietly switching someone into a
 /// different mode after an update.
-public enum EditorMode: String, Sendable, CaseIterable {
+public enum EditorMode: String, Codable, Sendable, CaseIterable {
     /// Syntax is hidden except in the block holding the caret. The default.
     case livePreview
     /// All syntax visible — plain Markdown editing.

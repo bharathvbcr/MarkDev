@@ -435,14 +435,20 @@ public enum MarkdownDropPolicy {
     }
 }
 
-/// The documents open in one pane, and which is frontmost.
+/// The documents open in one pane, which is frontmost, and its writing mode.
 public struct PaneState: Sendable, Equatable {
     public var documents: [OpenDocument]
     public var selection: OpenDocument.ID?
+    public var mode: EditorMode
 
-    public init(documents: [OpenDocument] = [], selection: OpenDocument.ID? = nil) {
+    public init(
+        documents: [OpenDocument] = [],
+        selection: OpenDocument.ID? = nil,
+        mode: EditorMode = EditorPreferences.storedMode()
+    ) {
         self.documents = documents
         self.selection = selection
+        self.mode = mode
     }
 
     public var current: OpenDocument? {
@@ -1821,6 +1827,81 @@ public final class Workspace {
         return WorkspaceCreatedDocument(
             url: created.read.canonicalURL,
             isFullyDurable: created.isFullyDurable)
+    }
+
+    /// Creates a new subdirectory inside `parentFolder` off the main actor,
+    /// enforcing local file authority and vault containment.
+    public func createDirectoryAsync(
+        named name: String,
+        in parentFolder: URL,
+        within root: URL,
+        ifCurrent: @escaping @MainActor @Sendable () -> Bool = { true }
+    ) async throws -> URL {
+        guard BoundedRegularFileReader.hasLocalFileAuthority(root),
+            BoundedRegularFileReader.hasLocalFileAuthority(parentFolder)
+        else {
+            throw WorkspaceError.unsupportedLocation(parentFolder)
+        }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+            !trimmed.contains("/"),
+            !trimmed.contains("\\"),
+            !trimmed.unicodeScalars.contains(where: { $0.value == 0 }),
+            trimmed != ".",
+            trimmed != "..",
+            !trimmed.hasPrefix(".")
+        else {
+            throw WorkspaceError.unsafeDestination(parentFolder)
+        }
+        let capturedRoot = root.standardizedFileURL
+        guard let liveRoot = vaultRoot,
+            BoundedRegularFileReader.hasLocalFileAuthority(liveRoot),
+            liveRoot.standardizedFileURL == capturedRoot
+        else {
+            throw WorkspaceError.documentOperationSuperseded(root)
+        }
+        let standardizedParent = parentFolder.standardizedFileURL
+        guard standardizedParent == capturedRoot || isInsideVault(standardizedParent) else {
+            throw WorkspaceError.unsafeDestination(parentFolder)
+        }
+        let destination = standardizedParent.appendingPathComponent(trimmed, isDirectory: true)
+            .standardizedFileURL
+        guard isInsideVault(destination) else {
+            throw WorkspaceError.unsafeDestination(destination)
+        }
+        guard ifCurrent() else { throw CancellationError() }
+
+        let createdURL = try await Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            let canonicalRoot = capturedRoot.resolvingSymlinksInPath()
+            let canonicalParent = standardizedParent.resolvingSymlinksInPath()
+            let rootComponents = canonicalRoot.pathComponents
+            let parentComponents = canonicalParent.pathComponents
+            guard parentComponents.count >= rootComponents.count,
+                Array(parentComponents.prefix(rootComponents.count)) == rootComponents
+            else {
+                throw WorkspaceError.unsafeDestination(standardizedParent)
+            }
+            let target = canonicalParent.appendingPathComponent(trimmed, isDirectory: true)
+                .standardizedFileURL
+            try FileManager.default.createDirectory(
+                at: target,
+                withIntermediateDirectories: false)
+            let canonicalTarget = target.resolvingSymlinksInPath()
+            let targetComponents = canonicalTarget.pathComponents
+            guard targetComponents.count > rootComponents.count,
+                Array(targetComponents.prefix(rootComponents.count)) == rootComponents
+            else {
+                throw WorkspaceError.unsafeDestination(target)
+            }
+            return canonicalTarget
+        }.value
+
+        try Task.checkCancellation()
+        guard ifCurrent(), vaultRoot?.standardizedFileURL == capturedRoot else {
+            throw CancellationError()
+        }
+        return createdURL
     }
 
     /// Updates the text of the document shown in `pane`.
@@ -3274,6 +3355,130 @@ public final class Workspace {
             omittedDocumentCount: omittedDocumentCount)
     }
 
+    /// Re-establishes exact descriptor authority for every open document after
+    /// a directory rename: open tabs under `sourceDirectory` are remapped to
+    /// `destinationDirectory`, and open bystander tabs whose links were
+    /// rewritten are rebased from disk.
+    public func rebaseDirectoryFromDiskAsync(
+        from sourceDirectory: URL,
+        to destinationDirectory: URL,
+        within root: URL,
+        maximumDocuments: Int = SessionStateLimits.maximumDocuments
+    ) async throws -> WorkspaceDiskRebaseReport {
+        for url in [root, sourceDirectory, destinationDirectory] {
+            guard BoundedRegularFileReader.hasLocalFileAuthority(url) else {
+                throw WorkspaceError.unsupportedLocation(url)
+            }
+        }
+        let capturedRoot = root.standardizedFileURL
+        guard let liveRoot = vaultRoot else {
+            throw WorkspaceError.documentOperationSuperseded(root)
+        }
+        guard BoundedRegularFileReader.hasLocalFileAuthority(liveRoot) else {
+            throw WorkspaceError.unsupportedLocation(liveRoot)
+        }
+        guard liveRoot.standardizedFileURL == capturedRoot else {
+            throw WorkspaceError.documentOperationSuperseded(root)
+        }
+        let sourceDir = sourceDirectory.standardizedFileURL
+        let destinationDir = destinationDirectory.standardizedFileURL
+        let limit = min(max(0, maximumDocuments), SessionStateLimits.maximumDocuments)
+        let candidates = allDocuments.compactMap { document -> ExternalDocumentExpectation? in
+            guard let url = document.url?.standardizedFileURL,
+                Self.relativePath(of: url, inside: capturedRoot) != nil
+            else { return nil }
+            return ExternalDocumentExpectation(
+                id: document.id,
+                url: url,
+                editGeneration: document.editGeneration,
+                persistedText: document.persistedText,
+                persistedVersion: document.persistedVersion,
+                hasUnsavedChanges: document.hasUnsavedChanges)
+        }
+        let admitted = Array(candidates.prefix(limit))
+        let omittedDocumentCount = max(0, candidates.count - admitted.count)
+
+        struct RebaseRead: Sendable {
+            let expectation: ExternalDocumentExpectation
+            let requestedURL: URL
+            let snapshot: WorkspaceDocumentReadSnapshot
+        }
+        var reads: [RebaseRead] = []
+        var failedItemNames: [String] = []
+        var omittedFailureCount = 0
+        for expectation in admitted {
+            try Task.checkCancellation()
+            let requested: URL
+            if let subpath = Self.relativePath(of: expectation.url, inside: sourceDir) {
+                requested = destinationDir.appendingPathComponent(subpath).standardizedFileURL
+            } else {
+                requested = expectation.url
+            }
+            do {
+                let snapshot = try await documentReadAsync(
+                    requested,
+                    MarkdownReadLimits.maximumDocumentBytes)
+                guard Self.relativePath(of: snapshot.canonicalURL, inside: capturedRoot) != nil else {
+                    throw WorkspaceError.unsafeDestination(snapshot.canonicalURL)
+                }
+                reads.append(
+                    RebaseRead(
+                        expectation: expectation,
+                        requestedURL: requested,
+                        snapshot: snapshot))
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if failedItemNames.count < WorkspaceIOBounds.maximumFailureItems {
+                    failedItemNames.append(WorkspaceIOFailure.safeDisplayName(requested))
+                } else {
+                    omittedFailureCount = Self.saturatingAdd(omittedFailureCount, 1)
+                }
+            }
+        }
+        try Task.checkCancellation()
+        guard vaultRoot?.standardizedFileURL == capturedRoot else {
+            throw WorkspaceError.documentOperationSuperseded(root)
+        }
+
+        var appliedCount = 0
+        var staleDocumentCount = 0
+        for read in reads {
+            guard let current = allDocuments.first(where: { $0.id == read.expectation.id }),
+                current.url?.standardizedFileURL == read.expectation.url,
+                current.editGeneration == read.expectation.editGeneration
+            else {
+                staleDocumentCount = Self.saturatingAdd(staleDocumentCount, 1)
+                continue
+            }
+            do {
+                try refuseAuthorityCollision(
+                    documentID: current.id,
+                    canonicalURL: read.snapshot.canonicalURL,
+                    identity: read.snapshot.version.identity)
+                propagate(
+                    current.rebased(
+                        on: read.snapshot.text,
+                        at: read.snapshot.canonicalURL,
+                        version: read.snapshot.version))
+                appliedCount = Self.saturatingAdd(appliedCount, 1)
+            } catch {
+                if failedItemNames.count < WorkspaceIOBounds.maximumFailureItems {
+                    failedItemNames.append(
+                        WorkspaceIOFailure.safeDisplayName(read.requestedURL))
+                } else {
+                    omittedFailureCount = Self.saturatingAdd(omittedFailureCount, 1)
+                }
+            }
+        }
+        return WorkspaceDiskRebaseReport(
+            appliedCount: appliedCount,
+            staleDocumentCount: staleDocumentCount,
+            failedItemNames: failedItemNames,
+            omittedFailureCount: omittedFailureCount,
+            omittedDocumentCount: omittedDocumentCount)
+    }
+
     public func select(_ document: OpenDocument.ID, in pane: PaneID) {
         panes[pane]?.selection = document
     }
@@ -3648,6 +3853,18 @@ public final class Workspace {
     }
 
     // MARK: - Panes
+
+    /// The writing mode currently active in `pane`.
+    public func mode(for pane: PaneID) -> EditorMode {
+        state(for: pane).mode
+    }
+
+    /// Updates the writing mode for a single pane without affecting any other
+    /// pane or window.
+    public func setMode(_ mode: EditorMode, for pane: PaneID) {
+        guard panes[pane] != nil else { return }
+        panes[pane]?.mode = mode
+    }
 
     /// Splits `pane`, carrying its current document into the new one so the
     /// new pane opens on something rather than blank.
@@ -4067,7 +4284,8 @@ extension Workspace {
                 pane: pane,
                 documents: documents,
                 selection: nil,
-                selectedDocumentURL: selectedURL)
+                selectedDocumentURL: selectedURL,
+                mode: state.mode)
         }
         return WorkspaceSnapshot(
             layout: layout,
@@ -4167,7 +4385,8 @@ extension Workspace {
             }
             restoredPanes[entry.pane] = PaneState(
                 documents: documents,
-                selection: restoredSelection ?? documents.last?.id)
+                selection: restoredSelection ?? documents.last?.id,
+                mode: entry.mode)
         }
         for pane in snapshot.layout.panes where restoredPanes[pane] == nil {
             let pristine = OpenDocument()
@@ -4234,7 +4453,8 @@ extension Workspace {
             }
             panes[entry.pane] = PaneState(
                 documents: documents,
-                selection: restoredSelection ?? documents.last?.id)
+                selection: restoredSelection ?? documents.last?.id,
+                mode: entry.mode)
         }
 
         // Every pane the layout names must answer `state(for:)`, or the first

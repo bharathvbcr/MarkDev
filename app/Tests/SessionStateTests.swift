@@ -173,6 +173,45 @@ final class SessionStateTests: XCTestCase {
         XCTAssertEqual(restored.focusedPane, paneID)
     }
 
+    func testPerPaneModesSurviveSnapshotRoundTripAndLegacyPayloadsDefaultCleanly() throws {
+        let root = try makeVault()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = root.appendingPathComponent("First.md")
+        let second = root.appendingPathComponent("Second.md")
+        try write("# First", to: first)
+        try write("# Second", to: second)
+
+        let original = Workspace(
+            vaultRoot: root,
+            documentIO: LocalDocumentIO(),
+            transactionRegistry: ProcessFileTransactionRegistry())
+        let firstPane = original.focusedPane
+        try original.open(first, in: firstPane)
+        original.setMode(.source, for: firstPane)
+        let secondPane = original.split(firstPane, edge: .trailing)
+        try original.open(second, in: secondPane)
+        original.setMode(.read, for: secondPane)
+
+        let data = try JSONEncoder().encode(original.snapshot())
+        let decoded = try JSONDecoder().decode(WorkspaceSnapshot.self, from: data)
+
+        let restored = Workspace(
+            documentIO: LocalDocumentIO(),
+            transactionRegistry: ProcessFileTransactionRegistry())
+        restored.restore(from: decoded)
+
+        XCTAssertEqual(restored.mode(for: firstPane), .source)
+        XCTAssertEqual(restored.mode(for: secondPane), .read)
+
+        // Legacy snapshots written before per-pane modes have no "mode" key.
+        let legacyPaneID = PaneID()
+        let legacyJSON = #"{"pane":"\#(legacyPaneID.rawValue.uuidString)","documents":[],"selection":null}"#
+        let legacyDecoded = try JSONDecoder().decode(
+            PaneSnapshot.self,
+            from: Data(legacyJSON.utf8))
+        XCTAssertEqual(legacyDecoded.mode, EditorPreferences.storedMode())
+    }
+
     // MARK: - Autosave
 
     func testAutosaveWritesDirtyFilesAndClearsTheirDirtyState() throws {

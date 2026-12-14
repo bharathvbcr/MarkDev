@@ -55,6 +55,7 @@ public struct PaneTabBar: View {
     public let onClose: (OpenDocument.ID) -> Void
     public let onSplit: (SplitEdge) -> Void
     public let onClosePane: () -> Void
+    public let onSelectMode: ((EditorMode) -> Void)?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var glass
@@ -66,7 +67,8 @@ public struct PaneTabBar: View {
         onSelect: @escaping (OpenDocument.ID) -> Void,
         onClose: @escaping (OpenDocument.ID) -> Void,
         onSplit: @escaping (SplitEdge) -> Void,
-        onClosePane: @escaping () -> Void
+        onClosePane: @escaping () -> Void,
+        onSelectMode: ((EditorMode) -> Void)? = nil
     ) {
         self.state = state
         self.isFocused = isFocused
@@ -75,6 +77,7 @@ public struct PaneTabBar: View {
         self.onClose = onClose
         self.onSplit = onSplit
         self.onClosePane = onClosePane
+        self.onSelectMode = onSelectMode
     }
 
     public var body: some View {
@@ -114,6 +117,9 @@ public struct PaneTabBar: View {
                 .scrollIndicators(.never)
 
                 Spacer(minLength: GlassTheme.Spacing.tight)
+                if onSelectMode != nil {
+                    paneModeSwitcher
+                }
                 paneControls
             }
         }
@@ -125,6 +131,47 @@ public struct PaneTabBar: View {
         .animation(
             GlassTheme.motion(GlassTheme.quickSpring, reduceMotion: reduceMotion),
             value: isFocused)
+    }
+
+    /// Compact per-pane writing mode switcher inside the tab bar.
+    private var paneModeSwitcher: some View {
+        HStack(spacing: GlassTheme.Spacing.hairline) {
+            ForEach(EditorMode.allCases, id: \.self) { option in
+                let isSelected = option == state.mode
+                let isEnabled = availability.allows(.setMode(option))
+                Button {
+                    onSelectMode?(option)
+                } label: {
+                    Text(option.title)
+                        .font(.caption2.weight(isSelected ? .semibold : .regular))
+                        .padding(.horizontal, GlassTheme.Spacing.snug)
+                        .padding(.vertical, 3)
+                        .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                        .background {
+                            if isSelected {
+                                Capsule()
+                                    .fill(Color.accentColor.opacity(0.18))
+                            }
+                        }
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(!isEnabled)
+                .opacity(isEnabled ? 1 : 0.42)
+                .help(option.summary)
+                .accessibilityLabel(option.commandTitle)
+                .accessibilityHint(option.summary)
+                .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+            }
+        }
+        .padding(.horizontal, 3)
+        .padding(.vertical, 2)
+        .glassEffect(.regular.interactive(), in: .capsule)
+        .animation(
+            GlassTheme.motion(GlassTheme.quickSpring, reduceMotion: reduceMotion),
+            value: state.mode)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Pane writing mode")
     }
 
     /// Split and close for this pane.

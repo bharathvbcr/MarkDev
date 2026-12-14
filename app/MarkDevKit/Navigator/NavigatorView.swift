@@ -518,8 +518,12 @@ public struct NavigatorView: View {
     /// Called with the folder a new note should be created in. A file row
     /// resolves to its own folder, like ``onOpenTerminal``.
     public var onCreateNote: ((URL) -> Void)?
-    /// Called with the file to rename. The navigator raises the request; the
-    /// workspace owns naming, disk effects, and link rewriting together.
+    /// Called with the folder a new subfolder should be created in. A file row
+    /// resolves to its own folder, like ``onCreateNote``.
+    public var onCreateFolder: ((URL) -> Void)?
+    /// Called with the file or folder to rename. The navigator raises the
+    /// request; the workspace owns naming, disk effects, and link rewriting
+    /// together.
     public var onRename: ((URL) -> Void)?
     /// Called with the file or folder to move to the Trash.
     public var onDelete: ((URL) -> Void)?
@@ -527,6 +531,9 @@ public struct NavigatorView: View {
     /// which is a rename to the core and so rewrites every link that
     /// pointed through the old path.
     public var onDropNotes: (([URL], URL) -> Void)?
+    /// Called whenever the navigator's highlighted row changes, so workspace
+    /// commands such as Command Palette Rename or New Folder can target it.
+    public var onSelectionChange: ((URL?) -> Void)?
 
     @State private var nodes: [FileNode] = []
     @State private var expanded: Set<URL> = []
@@ -547,9 +554,11 @@ public struct NavigatorView: View {
         onPeek: ((URL?) -> Void)? = nil,
         onOpenTerminal: ((URL) -> Void)? = nil,
         onCreateNote: ((URL) -> Void)? = nil,
+        onCreateFolder: ((URL) -> Void)? = nil,
         onRename: ((URL) -> Void)? = nil,
         onDelete: ((URL) -> Void)? = nil,
-        onDropNotes: (([URL], URL) -> Void)? = nil
+        onDropNotes: (([URL], URL) -> Void)? = nil,
+        onSelectionChange: ((URL?) -> Void)? = nil
     ) {
         self.root = root.flatMap {
             BoundedRegularFileReader.hasLocalFileAuthority($0)
@@ -562,9 +571,11 @@ public struct NavigatorView: View {
         self.onPeek = onPeek
         self.onOpenTerminal = onOpenTerminal
         self.onCreateNote = onCreateNote
+        self.onCreateFolder = onCreateFolder
         self.onRename = onRename
         self.onDelete = onDelete
         self.onDropNotes = onDropNotes
+        self.onSelectionChange = onSelectionChange
     }
 
     public var body: some View {
@@ -616,6 +627,15 @@ public struct NavigatorView: View {
                 .accessibilityLabel("Open a terminal in the vault")
             }
             Menu {
+                if let onCreateNote {
+                    Button("New Note…") { onCreateNote(root) }
+                }
+                if let onCreateFolder {
+                    Button("New Folder…") { onCreateFolder(root) }
+                }
+                if onCreateNote != nil || onCreateFolder != nil {
+                    Divider()
+                }
                 Button("Change Vault…") { onChooseVault?() }
                 if let onOpenTerminal {
                     Button("Open Terminal Here") { onOpenTerminal(root) }
@@ -756,10 +776,19 @@ public struct NavigatorView: View {
                     Text(filterQuery.isEmpty ? "This vault has no notes yet" : emptyFilterTitle)
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    if filterQuery.isEmpty, let root, let onCreateNote {
-                        Button("New Note…") { onCreateNote(root) }
-                            .controlSize(.small)
-                            .accessibilityIdentifier("navigator.empty.new-note")
+                    if filterQuery.isEmpty, let root, onCreateNote != nil || onCreateFolder != nil {
+                        HStack(spacing: GlassTheme.Spacing.tight) {
+                            if let onCreateNote {
+                                Button("New Note…") { onCreateNote(root) }
+                                    .controlSize(.small)
+                                    .accessibilityIdentifier("navigator.empty.new-note")
+                            }
+                            if let onCreateFolder {
+                                Button("New Folder…") { onCreateFolder(root) }
+                                    .controlSize(.small)
+                                    .accessibilityIdentifier("navigator.empty.new-folder")
+                            }
+                        }
                     } else if !filterQuery.isEmpty {
                         Text("for “\(filter)”")
                             .font(.caption2)
@@ -795,10 +824,16 @@ public struct NavigatorView: View {
                                                 NavigatorTerminalTarget.directory(for: row.node))
                                         }
                                     }
-                                    if row.node.isDirectory || onRename != nil {
+                                    if let onCreateFolder {
+                                        Button("New Folder…") {
+                                            onCreateFolder(
+                                                NavigatorTerminalTarget.directory(for: row.node))
+                                        }
+                                    }
+                                    if onRename != nil || onDelete != nil {
                                         Divider()
                                     }
-                                    if !row.node.isDirectory, let onRename {
+                                    if let onRename {
                                         Button("Rename…") { onRename(row.node.url) }
                                     }
                                     if let onDelete {
@@ -836,6 +871,7 @@ public struct NavigatorView: View {
                     }
                     .scrollContentBackground(.hidden)
                     .onChange(of: selection) { _, new in
+                        onSelectionChange?(new)
                         guard let new else { return }
                         scroller.scrollTo(new, anchor: .center)
                     }

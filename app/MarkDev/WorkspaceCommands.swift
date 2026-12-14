@@ -90,7 +90,25 @@ struct WorkspaceCommands: Commands {
             actionButton("Show Saved Vaults", action: .showSavedVaults)
         }
 
-        CommandGroup(before: .saveItem) {
+        CommandGroup(replacing: .saveItem) {
+            Button("Close Tab") {
+                if let handler {
+                    handler.perform(.closeTab)
+                } else {
+                    NSApp?.keyWindow?.performClose(nil)
+                }
+            }
+            .disabled(handler.map { !$0.availability.allows(.closeTab) } ?? (NSApp?.keyWindow == nil))
+            .keyboardShortcut("w")
+
+            Button("Close Window") {
+                NSApp?.keyWindow?.performClose(nil)
+            }
+            .disabled(NSApp?.keyWindow == nil)
+            .keyboardShortcut("w", modifiers: [.command, .shift])
+
+            Divider()
+
             actionButton("Save", action: .save, key: "s")
             actionButton(
                 "Save As…", action: .saveAs, key: "s", modifiers: [.command, .shift])

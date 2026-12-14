@@ -22,7 +22,8 @@ final class CommandAvailabilityTests: XCTestCase {
         canRevealHarnessTerminal: Bool = true,
         isPerformingDestructiveOperation: Bool = false,
         canSaveVault: Bool = false,
-        hasVault: Bool = false
+        hasVault: Bool = false,
+        canRenameSelectedItem: Bool = false
     ) -> CommandAvailability {
         CommandAvailability(
             hasFocusedPane: hasFocusedPane,
@@ -36,7 +37,8 @@ final class CommandAvailabilityTests: XCTestCase {
             canRevealHarnessTerminal: canRevealHarnessTerminal,
             isPerformingDestructiveOperation: isPerformingDestructiveOperation,
             canSaveVault: canSaveVault,
-            hasVault: hasVault)
+            hasVault: hasVault,
+            canRenameSelectedItem: canRenameSelectedItem)
     }
 
     func testSavingVaultsRequiresAnUnsavedOpenVaultAndViewingWorksWithoutADocument() {
@@ -151,10 +153,26 @@ final class CommandAvailabilityTests: XCTestCase {
         XCTAssertTrue(unavailableHarness.allows(.askHarness))
     }
 
+    func testCloseTabNewFolderAndRenameSelectedItemEnforceTheirAuthority() {
+        XCTAssertTrue(availability(hasFocusedPane: true, hasDocument: false).allows(.closeTab))
+        XCTAssertFalse(availability(hasFocusedPane: false).allows(.closeTab))
+
+        XCTAssertFalse(availability(hasVault: false).allows(.newFolder))
+        XCTAssertTrue(availability(hasDocument: false, hasVault: true).allows(.newFolder))
+
+        XCTAssertFalse(availability(hasVault: false, canRenameSelectedItem: true).allows(.renameSelectedItem))
+        XCTAssertFalse(availability(hasVault: true, canRenameSelectedItem: false).allows(.renameSelectedItem))
+        XCTAssertTrue(availability(hasDocument: false, hasVault: true, canRenameSelectedItem: true).allows(.renameSelectedItem))
+    }
+
     func testDestructiveOperationRejectsEveryWorkspaceActionAndPaletteFile() {
-        let state = availability(isPerformingDestructiveOperation: true)
+        let state = availability(
+            isPerformingDestructiveOperation: true,
+            hasVault: true,
+            canRenameSelectedItem: true)
         for action in [
-            CommandAction.newDocument, .openFile, .openVault, .saveVault, .showSavedVaults, .save, .saveAs,
+            CommandAction.newDocument, .newFolder, .renameSelectedItem, .openFile, .openVault,
+            .saveVault, .showSavedVaults, .save, .saveAs, .closeTab,
             .toggleCommandPalette, .toggleSidebar, .toggleInspector, .toggleTerminal,
             .toggleGraph, .splitRight, .splitDown, .closePane, .focusNextPane,
             .focusPreviousPane, .setMode(.source), .writingTools, .proofreadDocument,

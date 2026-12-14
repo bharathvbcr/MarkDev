@@ -10,6 +10,10 @@ import SwiftUI
 /// Stable command identity, independent of the user-facing title.
 public enum CommandAction: Sendable, Equatable {
     case newDocument
+    /// Creates a new subfolder in the open vault.
+    case newFolder
+    /// Renames the currently selected file or folder in the vault.
+    case renameSelectedItem
     /// A second window. The palette offers it because ⌘K is where a reader
     /// looks for "open something", and the menu's New Window sits one level
     /// deeper than that habit.
@@ -27,6 +31,7 @@ public enum CommandAction: Sendable, Equatable {
     case toggleGraph
     case splitRight
     case splitDown
+    case closeTab
     case closePane
     case focusNextPane
     case focusPreviousPane
@@ -88,6 +93,8 @@ public struct CommandAvailability: Equatable, Sendable {
     public let canSaveVault: Bool
     /// Whether a vault folder is open, so there is a vault to export.
     public let hasVault: Bool
+    /// Whether a vault file or folder is targeted for renaming.
+    public let canRenameSelectedItem: Bool
 
     public init(
         hasFocusedPane: Bool,
@@ -101,7 +108,8 @@ public struct CommandAvailability: Equatable, Sendable {
         canRevealHarnessTerminal: Bool,
         isPerformingDestructiveOperation: Bool,
         canSaveVault: Bool = false,
-        hasVault: Bool = false
+        hasVault: Bool = false,
+        canRenameSelectedItem: Bool = false
     ) {
         self.hasFocusedPane = hasFocusedPane
         self.paneCount = max(0, paneCount)
@@ -115,6 +123,7 @@ public struct CommandAvailability: Equatable, Sendable {
         self.isPerformingDestructiveOperation = isPerformingDestructiveOperation
         self.canSaveVault = canSaveVault
         self.hasVault = hasVault
+        self.canRenameSelectedItem = canRenameSelectedItem
     }
 
     /// Whether invoking `action` now can reach its canonical handler.
@@ -131,8 +140,12 @@ public struct CommandAvailability: Equatable, Sendable {
         switch action {
         case .newWindow:
             return true
-        case .newDocument:
+        case .newDocument, .closeTab:
             return hasFocusedPane
+        case .newFolder:
+            return hasVault
+        case .renameSelectedItem:
+            return canRenameSelectedItem
         case .toggleCommandPalette, .openFile, .openVault, .showSavedVaults,
             .toggleSidebar, .toggleInspector, .toggleTerminal, .toggleGraph,
             .setMode, .moveTerminal:
