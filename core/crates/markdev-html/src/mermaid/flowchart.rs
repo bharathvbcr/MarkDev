@@ -354,6 +354,12 @@ fn find_edge_operators(stmt: &str) -> Vec<ParsedOp> {
             _ => {}
         }
 
+        // Every operator is ASCII, so none starts inside a multibyte
+        // character — and slicing there would panic.
+        if !stmt.is_char_boundary(i) {
+            i += 1;
+            continue;
+        }
         let rest = &stmt[i..];
 
         // 1. Inline labeled forms: `-- text -->`, `-- text --->`, `-. text .->`, `== text ==>`, `== text ===>`.

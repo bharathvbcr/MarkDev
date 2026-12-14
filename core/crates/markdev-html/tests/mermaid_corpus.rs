@@ -9,8 +9,11 @@
 
 #![cfg(feature = "mermaid")]
 
+use std::collections::BTreeMap;
 use std::fs;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use markdev_html::mermaid::{
     render_mermaid_block, render_mermaid_standalone_svg, render_mermaid_svg, DiagramKind,
@@ -261,4 +264,78 @@ flowchart TD
         assert!(html.starts_with("<pre><code class=\"language-mermaid\">"));
         assert!(!html.contains("mermaid-error"));
     }
+}
+
+/// Every parser walks its lines by byte offset, and a note is untrusted input.
+/// Through `md_mermaid_render` a panic cannot unwind into Swift, so it aborts
+/// the app: a character landing where a parser slices takes MarkDev down with
+/// the note that holds it. Inserting multibyte text at every character
+/// boundary of every fixture puts one at each offset a parser can reach.
+#[test]
+fn multibyte_text_at_any_position_never_panics() {
+    let inserts = ["\u{1F600}\u{202E}", "\u{e9}"];
+
+    // Record where each panic happened, on this thread only, so the report
+    // names every distinct site at once instead of the first one hit.
+    let this_thread = std::thread::current().id();
+    let previous = Arc::new(panic::take_hook());
+    let sites: Arc<Mutex<BTreeMap<String, String>>> = Arc::default();
+    let current_input: Arc<Mutex<String>> = Arc::default();
+    {
+        let previous = Arc::clone(&previous);
+        let sites = Arc::clone(&sites);
+        let current_input = Arc::clone(&current_input);
+        panic::set_hook(Box::new(move |info| {
+            if std::thread::current().id() != this_thread {
+                return previous(info);
+            }
+            let site = info
+                .location()
+                .map(|l| format!("{}:{}", l.file(), l.line()))
+                .unwrap_or_else(|| String::from("<unknown>"));
+            let input = current_input.lock().map(|s| s.clone()).unwrap_or_default();
+            if let Ok(mut sites) = sites.lock() {
+                sites.entry(site).or_insert(input);
+            }
+        }));
+    }
+
+    let mut renders = 0usize;
+    let mut panicked = 0usize;
+    for path in collect_mmd_fixtures() {
+        let source = fs::read_to_string(&path).expect("fixture is readable");
+        let boundaries = source
+            .char_indices()
+            .map(|(at, _)| at)
+            .chain([source.len()]);
+        for at in boundaries {
+            for insert in inserts {
+                let mutated = format!("{}{insert}{}", &source[..at], &source[at..]);
+                if let Ok(mut current) = current_input.lock() {
+                    current.clone_from(&mutated);
+                }
+                renders += 1;
+                if panic::catch_unwind(AssertUnwindSafe(|| render_mermaid_svg(&mutated))).is_err()
+                {
+                    panicked += 1;
+                }
+            }
+        }
+    }
+
+    drop(panic::take_hook());
+    panic::set_hook(Box::new(move |info| previous(info)));
+
+    let sites = sites.lock().map(|s| s.clone()).unwrap_or_default();
+    let report: Vec<String> = sites
+        .iter()
+        .map(|(site, input)| format!("{site}\n  first input: {input:?}"))
+        .collect();
+    assert_eq!(
+        panicked,
+        0,
+        "{panicked} of {renders} renders panicked, at {} site(s):\n{}",
+        sites.len(),
+        report.join("\n")
+    );
 }

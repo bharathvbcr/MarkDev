@@ -191,11 +191,11 @@ pub fn strip_comment_preserving_quotes(line: &str) -> &str {
 
 /// Case-insensitive ASCII prefix strip.
 pub fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&s[prefix.len()..])
-    } else {
-        None
-    }
+    // `get` answers None where the prefix's length is not a character
+    // boundary of `s`; indexing there panics.
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &s[prefix.len()..])
 }
 
 #[cfg(test)]
@@ -232,6 +232,20 @@ mod tests {
             pre.lines,
             vec!["flowchart TD", "A[\"100%% ready\"] --> B[\"50%% done\"]"]
         );
+    }
+
+    #[test]
+    fn strip_prefix_ci_never_slices_inside_a_character() {
+        // `A[\u{1F600}\u{202E}]`: the prefix length of `section ` (8) lands inside U+202E.
+        // Slicing there panicked, and through `md_mermaid_render` a panic
+        // aborts the host app — a note could take MarkDev down.
+        let line = "A[\u{1F600}\u{202E}]";
+        for prefix in ["note ", "section ", "participant ", "a", "a[\u{1F600}"] {
+            let _ = strip_prefix_ci(line, prefix);
+        }
+        assert_eq!(strip_prefix_ci("é note", "é "), Some("note"));
+        assert_eq!(strip_prefix_ci("NOTE x", "note "), Some("x"));
+        assert_eq!(strip_prefix_ci("no", "note "), None);
     }
 
     #[test]
