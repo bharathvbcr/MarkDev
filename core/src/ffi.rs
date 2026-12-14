@@ -19,6 +19,7 @@
 //! accessor is silently absent from `markdev.h` — the Swift build then fails
 //! on a missing symbol, or worse, links against a stale declaration.
 
+use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CString};
 use std::path::Path;
 use std::ptr;
@@ -795,11 +796,13 @@ impl Drop for FfiSnapshotContext {
 /// Opaque handle to a background vault indexing service.
 pub struct VaultHandle {
     service: VaultService,
-    /// Scratch buffer for legacy `md_vault_*` queries that borrow a handle-owned
-    /// C string. Concurrent callers should acquire a [`VaultSnapshotHandle`]
-    /// via [`md_vault_snapshot`] so each reader owns its own scratch buffer and
-    /// executes completely lock-free.
-    scratch: Mutex<Option<CString>>,
+    /// Answers to legacy `md_vault_*` calls, one per calling thread. A
+    /// returned pointer stays valid until the *same thread's* next legacy call
+    /// on this handle, or until the handle is freed: another thread's query
+    /// can never free it, which a single shared slot did. Bounded by the
+    /// number of threads that have called. Concurrent readers should still
+    /// prefer a [`VaultSnapshotHandle`] from [`md_vault_snapshot`].
+    scratch: Mutex<HashMap<std::thread::ThreadId, CString>>,
 }
 
 /// Opaque handle to an immutable [`VaultSnapshot`] for lock-free concurrent reads.
@@ -816,15 +819,25 @@ pub struct VaultSnapshotHandle {
 /// variable-length data. A bespoke buffer protocol for backlinks and outlines
 /// would be a lot of pointer arithmetic to save microseconds nobody can feel.
 impl VaultHandle {
+    fn new(service: VaultService) -> Self {
+        Self {
+            service,
+            scratch: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Serializes `value` into this thread's slot. The pointer addresses the
+    /// `CString`'s own heap buffer, which does not move when the map does, and
+    /// only this thread replaces this slot.
     fn serve<T: serde::Serialize>(&self, value: &T) -> *const c_char {
         let json = serde_json::to_string(value).unwrap_or_else(|_| "[]".to_string());
         let cstring = CString::new(json).unwrap_or_default();
-        let mut guard = self
-            .scratch
+        let pointer = cstring.as_ptr();
+        self.scratch
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = Some(cstring);
-        guard.as_ref().map_or(ptr::null(), |s| s.as_ptr())
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(std::thread::current().id(), cstring);
+        pointer
     }
 }
 
@@ -1177,10 +1190,7 @@ pub unsafe extern "C" fn md_vault_clone(handle: *const VaultHandle) -> *mut Vaul
     };
     let snapshot = handle.service.snapshot();
     let clone = Vault::from_snapshot(&snapshot);
-    Box::into_raw(Box::new(VaultHandle {
-        service: VaultService::from_vault(clone),
-        scratch: Mutex::new(None),
-    }))
+    Box::into_raw(Box::new(VaultHandle::new(VaultService::from_vault(clone))))
 }
 
 /// Reads at most `maximum_bytes + 1` positions from a promised C string.
@@ -1239,10 +1249,7 @@ pub unsafe extern "C" fn md_vault_open(path: *const c_char) -> *mut VaultHandle 
     if path.is_empty() || !std::path::Path::new(path).is_absolute() {
         return ptr::null_mut();
     }
-    Box::into_raw(Box::new(VaultHandle {
-        service: VaultService::open(path),
-        scratch: Mutex::new(None),
-    }))
+    Box::into_raw(Box::new(VaultHandle::new(VaultService::open(path))))
 }
 
 /// Releases a vault handle, stopping its background worker cleanly before
@@ -2105,6 +2112,18 @@ pub unsafe extern "C" fn md_highlight_supports(language: *const u8, language_len
 }
 
 #[cfg(test)]
+impl VaultHandle {
+    /// Whether `pointer` is a string this handle still owns.
+    fn still_serves(&self, pointer: *const c_char) -> bool {
+        self.scratch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .any(|served| served.as_ptr() == pointer)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::ffi::CStr;
@@ -2284,6 +2303,40 @@ mod tests {
     }
 
     // --- vault ---
+
+    #[test]
+    fn a_served_string_outlives_another_threads_query_on_the_same_handle() {
+        let root = std::env::temp_dir().join(format!("markdev-ffi-serve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create");
+        std::fs::write(root.join("A.md"), "# A\n\nLinks to [[B]] #tag\n").expect("write");
+        std::fs::write(root.join("B.md"), "# B\n").expect("write");
+        let path = CString::new(root.to_string_lossy().as_ref()).expect("path");
+        let handle = unsafe { md_vault_open(path.as_ptr()) };
+        assert!(!handle.is_null());
+
+        let mine = unsafe { md_vault_tags(handle) };
+        let expected = read(mine).expect("tags");
+        // Another thread's legacy query on the same handle, while this
+        // thread is still holding the pointer it was given.
+        let shared = handle as usize;
+        std::thread::spawn(move || {
+            let other = shared as *mut VaultHandle;
+            let b = CString::new("B.md").unwrap();
+            assert!(read(unsafe { md_vault_backlinks(other, b.as_ptr()) }).is_some());
+        })
+        .join()
+        .expect("other thread");
+
+        assert!(
+            unsafe { &*handle }.still_serves(mine),
+            "the first thread's answer was freed by the second thread's query"
+        );
+        assert_eq!(read(mine).as_deref(), Some(expected.as_str()));
+
+        unsafe { md_vault_free(handle) };
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn vault_queries_round_trip_as_json() {
