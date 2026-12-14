@@ -108,8 +108,14 @@ repository documentation before or alongside site updates.
 
 ### Deployment verification
 
-After DNS propagation and a successful Pages workflow run, verify the live
-endpoints:
+After every deployment (and on a daily schedule), `.github/workflows/pages.yml`
+runs `python3 tools/docs/verify_live_site.py` to confirm that the live domain
+still serves MarkDev over HTTPS and fails clearly if DNS or Pages routing drifts.
+You can also run the verifier or manual `curl` checks locally:
+
+```sh
+python3 tools/docs/verify_live_site.py --retries 1
+```
 
 ```sh
 curl -fsSI https://markdev.vbcr.dev/
