@@ -453,8 +453,14 @@ fn strict_gfm_renders_what_github_renders() {
 
     let readme = "---\ntitle: MarkDev\n---\n# MarkDev\n";
     let html = render_fragment(readme, &opts).unwrap().html;
-    assert!(!html.contains("<hr"), "frontmatter must not render as a rule: {html}");
-    assert!(!html.contains("title: MarkDev"), "frontmatter must not render as text: {html}");
+    assert!(
+        !html.contains("<hr"),
+        "frontmatter must not render as a rule: {html}"
+    );
+    assert!(
+        !html.contains("title: MarkDev"),
+        "frontmatter must not render as text: {html}"
+    );
     let parsed = parse_checked_with_extensions(readme, SyntaxExtensions::strict_gfm()).unwrap();
     assert!(parsed
         .blocks
@@ -587,7 +593,14 @@ fn link_reference_definition_scanner_supports_section_4_7_multiline_and_escapes(
 /// that is an abort, from a note line as ordinary as `[\é]: /url`.
 #[test]
 fn link_reference_labels_with_escaped_multibyte_characters_do_not_panic() {
-    let labels = ["\\é", "\\中文", "a\\😀b", "\\e\u{301}", "\\ß\\ü", "\\\u{a0}x"];
+    let labels = [
+        "\\é",
+        "\\中文",
+        "a\\😀b",
+        "\\e\u{301}",
+        "\\ß\\ü",
+        "\\\u{a0}x",
+    ];
     for label in labels {
         let source = format!("[{label}]: /url\n\n[{label}]\n");
         for extensions in [
@@ -603,17 +616,21 @@ fn link_reference_labels_with_escaped_multibyte_characters_do_not_panic() {
                 .collect();
             assert_eq!(defs.len(), 1, "{source:?}: {defs:?}");
             let units: Vec<u16> = source.encode_utf16().collect();
-            let slice = String::from_utf16_lossy(&units[defs[0].start as usize..defs[0].end as usize]);
+            let slice =
+                String::from_utf16_lossy(&units[defs[0].start as usize..defs[0].end as usize]);
             assert_eq!(slice, format!("[{label}]: /url\n"), "{source:?}");
         }
-        let html = render_fragment(&source, &commonmark_options()).unwrap().html;
+        let html = render_fragment(&source, &commonmark_options())
+            .unwrap()
+            .html;
         assert!(html.contains("href=\"/url\""), "{source:?}: {html}");
     }
 
     // Generated label-shaped lines over a multibyte-heavy alphabet: whatever
     // the scanner decides, it must decide it without panicking.
     let alphabet = [
-        "[", "]", "\\", ":", " ", "\n", "é", "中", "😀", "\u{301}", "a", "/", "\"", "(", ")", "<", ">",
+        "[", "]", "\\", ":", " ", "\n", "é", "中", "😀", "\u{301}", "a", "/", "\"", "(", ")", "<",
+        ">",
     ];
     let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
     for _ in 0..3000 {

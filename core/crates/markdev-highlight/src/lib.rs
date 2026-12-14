@@ -794,9 +794,9 @@ mod injection_tests {
         let spans = highlight_bytes_checked("markdown", md).expect("markdown highlight");
         let fn_at = md.find("fn main").expect("fixture");
         assert!(
-            spans
-                .iter()
-                .any(|s| s.start <= fn_at && fn_at + 2 <= s.end && s.kind == HighlightKind::Keyword),
+            spans.iter().any(|s| s.start <= fn_at
+                && fn_at + 2 <= s.end
+                && s.kind == HighlightKind::Keyword),
             "{spans:?}"
         );
     }
