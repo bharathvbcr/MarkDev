@@ -172,10 +172,20 @@ def validate_release_manifest(manifest):
     if not isinstance(published["notarized"], bool):
         raise MetadataError("published.notarized must be a boolean")
 
-    expected_archive = f"MarkDev-{pub_version}-macos.zip"
+    zip_archive = f"MarkDev-{pub_version}-macos.zip"
+    dmg_archive = f"MarkDev-{pub_version}-macos.dmg"
+    if published["archive"] == dmg_archive:
+        # Only the notarize job produces a DMG, and only with a Developer ID.
+        if not (published["signature"] == "developer-id" and published["hardened_runtime"] and published["notarized"]):
+            raise MetadataError(
+                "published.archive may be a DMG only for a Developer ID signed, hardened, notarized release"
+            )
+        expected_archive = dmg_archive
+    else:
+        expected_archive = zip_archive
     if published["archive"] != expected_archive:
         raise MetadataError(
-            f"published.archive must be {expected_archive!r}, got {published['archive']!r}"
+            f"published.archive must be {zip_archive!r} or a notarized {dmg_archive!r}, got {published['archive']!r}"
         )
     expected_release_url = f"{RELEASES_BASE_URL}/tag/{published['tag']}"
     if published["release_url"] != expected_release_url:

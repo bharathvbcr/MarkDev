@@ -1069,6 +1069,50 @@ def asset_paths(tag, directory=None):
     return [root / (stem + suffix) for suffix in ASSET_SUFFIXES]
 
 
+NOTARIZED_ASSET_ROOT = Path("dist-notarized")
+MAX_RELEASE_CASK_BYTES = 64 * 1024
+
+
+def notarized_asset_names(tag):
+    stem = asset_stem(tag)
+    return (f"{stem}.dmg", f"{stem}.dmg.sha256", "markdev.rb")
+
+
+def notarized_asset_paths(tag, directory=None):
+    """The notarize job's DMG, checksum, and cask, or [] when that job did not run.
+
+    The workflow downloads them into dist-notarized only after notarize succeeded,
+    so a directory that is present must hold exactly these files, and they must
+    agree: a release must never carry a checksum or a cask for some other DMG.
+    """
+    names = notarized_asset_names(tag)
+    root = NOTARIZED_ASSET_ROOT if directory is None else Path(directory)
+    if not root.exists() and not root.is_symlink():
+        return []
+    if root.is_symlink() or not root.is_dir():
+        raise ReleaseError(f"notarized assets must be a real directory: {root}")
+    present = sorted(child.name for _, child in zip(range(len(names) + 1), root.iterdir()))
+    if present != sorted(names):
+        raise ReleaseError(f"notarized assets must be exactly {sorted(names)}, found {present}")
+    paths = [root / name for name in names]
+    for path in paths:
+        require_regular_file(path, "notarized release asset")
+    dmg, checksum, cask = paths
+    sha = digest(dmg)
+    if (checksum.stat().st_size > MAX_RELEASE_CHECKSUM_BYTES
+            or checksum.read_text(encoding="utf-8") != f"{sha}  {dmg.name}\n"):
+        raise ReleaseError(f"notarized checksum file does not match {dmg.name}")
+    if (cask.stat().st_size > MAX_RELEASE_CASK_BYTES
+            or f'sha256 "{sha}"' not in cask.read_text(encoding="utf-8")):
+        raise ReleaseError(f"Homebrew cask does not name the digest of {dmg.name}")
+    return paths
+
+
+def release_asset_paths(tag):
+    """Every asset a release carries: the staged generation, plus notarized assets when present."""
+    return asset_paths(tag) + notarized_asset_paths(tag)
+
+
 def _ensure_real_directory(path, mode=0o755):
     try:
         path.mkdir(mode=mode)
@@ -1626,7 +1670,7 @@ def draft(tag):
 
 def _draft_locked(tag):
     expected = _verify_assets_locked(tag)
-    paths = asset_paths(tag)
+    paths = release_asset_paths(tag)
     frozen_assets = asset_snapshot(paths)
     remote = run("git", "ls-remote", "origin", f"refs/tags/{tag}", f"refs/tags/{tag}^{{}}", timeout=120).stdout.splitlines()
     refs = dict(line.split()[::-1] for line in remote)
@@ -1661,7 +1705,7 @@ def publish(tag):
 
 def _publish_locked(tag):
     expected = _verify_assets_locked(tag)
-    paths = asset_paths(tag)
+    paths = release_asset_paths(tag)
     frozen_assets = asset_snapshot(paths)
     remote = run(
         "git", "ls-remote", "origin", f"refs/tags/{tag}", f"refs/tags/{tag}^{{}}", timeout=120
@@ -1700,7 +1744,14 @@ def sync_published(tag, manifest_path=None, published_at=None):
         raise ReleaseError(
             f"staged release manifest tag {staged.get('tag')!r} does not match {tag!r}"
         )
-    distribution = staged.get("distribution") or {}
+    notarized_assets = notarized_asset_paths(tag)
+    if notarized_assets:
+        # What the website links to is the notarized DMG, not the ad-hoc zip.
+        distribution = dict(NOTARIZED_DISTRIBUTION)
+        archive = notarized_assets[0].name
+    else:
+        distribution = staged.get("distribution") or {}
+        archive = staged.get("archive")
     effective_date = published_at or datetime.now(timezone.utc).date().isoformat()
     try:
         updated = release_metadata.sync_published_release(
@@ -1710,7 +1761,7 @@ def sync_published(tag, manifest_path=None, published_at=None):
             published_at=effective_date,
             architectures=staged["architectures"],
             minimum_macos=staged["minimum_macos"],
-            archive=staged["archive"],
+            archive=archive,
             signature=distribution.get("signature", "ad-hoc"),
             hardened_runtime=distribution.get("hardened_runtime", False),
             notarized=distribution.get("notarized", False),

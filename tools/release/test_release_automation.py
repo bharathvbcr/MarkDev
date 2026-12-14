@@ -1,6 +1,7 @@
 """Unit and contract tests for automated Release PRs, version metadata, and static site rendering."""
 
 from contextlib import contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -455,6 +456,141 @@ class ReleasePublishAndSyncTests(unittest.TestCase):
             self.assertIn(("gh", "release", "edit", "v0.1.0", "--draft=false", "--latest"), commands)
 
 
+def _write_notarized_assets(root, tag, cask_digest=None):
+    stem = release.asset_stem(tag)
+    directory = Path(root) / "dist-notarized"
+    directory.mkdir(parents=True)
+    dmg = directory / f"{stem}.dmg"
+    dmg.write_bytes(b"notarized-dmg-payload")
+    sha = hashlib.sha256(dmg.read_bytes()).hexdigest()
+    (directory / f"{stem}.dmg.sha256").write_text(f"{sha}  {dmg.name}\n", encoding="utf-8")
+    (directory / "markdev.rb").write_text(f'cask "markdev" do\n  sha256 "{cask_digest or sha}"\nend\n', encoding="utf-8")
+    return directory
+
+
+class NotarizedAssetTests(unittest.TestCase):
+    def test_no_notarized_directory_means_no_notarized_assets(self):
+        with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
+            self.assertEqual(release.notarized_asset_paths("v0.1.0"), [])
+
+    def test_notarized_assets_are_exact_and_agree_with_the_dmg(self):
+        with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
+            _write_notarized_assets(tmp, "v0.1.0")
+            names = [path.name for path in release.notarized_asset_paths("v0.1.0")]
+            self.assertEqual(names, ["MarkDev-0.1.0-macos.dmg", "MarkDev-0.1.0-macos.dmg.sha256", "markdev.rb"])
+
+            (Path(tmp) / "dist-notarized/appcast.xml").write_text("<rss/>", encoding="utf-8")
+            with self.assertRaisesRegex(release.ReleaseError, "exactly"):
+                release.notarized_asset_paths("v0.1.0")
+
+        with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
+            _write_notarized_assets(tmp, "v0.1.0", cask_digest="0" * 64)
+            with self.assertRaisesRegex(release.ReleaseError, "cask"):
+                release.notarized_asset_paths("v0.1.0")
+
+        with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
+            directory = _write_notarized_assets(tmp, "v0.1.0")
+            (directory / "MarkDev-0.1.0-macos.dmg.sha256").write_text(f"{'0' * 64}  MarkDev-0.1.0-macos.dmg\n", encoding="utf-8")
+            with self.assertRaisesRegex(release.ReleaseError, "checksum"):
+                release.notarized_asset_paths("v0.1.0")
+
+    def test_publish_refuses_a_release_missing_its_notarized_assets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            asset_dir = root / "dist/MarkDev-0.1.0-macos"
+            asset_dir.mkdir(parents=True)
+            staged = [asset_dir / f"MarkDev-0.1.0-macos{suffix}" for suffix in release.ASSET_SUFFIXES]
+            for path in staged:
+                path.write_bytes(b"payload")
+            _write_notarized_assets(root, "v0.1.0")
+            with chdir(root):
+                notarized = release.notarized_asset_paths("v0.1.0")
+                staged_only = release.asset_snapshot(staged)
+                everything = release.asset_snapshot(staged + notarized)
+
+            def remote(snapshot):
+                return [
+                    {"name": name, "size": info["size"], "digest": info["digest"], "state": "uploaded"}
+                    for name, info in snapshot.items()
+                ]
+
+            def fake_run(*args, **_kwargs):
+                if args[:2] == ("git", "ls-remote"):
+                    return subprocess.CompletedProcess(args, 0, f"{'1' * 40}\trefs/tags/v0.1.0^{{}}\n", "")
+                if args[:3] == ("gh", "release", "edit"):
+                    return subprocess.CompletedProcess(args, 0, "", "")
+                if args[:3] == ("gh", "release", "view"):
+                    return subprocess.CompletedProcess(args, 0, json.dumps({"tagName": "v0.1.0", "isDraft": False, "url": "u"}), "")
+                raise AssertionError(f"unexpected command: {args}")
+
+            verified = {"tag": "v0.1.0", "version": "0.1.0", "build": "12", "commit": "1" * 40}
+            for snapshot, should_publish in ((staged_only, False), (everything, True)):
+                with self.subTest(remote=sorted(snapshot)), chdir(root), \
+                    mock.patch.object(release, "_verify_assets_locked", return_value=verified), \
+                    mock.patch.object(release, "release_view", return_value={"tagName": "v0.1.0", "isDraft": True, "assets": remote(snapshot), "url": "d"}), \
+                    mock.patch.object(release, "run", side_effect=fake_run):
+                    if should_publish:
+                        self.assertFalse(release._publish_locked("v0.1.0")["isDraft"])
+                    else:
+                        with self.assertRaisesRegex(release.ReleaseError, "missing required assets"):
+                            release._publish_locked("v0.1.0")
+
+    def test_sync_published_records_the_notarized_dmg(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _create_fixture_repo(Path(tmp))
+            (root / "fix.txt").write_text("fix\n", encoding="utf-8")
+            _git(root, "add", "fix.txt")
+            _git(root, "commit", "-m", "fix(editor): stabilize caret scroll")
+            tag = release_prep.prepare_release(root, bump="patch")["tag"]
+            version = tag[1:]
+            staged_dir = root / f"dist/MarkDev-{version}-macos"
+            staged_dir.mkdir(parents=True)
+            (staged_dir / f"MarkDev-{version}-macos.json").write_text(
+                json.dumps({
+                    "tag": tag,
+                    "version": version,
+                    "build": "12",
+                    "commit": "0" * 40,
+                    "architectures": ["arm64", "x86_64"],
+                    "minimum_macos": release.RELEASE_MINIMUM_MACOS,
+                    "distribution": dict(release.AUTOMATED_DISTRIBUTION),
+                    "archive": f"MarkDev-{version}-macos.zip",
+                    "sha256": "a" * 64,
+                }),
+                encoding="utf-8",
+            )
+            _write_notarized_assets(root, tag)
+
+            with chdir(root):
+                updated = release.sync_published(tag, published_at="2026-12-13")
+
+            published = updated["published"]
+            self.assertEqual(published["archive"], f"MarkDev-{version}-macos.dmg")
+            self.assertEqual(published["signature"], "developer-id")
+            self.assertTrue(published["hardened_runtime"])
+            self.assertTrue(published["notarized"])
+            self.assertTrue(published["download_url"].endswith(f"/{tag}/MarkDev-{version}-macos.dmg"))
+            release_metadata.validate_repository_consistency(root)
+            index_html = (root / "website/index.html").read_text(encoding="utf-8")
+            self.assertIn("It is Developer ID signed and notarized.", index_html)
+
+    def test_manifest_admits_a_dmg_only_for_a_notarized_developer_id_release(self):
+        manifest = json.loads((REPO / "release-manifest.json").read_text(encoding="utf-8"))
+        version = manifest["published"]["version"]
+        tag = manifest["published"]["tag"]
+        manifest["published"].update({
+            "archive": f"MarkDev-{version}-macos.dmg",
+            "download_url": f"{release_metadata.RELEASES_BASE_URL}/download/{tag}/MarkDev-{version}-macos.dmg",
+            "signature": "developer-id",
+            "hardened_runtime": True,
+            "notarized": True,
+        })
+        release_metadata.validate_release_manifest(manifest)
+        manifest["published"].update({"signature": "ad-hoc", "hardened_runtime": False, "notarized": False})
+        with self.assertRaisesRegex(release_metadata.MetadataError, "DMG"):
+            release_metadata.validate_release_manifest(manifest)
+
+
 class WorkflowAndDocsContractTests(unittest.TestCase):
     def test_release_workflows_isolate_write_permissions_and_app_tokens(self):
         release_yml = (REPO / ".github/workflows/release.yml").read_text(encoding="utf-8")
@@ -496,6 +632,25 @@ class WorkflowAndDocsContractTests(unittest.TestCase):
         self.assertNotIn("||", expr)
         self.assertNotIn("labels", expr)
         self.assertIn("release_prep.py verify-tag-target", job.group("body"))
+
+    def test_notarized_assets_reach_publish_and_sync_website(self):
+        release_yml = (REPO / ".github/workflows/release.yml").read_text(encoding="utf-8")
+
+        def job(name):
+            match = re.search(rf"(?ms)^  {re.escape(name)}:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)", release_yml)
+            self.assertIsNotNone(match, name)
+            return match.group("body")
+
+        notarize = job("notarize")
+        self.assertIn("name: notarized-assets-${{ github.ref_name }}", notarize)
+        self.assertRegex(notarize, r"(?m)^          path: notarized-assets/$")
+        for name in ("publish", "sync-website"):
+            with self.subTest(job=name):
+                body = job(name)
+                self.assertIn("notarize", re.search(r"(?m)^    needs: (.*)$", body).group(1))
+                self.assertIn("needs.notarize.result == 'success'", body)
+                self.assertIn("name: notarized-assets-${{ github.ref_name }}", body)
+                self.assertIn("path: dist-notarized", body)
 
     def test_no_references_to_the_unreleased_tag_in_release_docs(self):
         self.assertEqual(release_metadata.unreleased_tag_reference_errors(REPO), [])
