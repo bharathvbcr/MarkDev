@@ -211,3 +211,107 @@ public struct BlockDescriptor: Sendable, Equatable {
         kind == .table ? Int(data) : nil
     }
 }
+
+/// Composable bitflags selecting which non-GFM Markdown syntax extensions are active.
+///
+/// Raw bit positions mirror `SyntaxExtensions` in
+/// `core/crates/markdev-md/src/extensions.rs` and `MDSYNTAX_EXT_*` in
+/// `core/include/markdev.h`.
+public struct MarkdownSyntaxExtensions: OptionSet, Sendable, Hashable {
+    public let rawValue: UInt16
+
+    public init(rawValue: UInt16) {
+        self.rawValue = rawValue
+    }
+
+    /// `[[wikilink]]`, `[[note|alias]]`, and `![[embed]]` syntax.
+    public static let wikilinks = Self(rawValue: 1 << 0)
+    /// Obsidian `%%comment%%` spans.
+    public static let comments = Self(rawValue: 1 << 1)
+    /// Trailing `^block-id` anchors.
+    public static let blockIDs = Self(rawValue: 1 << 2)
+    /// Inline footnotes written as `^[text]`.
+    public static let inlineFootnotes = Self(rawValue: 1 << 3)
+    /// Inline `#tag` and `#nested/tag` pills.
+    public static let tags = Self(rawValue: 1 << 4)
+    /// Inline and cross-run `==highlight==` spans.
+    public static let highlights = Self(rawValue: 1 << 5)
+    /// Non-standard single-character task statuses such as `- [/]`.
+    public static let customTasks = Self(rawValue: 1 << 6)
+    /// Obsidian image display size suffixes (`![alt|300](img.png)`).
+    public static let imageSizeSyntax = Self(rawValue: 1 << 7)
+    /// Extended Obsidian callouts (extra types, custom titles, and `+`/`-` folding).
+    public static let obsidianCallouts = Self(rawValue: 1 << 8)
+
+    /// Portable CommonMark + GFM with zero Obsidian rewrites.
+    public static let strictGFM: Self = []
+    /// Full Obsidian-compatible vault dialect.
+    public static let obsidianVault: Self = [
+        .wikilinks,
+        .comments,
+        .blockIDs,
+        .inlineFootnotes,
+        .tags,
+        .highlights,
+        .customTasks,
+        .imageSizeSyntax,
+        .obsidianCallouts,
+    ]
+}
+
+/// Which local files HTML export or vault detection may inspect.
+///
+/// Raw values mirror `MDFILE_ACCESS_*` in `core/include/markdev.h`.
+public enum MarkdownFileAccess: UInt8, Sendable, Equatable, Hashable {
+    case unrestricted = 0
+    case vault = 1
+    case none = 2
+}
+
+/// How Markdown syntax extensions are chosen for parsing, preview, and export.
+///
+/// Mirrors `DialectPolicy` in `core/crates/markdev-html/src/lib.rs`.
+public enum MarkdownDialectPolicy: Sendable, Equatable, Hashable {
+    /// Always use the given ``MarkdownSyntaxExtensions`` bitflags.
+    case explicit(MarkdownSyntaxExtensions)
+    /// Enable ``MarkdownSyntaxExtensions/obsidianVault`` only when `vaultRoot`
+    /// directly contains a `.obsidian` directory (bounded, never walking above
+    /// `vaultRoot`); otherwise fall back to ``MarkdownSyntaxExtensions/strictGFM``.
+    case autoDetectVault
+
+    public static let strictGFM: Self = .explicit(.strictGFM)
+    public static let obsidianVault: Self = .explicit(.obsidianVault)
+
+    /// Resolves this policy into concrete extension flags using the shared Rust
+    /// bounded `.obsidian` vault detector.
+    public func resolve(
+        vaultRoot: URL?,
+        fileAccess: MarkdownFileAccess = .unrestricted
+    ) -> MarkdownSyntaxExtensions {
+        switch self {
+        case .explicit(let extensions):
+            return extensions
+        case .autoDetectVault:
+            #if canImport(CMarkDev)
+                return MarkDevCore.detectObsidianVault(vaultRoot: vaultRoot, fileAccess: fileAccess)
+                    ? .obsidianVault : .strictGFM
+            #else
+                return .strictGFM
+            #endif
+        }
+    }
+
+    var cDialectMode: UInt8 {
+        switch self {
+        case .explicit: 0
+        case .autoDetectVault: 1
+        }
+    }
+
+    var cExtensions: UInt16 {
+        switch self {
+        case .explicit(let extensions): extensions.rawValue
+        case .autoDetectVault: 0
+        }
+    }
+}

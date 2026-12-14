@@ -2,7 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
-use markdev::site::{export_site, SiteExportError};
+use markdev::html::{DialectPolicy, SyntaxExtensions};
+use markdev::site::{export_site, SiteExportError, SiteExportOptions};
 
 struct Scratch(PathBuf);
 
@@ -62,7 +63,7 @@ fn every_note_becomes_a_page_linked_to_the_others() {
     vault.write(".trash/Old.md", b"hidden");
     let out = vault.0.join("_site");
 
-    let report = export_site(&vault.0, &out).unwrap();
+    let report = export_site(&vault.0, &out, &SiteExportOptions::default()).unwrap();
     assert_eq!(report.pages, 3, "{report:?}");
     assert!(report.skipped.is_empty());
     assert!(!report.truncated);
@@ -102,7 +103,7 @@ fn the_site_cannot_overwrite_the_vault() {
     let vault = Scratch::new("self");
     vault.write("Note.md", b"x");
     assert_eq!(
-        export_site(&vault.0, &vault.0),
+        export_site(&vault.0, &vault.0, &SiteExportOptions::default()),
         Err(SiteExportError::OutputIsVault)
     );
 }
@@ -112,9 +113,9 @@ fn a_second_export_replaces_pages_in_place() {
     let vault = Scratch::new("again");
     vault.write("Note.md", b"First");
     let out = vault.0.join("site");
-    export_site(&vault.0, &out).unwrap();
+    export_site(&vault.0, &out, &SiteExportOptions::default()).unwrap();
     vault.write("Note.md", b"Second");
-    let report = export_site(&vault.0, &out).unwrap();
+    let report = export_site(&vault.0, &out, &SiteExportOptions::default()).unwrap();
     assert_eq!(report.pages, 1);
     let page = read(&out.join("Note.html"));
     assert!(page.contains("Second") && !page.contains("First"));
@@ -169,7 +170,7 @@ fn site_export_confines_reads_to_vault_root_and_does_not_embed_outside_files() {
     vault.write("Note.md", note_content.as_bytes());
 
     let out = scratch.0.join("site");
-    let report = export_site(&vault.0, &out).unwrap();
+    let report = export_site(&vault.0, &out, &SiteExportOptions::default()).unwrap();
     assert_eq!(report.pages, 2);
 
     let html = read(&out.join("Note.html"));
@@ -258,7 +259,7 @@ fn site_export_wraps_linked_svgs_in_csp_protected_html_pages() {
     );
 
     let out = scratch.0.join("site");
-    let report = export_site(&vault.0, &out).unwrap();
+    let report = export_site(&vault.0, &out, &SiteExportOptions::default()).unwrap();
     assert_eq!(report.pages, 1);
 
     let home = read(&out.join("Home.html"));
@@ -329,7 +330,7 @@ fn vault_site_export_renders_mermaid_as_inline_svg_with_source_disclosure() {
     );
 
     let out = scratch.0.join("site");
-    let report = export_site(&vault.0, &out).unwrap();
+    let report = export_site(&vault.0, &out, &SiteExportOptions::default()).unwrap();
     assert_eq!(report.pages, 1);
 
     let html = read(&out.join("Architecture.html"));
@@ -343,7 +344,7 @@ fn vault_site_export_renders_mermaid_as_inline_svg_with_source_disclosure() {
 #[test]
 fn site_export_preserves_index_md_bundles_assets_and_emits_nav_backlinks_search_and_discovery() {
     use markdev::site::{
-        export_site_with_options, render_site_preview_page, SiteExportOptions, SiteHomePage,
+        export_site, render_site_preview_page, SiteExportOptions, SiteHomePage,
     };
 
     let scratch = Scratch::new("full-site");
@@ -385,7 +386,7 @@ fn site_export_preserves_index_md_bundles_assets_and_emits_nav_backlinks_search_
         ..Default::default()
     };
 
-    let report = export_site_with_options(&vault.0, &out, &opts).unwrap();
+    let report = export_site(&vault.0, &out, &opts).unwrap();
     assert_eq!(report.pages, 3);
     assert_eq!(report.copied_assets, 2);
     assert!(report.skipped.is_empty());
@@ -551,7 +552,7 @@ fn site_export_copies_pdf_audio_and_video_attachments_but_never_a_symlink_escapi
     }
 
     let out = scratch.0.join("site");
-    let report = export_site(&vault.0, &out).unwrap();
+    let report = export_site(&vault.0, &out, &SiteExportOptions::default()).unwrap();
     assert_eq!(report.pages, 2);
     assert_eq!(
         report.copied_assets, 3,
@@ -706,7 +707,7 @@ fn write_golden_vault(vault: &Path) {
 /// change: `MARKDEV_BLESS_SITE_GOLDEN=1 cargo test --test site_export`.
 #[test]
 fn site_export_of_a_moderate_vault_matches_the_golden_fingerprint() {
-    use markdev::site::{export_site_with_options, SiteExportOptions, SiteHomePage};
+    use markdev::site::{export_site, SiteExportOptions, SiteHomePage};
 
     let scratch = Scratch::new("golden");
     let vault = scratch.0.join("Golden Vault");
@@ -725,7 +726,7 @@ fn site_export_of_a_moderate_vault_matches_the_golden_fingerprint() {
             search: true,
             ..Default::default()
         };
-        let report = export_site_with_options(&vault, &out, &options).unwrap();
+        let report = export_site(&vault, &out, &options).unwrap();
         assert!(report.skipped.is_empty(), "{label}: {:?}", report.skipped);
         actual.push(format!(
             "[{label}] pages={} assets={}",
@@ -745,4 +746,59 @@ fn site_export_of_a_moderate_vault_matches_the_golden_fingerprint() {
         actual, expected,
         "site output drifted from the golden fingerprint"
     );
+}
+
+#[test]
+fn site_export_default_auto_detects_obsidian_vs_strict_gfm_without_climbing() {
+    let scratch = Scratch::new("dialect-auto");
+    let outer = scratch.0.join("outer_obsidian");
+    let plain_child = outer.join("plain_docs");
+    std::fs::create_dir_all(outer.join(".obsidian")).unwrap();
+    std::fs::create_dir_all(&plain_child).unwrap();
+
+    let probe = b"Keep %%hidden%% and ==hi== and #tag and [[Wiki]].\n";
+    std::fs::write(plain_child.join("README.md"), probe).unwrap();
+
+    // Default SiteExportOptions uses AutoDetectVault and does NOT climb to `outer/.obsidian`.
+    let out_strict = scratch.0.join("site_strict");
+    let report = export_site(&plain_child, &out_strict, &SiteExportOptions::default()).unwrap();
+    assert_eq!(report.pages, 1);
+    let strict_html = read(&out_strict.join("README.html"));
+    assert!(strict_html.contains("%%hidden%%"), "{strict_html}");
+    assert!(strict_html.contains("==hi=="), "{strict_html}");
+    assert!(!strict_html.contains("<mark>"), "{strict_html}");
+    assert!(!strict_html.contains("class=\"tag\""), "{strict_html}");
+    assert!(strict_html.contains("[[Wiki]]"), "{strict_html}");
+
+    // Explicit Obsidian override enables Obsidian extensions even without `.obsidian`.
+    let out_explicit_obsidian = scratch.0.join("site_explicit_obsidian");
+    export_site(
+        &plain_child,
+        &out_explicit_obsidian,
+        &SiteExportOptions {
+            dialect_policy: DialectPolicy::Explicit(SyntaxExtensions::obsidian_vault()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let obsidian_html = read(&out_explicit_obsidian.join("README.html"));
+    assert!(!obsidian_html.contains("%%hidden%%"), "{obsidian_html}");
+    assert!(obsidian_html.contains("<mark>hi</mark>"), "{obsidian_html}");
+    assert!(obsidian_html.contains("class=\"tag\""), "{obsidian_html}");
+
+    // Explicit strict GFM override suppresses Obsidian extensions even inside a `.obsidian` vault.
+    std::fs::write(outer.join("Note.md"), probe).unwrap();
+    let out_explicit_strict = scratch.0.join("site_explicit_strict");
+    export_site(
+        &outer,
+        &out_explicit_strict,
+        &SiteExportOptions {
+            dialect_policy: DialectPolicy::Explicit(SyntaxExtensions::strict_gfm()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let forced_strict = read(&out_explicit_strict.join("Note.html"));
+    assert!(forced_strict.contains("%%hidden%%"), "{forced_strict}");
+    assert!(!forced_strict.contains("<mark>"), "{forced_strict}");
 }

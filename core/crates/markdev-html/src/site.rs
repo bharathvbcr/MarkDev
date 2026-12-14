@@ -18,8 +18,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     build_document_prefix, build_theme_and_print_css, encode_path_component, escape_html_text,
-    render_site_body, render_svg_wrapper_page, svg, svg_wrapper_output_path, ExportOptions,
-    ExportTheme, FileAccess, LinkBase, SiteLayout, DOCUMENT_MIDDLE, MAX_SOURCE_BYTES,
+    render_site_body, render_svg_wrapper_page, svg, svg_wrapper_output_path, DialectPolicy,
+    ExportOptions, ExportTheme, FileAccess, LinkBase, SiteLayout, SyntaxExtensions,
+    DOCUMENT_MIDDLE, MAX_SOURCE_BYTES,
 };
 
 /// Most notes one site export renders.
@@ -48,7 +49,8 @@ pub enum SiteHomePage {
     RedirectToReadme,
 }
 
-/// Configuration for [`export_site_with_options`] and [`render_site_preview_page`].
+/// Configuration for [`export_site`] and [`render_site_preview_page`].
+/// cbindgen:ignore
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SiteExportOptions {
@@ -77,6 +79,12 @@ pub struct SiteExportOptions {
     pub llms_txt: bool,
     /// Emit `rss.xml` at site root.
     pub rss: bool,
+    /// How Markdown syntax extensions are selected for exported notes.
+    /// Defaults to [`DialectPolicy::AutoDetectVault`], enabling Obsidian
+    /// extensions only when `vault_root` directly contains `.obsidian` and
+    /// falling back to [`SyntaxExtensions::strict_gfm()`] otherwise.
+    #[serde(skip)]
+    pub dialect_policy: DialectPolicy,
 }
 
 impl Default for SiteExportOptions {
@@ -94,6 +102,7 @@ impl Default for SiteExportOptions {
             robots: true,
             llms_txt: true,
             rss: true,
+            dialect_policy: DialectPolicy::AutoDetectVault,
         }
     }
 }
@@ -213,16 +222,11 @@ struct SearchEntry {
     body: String,
 }
 
-/// Renders every note under `vault_root` into `output_root` with default options.
+/// Renders every note under `vault_root` into `output_root`.
 ///
 /// `output_root` is created if needed. It may sit inside the vault (its own
 /// pages are then skipped when collecting notes) but must not be the vault.
-pub fn export_site(vault_root: &Path, output_root: &Path) -> Result<SiteReport, SiteExportError> {
-    export_site_with_options(vault_root, output_root, &SiteExportOptions::default())
-}
-
-/// Renders every note under `vault_root` into `output_root` using `options`.
-pub fn export_site_with_options(
+pub fn export_site(
     vault_root: &Path,
     output_root: &Path,
     options: &SiteExportOptions,
@@ -314,6 +318,7 @@ pub fn export_site_with_options(
             max_embedded_bytes: None,
             theme: options.theme,
             copy_assets: options.copy_assets,
+            dialect_policy: options.dialect_policy,
             ..Default::default()
         };
         let body = match render_site_body(&source, &export_opts) {
@@ -483,6 +488,8 @@ pub fn export_site_with_options(
             let index_opts = ExportOptions {
                 remote_media: options.remote_media,
                 theme: options.theme,
+                dialect_policy: DialectPolicy::Explicit(SyntaxExtensions::strict_gfm()),
+                file_access: FileAccess::None,
                 ..Default::default()
             };
             let index_body = render_site_body(&index_md, &index_opts)
@@ -687,6 +694,7 @@ pub fn render_site_preview_page(
             max_embedded_bytes: Some(2 * 1_048_576),
             theme: options.theme,
             copy_assets: options.copy_assets,
+            dialect_policy: options.dialect_policy,
             ..Default::default()
         };
         let body = render_site_body(&source, &export_opts)
@@ -736,6 +744,8 @@ pub fn render_site_preview_page(
         let index_opts = ExportOptions {
             remote_media: options.remote_media,
             theme: options.theme,
+            dialect_policy: DialectPolicy::Explicit(SyntaxExtensions::strict_gfm()),
+            file_access: FileAccess::None,
             ..Default::default()
         };
         let body = render_site_body(&index_md, &index_opts)

@@ -1,0 +1,150 @@
+[
+  {
+    "id": "gfm_table_and_strikethrough",
+    "category": "gfm",
+    "markdown": "Old ~~value~~ table:\n\n| Left | Center | Right |\n|:-----|:------:|------:|\n| a | b | c |\n",
+    "incremental_edits": [
+      {
+        "utf16_start": 0,
+        "utf16_length": 3,
+        "replacement": "New"
+      }
+    ],
+    "strict_gfm": {
+      "span_kind_counts": {
+        "strikethrough": 1
+      },
+      "block_kind_counts": {
+        "paragraph": 1,
+        "table": 1,
+        "tableHead": 1,
+        "tableRow": 1,
+        "tableCell": 6
+      },
+      "html_contains": [
+        "<del>value</del>",
+        "<table>",
+        "<thead>",
+        "<tbody>"
+      ],
+      "html_excludes": [
+        "<mark>"
+      ]
+    },
+    "obsidian_vault": {
+      "span_kind_counts": {
+        "strikethrough": 1
+      },
+      "block_kind_counts": {
+        "paragraph": 1,
+        "table": 1,
+        "tableHead": 1,
+        "tableRow": 1,
+        "tableCell": 6
+      },
+      "html_contains": [
+        "<del>value</del>",
+        "<table>",
+        "<thead>",
+        "<tbody>"
+      ],
+      "html_excludes": [
+        "<mark>"
+      ]
+    }
+  },
+  {
+    "id": "gfm_standard_tasks_and_footnotes",
+    "category": "gfm",
+    "markdown": "Ref[^1].\n\n- [ ] open\n- [x] done\n\n[^1]: Footnote body.\n",
+    "incremental_edits": [
+      {
+        "utf16_start": 16,
+        "utf16_length": 4,
+        "replacement": "todo"
+      }
+    ],
+    "strict_gfm": {
+      "span_kind_counts": {
+        "footnoteReference": 2,
+        "taskMarker": 2
+      },
+      "block_kind_counts": {
+        "paragraph": 2,
+        "list": 1,
+        "listItem": 2,
+        "footnoteDefinition": 1
+      },
+      "html_contains": [
+        "type=\"checkbox\"",
+        "checked=\"\"",
+        "Footnote body."
+      ],
+      "html_excludes": [
+        "data-task=\"/\"",
+        "markdev-inline-1"
+      ]
+    },
+    "obsidian_vault": {
+      "span_kind_counts": {
+        "footnoteReference": 2,
+        "taskMarker": 2
+      },
+      "block_kind_counts": {
+        "paragraph": 2,
+        "list": 1,
+        "listItem": 2,
+        "footnoteDefinition": 1
+      },
+      "html_contains": [
+        "type=\"checkbox\"",
+        "checked=\"\"",
+        "Footnote body."
+      ],
+      "html_excludes": [
+        "data-task=\"/\"",
+        "markdev-inline-1"
+      ]
+    }
+  },
+  {
+    "id": "gfm_alerts",
+    "category": "gfm",
+    "markdown": "> [!NOTE]\n> Standard GFM alert.\n\n> [!WARNING]\n> Watch out.\n",
+    "incremental_edits": [
+      {
+        "utf16_start": 29,
+        "utf16_length": 0,
+        "replacement": "!"
+      }
+    ],
+    "strict_gfm": {
+      "span_kind_counts": {},
+      "block_kind_counts": {
+        "callout": 2,
+        "paragraph": 2
+      },
+      "html_contains": [
+        "data-callout=\"note\"",
+        "data-callout=\"warning\""
+      ],
+      "html_excludes": [
+        "<details"
+      ]
+    },
+    "obsidian_vault": {
+      "span_kind_counts": {},
+      "block_kind_counts": {
+        "callout": 2,
+        "paragraph": 2
+      },
+      "html_contains": [
+        "data-callout=\"note\"",
+        "data-callout=\"warning\""
+      ],
+      "html_excludes": [
+        "<details"
+      ]
+    }
+  }
+]

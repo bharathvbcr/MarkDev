@@ -1,6 +1,9 @@
 use std::path::PathBuf;
 
-use markdev::ffi::{md_html_bytes, md_html_free, md_html_render, md_html_render_with_base};
+use markdev::ffi::{
+    md_html_bytes, md_html_free, md_html_render, HTMLRenderOptions, DIALECT_MODE_EXPLICIT,
+    FILE_ACCESS_UNRESTRICTED, SYNTAX_EXT_OBSIDIAN_VAULT,
+};
 use markdev::html::{
     render_document, render_document_with_options, slugify, sniff_image, ExportOptions,
     HTMLExportError, LinkBase, MAX_EMBEDDED_IMAGE_BYTES, MAX_SOURCE_BYTES, MAX_TITLE_BYTES,
@@ -101,8 +104,15 @@ fn an_unbounded_title_cannot_expand_the_export_without_limit() {
 fn ffi_returns_length_delimited_utf8_and_rejects_invalid_input() {
     let source = "# FFI 🧪";
     let title = "Bridge";
-    let handle =
-        unsafe { md_html_render(source.as_ptr(), source.len(), title.as_ptr(), title.len()) };
+    let handle = unsafe {
+        md_html_render(
+            source.as_ptr(),
+            source.len(),
+            title.as_ptr(),
+            title.len(),
+            std::ptr::null(),
+        )
+    };
     assert!(!handle.is_null());
 
     let mut count = 0;
@@ -115,7 +125,15 @@ fn ffi_returns_length_delimited_utf8_and_rejects_invalid_input() {
     unsafe { md_html_free(handle) };
 
     let invalid = [0xff_u8];
-    let rejected = unsafe { md_html_render(invalid.as_ptr(), invalid.len(), std::ptr::null(), 0) };
+    let rejected = unsafe {
+        md_html_render(
+            invalid.as_ptr(),
+            invalid.len(),
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+        )
+    };
     assert!(rejected.is_null());
 }
 
@@ -340,18 +358,25 @@ fn ffi_with_base_embeds_images_and_empty_base_matches_plain_render() {
     let base = scratch.0.to_str().unwrap();
 
     let render = |base: &str| unsafe {
-        let handle = md_html_render_with_base(
+        let opts = HTMLRenderOptions {
+            base: base.as_ptr(),
+            base_len: base.len(),
+            vault: std::ptr::null(),
+            vault_len: 0,
+            output: std::ptr::null(),
+            output_len: 0,
+            extensions: SYNTAX_EXT_OBSIDIAN_VAULT,
+            dialect_mode: DIALECT_MODE_EXPLICIT,
+            file_access: FILE_ACCESS_UNRESTRICTED,
+            file_urls: false,
+            _reserved: [0, 0, 0],
+        };
+        let handle = md_html_render(
             source.as_ptr(),
             source.len(),
             title.as_ptr(),
             title.len(),
-            base.as_ptr(),
-            base.len(),
-            std::ptr::null(),
-            0,
-            std::ptr::null(),
-            0,
-            false,
+            &opts,
         );
         assert!(!handle.is_null());
         let mut count = 0;
@@ -367,19 +392,26 @@ fn ffi_with_base_embeds_images_and_empty_base_matches_plain_render() {
     assert_eq!(render(""), render_document(source, title).unwrap());
 
     let invalid = [0xff_u8];
+    let bad_opts = HTMLRenderOptions {
+        base: invalid.as_ptr(),
+        base_len: invalid.len(),
+        vault: std::ptr::null(),
+        vault_len: 0,
+        output: std::ptr::null(),
+        output_len: 0,
+        extensions: SYNTAX_EXT_OBSIDIAN_VAULT,
+        dialect_mode: DIALECT_MODE_EXPLICIT,
+        file_access: FILE_ACCESS_UNRESTRICTED,
+        file_urls: false,
+        _reserved: [0, 0, 0],
+    };
     let rejected = unsafe {
-        md_html_render_with_base(
+        md_html_render(
             source.as_ptr(),
             source.len(),
             title.as_ptr(),
             title.len(),
-            invalid.as_ptr(),
-            invalid.len(),
-            std::ptr::null(),
-            0,
-            std::ptr::null(),
-            0,
-            false,
+            &bad_opts,
         )
     };
     assert!(rejected.is_null());

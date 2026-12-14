@@ -1,0 +1,165 @@
+[
+  {
+    "id": "cm_headings_and_emphasis",
+    "category": "commonmark",
+    "markdown": "# Heading One\n\nSome *italic*, **bold**, and `inline` text.\n\n---\n",
+    "incremental_edits": [
+      {
+        "utf16_start": 13,
+        "utf16_length": 0,
+        "replacement": "!"
+      },
+      {
+        "utf16_start": 20,
+        "utf16_length": 0,
+        "replacement": "extra "
+      }
+    ],
+    "strict_gfm": {
+      "span_kind_counts": {
+        "heading": 1,
+        "emphasis": 1,
+        "strong": 1,
+        "inlineCode": 1
+      },
+      "block_kind_counts": {
+        "heading": 1,
+        "paragraph": 1,
+        "rule": 1
+      },
+      "html_contains": [
+        "<h1 id=\"heading-one\">Heading One",
+        "<em>italic</em>",
+        "<strong>bold</strong>",
+        "<code>inline</code>",
+        "<hr"
+      ],
+      "html_excludes": [
+        "<mark>",
+        "class=\"tag\""
+      ]
+    },
+    "obsidian_vault": {
+      "span_kind_counts": {
+        "heading": 1,
+        "emphasis": 1,
+        "strong": 1,
+        "inlineCode": 1
+      },
+      "block_kind_counts": {
+        "heading": 1,
+        "paragraph": 1,
+        "rule": 1
+      },
+      "html_contains": [
+        "<h1 id=\"heading-one\">Heading One",
+        "<em>italic</em>",
+        "<strong>bold</strong>",
+        "<code>inline</code>",
+        "<hr"
+      ],
+      "html_excludes": [
+        "<mark>",
+        "class=\"tag\""
+      ]
+    }
+  },
+  {
+    "id": "cm_links_images_and_code_fence",
+    "category": "commonmark",
+    "markdown": "Visit [Example](https://example.com) and ![Logo](logo.png).\n\n```rust\nlet x = 1;\n```\n",
+    "incremental_edits": [
+      {
+        "utf16_start": 0,
+        "utf16_length": 5,
+        "replacement": "Open"
+      }
+    ],
+    "strict_gfm": {
+      "span_kind_counts": {
+        "link": 1,
+        "image": 1
+      },
+      "block_kind_counts": {
+        "paragraph": 1,
+        "codeBlock": 1
+      },
+      "html_contains": [
+        "href=\"https://example.com\"",
+        "alt=\"Logo\"",
+        "src=\"logo.png\"",
+        "<pre"
+      ],
+      "html_excludes": [
+        "width="
+      ]
+    },
+    "obsidian_vault": {
+      "span_kind_counts": {
+        "link": 1,
+        "image": 1
+      },
+      "block_kind_counts": {
+        "paragraph": 1,
+        "codeBlock": 1
+      },
+      "html_contains": [
+        "href=\"https://example.com\"",
+        "alt=\"Logo\"",
+        "src=\"logo.png\"",
+        "<pre"
+      ],
+      "html_excludes": [
+        "width="
+      ]
+    }
+  },
+  {
+    "id": "cm_blockquote_and_lists",
+    "category": "commonmark",
+    "markdown": "> Quoted line.\n\n- Alpha\n- Beta\n",
+    "incremental_edits": [
+      {
+        "utf16_start": 13,
+        "utf16_length": 0,
+        "replacement": "s"
+      }
+    ],
+    "strict_gfm": {
+      "span_kind_counts": {},
+      "block_kind_counts": {
+        "blockQuote": 1,
+        "paragraph": 1,
+        "list": 1,
+        "listItem": 2
+      },
+      "html_contains": [
+        "<blockquote>",
+        "<ul>",
+        "<li>Alpha</li>",
+        "<li>Beta</li>"
+      ],
+      "html_excludes": [
+        "data-callout="
+      ]
+    },
+    "obsidian_vault": {
+      "span_kind_counts": {},
+      "block_kind_counts": {
+        "blockQuote": 1,
+        "paragraph": 1,
+        "list": 1,
+        "listItem": 2
+      },
+      "html_contains": [
+        "<blockquote>",
+        "<ul>",
+        "<li>Alpha</li>",
+        "<li>Beta</li>"
+      ],
+      "html_excludes": [
+        "data-callout="
+      ]
+    }
+  }
+]

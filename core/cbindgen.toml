@@ -9,7 +9,14 @@ cpp_compat = true
 
 [export]
 prefix = "MD"
-include = ["StyleSpan", "SyntaxMarker", "BlockDescriptor"]
+include = [
+    "StyleSpan",
+    "SyntaxMarker",
+    "BlockDescriptor",
+    "ParseOptions",
+    "HTMLRenderOptions",
+    "SiteExportOptions",
+]
 
 [parse]
 # The FFI structs and every module's limits now live in the module crates.

@@ -222,7 +222,9 @@ final class MarkdownTextViewTests: XCTestCase {
     func testWikiLinksCarryTheirTargetAsALinkAttribute() {
         // The target rides in a `.link` attribute so AppKit supplies the
         // pointing-hand cursor and click routing.
-        let view = makeView("See [[Target|shown]] here.")
+        let view = MarkdownTextView.make()
+        view.dialectPolicy = .obsidianVault
+        view.setMarkdown("See [[Target|shown]] here.")
         guard let storage = view.textStorage else { return XCTFail("no storage") }
         let range = (view.markdown as NSString).range(of: "shown")
 

@@ -40,12 +40,28 @@ public final class IncrementalDocument {
     /// or UTF-16 range was outside MarkDev's bounded 32-bit contract.
     public private(set) var rejectedEdits = 0
 
+    /// The syntax extensions currently active for parsing and incremental reparsing.
+    public private(set) var extensions: MarkdownSyntaxExtensions
+
     #if canImport(CMarkDev)
         private var handle: OpaquePointer?
     #endif
 
-    public init(text: String) {
-        rebuild(from: text)
+    public init(text: String, extensions: MarkdownSyntaxExtensions = .obsidianVault) {
+        self.extensions = extensions
+        rebuild(from: text, extensions: extensions)
+    }
+
+    public convenience init(
+        text: String,
+        dialectPolicy: MarkdownDialectPolicy,
+        vaultRoot: URL? = nil,
+        fileAccess: MarkdownFileAccess = .unrestricted
+    ) {
+        self.init(
+            text: text,
+            extensions: dialectPolicy.resolve(vaultRoot: vaultRoot, fileAccess: fileAccess)
+        )
     }
 
     deinit {
@@ -146,7 +162,11 @@ public final class IncrementalDocument {
 
     /// Discards the incremental state and parses `text` from scratch.
     @discardableResult
-    public func rebuild(from text: String) -> Bool {
+    public func rebuild(
+        from text: String,
+        extensions newExtensions: MarkdownSyntaxExtensions? = nil
+    ) -> Bool {
+        let targetExtensions = newExtensions ?? self.extensions
         guard MarkdownReadLimits.acceptedDocumentByteCount(text) != nil,
             UInt32(exactly: (text as NSString).length) != nil
         else {
@@ -155,8 +175,11 @@ public final class IncrementalDocument {
         }
         #if canImport(CMarkDev)
             var bytes = Array(text.utf8)
-            let replacement = bytes.withUnsafeMutableBufferPointer { buffer in
-                md_document_new(buffer.baseAddress, UInt(buffer.count))
+            var options = MDParseOptions(extensions: targetExtensions.rawValue, _reserved: 0)
+            let replacement = withUnsafePointer(to: &options) { optionsPtr in
+                bytes.withUnsafeMutableBufferPointer { buffer in
+                    md_document_new(buffer.baseAddress, UInt(buffer.count), optionsPtr)
+                }
             }
             guard let replacement else {
                 rejectedEdits += 1
@@ -171,10 +194,12 @@ public final class IncrementalDocument {
             }
             if let handle { md_document_free(handle) }
             handle = replacement
+            self.extensions = targetExtensions
             parsed = replacementParse
             fullReparses += 1
             return true
         #else
+            self.extensions = targetExtensions
             parsed = .empty
             return true
         #endif

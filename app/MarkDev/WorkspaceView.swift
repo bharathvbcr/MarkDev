@@ -1316,6 +1316,8 @@ struct WorkspaceView: View {
                 prefetchOwner: ContentPrefetcher.Owner(id: pane.id),
                 documentDirectory: workspace.document(in: pane)?.url?
                     .deletingLastPathComponent(),
+                vaultRoot: workspace.vaultRoot,
+                dialectPolicy: .autoDetectVault,
                 reveal: reveals[pane],
                 onParse: { parsed in
                     guard let current = workspace.document(in: pane) else { return }
@@ -3321,7 +3323,7 @@ struct WorkspaceView: View {
                 let url = try await Task.detached(priority: .userInitiated) {
                     try HTMLExporter.writeBrowserPreview(
                         markdown: markdown, title: title, baseDirectory: baseDirectory,
-                        vaultRoot: vaultRoot)
+                        vaultRoot: vaultRoot, dialectPolicy: .autoDetectVault)
                 }.value
                 if !NSWorkspace.shared.open(url) {
                     errorMessage = "MarkDev could not open a browser for the preview."

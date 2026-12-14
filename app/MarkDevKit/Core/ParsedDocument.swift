@@ -322,8 +322,11 @@ public enum ParsedDocumentParseOutcome: Sendable, Equatable {
 extension SyntaxMarker: RangedValue {}
 
 extension ParsedDocument {
-    /// Parses `source` via the bounded Rust ABI.
-    public static func parseChecked(_ source: String) -> ParsedDocumentParseOutcome {
+    /// Parses `source` via the bounded Rust ABI with explicit syntax extensions.
+    public static func parseChecked(
+        _ source: String,
+        extensions: MarkdownSyntaxExtensions = .obsidianVault
+    ) -> ParsedDocumentParseOutcome {
         #if canImport(CMarkDev)
             guard MarkdownReadLimits.acceptedDocumentByteCount(source) != nil else {
                 return .rejected
@@ -334,8 +337,11 @@ extension ParsedDocument {
             }
 
             var utf8 = Array(source.utf8)
-            guard let handle = utf8.withUnsafeMutableBufferPointer({ buffer in
-                md_parse(buffer.baseAddress, UInt(buffer.count))
+            var options = MDParseOptions(extensions: extensions.rawValue, _reserved: 0)
+            guard let handle = withUnsafePointer(to: &options, { optionsPtr in
+                utf8.withUnsafeMutableBufferPointer { buffer in
+                    md_parse(buffer.baseAddress, UInt(buffer.count), optionsPtr)
+                }
             }) else {
                 return .rejected
             }
@@ -349,14 +355,43 @@ extension ParsedDocument {
         #endif
     }
 
+    /// Parses `source` by resolving `dialectPolicy` against `vaultRoot`.
+    public static func parseChecked(
+        _ source: String,
+        dialectPolicy: MarkdownDialectPolicy,
+        vaultRoot: URL? = nil,
+        fileAccess: MarkdownFileAccess = .unrestricted
+    ) -> ParsedDocumentParseOutcome {
+        parseChecked(
+            source,
+            extensions: dialectPolicy.resolve(vaultRoot: vaultRoot, fileAccess: fileAccess)
+        )
+    }
+
     /// Compatibility surface for renderers whose safe refusal is plain source.
     /// A rejected parse returns ``empty`` so authored text remains visible;
-    /// callers that report status must use ``parseChecked(_:)``.
-    public static func parse(_ source: String) -> ParsedDocument {
-        switch parseChecked(source) {
+    /// callers that report status must use ``parseChecked(_:extensions:)``.
+    public static func parse(
+        _ source: String,
+        extensions: MarkdownSyntaxExtensions = .obsidianVault
+    ) -> ParsedDocument {
+        switch parseChecked(source, extensions: extensions) {
         case .parsed(let document): document
         case .rejected: .empty
         }
+    }
+
+    /// Parses `source` by resolving `dialectPolicy` against `vaultRoot`.
+    public static func parse(
+        _ source: String,
+        dialectPolicy: MarkdownDialectPolicy,
+        vaultRoot: URL? = nil,
+        fileAccess: MarkdownFileAccess = .unrestricted
+    ) -> ParsedDocument {
+        parse(
+            source,
+            extensions: dialectPolicy.resolve(vaultRoot: vaultRoot, fileAccess: fileAccess)
+        )
     }
 }
 
@@ -369,12 +404,28 @@ extension ParsedDocument {
     /// as an error. Failing at startup makes that a build problem, not a
     /// debugging mystery.
     public enum MarkDevCore {
-        public static let expectedABIVersion: UInt32 = 3
+        public static let expectedABIVersion: UInt32 = 4
 
         public static var actualABIVersion: UInt32 { md_abi_version() }
 
         public static var isABICompatible: Bool {
             actualABIVersion == expectedABIVersion
+        }
+
+        /// Checks whether `vaultRoot` directly contains `.obsidian` using the
+        /// shared bounded Rust helper (never walking above `vaultRoot`).
+        public static func detectObsidianVault(
+            vaultRoot: URL?,
+            fileAccess: MarkdownFileAccess = .unrestricted
+        ) -> Bool {
+            guard let vaultRoot, BoundedRegularFileReader.hasLocalFileAuthority(vaultRoot) else {
+                return false
+            }
+            let pathBytes = Array(vaultRoot.standardizedFileURL.path.utf8)
+            return pathBytes.withUnsafeBufferPointer { buffer in
+                md_detect_obsidian_vault(
+                    buffer.baseAddress, UInt(buffer.count), fileAccess.rawValue)
+            }
         }
 
         /// Traps on mismatch. Call once at launch.
