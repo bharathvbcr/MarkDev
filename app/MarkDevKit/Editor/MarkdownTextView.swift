@@ -2975,115 +2975,67 @@ extension MarkdownTextView {
     }
     #endif
 
-    // MARK: - Table Key Navigation
+    // MARK: - Editing Engine & Formatting
 
     #if !MARKDEV_QUICKLOOK
+    /// Applies a Markdown formatting command through AppKit's undo-tracked
+    /// text change pipeline.
+    @discardableResult
+    public func applyFormat(_ action: MarkdownFormatAction) -> Bool {
+        guard isEditable, mode != .reading, let storage = textStorage else { return false }
+        let result = MarkdownEditingEngine.apply(
+            action, to: storage.string, selection: selectedRange(), parsed: parsed)
+        return applyEditingResult(result)
+    }
+
     public override func insertTab(_ sender: Any?) {
-        if handleTableTab(forward: true) { return }
+        if isEditable, mode != .reading, let storage = textStorage,
+            let result = MarkdownEditingEngine.handleTab(
+                in: storage.string, selection: selectedRange(), parsed: parsed, forward: true),
+            applyEditingResult(result)
+        {
+            return
+        }
         super.insertTab(sender)
     }
 
     public override func insertBacktab(_ sender: Any?) {
-        if handleTableTab(forward: false) { return }
+        if isEditable, mode != .reading, let storage = textStorage,
+            let result = MarkdownEditingEngine.handleTab(
+                in: storage.string, selection: selectedRange(), parsed: parsed, forward: false),
+            applyEditingResult(result)
+        {
+            return
+        }
         super.insertBacktab(sender)
     }
 
     public override func insertNewline(_ sender: Any?) {
-        if handleTableNewline() { return }
+        if isEditable, mode != .reading, let storage = textStorage,
+            let result = MarkdownEditingEngine.handleNewline(
+                in: storage.string, selection: selectedRange(), parsed: parsed),
+            applyEditingResult(result)
+        {
+            return
+        }
         super.insertNewline(sender)
     }
 
-    private func handleTableTab(forward: Bool) -> Bool {
+    @discardableResult
+    private func applyEditingResult(_ result: MarkdownEditResult) -> Bool {
         guard let storage = textStorage else { return false }
-        let text = storage.string as NSString
-        let selection = selectedRange()
-        guard selection.location <= text.length else { return false }
-
-        let lineRange = text.lineRange(for: NSRange(location: min(selection.location, max(text.length - 1, 0)), length: 0))
-        let line = text.substring(with: lineRange)
-        guard line.contains("|") else { return false }
-
-        var pipes: [Int] = []
-        for (i, char) in line.enumerated() {
-            if char == "|" {
-                pipes.append(lineRange.location + i)
-            }
-        }
-        guard pipes.count >= 2 else { return false }
-
-        if forward {
-            if let nextPipe = pipes.first(where: { $0 > selection.location }) {
-                let cellStart = nextPipe + 1
-                let targetLoc = min(cellStart + 1, text.length)
-                setSelectedRange(NSRange(location: targetLoc, length: 0))
-                return true
-            } else {
-                let nextLineLoc = lineRange.location + lineRange.length
-                if nextLineLoc < text.length {
-                    let nextLineRange = text.lineRange(for: NSRange(location: nextLineLoc, length: 0))
-                    let nextLine = text.substring(with: nextLineRange)
-                    if nextLine.contains("|"), let firstPipe = nextLine.firstIndex(of: "|") {
-                        let pipeOffset = nextLine.distance(from: nextLine.startIndex, to: firstPipe)
-                        setSelectedRange(NSRange(location: min(nextLineRange.location + pipeOffset + 2, text.length), length: 0))
-                        return true
-                    }
-                }
-                let colCount = max(pipes.count - 1, 1)
-                let newRow = "\n|" + String(repeating: "  |", count: colCount)
-                if shouldChangeText(in: NSRange(location: lineRange.location + lineRange.length, length: 0), replacementString: newRow) {
-                    storage.replaceCharacters(in: NSRange(location: lineRange.location + lineRange.length, length: 0), with: newRow)
-                    didChangeText()
-                    setSelectedRange(NSRange(location: lineRange.location + lineRange.length + 3, length: 0))
-                    return true
-                }
-            }
-        } else {
-            let prevPipes = pipes.filter { $0 < selection.location }
-            if prevPipes.count >= 2 {
-                let targetPipe = prevPipes[prevPipes.count - 2]
-                setSelectedRange(NSRange(location: min(targetPipe + 2, text.length), length: 0))
-                return true
-            } else if prevPipes.count == 1 {
-                setSelectedRange(NSRange(location: min(prevPipes[0] + 2, text.length), length: 0))
-                return true
-            }
-        }
-        return false
-    }
-
-    private func handleTableNewline() -> Bool {
-        guard let storage = textStorage else { return false }
-        let text = storage.string as NSString
-        let selection = selectedRange()
-        guard selection.location <= text.length else { return false }
-
-        let lineRange = text.lineRange(for: NSRange(location: min(selection.location, max(text.length - 1, 0)), length: 0))
-        let line = text.substring(with: lineRange)
-        guard line.contains("|") else { return false }
-
-        let pipeCount = line.filter { $0 == "|" }.count
-        guard pipeCount >= 2 else { return false }
-        let colCount = max(pipeCount - 1, 1)
-
-        let stripped = line.replacingOccurrences(of: "|", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if stripped.isEmpty && !line.contains("---") {
-            if shouldChangeText(in: lineRange, replacementString: "\n") {
-                storage.replaceCharacters(in: lineRange, with: "\n")
-                didChangeText()
-                setSelectedRange(NSRange(location: lineRange.location + 1, length: 0))
-                return true
-            }
-        }
-
-        let newRow = "\n|" + String(repeating: "  |", count: colCount)
-        let insertLoc = lineRange.location + lineRange.length
-        if shouldChangeText(in: NSRange(location: insertLoc, length: 0), replacementString: newRow) {
-            storage.replaceCharacters(in: NSRange(location: insertLoc, length: 0), with: newRow)
+        if let replacementRange = result.replacementRange {
+            guard isEditable, mode != .reading else { return false }
+            guard shouldChangeText(in: replacementRange, replacementString: result.replacementText)
+            else { return false }
+            storage.replaceCharacters(in: replacementRange, with: result.replacementText)
             didChangeText()
-            setSelectedRange(NSRange(location: insertLoc + 3, length: 0))
-            return true
         }
-        return false
+        let clampedLocation = min(max(result.selectedRange.location, 0), storage.length)
+        let clampedLength = min(
+            max(result.selectedRange.length, 0), storage.length - clampedLocation)
+        setSelectedRange(NSRange(location: clampedLocation, length: clampedLength))
+        return true
     }
     #endif
 }

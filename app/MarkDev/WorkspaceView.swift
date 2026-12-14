@@ -2977,6 +2977,7 @@ struct WorkspaceView: View {
             paneCount: workspace.layout.paneCount,
             hasDocument: workspace.document(in: focusedPane) != nil,
             hasEditorSurface: focusedSurface != nil,
+            isEditorEditable: mode != .reading && focusedSurface?.isEditable == true,
             hasAttachedWritingSurface: hasAttachedWritingSurface,
             hasTextSelection: (selectionStats[focusedPane]?.chars ?? 0) > 0,
             hasProofreadingMarks: hasAttachedWritingSurface
@@ -3119,6 +3120,16 @@ struct WorkspaceView: View {
                 shortcut: "⌃\(index + 1)")
         }
 
+        // Formatting actions from the canonical enum, matching the Format menu.
+        list += MarkdownFormatAction.allCases.map { formatAction in
+            Command(
+                title: formatAction.commandTitle,
+                subtitle: "Format",
+                symbol: formatAction.symbol,
+                kind: .action(.format(formatAction)),
+                shortcut: formatAction.shortcutDisplay)
+        }
+
         // Every vault note is reachable, not just an already-open tab. URLs
         // are deduplicated because one document may be visible in many panes.
         var seen: Set<URL> = []
@@ -3238,6 +3249,8 @@ struct WorkspaceView: View {
         case .focusNextPane: workspace.focusPane(offset: 1)
         case .focusPreviousPane: workspace.focusPane(offset: -1)
         case .setMode(let editorMode): mode = editorMode
+        case .format(let formatAction):
+            editorSurfaces.surface(in: workspace.focusedPane)?.applyFormat(formatAction)
         case .writingTools: writingTools.inline.open()
         case .proofreadDocument: runProofreading()
         case .clearProofreading: writingTools.document.clearIssues()

@@ -137,6 +137,55 @@ struct WorkspaceCommands: Commands {
             actionButton("Actual Size", action: .resetZoom, key: "0")
         }
 
+        CommandMenu("Format") {
+            actionButton("Bold", action: .format(.bold), key: "b")
+            actionButton("Italic", action: .format(.italic), key: "i")
+            actionButton(
+                "Strikethrough", action: .format(.strikethrough), key: "x",
+                modifiers: [.command, .shift])
+            actionButton(
+                "Inline Code", action: .format(.inlineCode), key: "c",
+                modifiers: [.command, .shift])
+            actionButton(
+                "Insert Link", action: .format(.link), key: "k",
+                modifiers: [.command, .shift])
+            Divider()
+            actionButton(
+                "Heading 1", action: .format(.heading1), key: "1",
+                modifiers: [.command, .option])
+            actionButton(
+                "Heading 2", action: .format(.heading2), key: "2",
+                modifiers: [.command, .option])
+            actionButton(
+                "Heading 3", action: .format(.heading3), key: "3",
+                modifiers: [.command, .option])
+            actionButton(
+                "Heading 4", action: .format(.heading4), key: "4",
+                modifiers: [.command, .option])
+            actionButton(
+                "Heading 5", action: .format(.heading5), key: "5",
+                modifiers: [.command, .option])
+            actionButton(
+                "Heading 6", action: .format(.heading6), key: "6",
+                modifiers: [.command, .option])
+            Divider()
+            actionButton(
+                "Bullet List", action: .format(.bulletList), key: "l",
+                modifiers: [.command, .shift])
+            actionButton(
+                "Numbered List", action: .format(.numberedList), key: "l",
+                modifiers: [.command, .option])
+            actionButton(
+                "Task List", action: .format(.taskList), key: "t",
+                modifiers: [.command, .shift])
+            actionButton(
+                "Blockquote", action: .format(.blockquote), key: "b",
+                modifiers: [.command, .option])
+            actionButton(
+                "Code Block", action: .format(.codeBlock), key: "c",
+                modifiers: [.command, .option])
+        }
+
         CommandMenu("Editor") {
             actionButton("Command Palette…", action: .toggleCommandPalette, key: "k")
             Divider()
