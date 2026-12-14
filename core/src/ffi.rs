@@ -30,7 +30,8 @@ use crate::highlight::{
 };
 use crate::html::{
     classify_url, render_document, render_document_with_options, sanitize_svg_checked,
-    ExportOptions, FileAccess, LinkBase, UrlPolicyClass, MAX_SVG_BYTES, MAX_URL_BYTES,
+    ExportOptions, ExportTheme, FileAccess, LinkBase, PrintMargins, PrintPaperSize, UrlPolicyClass,
+    MAX_SVG_BYTES, MAX_URL_BYTES,
 };
 use crate::md::{
     parse_checked, BlockDescriptor, Document, ParseResult, Reparse, StyleSpan, SyntaxMarker,
@@ -321,10 +322,112 @@ pub unsafe extern "C" fn md_html_render_with_base(
     }))
 }
 
+/// Maximum UTF-8 bytes accepted for structured export configuration JSON.
+pub const MAX_EXPORT_CONFIG_BYTES: usize = 64 * 1024;
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct HtmlExportConfig {
+    asset_base: Option<String>,
+    vault_root: Option<String>,
+    output_dir: Option<String>,
+    file_urls: bool,
+    remote_media: bool,
+    theme: ExportTheme,
+    paper_size: Option<PrintPaperSize>,
+    margins: Option<PrintMargins>,
+}
+
+fn site_export_error_message(error: crate::site::SiteExportError) -> String {
+    match error {
+        crate::site::SiteExportError::VaultUnreadable => {
+            "The vault folder could not be read.".to_owned()
+        }
+        crate::site::SiteExportError::OutputIsVault => {
+            "Choose a folder other than the vault itself.".to_owned()
+        }
+        crate::site::SiteExportError::OutputUnwritable(detail) => {
+            format!("The site folder could not be written: {detail}")
+        }
+    }
+}
+
+/// Renders UTF-8 Markdown into a standalone HTML document using a JSON
+/// configuration object.
+///
+/// Single-file HTML exports always remain script-free. Returns null on invalid
+/// UTF-8, oversized input, malformed JSON, or paths containing NUL bytes.
+///
+/// # Safety
+///
+/// Non-null pointers must each address at least their corresponding length.
+#[no_mangle]
+pub unsafe extern "C" fn md_html_render_configured(
+    source: *const u8,
+    source_len: usize,
+    title: *const u8,
+    title_len: usize,
+    config_json: *const u8,
+    config_json_len: usize,
+) -> *mut HTMLHandle {
+    if config_json_len > MAX_EXPORT_CONFIG_BYTES {
+        return ptr::null_mut();
+    }
+    let Some(source) = read_utf8(source, source_len) else {
+        return ptr::null_mut();
+    };
+    let Some(title) = read_utf8(title, title_len) else {
+        return ptr::null_mut();
+    };
+    let Some(config_str) = read_utf8(config_json, config_json_len) else {
+        return ptr::null_mut();
+    };
+    let config: HtmlExportConfig = if config_str.trim().is_empty() {
+        HtmlExportConfig::default()
+    } else {
+        match serde_json::from_str(config_str) {
+            Ok(parsed) => parsed,
+            Err(_) => return ptr::null_mut(),
+        }
+    };
+    let base = config.asset_base.as_deref().unwrap_or("");
+    let vault = config.vault_root.as_deref().unwrap_or("");
+    let output = config.output_dir.as_deref().unwrap_or("");
+    if base.contains('\0') || vault.contains('\0') || output.contains('\0') {
+        return ptr::null_mut();
+    }
+    let link_base = if config.file_urls {
+        LinkBase::FileUrl
+    } else if output.is_empty() {
+        LinkBase::NoteFolder
+    } else {
+        LinkBase::Directory(Path::new(output))
+    };
+    let options = ExportOptions {
+        asset_base: (!base.is_empty()).then(|| Path::new(base)),
+        vault_root: (!vault.is_empty() && !base.is_empty()).then(|| Path::new(vault)),
+        link_base,
+        site: None,
+        file_access: FileAccess::Unrestricted,
+        remote_media: config.remote_media,
+        max_embedded_bytes: None,
+        theme: config.theme,
+        paper_size: config.paper_size,
+        margins: config.margins,
+        ..Default::default()
+    };
+    let Ok(html) = render_document_with_options(source, title, &options) else {
+        return ptr::null_mut();
+    };
+    Box::into_raw(Box::new(HTMLHandle {
+        bytes: html.into_bytes().into_boxed_slice(),
+    }))
+}
+
 /// Exports every note under `vault` as a linked static site in `output`.
 ///
 /// Returns UTF-8 JSON, read with `md_html_bytes` and released with
-/// `md_html_free`: on success `{"pages", "skipped", "index", "truncated"}`,
+/// `md_html_free`: on success `{"pages", "skipped", "index", "truncated", ...}`,
 /// on failure `{"error": "…"}`. Returns null only for invalid arguments.
 ///
 /// # Safety
@@ -348,26 +451,118 @@ pub unsafe extern "C" fn md_site_export(
     }
     let json = match crate::site::export_site(Path::new(vault), Path::new(output)) {
         Ok(report) => serde_json::to_string(&report),
-        Err(error) => {
-            let message = match error {
-                crate::site::SiteExportError::VaultUnreadable => {
-                    "The vault folder could not be read.".to_owned()
-                }
-                crate::site::SiteExportError::OutputIsVault => {
-                    "Choose a folder other than the vault itself.".to_owned()
-                }
-                crate::site::SiteExportError::OutputUnwritable(detail) => {
-                    format!("The site folder could not be written: {detail}")
-                }
-            };
-            serde_json::to_string(&serde_json::json!({ "error": message }))
-        }
+        Err(error) => serde_json::to_string(&serde_json::json!({
+            "error": site_export_error_message(error)
+        })),
     };
     let Ok(json) = json else {
         return ptr::null_mut();
     };
     Box::into_raw(Box::new(HTMLHandle {
         bytes: json.into_bytes().into_boxed_slice(),
+    }))
+}
+
+/// Exports every note under `vault` as a static site in `output` using a JSON
+/// [`crate::site::SiteExportOptions`] configuration.
+///
+/// # Safety
+///
+/// Non-null pointers must each address at least their corresponding length.
+#[no_mangle]
+pub unsafe extern "C" fn md_site_export_configured(
+    vault: *const u8,
+    vault_len: usize,
+    output: *const u8,
+    output_len: usize,
+    config_json: *const u8,
+    config_json_len: usize,
+) -> *mut HTMLHandle {
+    if config_json_len > MAX_EXPORT_CONFIG_BYTES {
+        return ptr::null_mut();
+    }
+    let Some(vault) = read_utf8(vault, vault_len) else {
+        return ptr::null_mut();
+    };
+    let Some(output) = read_utf8(output, output_len) else {
+        return ptr::null_mut();
+    };
+    let Some(config_str) = read_utf8(config_json, config_json_len) else {
+        return ptr::null_mut();
+    };
+    if vault.is_empty() || output.is_empty() || vault.contains('\0') || output.contains('\0') {
+        return ptr::null_mut();
+    }
+    let options: crate::site::SiteExportOptions = if config_str.trim().is_empty() {
+        crate::site::SiteExportOptions::default()
+    } else {
+        match serde_json::from_str(config_str) {
+            Ok(parsed) => parsed,
+            Err(_) => return ptr::null_mut(),
+        }
+    };
+    let json = match crate::site::export_site_with_options(
+        Path::new(vault),
+        Path::new(output),
+        &options,
+    ) {
+        Ok(report) => serde_json::to_string(&report),
+        Err(error) => serde_json::to_string(&serde_json::json!({
+            "error": site_export_error_message(error)
+        })),
+    };
+    let Ok(json) = json else {
+        return ptr::null_mut();
+    };
+    Box::into_raw(Box::new(HTMLHandle {
+        bytes: json.into_bytes().into_boxed_slice(),
+    }))
+}
+
+/// Renders one in-memory preview page of a vault website for Export Studio
+/// without writing files to disk.
+///
+/// # Safety
+///
+/// Non-null pointers must each address at least their corresponding length.
+#[no_mangle]
+pub unsafe extern "C" fn md_site_preview_configured(
+    vault: *const u8,
+    vault_len: usize,
+    active_note: *const u8,
+    active_note_len: usize,
+    config_json: *const u8,
+    config_json_len: usize,
+) -> *mut HTMLHandle {
+    if config_json_len > MAX_EXPORT_CONFIG_BYTES {
+        return ptr::null_mut();
+    }
+    let Some(vault) = read_utf8(vault, vault_len) else {
+        return ptr::null_mut();
+    };
+    let Some(active_note) = read_utf8(active_note, active_note_len) else {
+        return ptr::null_mut();
+    };
+    let Some(config_str) = read_utf8(config_json, config_json_len) else {
+        return ptr::null_mut();
+    };
+    if vault.is_empty() || vault.contains('\0') || active_note.contains('\0') {
+        return ptr::null_mut();
+    }
+    let options: crate::site::SiteExportOptions = if config_str.trim().is_empty() {
+        crate::site::SiteExportOptions::default()
+    } else {
+        match serde_json::from_str(config_str) {
+            Ok(parsed) => parsed,
+            Err(_) => return ptr::null_mut(),
+        }
+    };
+    let active = (!active_note.is_empty()).then(|| Path::new(active_note));
+    let Ok(html) = crate::site::render_site_preview_page(Path::new(vault), active, &options) else {
+        return ptr::null_mut();
+    };
+    Box::into_raw(Box::new(HTMLHandle {
+        bytes: html.into_bytes().into_boxed_slice(),
     }))
 }
 

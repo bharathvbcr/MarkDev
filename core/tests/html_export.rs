@@ -982,3 +982,107 @@ flowchart TD
     assert_eq!(html.matches("<figure class=\"mermaid-diagram\"").count(), 1);
     assert!(html.contains("<pre><code class=\"language-mermaid\">"));
 }
+
+#[test]
+fn dynamic_csp_allows_opt_in_remote_media_while_staying_script_free() {
+    let md = "![Badge](https://img.shields.io/badge/build-passing-0969da)";
+    let blocked = render_document(md, "Default").expect("default render");
+    assert!(blocked.contains("img-src 'self' data: file:;"));
+    assert!(blocked.contains("src=\"#\""));
+    assert!(
+        blocked.contains("data-withheld-src=\"https://img.shields.io/badge/build-passing-0969da\"")
+    );
+    assert!(!blocked.contains("script-src"));
+
+    let allowed = render_document_with_options(
+        md,
+        "Remote",
+        &ExportOptions {
+            remote_media: true,
+            ..Default::default()
+        },
+    )
+    .expect("remote media render");
+    assert!(allowed.contains("img-src 'self' data: file: https: http:;"));
+    assert!(allowed.contains("media-src 'self' data: file: https: http:;"));
+    assert!(allowed.contains("src=\"https://img.shields.io/badge/build-passing-0969da\""));
+    assert!(allowed.contains("referrerpolicy=\"no-referrer\""));
+    assert!(!allowed.contains("script-src"));
+    assert!(!allowed.to_ascii_lowercase().contains("<script"));
+}
+
+#[test]
+fn theme_and_print_page_options_emit_expected_css_and_preserve_light_print() {
+    use markdev::html::{ExportTheme, PrintMargins, PrintPaperSize};
+
+    let dark = render_document_with_options(
+        "# Print Test",
+        "Print",
+        &ExportOptions {
+            theme: ExportTheme::Dark,
+            paper_size: Some(PrintPaperSize::A4),
+            margins: Some(PrintMargins::Narrow),
+            ..Default::default()
+        },
+    )
+    .expect("dark render");
+    assert!(dark.contains("name=\"color-scheme\" content=\"dark\""));
+    assert!(dark.contains("@media screen { :root { color-scheme: dark;"));
+    assert!(dark.contains("@media print {"));
+    assert!(dark.contains("@page { size: A4; margin: 0.4in; }"));
+
+    let light = render_document_with_options(
+        "# Light Test",
+        "Light",
+        &ExportOptions {
+            theme: ExportTheme::Light,
+            paper_size: Some(PrintPaperSize::Letter),
+            margins: Some(PrintMargins::Wide),
+            ..Default::default()
+        },
+    )
+    .expect("light render");
+    assert!(light.contains("name=\"color-scheme\" content=\"light\""));
+    assert!(light.contains("@page { size: letter; margin: 1.1in; }"));
+}
+
+#[test]
+fn ffi_configured_html_render_honors_json_options_and_rejects_malformed_json() {
+    use markdev::ffi::md_html_render_configured;
+
+    let source = "![Badge](https://img.shields.io/badge/ok-green)";
+    let title = "Configured";
+    let config = r#"{"remote_media":true,"theme":"light","paper_size":"a4","margins":"narrow"}"#;
+    let handle = unsafe {
+        md_html_render_configured(
+            source.as_ptr(),
+            source.len(),
+            title.as_ptr(),
+            title.len(),
+            config.as_ptr(),
+            config.len(),
+        )
+    };
+    assert!(!handle.is_null());
+    let mut count = 0;
+    let bytes = unsafe { md_html_bytes(handle, &mut count) };
+    let html = std::str::from_utf8(unsafe { std::slice::from_raw_parts(bytes, count) }).unwrap();
+    assert!(html.contains("img-src 'self' data: file: https: http:;"));
+    assert!(html.contains("referrerpolicy=\"no-referrer\""));
+    assert!(html.contains("@page { size: A4; margin: 0.4in; }"));
+    assert!(!html.contains("script-src"));
+    unsafe { md_html_free(handle) };
+
+    let bad = "{not json";
+    let rejected = unsafe {
+        md_html_render_configured(
+            source.as_ptr(),
+            source.len(),
+            title.as_ptr(),
+            title.len(),
+            bad.as_ptr(),
+            bad.len(),
+        )
+    };
+    assert!(rejected.is_null());
+}

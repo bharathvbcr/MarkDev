@@ -56,6 +56,25 @@ final class CommandAvailabilityTests: XCTestCase {
                 .allows(.exportVaultSite))
     }
 
+    func testExportStudioAndShareCommandsHonorDocumentAndVaultAuthority() {
+        let docOnly = availability(hasDocument: true, hasVault: false)
+        XCTAssertTrue(docOnly.allows(.exportStudio))
+        XCTAssertTrue(docOnly.allows(.exportPDF))
+        XCTAssertTrue(docOnly.allows(.copyAsRichText))
+        XCTAssertTrue(docOnly.allows(.copyAsHTML))
+        XCTAssertTrue(docOnly.allows(.shareDocument))
+
+        let vaultOnly = availability(hasDocument: false, hasVault: true)
+        XCTAssertTrue(vaultOnly.allows(.exportStudio))
+        XCTAssertFalse(vaultOnly.allows(.exportPDF))
+        XCTAssertFalse(vaultOnly.allows(.copyAsRichText))
+        XCTAssertFalse(vaultOnly.allows(.copyAsHTML))
+        XCTAssertFalse(vaultOnly.allows(.shareDocument))
+
+        let neither = availability(hasDocument: false, hasVault: false)
+        XCTAssertFalse(neither.allows(.exportStudio))
+    }
+
     func testNoDocumentDisablesOnlyCommandsThatNeedDocumentAuthority() {
         let state = availability(hasDocument: false)
 

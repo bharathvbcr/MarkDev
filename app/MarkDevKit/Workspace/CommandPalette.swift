@@ -55,6 +55,10 @@ public enum CommandAction: Sendable, Equatable {
     case zoomOut
     /// Resets text zoom to 100%.
     case resetZoom
+    /// Opens the unified Export and Publish Studio sheet.
+    case exportStudio
+    /// Exports the current document as a paginated light-mode PDF.
+    case exportPDF
     /// Exports the current document as HTML.
     case exportHTML
     /// Renders the current document as HTML and opens it in the default
@@ -62,6 +66,12 @@ public enum CommandAction: Sendable, Equatable {
     case previewInBrowser
     /// Exports every note in the open vault as a linked HTML site.
     case exportVaultSite
+    /// Copies the current document as formatted Rich Text (RTF + HTML).
+    case copyAsRichText
+    /// Copies the current document as standalone HTML.
+    case copyAsHTML
+    /// Shares the current document via the native macOS Share Sheet.
+    case shareDocument
     /// Prints or exports the current document as PDF.
     case printDocument
 }
@@ -137,8 +147,11 @@ public struct CommandAvailability: Equatable, Sendable {
             .toggleSidebar, .toggleInspector, .toggleTerminal, .toggleGraph,
             .setMode, .moveTerminal:
             return true
-        case .save, .saveAs, .exportHTML, .previewInBrowser:
+        case .save, .saveAs, .exportHTML, .exportPDF, .previewInBrowser,
+            .copyAsRichText, .copyAsHTML, .shareDocument:
             return hasDocument
+        case .exportStudio:
+            return hasDocument || hasVault
         case .saveVault:
             return canSaveVault
         case .exportVaultSite:
