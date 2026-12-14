@@ -44,6 +44,9 @@ struct WorkspaceView: View {
     private var mode: EditorMode = EditorPreferences.defaultMode
     @AppStorage(EditorPreferences.Key.themePreset)
     private var themePreset: EditorPreferences.ThemePreset = EditorPreferences.defaultThemePreset
+    @AppStorage(EditorPreferences.Key.markdownDialect)
+    private var markdownDialect: EditorPreferences.MarkdownDialect =
+        EditorPreferences.defaultMarkdownDialect
     @AppStorage("shell.inspectorTab") private var inspectorTab: InspectorTab = .outline
     @AppStorage("shell.sidebarWidth") private var storedSidebarWidth =
         Double(GlassTheme.sidebar.preferred)
@@ -1304,6 +1307,7 @@ struct WorkspaceView: View {
                 ),
                 mode: mode,
                 theme: themePreset.theme,
+                syntaxExtensions: markdownDialect.resolvedExtensions(vaultRoot: workspace.vaultRoot),
                 prefetchOwner: ContentPrefetcher.Owner(id: pane.id),
                 documentDirectory: workspace.document(in: pane)?.url?
                     .deletingLastPathComponent(),
@@ -3288,11 +3292,12 @@ struct WorkspaceView: View {
         let title = doc.url?.deletingPathExtension().lastPathComponent ?? "Document"
         let baseDirectory = doc.url?.deletingLastPathComponent()
         let vaultRoot = workspace.vaultRoot
+        let dialectPolicy = markdownDialect.dialectPolicy
         do {
             try await Task.detached(priority: .userInitiated) {
                 try HTMLExporter.write(
                     markdown: doc.text, title: title, baseDirectory: baseDirectory,
-                    vaultRoot: vaultRoot, to: url)
+                    vaultRoot: vaultRoot, dialectPolicy: dialectPolicy, to: url)
             }.value
         } catch {
             errorMessage = error.localizedDescription
@@ -3307,12 +3312,13 @@ struct WorkspaceView: View {
         let title = doc.url?.deletingPathExtension().lastPathComponent ?? "Untitled"
         let baseDirectory = doc.url?.deletingLastPathComponent()
         let vaultRoot = workspace.vaultRoot
+        let dialectPolicy = markdownDialect.dialectPolicy
         Task { @MainActor in
             do {
                 let url = try await Task.detached(priority: .userInitiated) {
                     try HTMLExporter.writeBrowserPreview(
                         markdown: markdown, title: title, baseDirectory: baseDirectory,
-                        vaultRoot: vaultRoot)
+                        vaultRoot: vaultRoot, dialectPolicy: dialectPolicy)
                 }.value
                 if !NSWorkspace.shared.open(url) {
                     errorMessage = "MarkDev could not open a browser for the preview."
@@ -3352,9 +3358,11 @@ struct WorkspaceView: View {
         finishNativePanel(lease)
         guard response == .OK, let output = panel.url else { return }
 
+        let dialectPolicy = markdownDialect.dialectPolicy
         do {
             let report = try await Task.detached(priority: .userInitiated) {
-                try HTMLExporter.exportVaultSite(vaultRoot: vaultRoot, to: output)
+                try HTMLExporter.exportVaultSite(
+                    vaultRoot: vaultRoot, to: output, dialectPolicy: dialectPolicy)
             }.value
             if !report.skipped.isEmpty || report.truncated {
                 errorMessage =

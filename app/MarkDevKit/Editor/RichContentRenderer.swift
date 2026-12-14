@@ -6,7 +6,9 @@
 //
 
 import AppKit
-import BeautifulMermaid
+#if canImport(CMarkDev)
+    import CMarkDev
+#endif
 import ImageIO
 import SwiftMath
 import UniformTypeIdentifiers
@@ -122,7 +124,7 @@ public struct RenderFailure: Error, Sendable, Equatable {
 
 /// Serial lane for vector and diagram rasterisation.
 ///
-/// One queue, not a pool: BeautifulMermaid's layout and AppKit's vector draw
+/// One queue, not a pool: Rust Mermaid SVG layout and AppKit's vector draw
 /// are synchronous and are not re-entrant. A private `CGContext` and a
 /// thread-local `NSGraphicsContext` are the whole of the draw, so it does not
 /// need the main actor — and it must not run there, because a path-dense SVG
@@ -1226,7 +1228,8 @@ public final class RichContentRenderer {
     /// Maximum Mermaid source admitted to synchronous parsing and layout.
     ///
     /// Unlike the prefetcher's smaller opportunistic bound, this protects the
-    /// on-demand path itself. BeautifulMermaid parses and lays out on the main
+    /// on-demand path itself. Mermaid SVG generation and rasterization run on
+    /// ``RasterLane`` so large diagrams never stall typing.
     /// actor with no cancellation seam; bounding its input is the only reliable
     /// pre-layout work bound available here.
     private static let maxDiagramBytes = 64 * 1_024
@@ -1285,14 +1288,13 @@ public final class RichContentRenderer {
         case raster(Key)
     }
 
-    /// Layout, raster, and crop. No cache access: safe on ``RasterLane``.
+    /// Renders Mermaid source through the pure-Rust SVG engine (`md_mermaid_render_svg`)
+    /// and rasterises the sanitized SVG via ``rasteriseVector(_:at:scale:)``.
+    /// No cache access: safe on ``RasterLane``.
     ///
-    /// The zinc presets are the neutral pair; a themed diagram should sit in
-    /// the document, not shout a palette of its own. README mermaid writes
-    /// HTML inside labels; the native renderer paints those tags as text.
-    /// Sanitize before layout so the picture shows the words GitHub would
-    /// have formatted. Packing runs after layout: ELK stacks disconnected LR
-    /// subgraphs into a column, which is not what `flowchart LR` asked for.
+    /// README mermaid writes HTML inside labels; ``MermaidHTML/sanitized(_:)``
+    /// strips formatting tags before passing the source to Rust so the diagram
+    /// shows the intended words cleanly.
     fileprivate nonisolated static func produceDiagram(
         _ source: String,
         maxWidth: CGFloat,
@@ -1301,23 +1303,68 @@ public final class RichContentRenderer {
     ) -> TimedRaster {
         let clock = ContinuousClock()
         let started = clock.now
+        let mermaid = MermaidHTML.sanitized(source)
         let result: Result<RenderedContent, RenderFailure>
-        do {
-            let theme: DiagramTheme = dark ? .zincDark : .zincLight
-            let mermaid = MermaidHTML.sanitized(source)
-            let positioned = MermaidSubgraphPack.applied(
-                to: try MermaidRenderer.layout(mermaid))
-            if let rendered = rasterise(
-                positioned, theme: theme, maxWidth: maxWidth, scale: scale)
-            {
-                result = .success(rendered)
+        switch renderMermaidSVG(mermaid, dark: dark) {
+        case .failure(let failure):
+            result = .failure(failure)
+        case .success(let svgData):
+            if let natural = nominalVectorSize(data: svgData) ?? naturalVectorSize(data: svgData) {
+                let drawn = drawnVectorSize(natural: natural, bounded: maxWidth, requested: nil)
+                if let image = rasteriseVector(svgData, at: drawn, scale: scale) {
+                    result = .success(RenderedContent(cgImage: image, size: drawn))
+                } else {
+                    result = .failure(RenderFailure(reason: "Could not rasterise diagram"))
+                }
             } else {
-                result = .failure(RenderFailure(reason: "Could not rasterise diagram"))
+                result = .failure(RenderFailure(reason: "Could not measure rendered diagram"))
             }
-        } catch {
-            result = .failure(RenderFailure(reason: describe(error)))
         }
         return TimedRaster(result: result, draw: clock.now - started)
+    }
+
+    /// Calls `md_mermaid_render_svg` in the Rust core to produce a sanitized,
+    /// theme-aware SVG document for native rasterization.
+    private nonisolated static func renderMermaidSVG(
+        _ source: String,
+        dark: Bool
+    ) -> Result<Data, RenderFailure> {
+        #if canImport(CMarkDev)
+            let theme: UInt8 = dark ? UInt8(MDMERMAID_THEME_DARK) : UInt8(MDMERMAID_THEME_LIGHT)
+            let utf8 = Data(source.utf8)
+            var errorPointer: UnsafeMutablePointer<CChar>?
+            let handle = utf8.withUnsafeBytes { rawBuffer in
+                let base = rawBuffer.bindMemory(to: UInt8.self).baseAddress
+                return md_mermaid_render_svg(base, UInt(utf8.count), theme, &errorPointer)
+            }
+            defer {
+                if let errorPointer {
+                    md_mermaid_error_free(errorPointer)
+                }
+            }
+            guard let handle else {
+                let rawMessage = errorPointer.map { String(cString: $0) }
+                    ?? "Could not render Mermaid diagram"
+                let trimmed = normalizeWhitespace(rawMessage)
+                let bounded: String
+                if trimmed.isEmpty {
+                    bounded = "Could not render Mermaid diagram"
+                } else if trimmed.count > maxDiagramErrorLength {
+                    bounded = String(trimmed.prefix(maxDiagramErrorLength)) + "…"
+                } else {
+                    bounded = trimmed
+                }
+                return .failure(RenderFailure(reason: bounded))
+            }
+            defer { md_svg_free(handle) }
+            var byteCount: UInt = 0
+            guard let bytes = md_svg_bytes(handle, &byteCount), byteCount > 0 else {
+                return .failure(RenderFailure(reason: "Could not read rendered Mermaid SVG"))
+            }
+            return .success(Data(bytes: bytes, count: Int(byteCount)))
+        #else
+            return .failure(RenderFailure(reason: "Mermaid rendering is unavailable"))
+        #endif
     }
 
     private func scheduleDiagram(_ request: RenderRequest) -> ScheduledRaster {
@@ -1421,212 +1468,6 @@ public final class RichContentRenderer {
             }
         }
         return (width, height)
-    }
-
-    /// Draws a laid-out diagram into a bitmap, the right way up.
-    ///
-    /// BeautifulMermaid's own image path cannot be used here. Its
-    /// `DiagramRenderer` draws in a top-left coordinate space — its
-    /// documentation says so, and says callers must flip a `CGContext` before
-    /// calling it — but on AppKit `MermaidImageRenderer._renderPrepared` never
-    /// performs that flip, despite a comment claiming it does. A raw
-    /// `CGContext` has its origin at the bottom left, so every diagram it
-    /// returns is mirrored top to bottom: a `flowchart TD` renders bottom-up
-    /// and the glyphs come out upside down. (The library's `MermaidLayer` and
-    /// `MermaidView` paths do flip, so only the image path is affected.)
-    ///
-    /// Rendering through `DiagramRenderer` here rather than flipping the bitmap
-    /// the library's image path hands back matters for more than tidiness: a
-    /// post-flip would silently invert the picture *again* the day the library
-    /// is fixed, and the failure would look exactly like this bug reappearing.
-    /// Going through the positioned graph also lets subgraph packing run
-    /// between layout and draw.
-    private nonisolated static func rasterise(
-        _ positioned: PositionedGraph,
-        theme: DiagramTheme,
-        maxWidth: CGFloat,
-        scale requested: CGFloat
-    ) -> RenderedContent? {
-        let bounds = CGRect(
-            x: 0, y: 0,
-            width: max(1, positioned.width),
-            height: max(1, positioned.height))
-        // A layout can come back degenerate or non-finite from a malformed
-        // source; `CGContext` would accept the NaN and paint nothing.
-        guard bounds.width.isFinite, bounds.height.isFinite,
-            bounds.minX.isFinite, bounds.minY.isFinite,
-            bounds.width >= 1, bounds.height >= 1,
-            maxWidth.isFinite, maxWidth >= 1
-        else { return nil }
-
-        // Wide graphs are scaled down rather than clipped: a diagram cut off
-        // at the column edge is worse than a smaller readable one.
-        let columnFit = min(
-            1,
-            min(
-                maxWidth / bounds.width,
-                Self.maxDrawnLength / max(bounds.width, bounds.height)))
-        let size = CGSize(width: bounds.width * columnFit, height: bounds.height * columnFit)
-
-        guard let pixels = Self.fittedPixelDimensions(for: size, scale: requested)
-        else { return nil }
-        let pixelWidth = pixels.width
-        let pixelHeight = pixels.height
-
-        guard let context = CGContext(
-            data: nil, width: pixelWidth, height: pixelHeight,
-            bitsPerComponent: 8, bytesPerRow: 0,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-                | CGBitmapInfo.byteOrder32Big.rawValue)
-        else { return nil }
-
-        // The renderer fills `bounds`, which rounding can leave a hair short of
-        // the bitmap's edge; an unpainted sliver reads as a torn border.
-        if !theme.transparent {
-            context.setFillColor(theme.background.cgColor)
-            context.fill(
-                CGRect(x: 0, y: 0, width: CGFloat(pixelWidth), height: CGFloat(pixelHeight)))
-        }
-
-        // Become the top-left space the renderer draws in. Without this the
-        // diagram is mirrored top to bottom — which is the bug above.
-        context.translateBy(x: 0, y: CGFloat(pixelHeight))
-        context.scaleBy(x: 1, y: -1)
-
-        // Map the layout's bounds exactly onto the bitmap. Deriving the factors
-        // from the rounded pixel counts rather than from `scale` keeps the
-        // diagram flush with the edges it was measured against.
-        context.scaleBy(
-            x: CGFloat(pixelWidth) / bounds.width, y: CGFloat(pixelHeight) / bounds.height)
-        context.translateBy(x: -bounds.minX, y: -bounds.minY)
-
-        DiagramRenderer(theme: theme).render(positioned, in: context, bounds: bounds)
-
-        guard let image = context.makeImage() else { return nil }
-        return Self.cropDiagramCanvas(
-            image, context: context, background: theme.background.cgColor,
-            originalSize: size, originalFit: columnFit, maxWidth: maxWidth)
-    }
-
-    /// Removes the layout engine's minimum canvas while retaining a deliberate
-    /// 2pt antialiasing guard around the diagram.
-    ///
-    /// BeautifulMermaid's prepared bounds are a drawing canvas, not the ink's
-    /// bounds. Compact graphs routinely arrive with 30–40pt above and below
-    /// their nodes; treating that canvas as document content creates blank
-    /// bands even after every source line has collapsed correctly. Cropping
-    /// the finished raster is authoritative because it includes labels,
-    /// strokes, arrowheads, and shadows—the layout model alone does not.
-    private nonisolated static func cropDiagramCanvas(
-        _ image: CGImage,
-        context: CGContext,
-        background: CGColor,
-        originalSize: CGSize,
-        originalFit: CGFloat,
-        maxWidth: CGFloat
-    ) -> RenderedContent? {
-        guard let data = context.data else { return nil }
-        let width = image.width
-        let height = image.height
-        let bytesPerRow = context.bytesPerRow
-        guard width > 0, height > 0, bytesPerRow >= width * 4 else { return nil }
-
-        let colourSpace = CGColorSpaceCreateDeviceRGB()
-        let converted = background.converted(
-            to: colourSpace, intent: .defaultIntent, options: nil)
-        let components = converted?.components ?? background.components ?? []
-        let red: CGFloat
-        let green: CGFloat
-        let blue: CGFloat
-        let alpha: CGFloat
-        if components.count >= 4 {
-            red = components[0]
-            green = components[1]
-            blue = components[2]
-            alpha = components[3]
-        } else if components.count >= 2 {
-            red = components[0]
-            green = components[0]
-            blue = components[0]
-            alpha = components[1]
-        } else {
-            red = 0
-            green = 0
-            blue = 0
-            alpha = 0
-        }
-        // The bitmap is premultiplied RGBA.
-        let backgroundBytes = (
-            Int((red * alpha * 255).rounded()),
-            Int((green * alpha * 255).rounded()),
-            Int((blue * alpha * 255).rounded()),
-            Int((alpha * 255).rounded()))
-        let pixels = data.assumingMemoryBound(to: UInt8.self)
-        var minX = width
-        var minY = height
-        var maxX = -1
-        var maxY = -1
-
-        for y in 0..<height {
-            let row = y * bytesPerRow
-            for x in 0..<width {
-                let offset = row + x * 4
-                let difference =
-                    abs(Int(pixels[offset]) - backgroundBytes.0)
-                    + abs(Int(pixels[offset + 1]) - backgroundBytes.1)
-                    + abs(Int(pixels[offset + 2]) - backgroundBytes.2)
-                    + abs(Int(pixels[offset + 3]) - backgroundBytes.3)
-                guard difference > 16 else { continue }
-                minX = min(minX, x)
-                minY = min(minY, y)
-                maxX = max(maxX, x)
-                maxY = max(maxY, y)
-            }
-        }
-        // A supported parse that paints no distinguishable content is a
-        // rendering failure, not a successful blank panel.
-        guard maxX >= minX, maxY >= minY else { return nil }
-
-        let pointsPerPixelX = originalSize.width / CGFloat(width)
-        let pointsPerPixelY = originalSize.height / CGFloat(height)
-        // Page-level breathing room belongs to the layout fragment. Keeping
-        // it here as well double-counts the gap; these two points exist only
-        // so a faint shadow or antialiased stroke is never cut at the crop.
-        let paddingX = max(1, Int((2 / pointsPerPixelX).rounded(.up)))
-        let paddingY = max(1, Int((2 / pointsPerPixelY).rounded(.up)))
-        let left = max(0, minX - paddingX)
-        let top = max(0, minY - paddingY)
-        let right = min(width - 1, maxX + paddingX)
-        let bottom = min(height - 1, maxY + paddingY)
-        let crop = CGRect(
-            x: left, y: top,
-            width: right - left + 1, height: bottom - top + 1)
-        guard let cropped = image.cropping(to: crop) else { return nil }
-        // Fit the *ink* to the column, not the larger canvas it arrived in.
-        // Otherwise a graph whose prepared canvas is 400pt but whose visible
-        // content is 383pt is unnecessarily left 17pt shy of a 400pt column.
-        // Quantising the natural point size also makes logical geometry
-        // independent of whether the reader requested a 2x or 4x raster:
-        // antialiasing can move the detected edge by one pixel, but zooming
-        // must add detail rather than subtly resize the graph.
-        let safeFit = max(originalFit, .leastNonzeroMagnitude)
-        let naturalWidth = CGFloat(cropped.width) * pointsPerPixelX / safeFit
-        let naturalHeight = CGFloat(cropped.height) * pointsPerPixelY / safeFit
-        let inkFit = min(1, maxWidth / naturalWidth)
-        let fittedWidth = naturalWidth * inkFit
-        let fittedHeight = naturalHeight * inkFit
-        let croppedSize = CGSize(
-            width: inkFit < 1 ? maxWidth : ceil(fittedWidth),
-            height: ceil(fittedHeight))
-        return RenderedContent(cgImage: cropped, size: croppedSize)
-    }
-
-    /// A readable, plain-language explanation for a diagram error. Called from
-    /// `RasterLane` as well as the main actor, so it and everything it uses
-    /// are nonisolated: pure string work on values.
-    private nonisolated static func describe(_ error: Error) -> String {
-        describeDiagramError(error)
     }
 
     /// The most of a diagram error the banner shows. The banner wraps now
@@ -2745,10 +2586,14 @@ public final class RichContentRenderer {
     /// from a scale of its own: the viewer opens one *larger*, where it opens
     /// a diagram at the same size in more detail. So there is one scale here —
     /// the Retina one — and no knob for a caller to disagree with.
-    nonisolated static func rasteriseVector(_ data: Data, at size: CGSize) -> CGImage? {
+    nonisolated static func rasteriseVector(
+        _ data: Data,
+        at size: CGSize,
+        scale: CGFloat = rasterScale
+    ) -> CGImage? {
         guard isDrawable(size.width), isDrawable(size.height) else { return nil }
         guard let image = NSImage(data: data) else { return nil }
-        guard let pixels = fittedPixelDimensions(for: size, scale: rasterScale) else { return nil }
+        guard let pixels = fittedPixelDimensions(for: size, scale: scale) else { return nil }
         let pixelWidth = pixels.width
         let pixelHeight = pixels.height
 

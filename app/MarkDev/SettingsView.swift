@@ -23,6 +23,9 @@ public struct SettingsView: View {
     private var appearanceOverride: EditorPreferences.Appearance = EditorPreferences.defaultAppearance
     @AppStorage(EditorPreferences.Key.mode)
     private var defaultMode: EditorMode = EditorPreferences.defaultMode
+    @AppStorage(EditorPreferences.Key.markdownDialect)
+    private var markdownDialect: EditorPreferences.MarkdownDialect =
+        EditorPreferences.defaultMarkdownDialect
     @State private var diagnosticsModel = DiagnosticsSettingsModel()
     @State private var supportPresentation = TransientPresentationCoordinator()
     @State private var supportSavePanel: NSSavePanel?
@@ -91,6 +94,20 @@ public struct SettingsView: View {
                     Text("Reading").tag(EditorMode.reading)
                     Text("Source").tag(EditorMode.source)
                 }
+            }
+
+            Section("Markdown Dialect") {
+                Picker("Markdown Dialect", selection: $markdownDialect) {
+                    Text("Auto-detect Vault").tag(EditorPreferences.MarkdownDialect.autoDetectVault)
+                    Text("Obsidian Vault").tag(EditorPreferences.MarkdownDialect.obsidianVault)
+                    Text("Strict GFM").tag(EditorPreferences.MarkdownDialect.strictGFM)
+                }
+
+                Text(
+                    "Auto-detect Vault enables Obsidian extensions (wikilinks, highlights, tags, comments, extended callouts) when the workspace contains a .obsidian folder, and uses strict GitHub Flavored Markdown otherwise."
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)

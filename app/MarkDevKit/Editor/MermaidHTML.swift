@@ -2,7 +2,7 @@
 //  MermaidHTML.swift
 //  MarkDevKit
 //
-//  GitHub README mermaid writes HTML inside node labels. BeautifulMermaid
+//  GitHub README mermaid writes HTML inside node labels. The Rust SVG renderer
 //  draws those labels as plain text, so the tags themselves appear in the
 //  picture. Rewrite the labels before layout so the reader sees the words.
 //
@@ -12,7 +12,7 @@ import Foundation
 /// README mermaid's HTML labels, reduced to what the native renderer can draw.
 ///
 /// GitHub's mermaid renderer is a browser: `<b>`, `<code>` and `<br/>` become
-/// formatting. BeautifulMermaid's Core Graphics path does not parse those
+/// formatting. The Rust SVG renderer does not parse those
 /// tags — it paints the source, so a GitPulse view map showed
 /// `<b>Work</b> (<code>work</code>)` inside every node. Stripping the tags
 /// (and turning `<br>` into a mermaid `\n`) is the honest native answer:

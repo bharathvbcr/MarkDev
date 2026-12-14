@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use super::svg::{clean_label, estimate_text_width, SvgBuilder};
+use super::svg::{clean_label, estimate_text_width, MermaidTheme, SvgBuilder};
 use super::{MermaidError, MAX_NODES};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,7 +23,7 @@ struct Task {
     duration_days: i64,
 }
 
-pub fn render(source: &str) -> Result<String, MermaidError> {
+pub fn render(source: &str, theme: Option<MermaidTheme>) -> Result<String, MermaidError> {
     let mut lines = source
         .lines()
         .map(strip_comment)
@@ -183,7 +183,7 @@ pub fn render(source: &str) -> Result<String, MermaidError> {
         return Err(MermaidError::Parse("gantt chart contains no tasks".into()));
     }
 
-    Ok(draw_gantt(&title, &tasks))
+    Ok(draw_gantt(&title, &tasks, theme))
 }
 
 fn strip_comment(line: &str) -> &str {
@@ -257,7 +257,7 @@ fn parse_duration_days(s: &str) -> Option<i64> {
     None
 }
 
-fn draw_gantt(title: &str, tasks: &[Task]) -> String {
+fn draw_gantt(title: &str, tasks: &[Task], theme: Option<MermaidTheme>) -> String {
     let min_day = tasks.iter().map(|t| t.start_day).min().unwrap_or(0);
     let max_day = tasks
         .iter()
@@ -306,7 +306,7 @@ fn draw_gantt(title: &str, tasks: &[Task]) -> String {
     let chart_top = top_title_h + axis_h;
     let total_h = chart_top + body_h + 20.0;
 
-    let mut svg = SvgBuilder::new(
+    let mut svg = SvgBuilder::with_theme(
         total_w,
         total_h,
         if title.is_empty() {
@@ -314,6 +314,7 @@ fn draw_gantt(title: &str, tasks: &[Task]) -> String {
         } else {
             format!("Gantt chart: {title}")
         },
+        theme,
     );
 
     if !title.is_empty() {

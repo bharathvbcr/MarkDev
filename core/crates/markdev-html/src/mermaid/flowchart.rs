@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use super::svg::{clean_label, estimate_text_width, fmt_num, SvgBuilder};
+use super::svg::{clean_label, estimate_text_width, fmt_num, MermaidTheme, SvgBuilder};
 use super::{MermaidError, MAX_EDGES, MAX_NODES};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,7 +54,7 @@ struct Subgraph {
     title: String,
 }
 
-pub fn render(source: &str) -> Result<String, MermaidError> {
+pub fn render(source: &str, theme: Option<MermaidTheme>) -> Result<String, MermaidError> {
     let mut lines = source
         .lines()
         .map(strip_comment)
@@ -119,7 +119,9 @@ pub fn render(source: &str) -> Result<String, MermaidError> {
         ));
     }
 
-    Ok(layout_and_draw(direction, &nodes, &edges, &subgraphs))
+    Ok(layout_and_draw(
+        direction, &nodes, &edges, &subgraphs, theme,
+    ))
 }
 
 fn strip_comment(line: &str) -> &str {
@@ -538,6 +540,7 @@ fn layout_and_draw(
     nodes: &[FlowNode],
     edges: &[FlowEdge],
     subgraphs: &[Subgraph],
+    theme: Option<MermaidTheme>,
 ) -> String {
     let n = nodes.len();
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -680,7 +683,7 @@ fn layout_and_draw(
         (x - gap_main + pad, total_h)
     };
 
-    let mut svg = SvgBuilder::new(
+    let mut svg = SvgBuilder::with_theme(
         canvas_w,
         canvas_h,
         format!(
@@ -688,6 +691,7 @@ fn layout_and_draw(
             nodes.len(),
             edges.len()
         ),
+        theme,
     );
 
     // 1. Subgraph background containers

@@ -32,15 +32,15 @@ The Rust core builds as a Rust library and a static C-ABI library (`libmarkdev.a
 
 ### Key Components:
 
-- **Markdown Parser (`src/md/parse.rs`)**:
-  Built on `pulldown-cmark`. Its optional `simd` feature selects a runtime-detected SSSE3 scanner on supported `x86_64` CPUs; the `arm64` slice uses the crate's scalar scanner. It tokenizes CommonMark blocks, headings, lists, tables, code blocks, task lists, and inline formatting.
-- **Incremental Engine (`src/md/incremental.rs`)**:
+- **Markdown Parser (`crates/markdev-md/src/parse.rs`)**:
+  Built on `pulldown-cmark`. Its optional `simd` feature selects a runtime-detected SSSE3 scanner on supported `x86_64` CPUs; the `arm64` slice uses the crate's scalar scanner. It tokenizes CommonMark blocks, headings, lists, tables, code blocks, task lists, inline formatting, and configurable Obsidian `SyntaxExtensions`.
+- **Incremental Engine (`crates/markdev-md/src/incremental.rs`)**:
   Uses a guarded **shift-only** fast path. When inert prose is typed away from block markers or line-start indentation, the previous parse tree is retained and offsets are simply shifted in memory without running the parser. Any ambiguous edit safely falls back to a complete reparse.
-- **HTML Export (`src/html.rs`)**:
-  Renders notes to browser-ready HTML with strict bounds checking, link/image destination sanitization, and strict CSP framing for safe local consumption.
-- **Tree-sitter Syntax Highlighting (`src/highlight/`)**:
-  High-accuracy, AST-based syntax highlighting for fenced code blocks. Uses real grammars for Rust, Swift, JavaScript, Python, JSON, and Bash.
-- **Vault Index & Graph (`src/vault/`)**:
+- **HTML Export & Mermaid SVG Engine (`crates/markdev-html/src/`)**:
+  Renders notes and whole-vault static sites to browser-ready HTML with strict bounds checking, link/image destination sanitization, configurable `DialectPolicy`, and closed CSP framing (`default-src 'none'`). Includes the unified pure-Rust Mermaid-to-SVG engine (`mermaid/`) supporting flowchart, sequence, class, state, ER, Gantt, and XY chart diagrams for both HTML export and native preview.
+- **Tree-sitter Syntax Highlighting (`crates/markdev-highlight/src/`)**:
+  High-accuracy, AST-based syntax highlighting for fenced code blocks using 12 native grammars: Rust, Swift, JavaScript, TypeScript, TSX, Python, Go, JSON, HTML, CSS, YAML, and Bash.
+- **Vault Index & Graph (`crates/markdev-vault/src/`)**:
   Extracts note metadata (headings, tags, wikilinks) into an in-memory graph. Computes backlinks, resolves Obsidian-style wikilinks (`[[Note#Anchor]]`), and performs whole-word search for unlinked mentions.
 - **C-ABI FFI Layer (`src/ffi.rs`)**:
   Exposes flat C structures across the FFI. Offset calculations are mapped from Rust byte indices to **UTF-16 code units** via `Utf16Mapper` so `NSTextStorage` receives exact string bounds against the same source revision. Swift copies returned records into its own model; the boundary is not universally zero-copy.
@@ -49,7 +49,7 @@ The Rust core builds as a Rust library and a static C-ABI library (`libmarkdev.a
 
 ## 2. Application Framework and Isolated Quick Look Target
 
-The main application links `MarkDevKit`, which owns the editable workspace, terminal, diagnostics, and application renderer. The Quick Look extension deliberately does **not** link `MarkDevKit` or `SwiftTerm`. Instead, its target compiles a curated set of canonical parser/editor-renderer sources under `MARKDEV_QUICKLOOK`, links the Rust core plus `SwiftMath` and `BeautifulMermaid`, and removes editor mutation, pasteboard, diagnostics, background prefetch, and zoom-window surfaces at compile time.
+The main application links `MarkDevKit`, which owns the editable workspace, terminal, diagnostics, and application renderer. The Quick Look extension deliberately does **not** link `MarkDevKit` or `SwiftTerm`. Instead, its target compiles a curated set of canonical parser/editor-renderer sources under `MARKDEV_QUICKLOOK`, links the Rust core plus `SwiftMath`, and removes editor mutation, pasteboard, diagnostics, background prefetch, and zoom-window surfaces at compile time.
 
 ### Modules:
 

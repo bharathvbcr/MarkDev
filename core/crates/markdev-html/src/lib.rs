@@ -3215,6 +3215,12 @@ pre > code.language-math::before, pre > code.language-latex::before, pre > code.
 .mermaid-svg .md-gantt-done { fill: var(--md-gantt-done); fill-opacity: 0.75; stroke: var(--md-gantt-done); stroke-width: 1; }
 .mermaid-svg .md-gantt-active { fill: var(--md-gantt-active); fill-opacity: 0.92; stroke: var(--md-gantt-active); stroke-width: 1.2; }
 .mermaid-svg .md-gantt-crit { fill: var(--md-gantt-crit); fill-opacity: 0.85; stroke: var(--md-gantt-crit); stroke-width: 1.2; }
+.mermaid-svg .md-xy-bg { fill: var(--md-gantt-bg); stroke: var(--border); stroke-width: 1; }
+.mermaid-svg .md-xy-axis { fill: none; stroke: var(--muted); stroke-width: 1.2; }
+.mermaid-svg .md-xy-grid { fill: none; stroke: var(--border); stroke-width: 0.75; stroke-dasharray: 3 3; }
+.mermaid-svg .md-xy-bar { fill: var(--md-node-stroke); fill-opacity: 0.82; stroke: var(--md-node-stroke); stroke-width: 1; }
+.mermaid-svg .md-xy-line { fill: none; stroke: var(--md-edge-accent); stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+.mermaid-svg .md-xy-point { fill: var(--md-edge-accent); stroke: var(--md-canvas); stroke-width: 1.5; }
 .mermaid-source { border-top: 1px solid var(--border); background: var(--subtle); }
 .mermaid-source > summary { padding: .5rem .9rem; color: var(--muted); font: 500 .8rem/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; cursor: pointer; user-select: none; }
 .mermaid-source > summary:hover { color: var(--text); }

@@ -16,6 +16,7 @@ public struct MarkdownEditorView: NSViewRepresentable {
     @Binding public var text: String
     public var mode: EditorMode
     public var theme: EditorTheme
+    public var syntaxExtensions: MarkdownSyntaxExtensions
     /// Stable identity for this split's speculative render work. Omitted by
     /// standalone consumers, whose mounted text view creates its own owner.
     public var prefetchOwner: ContentPrefetcher.Owner?
@@ -57,6 +58,7 @@ public struct MarkdownEditorView: NSViewRepresentable {
         text: Binding<String>,
         mode: EditorMode = .livePreview,
         theme: EditorTheme = .standard,
+        syntaxExtensions: MarkdownSyntaxExtensions = .obsidianVault,
         prefetchOwner: ContentPrefetcher.Owner? = nil,
         documentDirectory: URL? = nil,
         reveal: RevealRequest? = nil,
@@ -74,6 +76,7 @@ public struct MarkdownEditorView: NSViewRepresentable {
         self._text = text
         self.mode = mode
         self.theme = theme
+        self.syntaxExtensions = syntaxExtensions
         self.prefetchOwner = prefetchOwner
         self.documentDirectory = documentDirectory
         self.reveal = reveal
@@ -100,7 +103,8 @@ public struct MarkdownEditorView: NSViewRepresentable {
         // any content is loaded.
         textView.mode = mode
         // Before `setMarkdown`, so the first layout pass can already resolve
-        // embedded images instead of drawing a failure and correcting itself.
+        // embedded images and parse with the configured Markdown dialect.
+        textView.syntaxExtensions = syntaxExtensions
         textView.documentDirectory = documentDirectory
         textView.delegate = context.coordinator
         // Deferred: the first parse happens inside `setMarkdown` below, which
@@ -161,6 +165,9 @@ public struct MarkdownEditorView: NSViewRepresentable {
         }
         #endif
         if textView.mode != mode { textView.mode = mode }
+        if textView.syntaxExtensions != syntaxExtensions {
+            textView.syntaxExtensions = syntaxExtensions
+        }
         if textView.baseTheme.bodyFont != theme.bodyFont || textView.theme.lineSpacing != theme.lineSpacing {
             textView.setBaseTheme(theme)
         }

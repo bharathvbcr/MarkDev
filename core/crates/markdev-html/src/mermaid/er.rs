@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use super::svg::{clean_label, estimate_text_width, SvgBuilder};
+use super::svg::{clean_label, estimate_text_width, MermaidTheme, SvgBuilder};
 use super::{MermaidError, MAX_EDGES, MAX_NODES};
 
 #[derive(Clone, Debug)]
@@ -40,7 +40,7 @@ struct Relation {
     label: String,
 }
 
-pub fn render(source: &str) -> Result<String, MermaidError> {
+pub fn render(source: &str, theme: Option<MermaidTheme>) -> Result<String, MermaidError> {
     let mut lines = source
         .lines()
         .map(strip_comment)
@@ -111,7 +111,7 @@ pub fn render(source: &str) -> Result<String, MermaidError> {
         ));
     }
 
-    Ok(draw_er(&entities, &relations))
+    Ok(draw_er(&entities, &relations, theme))
 }
 
 fn strip_comment(line: &str) -> &str {
@@ -247,7 +247,7 @@ fn split_right_cardinality(s: &str) -> Result<(Cardinality, &str), MermaidError>
     )))
 }
 
-fn draw_er(entities: &[Entity], relations: &[Relation]) -> String {
+fn draw_er(entities: &[Entity], relations: &[Relation], theme: Option<MermaidTheme>) -> String {
     let n = entities.len();
     let header_h = 36.0;
     let row_h = 24.0;
@@ -316,7 +316,7 @@ fn draw_er(entities: &[Entity], relations: &[Relation]) -> String {
         pos.push((x, y, w, h));
     }
 
-    let mut svg = SvgBuilder::new(
+    let mut svg = SvgBuilder::with_theme(
         total_w,
         total_h,
         format!(
@@ -324,6 +324,7 @@ fn draw_er(entities: &[Entity], relations: &[Relation]) -> String {
             entities.len(),
             relations.len()
         ),
+        theme,
     );
 
     // 1. Relationships

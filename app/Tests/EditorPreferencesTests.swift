@@ -65,4 +65,44 @@ final class EditorPreferencesTests: XCTestCase {
         EditorPreferences.Appearance.system.apply(to: application)
         XCTAssertNil(application.appearance)
     }
+
+    func testMarkdownDialectDefaultsToAutoDetectVaultAndFailsSafe() {
+        XCTAssertEqual(EditorPreferences.Key.markdownDialect, "markdev.markdownDialect")
+        XCTAssertEqual(EditorPreferences.defaultMarkdownDialect, .autoDetectVault)
+
+        let suite = "markdev.preferences.dialect.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        XCTAssertEqual(EditorPreferences.storedMarkdownDialect(in: defaults), .autoDetectVault)
+
+        defaults.set("strictGFM", forKey: EditorPreferences.Key.markdownDialect)
+        XCTAssertEqual(EditorPreferences.storedMarkdownDialect(in: defaults), .strictGFM)
+
+        defaults.set("obsidianVault", forKey: EditorPreferences.Key.markdownDialect)
+        XCTAssertEqual(EditorPreferences.storedMarkdownDialect(in: defaults), .obsidianVault)
+
+        defaults.set("unknown-dialect", forKey: EditorPreferences.Key.markdownDialect)
+        XCTAssertEqual(EditorPreferences.storedMarkdownDialect(in: defaults), .autoDetectVault)
+    }
+
+    func testAutoDetectVaultResolvesExtensionsFromObsidianFolder() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("markdev-dialect-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        XCTAssertEqual(
+            EditorPreferences.MarkdownDialect.autoDetectVault.resolvedExtensions(vaultRoot: nil),
+            .strictGFM)
+        XCTAssertEqual(
+            EditorPreferences.MarkdownDialect.autoDetectVault.resolvedExtensions(vaultRoot: tempRoot),
+            .strictGFM)
+
+        let obsidianDir = tempRoot.appendingPathComponent(".obsidian", isDirectory: true)
+        try FileManager.default.createDirectory(at: obsidianDir, withIntermediateDirectories: true)
+        XCTAssertEqual(
+            EditorPreferences.MarkdownDialect.autoDetectVault.resolvedExtensions(vaultRoot: tempRoot),
+            .obsidianVault)
+    }
 }

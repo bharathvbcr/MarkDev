@@ -15,7 +15,6 @@
 //
 
 import AppKit
-import BeautifulMermaid
 import XCTest
 
 @testable import MarkDevKit
@@ -65,25 +64,10 @@ final class RenderedContentOrientationTests: XCTestCase {
     // MARK: - Flowchart
 
     func testATopDownFlowchartDrawsItsFirstNodeAtTheTop() throws {
-        // The bug this guards: BeautifulMermaid's AppKit image path rasterises
-        // into a raw CGContext, whose origin is at the bottom, while its
-        // DiagramRenderer draws in a top-left space. Every diagram came out
-        // mirrored top to bottom.
         let source = """
             flowchart TD
               Wide[WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW] --> Narrow[i]
             """
-
-        // Ground truth is the library's own layout, not an assumption about
-        // Mermaid: `y` grows downward, so the node at the smaller `y` is the
-        // one the reader has to see on top.
-        let graph = try MermaidRenderer.layout(source)
-        guard case .flowchart(let nodes, _, _) = graph.content, nodes.count == 2 else {
-            return XCTFail("expected a two-node flowchart")
-        }
-        let wide = try XCTUnwrap(nodes.max { $0.width < $1.width })
-        let narrow = try XCTUnwrap(nodes.min { $0.width < $1.width })
-        XCTAssertLessThan(wide.y, narrow.y, "layout should place the wide node above the narrow one")
 
         // The wide node is a near-full-width box and the narrow one is a few
         // points across, so the widest row of the picture is the one crossing
@@ -104,14 +88,6 @@ final class RenderedContentOrientationTests: XCTestCase {
               Wide[WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW] --> Narrow[i]
             """
 
-        let graph = try MermaidRenderer.layout(source)
-        guard case .flowchart(let nodes, _, _) = graph.content, nodes.count == 2 else {
-            return XCTFail("expected a two-node flowchart")
-        }
-        let wide = try XCTUnwrap(nodes.max { $0.width < $1.width })
-        let narrow = try XCTUnwrap(nodes.min { $0.width < $1.width })
-        XCTAssertGreaterThan(wide.y, narrow.y, "BT should place the wide node below")
-
         let profile = try renderDiagram(source, maxWidth: 600)
         XCTAssertGreaterThan(
             profile.widestRow, 0.5,
@@ -131,14 +107,6 @@ final class RenderedContentOrientationTests: XCTestCase {
               Frontend->>Gateway: request
               Gateway-->>Frontend: response
             """
-
-        let graph = try MermaidRenderer.layout(source)
-        guard case .sequenceDiagram(let actors, _, _, let lifelines, _, _) = graph.content,
-            let actor = actors.first, let lifeline = lifelines.first
-        else { return XCTFail("expected a sequence diagram with actors and lifelines") }
-        XCTAssertLessThan(
-            actor.y, lifeline.bottomY,
-            "layout should hang lifelines below the participant boxes")
 
         // Participant boxes are filled rectangles; everything below them is
         // hairlines and message labels. The densest row of the picture is

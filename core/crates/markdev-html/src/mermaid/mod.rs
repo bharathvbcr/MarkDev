@@ -1,10 +1,11 @@
 //! Pure-Rust Mermaid-to-SVG rendering pipeline.
 //!
-//! Supports all six diagram types — flowchart, sequence, class, state, ER, and
-//! Gantt — with zero client JavaScript. Every generated SVG passes through
-//! [`sanitizer::sanitize_svg`] before being embedded inside
+//! Supports all seven diagram types — flowchart, sequence, class, state, ER,
+//! Gantt, and XY chart — with zero client JavaScript. Every generated SVG passes
+//! through [`sanitizer::sanitize_svg`] before being embedded inside
 //! `<figure class="mermaid-diagram">` alongside a `<details class="mermaid-source">`
-//! disclosure holding the escaped Mermaid source.
+//! disclosure holding the escaped Mermaid source, or rasterized natively by the
+//! macOS editor and Quick Look extension.
 //!
 //! Parse errors, unsupported directives (such as remote themes or `click`
 //! JavaScript callbacks), budget overflows, or sanitizer rejections degrade
@@ -19,6 +20,9 @@ pub mod sanitizer;
 pub mod sequence;
 pub mod state;
 pub mod svg;
+pub mod xychart;
+
+pub use svg::{MermaidPalette, MermaidTheme};
 
 use std::fmt;
 
@@ -45,6 +49,7 @@ pub enum DiagramKind {
     State,
     Er,
     Gantt,
+    XyChart,
 }
 
 impl DiagramKind {
@@ -56,6 +61,7 @@ impl DiagramKind {
             Self::State => "state",
             Self::Er => "er",
             Self::Gantt => "gantt",
+            Self::XyChart => "xychart",
         }
     }
 }
@@ -128,8 +134,24 @@ pub fn render_mermaid_block(source: &str) -> String {
     }
 }
 
-/// Parses, lays out, and allowlist-sanitizes a Mermaid diagram into inline SVG.
+/// Parses, lays out, and allowlist-sanitizes a Mermaid diagram into inline SVG
+/// using CSS classes only (suitable for HTML export where the document stylesheet
+/// supplies light/dark palette variables).
 pub fn render_mermaid_svg(source: &str) -> Result<(DiagramKind, String), MermaidError> {
+    render_mermaid_svg_with_theme(source, None)
+}
+
+/// Parses, lays out, and allowlist-sanitizes a Mermaid diagram into inline SVG.
+///
+/// When `theme` is `Some(MermaidTheme::Light | MermaidTheme::Dark)`, inline
+/// presentation attributes (`fill`, `stroke`, `font-family`, etc.) and an
+/// explicit background canvas are emitted so standalone rasterizers such as
+/// AppKit's `NSImage` / CoreGraphics render with crisp, theme-aware colours.
+/// When `theme` is `None`, styling relies on CSS classes for HTML export.
+pub fn render_mermaid_svg_with_theme(
+    source: &str,
+    theme: Option<MermaidTheme>,
+) -> Result<(DiagramKind, String), MermaidError> {
     if source.len() > MAX_INPUT_BYTES {
         return Err(MermaidError::InputTooLarge {
             actual: source.len(),
@@ -154,24 +176,28 @@ pub fn render_mermaid_svg(source: &str) -> Result<(DiagramKind, String), Mermaid
     let (kind, raw_svg) = if first_word.eq_ignore_ascii_case("flowchart")
         || first_word.eq_ignore_ascii_case("graph")
     {
-        (DiagramKind::Flowchart, flowchart::render(source)?)
+        (DiagramKind::Flowchart, flowchart::render(source, theme)?)
     } else if first_word.eq_ignore_ascii_case("sequenceDiagram") {
-        (DiagramKind::Sequence, sequence::render(source)?)
+        (DiagramKind::Sequence, sequence::render(source, theme)?)
     } else if first_word.eq_ignore_ascii_case("classDiagram")
         || first_word.eq_ignore_ascii_case("classDiagram-v2")
     {
-        (DiagramKind::Class, class_diagram::render(source)?)
+        (DiagramKind::Class, class_diagram::render(source, theme)?)
     } else if first_word.eq_ignore_ascii_case("stateDiagram")
         || first_word.eq_ignore_ascii_case("stateDiagram-v2")
     {
-        (DiagramKind::State, state::render(source)?)
+        (DiagramKind::State, state::render(source, theme)?)
     } else if first_word.eq_ignore_ascii_case("erDiagram") {
-        (DiagramKind::Er, er::render(source)?)
+        (DiagramKind::Er, er::render(source, theme)?)
     } else if first_word.eq_ignore_ascii_case("gantt") {
-        (DiagramKind::Gantt, gantt::render(source)?)
+        (DiagramKind::Gantt, gantt::render(source, theme)?)
+    } else if first_word.eq_ignore_ascii_case("xychart")
+        || first_word.eq_ignore_ascii_case("xychart-beta")
+    {
+        (DiagramKind::XyChart, xychart::render(source, theme)?)
     } else {
         return Err(MermaidError::UnsupportedDiagram(format!(
-            "`{first_word}` (supported: flowchart, sequenceDiagram, classDiagram, stateDiagram, erDiagram, gantt)"
+            "`{first_word}` (supported: flowchart, sequenceDiagram, classDiagram, stateDiagram, erDiagram, gantt, xychart-beta)"
         )));
     };
 
@@ -215,7 +241,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn renders_all_six_diagram_types_to_sanitized_svg() {
+    fn renders_all_seven_diagram_types_to_sanitized_svg() {
         let cases: &[(&str, DiagramKind)] = &[
             (
                 "flowchart TD\n  A[Start] --> B{Valid?}\n  B -->|Yes| C([Export])\n  B -->|No| D[Fallback]",
@@ -241,6 +267,10 @@ mod tests {
                 "gantt\n  title Release Plan\n  dateFormat YYYY-MM-DD\n  section Core\n  Parser :done, p1, 2026-01-01, 5d\n  Sanitizer :active, s1, after p1, 3d",
                 DiagramKind::Gantt,
             ),
+            (
+                "xychart-beta\n  title \"Monthly Latency\"\n  x-axis [Jan, Feb, Mar, Apr]\n  y-axis \"ms\" 0 --> 100\n  bar [42, 38, 29, 24]\n  line [50, 44, 35, 28]",
+                DiagramKind::XyChart,
+            ),
         ];
 
         for (src, expected_kind) in cases {
@@ -253,11 +283,35 @@ mod tests {
             assert!(!svg.to_ascii_lowercase().contains("foreignobject"));
             assert!(!svg.to_ascii_lowercase().contains("onload"));
 
+            for theme in [MermaidTheme::Light, MermaidTheme::Dark] {
+                let (t_kind, t_svg) = render_mermaid_svg_with_theme(src, Some(theme))
+                    .unwrap_or_else(|e| panic!("{expected_kind:?} ({theme:?}): {e}"));
+                assert_eq!(t_kind, *expected_kind);
+                assert!(t_svg.starts_with("<svg "));
+                assert!(t_svg.ends_with("</svg>"));
+                assert!(
+                    t_svg.contains("fill=\""),
+                    "{expected_kind:?} ({theme:?}) should emit inline fill attributes"
+                );
+            }
+
             let html = render_mermaid_block(src);
             assert!(html.contains("<figure class=\"mermaid-diagram\""));
             assert!(html.contains("<details class=\"mermaid-source\">"));
             assert!(html.contains("<code class=\"language-mermaid\">"));
         }
+    }
+
+    #[test]
+    fn themed_light_and_dark_svgs_use_distinct_palettes() {
+        let src = "xychart-beta\n  title \"Throughput\"\n  x-axis [Q1, Q2, Q3]\n  bar [10, 20, 30]\n  line [12, 18, 32]";
+        let (_, light) =
+            render_mermaid_svg_with_theme(src, Some(MermaidTheme::Light)).expect("light render");
+        let (_, dark) =
+            render_mermaid_svg_with_theme(src, Some(MermaidTheme::Dark)).expect("dark render");
+        assert_ne!(light, dark);
+        assert!(light.contains(MermaidTheme::Light.palette().canvas));
+        assert!(dark.contains(MermaidTheme::Dark.palette().canvas));
     }
 
     #[test]

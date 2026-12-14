@@ -30,11 +30,12 @@ use crate::highlight::{
 };
 use crate::html::{
     classify_url, render_document, render_document_with_options, sanitize_svg_checked,
-    ExportOptions, FileAccess, LinkBase, UrlPolicyClass, MAX_SVG_BYTES, MAX_URL_BYTES,
+    DialectPolicy, ExportOptions, FileAccess, LinkBase, UrlPolicyClass, MAX_SVG_BYTES,
+    MAX_URL_BYTES,
 };
 use crate::md::{
-    parse_checked, BlockDescriptor, Document, ParseResult, Reparse, StyleSpan, SyntaxMarker,
-    MAX_DOCUMENT_BYTES,
+    parse_checked, parse_checked_with_extensions, BlockDescriptor, Document, ParseResult, Reparse,
+    StyleSpan, SyntaxExtensions, SyntaxMarker, MAX_DOCUMENT_BYTES,
 };
 use crate::vault::{Vault, DEFAULT_MAX_NOTE_BYTES};
 
@@ -50,6 +51,66 @@ pub const VAULT_UPDATE_REJECTED: u8 = 0;
 pub const VAULT_UPDATE_UNCHANGED: u8 = 1;
 /// `md_vault_update` changed the index.
 pub const VAULT_UPDATE_CHANGED: u8 = 2;
+
+/// Syntax extension bitmask: strict CommonMark + GFM (no Obsidian extensions).
+pub const SYNTAX_EXT_NONE: u16 = 0;
+/// Syntax extension bit: `[[wikilink]]`, `[[note|alias]]`, and `![[embed]]`.
+pub const SYNTAX_EXT_WIKILINKS: u16 = 1 << 0;
+/// Syntax extension bit: Obsidian `%%comment%%` spans.
+pub const SYNTAX_EXT_COMMENTS: u16 = 1 << 1;
+/// Syntax extension bit: trailing `^block-id` anchors.
+pub const SYNTAX_EXT_BLOCK_IDS: u16 = 1 << 2;
+/// Syntax extension bit: inline `^[footnote]` syntax.
+pub const SYNTAX_EXT_INLINE_FOOTNOTES: u16 = 1 << 3;
+/// Syntax extension bit: inline `#tag` pills.
+pub const SYNTAX_EXT_TAGS: u16 = 1 << 4;
+/// Syntax extension bit: inline `==highlight==` spans.
+pub const SYNTAX_EXT_HIGHLIGHTS: u16 = 1 << 5;
+/// Syntax extension bit: non-standard single-character task statuses (`- [/]`).
+pub const SYNTAX_EXT_CUSTOM_TASKS: u16 = 1 << 6;
+/// Syntax extension bit: Obsidian image display size suffixes (`![alt|300]`).
+pub const SYNTAX_EXT_IMAGE_SIZE_SYNTAX: u16 = 1 << 7;
+/// Syntax extension bit: extended Obsidian callouts and `+`/`-` folding.
+pub const SYNTAX_EXT_OBSIDIAN_CALLOUTS: u16 = 1 << 8;
+/// Syntax extension preset: all Obsidian vault extensions enabled.
+pub const SYNTAX_EXT_OBSIDIAN_VAULT: u16 = 0x01FF;
+
+/// Dialect policy: always apply the explicit `extensions` bitmask.
+pub const DIALECT_POLICY_EXPLICIT: u8 = 0;
+/// Dialect policy: enable Obsidian extensions when `vault_root` directly
+/// contains a `.obsidian` directory, otherwise fall back to strict GFM.
+pub const DIALECT_POLICY_AUTO_DETECT_VAULT: u8 = 1;
+
+/// Mermaid SVG theme: CSS-class-only output (for HTML export stylesheets).
+pub const MERMAID_THEME_NONE: u8 = 0;
+/// Mermaid SVG theme: inline light-mode palette attributes (for native preview).
+pub const MERMAID_THEME_LIGHT: u8 = 1;
+/// Mermaid SVG theme: inline dark-mode palette attributes (for native preview).
+pub const MERMAID_THEME_DARK: u8 = 2;
+
+const _: () = {
+    assert!(SYNTAX_EXT_NONE == SyntaxExtensions::strict_gfm().bits());
+    assert!(SYNTAX_EXT_WIKILINKS == SyntaxExtensions::WIKILINKS.bits());
+    assert!(SYNTAX_EXT_COMMENTS == SyntaxExtensions::COMMENTS.bits());
+    assert!(SYNTAX_EXT_BLOCK_IDS == SyntaxExtensions::BLOCK_IDS.bits());
+    assert!(SYNTAX_EXT_INLINE_FOOTNOTES == SyntaxExtensions::INLINE_FOOTNOTES.bits());
+    assert!(SYNTAX_EXT_TAGS == SyntaxExtensions::TAGS.bits());
+    assert!(SYNTAX_EXT_HIGHLIGHTS == SyntaxExtensions::HIGHLIGHTS.bits());
+    assert!(SYNTAX_EXT_CUSTOM_TASKS == SyntaxExtensions::CUSTOM_TASKS.bits());
+    assert!(SYNTAX_EXT_IMAGE_SIZE_SYNTAX == SyntaxExtensions::IMAGE_SIZE_SYNTAX.bits());
+    assert!(SYNTAX_EXT_OBSIDIAN_CALLOUTS == SyntaxExtensions::OBSIDIAN_CALLOUTS.bits());
+    assert!(SYNTAX_EXT_OBSIDIAN_VAULT == SyntaxExtensions::obsidian_vault().bits());
+};
+
+fn decode_dialect_policy(policy: u8, extensions: u16) -> Option<DialectPolicy> {
+    match policy {
+        DIALECT_POLICY_EXPLICIT => Some(DialectPolicy::Explicit(
+            SyntaxExtensions::from_bits_truncate(extensions),
+        )),
+        DIALECT_POLICY_AUTO_DETECT_VAULT => Some(DialectPolicy::AutoDetectVault),
+        _ => None,
+    }
+}
 
 /// Opaque handle owning one document's parse result.
 pub struct ParseHandle {
@@ -73,6 +134,33 @@ pub unsafe extern "C" fn md_parse(bytes: *const u8, len: usize) -> *mut ParseHan
         return ptr::null_mut();
     };
     let Ok(result) = parse_checked(source) else {
+        return ptr::null_mut();
+    };
+    Box::into_raw(Box::new(ParseHandle { result }))
+}
+
+/// Parses UTF-8 Markdown into a handle using the given [`SyntaxExtensions`]
+/// bitmask (`SYNTAX_EXT_*`).
+///
+/// Unknown high bits in `extensions` are ignored. Returns null for invalid
+/// UTF-8, an oversized/refused parse, or a null pointer paired with a nonzero
+/// length.
+///
+/// # Safety
+///
+/// A non-null `bytes` must point to at least `len` readable bytes. Null is
+/// accepted only when `len` is zero.
+#[no_mangle]
+pub unsafe extern "C" fn md_parse_with_extensions(
+    bytes: *const u8,
+    len: usize,
+    extensions: u16,
+) -> *mut ParseHandle {
+    let Some(source) = read_bounded_bytes(bytes, len, MAX_DOCUMENT_BYTES) else {
+        return ptr::null_mut();
+    };
+    let ext = SyntaxExtensions::from_bits_truncate(extensions);
+    let Ok(result) = parse_checked_with_extensions(source, ext) else {
         return ptr::null_mut();
     };
     Box::into_raw(Box::new(ParseHandle { result }))
@@ -202,7 +290,7 @@ pub unsafe extern "C" fn md_string_count(handle: *const ParseHandle) -> usize {
 /// launch instead of silently misreading struct layouts.
 #[no_mangle]
 pub extern "C" fn md_abi_version() -> u32 {
-    3
+    4
 }
 
 // ---------------------------------------------------------------------------
@@ -277,6 +365,52 @@ pub unsafe extern "C" fn md_html_render_with_base(
     output_len: usize,
     file_urls: bool,
 ) -> *mut HTMLHandle {
+    md_html_render_with_dialect(
+        source,
+        source_len,
+        title,
+        title_len,
+        base,
+        base_len,
+        vault,
+        vault_len,
+        output,
+        output_len,
+        file_urls,
+        DIALECT_POLICY_EXPLICIT,
+        SYNTAX_EXT_OBSIDIAN_VAULT,
+    )
+}
+
+/// Renders like [`md_html_render_with_base`], with an explicit
+/// `dialect_policy` (`DIALECT_POLICY_*`) and `extensions` (`SYNTAX_EXT_*`)
+/// bitmask.
+///
+/// Returns null if `dialect_policy` is unknown or any argument is invalid.
+///
+/// # Safety
+///
+/// Non-null pointers must each address at least their corresponding length.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn md_html_render_with_dialect(
+    source: *const u8,
+    source_len: usize,
+    title: *const u8,
+    title_len: usize,
+    base: *const u8,
+    base_len: usize,
+    vault: *const u8,
+    vault_len: usize,
+    output: *const u8,
+    output_len: usize,
+    file_urls: bool,
+    dialect_policy: u8,
+    extensions: u16,
+) -> *mut HTMLHandle {
+    let Some(dialect_policy) = decode_dialect_policy(dialect_policy, extensions) else {
+        return ptr::null_mut();
+    };
     let Some(source) = read_utf8(source, source_len) else {
         return ptr::null_mut();
     };
@@ -311,7 +445,7 @@ pub unsafe extern "C" fn md_html_render_with_base(
         file_access: FileAccess::Unrestricted,
         remote_media: false,
         max_embedded_bytes: None,
-        ..Default::default()
+        dialect_policy,
     };
     let Ok(html) = render_document_with_options(source, title, &options) else {
         return ptr::null_mut();
@@ -337,6 +471,37 @@ pub unsafe extern "C" fn md_site_export(
     output: *const u8,
     output_len: usize,
 ) -> *mut HTMLHandle {
+    md_site_export_with_dialect(
+        vault,
+        vault_len,
+        output,
+        output_len,
+        DIALECT_POLICY_EXPLICIT,
+        SYNTAX_EXT_OBSIDIAN_VAULT,
+    )
+}
+
+/// Exports every note under `vault` as a linked static site in `output` using
+/// the given `dialect_policy` (`DIALECT_POLICY_*`) and `extensions`
+/// (`SYNTAX_EXT_*`) bitmask.
+///
+/// Returns null if `dialect_policy` is unknown or any argument is invalid.
+///
+/// # Safety
+///
+/// Non-null pointers must each address at least their corresponding length.
+#[no_mangle]
+pub unsafe extern "C" fn md_site_export_with_dialect(
+    vault: *const u8,
+    vault_len: usize,
+    output: *const u8,
+    output_len: usize,
+    dialect_policy: u8,
+    extensions: u16,
+) -> *mut HTMLHandle {
+    let Some(dialect_policy) = decode_dialect_policy(dialect_policy, extensions) else {
+        return ptr::null_mut();
+    };
     let Some(vault) = read_utf8(vault, vault_len) else {
         return ptr::null_mut();
     };
@@ -346,7 +511,11 @@ pub unsafe extern "C" fn md_site_export(
     if vault.is_empty() || output.is_empty() || vault.contains('\0') || output.contains('\0') {
         return ptr::null_mut();
     }
-    let json = match crate::site::export_site(Path::new(vault), Path::new(output)) {
+    let json = match crate::site::export_site_with_dialect(
+        Path::new(vault),
+        Path::new(output),
+        dialect_policy,
+    ) {
         Ok(report) => serde_json::to_string(&report),
         Err(error) => {
             let message = match error {
@@ -483,11 +652,110 @@ pub unsafe extern "C" fn md_svg_stripped_unsafe(handle: *const SVGHandle) -> boo
 ///
 /// # Safety
 ///
-/// `handle` must come from [`md_svg_sanitize`] and must not be used after.
+/// `handle` must come from [`md_svg_sanitize`] or [`md_mermaid_render_svg`] and
+/// must not be used after.
 #[no_mangle]
 pub unsafe extern "C" fn md_svg_free(handle: *mut SVGHandle) {
     if !handle.is_null() {
         drop(Box::from_raw(handle));
+    }
+}
+
+unsafe fn write_mermaid_error(error_out: *mut *mut c_char, message: &str) {
+    if error_out.is_null() {
+        return;
+    }
+    let sanitized: String = message.chars().filter(|&c| c != '\0').collect();
+    if let Ok(cstring) = CString::new(sanitized) {
+        *error_out = cstring.into_raw();
+    }
+}
+
+/// Renders a Mermaid diagram to a sanitized [`SVGHandle`] using the pure-Rust
+/// Mermaid SVG engine.
+///
+/// `theme` selects the color palette:
+/// - [`MERMAID_THEME_NONE`] (0): CSS classes only (for HTML export stylesheets).
+/// - [`MERMAID_THEME_LIGHT`] (1): inline light-mode palette attributes.
+/// - [`MERMAID_THEME_DARK`] (2): inline dark-mode palette attributes.
+///
+/// On success returns a non-null [`SVGHandle`] (read with [`md_svg_bytes`] and
+/// freed with [`md_svg_free`]) and leaves `*error_out` null. On failure returns
+/// null and, if `error_out` is non-null, writes a newly allocated NUL-terminated
+/// UTF-8 error message that the caller must release with [`md_mermaid_error_free`].
+///
+/// # Safety
+///
+/// A non-null `source` must point to at least `source_len` readable bytes.
+/// `error_out` may be null; if non-null it must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn md_mermaid_render_svg(
+    source: *const u8,
+    source_len: usize,
+    theme: u8,
+    error_out: *mut *mut c_char,
+) -> *mut SVGHandle {
+    if !error_out.is_null() {
+        *error_out = ptr::null_mut();
+    }
+    const MERMAID_FFI_MAX_INPUT: usize = 64 * 1024;
+    if source_len > MERMAID_FFI_MAX_INPUT {
+        write_mermaid_error(
+            error_out,
+            &format!(
+                "diagram source is {source_len} bytes (maximum {MERMAID_FFI_MAX_INPUT} bytes)"
+            ),
+        );
+        return ptr::null_mut();
+    }
+    let Some(source_str) = read_utf8(source, source_len) else {
+        write_mermaid_error(error_out, "invalid UTF-8 or null source pointer");
+        return ptr::null_mut();
+    };
+
+    #[cfg(feature = "mermaid")]
+    {
+        use crate::html::mermaid::{render_mermaid_svg_with_theme, MermaidTheme};
+        let theme_opt = match theme {
+            MERMAID_THEME_NONE => None,
+            MERMAID_THEME_LIGHT => Some(MermaidTheme::Light),
+            MERMAID_THEME_DARK => Some(MermaidTheme::Dark),
+            _ => {
+                write_mermaid_error(error_out, "invalid Mermaid theme");
+                return ptr::null_mut();
+            }
+        };
+        match render_mermaid_svg_with_theme(source_str, theme_opt) {
+            Ok((_kind, svg)) => Box::into_raw(Box::new(SVGHandle {
+                bytes: svg.into_bytes().into_boxed_slice(),
+                stripped_unsafe: false,
+            })),
+            Err(err) => {
+                write_mermaid_error(error_out, &err.to_string());
+                ptr::null_mut()
+            }
+        }
+    }
+
+    #[cfg(not(feature = "mermaid"))]
+    {
+        let _ = (source_str, theme);
+        write_mermaid_error(error_out, "Mermaid rendering is disabled in this build");
+        ptr::null_mut()
+    }
+}
+
+/// Releases an error string returned via `error_out` from
+/// [`md_mermaid_render_svg`]. Passing null is a no-op.
+///
+/// # Safety
+///
+/// `error` must be null or a pointer returned via `error_out` by
+/// [`md_mermaid_render_svg`], and must not be freed twice.
+#[no_mangle]
+pub unsafe extern "C" fn md_mermaid_error_free(error: *mut c_char) {
+    if !error.is_null() {
+        drop(CString::from_raw(error));
     }
 }
 
@@ -579,6 +847,33 @@ pub unsafe extern "C" fn md_document_new(bytes: *const u8, len: usize) -> *mut D
         return ptr::null_mut();
     };
     let Ok(document) = Document::try_from_str(text) else {
+        return ptr::null_mut();
+    };
+    Box::into_raw(Box::new(DocumentHandle { document }))
+}
+
+/// Creates a document from UTF-8 bytes using the given [`SyntaxExtensions`]
+/// bitmask (`SYNTAX_EXT_*`).
+///
+/// Unknown high bits in `extensions` are ignored. Returns null for invalid
+/// UTF-8, a refused/oversized parse, or a null pointer paired with a nonzero
+/// length.
+///
+/// # Safety
+///
+/// A non-null `bytes` must point to at least `len` readable bytes. Null is
+/// accepted only when `len` is zero.
+#[no_mangle]
+pub unsafe extern "C" fn md_document_new_with_extensions(
+    bytes: *const u8,
+    len: usize,
+    extensions: u16,
+) -> *mut DocumentHandle {
+    let Some(text) = read_bounded_bytes(bytes, len, MAX_DOCUMENT_BYTES) else {
+        return ptr::null_mut();
+    };
+    let ext = SyntaxExtensions::from_bits_truncate(extensions);
+    let Ok(document) = Document::try_from_str_with_extensions(text, ext) else {
         return ptr::null_mut();
     };
     Box::into_raw(Box::new(DocumentHandle { document }))
@@ -1447,7 +1742,7 @@ mod tests {
 
     #[test]
     fn abi_version_is_stable() {
-        assert_eq!(md_abi_version(), 3);
+        assert_eq!(md_abi_version(), 4);
     }
 
     #[test]
@@ -1840,5 +2135,148 @@ mod tests {
             (src.encode_utf16().count() - 4) as u32
         );
         unsafe { md_document_free(handle) };
+    }
+
+    #[test]
+    fn parse_and_document_respect_syntax_extensions_over_ffi() {
+        let src = "See [[WikiPage]] and ==marked== and #tag";
+
+        // Strict GFM disables wikilinks, highlights, and tags.
+        let strict = unsafe { md_parse_with_extensions(src.as_ptr(), src.len(), SYNTAX_EXT_NONE) };
+        assert!(!strict.is_null());
+        let mut count = 0usize;
+        let spans = unsafe { md_spans(strict, &mut count) };
+        let strict_spans = unsafe { std::slice::from_raw_parts(spans, count) };
+        assert!(
+            strict_spans.is_empty(),
+            "strict GFM should emit no Obsidian spans, got {strict_spans:?}"
+        );
+        unsafe { md_free(strict) };
+
+        // Full Obsidian vault enables them.
+        let obsidian =
+            unsafe { md_parse_with_extensions(src.as_ptr(), src.len(), SYNTAX_EXT_OBSIDIAN_VAULT) };
+        assert!(!obsidian.is_null());
+        let mut obs_count = 0usize;
+        let obs_spans = unsafe { md_spans(obsidian, &mut obs_count) };
+        assert!(!obs_spans.is_null());
+        assert!(
+            obs_count >= 3,
+            "Obsidian dialect should emit wiki/highlight/tag spans"
+        );
+        unsafe { md_free(obsidian) };
+
+        // Incremental document respects extensions too.
+        let doc = unsafe {
+            md_document_new_with_extensions(src.as_ptr(), src.len(), SYNTAX_EXT_HIGHLIGHTS)
+        };
+        assert!(!doc.is_null());
+        let mut doc_count = 0usize;
+        let doc_spans = unsafe { md_document_spans(doc, &mut doc_count) };
+        assert!(!doc_spans.is_null());
+        assert_eq!(doc_count, 1, "only highlight extension was enabled");
+        unsafe { md_document_free(doc) };
+    }
+
+    #[test]
+    fn html_and_site_export_respect_dialect_policy_over_ffi() {
+        let src = "See [[Target]] and ==highlight==.";
+        let title = "Note";
+        let strict_html = unsafe {
+            md_html_render_with_dialect(
+                src.as_ptr(),
+                src.len(),
+                title.as_ptr(),
+                title.len(),
+                ptr::null(),
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+                0,
+                false,
+                DIALECT_POLICY_EXPLICIT,
+                SYNTAX_EXT_NONE,
+            )
+        };
+        assert!(!strict_html.is_null());
+        let mut len = 0usize;
+        let ptr_bytes = unsafe { md_html_bytes(strict_html, &mut len) };
+        let html_str =
+            std::str::from_utf8(unsafe { std::slice::from_raw_parts(ptr_bytes, len) }).unwrap();
+        assert!(html_str.contains("[[Target]]"));
+        assert!(!html_str.contains("<mark>"));
+        unsafe { md_html_free(strict_html) };
+
+        // Unknown dialect policy fails closed.
+        let invalid = unsafe {
+            md_html_render_with_dialect(
+                src.as_ptr(),
+                src.len(),
+                title.as_ptr(),
+                title.len(),
+                ptr::null(),
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+                0,
+                false,
+                99,
+                SYNTAX_EXT_NONE,
+            )
+        };
+        assert!(invalid.is_null());
+    }
+
+    #[cfg(feature = "mermaid")]
+    #[test]
+    fn mermaid_render_svg_round_trips_themed_and_reports_errors() {
+        let src = "xychart-beta\n  title \"Bench\"\n  x-axis [A, B]\n  bar [10, 20]";
+        let mut err_ptr: *mut c_char = ptr::null_mut();
+        let light = unsafe {
+            md_mermaid_render_svg(src.as_ptr(), src.len(), MERMAID_THEME_LIGHT, &mut err_ptr)
+        };
+        assert!(!light.is_null());
+        assert!(err_ptr.is_null());
+        let mut light_len = 0usize;
+        let light_bytes = unsafe { md_svg_bytes(light, &mut light_len) };
+        let light_svg =
+            std::str::from_utf8(unsafe { std::slice::from_raw_parts(light_bytes, light_len) })
+                .unwrap();
+        assert!(light_svg.starts_with("<svg "));
+        assert!(light_svg.contains("fill=\""));
+        assert!(!unsafe { md_svg_stripped_unsafe(light) });
+        unsafe { md_svg_free(light) };
+
+        let dark = unsafe {
+            md_mermaid_render_svg(src.as_ptr(), src.len(), MERMAID_THEME_DARK, &mut err_ptr)
+        };
+        assert!(!dark.is_null());
+        assert!(err_ptr.is_null());
+        let mut dark_len = 0usize;
+        let dark_bytes = unsafe { md_svg_bytes(dark, &mut dark_len) };
+        let dark_svg =
+            std::str::from_utf8(unsafe { std::slice::from_raw_parts(dark_bytes, dark_len) })
+                .unwrap();
+        assert_ne!(light_svg, dark_svg);
+        unsafe { md_svg_free(dark) };
+
+        // Syntax error populates error_out cleanly.
+        let bad = "flowchart TD\n  A[Unclosed";
+        let failed = unsafe {
+            md_mermaid_render_svg(bad.as_ptr(), bad.len(), MERMAID_THEME_LIGHT, &mut err_ptr)
+        };
+        assert!(failed.is_null());
+        assert!(!err_ptr.is_null());
+        let err_msg = unsafe { std::ffi::CStr::from_ptr(err_ptr) }
+            .to_str()
+            .unwrap();
+        assert!(
+            err_msg.contains("syntax error"),
+            "unexpected error: {err_msg}"
+        );
+        unsafe { md_mermaid_error_free(err_ptr) };
+        unsafe { md_mermaid_error_free(ptr::null_mut()) };
     }
 }

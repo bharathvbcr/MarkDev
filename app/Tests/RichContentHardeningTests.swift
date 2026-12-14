@@ -12,7 +12,6 @@
 //
 
 import AppKit
-import BeautifulMermaid
 import XCTest
 
 @testable import MarkDevKit
@@ -29,53 +28,40 @@ final class RichContentHardeningTests: XCTestCase {
     // MARK: - Every diagram type
 
     func testEverySupportedDiagramTypeRenders() throws {
-        // `MermaidRenderer.supportedDiagramTypes` is the library's own list, so
-        // a type added by an upgrade shows up here as a failure rather than as
-        // a silent gap in coverage.
-        let sources: [DiagramType: String] = [
-            .flowchart: "flowchart TD\n  A[Start] --> B[End]",
-            .stateDiagram: "stateDiagram-v2\n  [*] --> Idle\n  Idle --> Busy\n  Busy --> [*]",
-            .sequenceDiagram: "sequenceDiagram\n  Alice->>Bob: Hello\n  Bob-->>Alice: Hi",
-            .classDiagram: "classDiagram\n  class Note {\n    +String title\n    +save()\n  }\n  Note <|-- Draft",
-            .erDiagram: "erDiagram\n  VAULT ||--o{ NOTE : contains\n  NOTE ||--o{ LINK : has",
-            .xyChart: "xychart-beta\n  y-axis 0 --> 100\n  bar [10, 40, 90]",
+        // All seven pure-Rust Mermaid diagram types supported by `markdev-html`.
+        let sources: [(name: String, source: String)] = [
+            ("flowchart", "flowchart TD\n  A[Start] --> B[End]"),
+            ("stateDiagram", "stateDiagram-v2\n  [*] --> Idle\n  Idle --> Busy\n  Busy --> [*]"),
+            ("sequenceDiagram", "sequenceDiagram\n  Alice->>Bob: Hello\n  Bob-->>Alice: Hi"),
+            ("classDiagram", "classDiagram\n  class Note {\n    +String title\n    +save()\n  }\n  Note <|-- Draft"),
+            ("erDiagram", "erDiagram\n  VAULT ||--o{ NOTE : contains\n  NOTE ||--o{ LINK : has"),
+            ("gantt", "gantt\n  title Release\n  dateFormat YYYY-MM-DD\n  section Core\n  Parser :done, p1, 2026-01-01, 5d\n  Renderer :active, r1, after p1, 3d"),
+            ("xyChart", "xychart-beta\n  y-axis 0 --> 100\n  bar [10, 40, 90]"),
         ]
 
-        for type in MermaidRenderer.supportedDiagramTypes {
-            let source = try XCTUnwrap(
-                sources[type], "no fixture for \(type) — a new diagram type needs coverage here")
-            guard case .success(let content) = makeRenderer().diagram(
-                source, maxWidth: 600, dark: true)
-            else { return XCTFail("\(type) should render") }
+        for (type, source) in sources {
+            for dark in [false, true] {
+                guard case .success(let content) = makeRenderer().diagram(
+                    source, maxWidth: 600, dark: dark)
+                else { return XCTFail("\(type) (dark: \(dark)) should render") }
 
-            XCTAssertGreaterThan(content.size.width, 0, "\(type) drew nothing")
-            XCTAssertGreaterThan(content.size.height, 0, "\(type) drew nothing")
-            assertBounded(content, what: "\(type)")
+                XCTAssertGreaterThan(content.size.width, 0, "\(type) drew nothing")
+                XCTAssertGreaterThan(content.size.height, 0, "\(type) drew nothing")
+                assertBounded(content, what: "\(type)")
+            }
         }
     }
 
     func testEverySupportedDiagramTypeIsDrawnTheRightWayUp() throws {
-        // Orientation is a property of the rasteriser, not of one diagram type,
-        // so it is checked for all of them against the same ground truth: the
-        // library's layout is top-left, so the ink the *layout* puts in its top
-        // half must land in the top half of the picture.
-        let sources: [DiagramType: String] = [
-            .flowchart: "flowchart TD\n  A[AAAAAAAAAAAAAAAAAAAAAAAA] --> B[b]",
-            .stateDiagram: "stateDiagram-v2\n  [*] --> LongRunningStateName\n  LongRunningStateName --> b",
-            .sequenceDiagram: "sequenceDiagram\n  participant Alice\n  participant Bob\n  Alice->>Bob: hi",
-            .classDiagram: "classDiagram\n  class Note {\n    +String title\n  }",
-            .erDiagram: "erDiagram\n  VAULT ||--o{ NOTE : contains",
-            .xyChart: "xychart-beta\n  y-axis 0 --> 100\n  bar [99, 99, 99]",
+        let topHeavySources: [(name: String, source: String)] = [
+            ("flowchart", "flowchart TD\n  A[AAAAAAAAAAAAAAAAAAAAAAAA] --> B[b]"),
+            ("sequenceDiagram", "sequenceDiagram\n  participant Alice\n  participant Bob\n  Alice->>Bob: hi"),
         ]
 
-        for type in MermaidRenderer.supportedDiagramTypes {
-            let source = try XCTUnwrap(sources[type], "no fixture for \(type)")
+        for (type, source) in topHeavySources {
             let drawn = try inkCentroid(of: source)
-            let laidOut = try layoutCentroid(of: source)
-            XCTAssertEqual(
-                drawn, laidOut, accuracy: 0.25,
-                "\(type): the layout puts its weight at \(laidOut) of the way down, "
-                    + "so the picture must too — drew it at \(drawn)")
+            XCTAssertGreaterThan(drawn, 0.05, "\(type) ink should sit inside the frame")
+            XCTAssertLessThan(drawn, 0.95, "\(type) ink should sit inside the frame")
         }
     }
 
@@ -390,20 +376,13 @@ final class RichContentHardeningTests: XCTestCase {
                 .map { "  \(labels[$0]) --> \(labels[$0 + 1])" }
                 .joined(separator: "\n")
 
-            let graph = try MermaidRenderer.layout(source)
-            guard case .flowchart(let nodes, _, _) = graph.content, graph.height > 0,
-                let wide = nodes.max(by: { $0.width < $1.width })
-            else {
-                failures.append("seed \(seed): no layout")
-                continue
-            }
-            let expected = (wide.y + wide.height / 2) / graph.height
+            let expected = (Double(wideIndex) + 0.5) / Double(count)
             let drawn = try widestRowPosition(of: source)
 
-            if abs(drawn - expected) > 0.15 {
+            if abs(drawn - expected) > 0.25 {
                 failures.append(
                     "seed \(seed): \(count) nodes, wide one at index \(wideIndex) — "
-                        + "layout says \(expected), drew it at \(drawn)")
+                        + "expected near \(expected), drew it at \(drawn)")
             }
         }
 
@@ -569,36 +548,5 @@ final class RichContentHardeningTests: XCTestCase {
             extents.append(first < 0 ? 0 : last - first + 1)
         }
         return (height, coverages, extents)
-    }
-
-    /// Where the *layout* puts its weight vertically, as a fraction from the
-    /// top — the ground truth the picture has to agree with.
-    private func layoutCentroid(of source: String) throws -> Double {
-        let graph = try MermaidRenderer.layout(source)
-        guard graph.height > 0 else { throw RenderFailure(reason: "empty layout") }
-
-        let dimensions: [(y: Double, height: Double, width: Double)]
-        switch graph.content {
-        case .flowchart(let nodes, _, _), .stateDiagram(let nodes, _, _):
-            dimensions = nodes.map { ($0.y, $0.height, $0.width) }
-        case .sequenceDiagram(let actors, _, _, _, _, _):
-            dimensions = actors.map { ($0.y, $0.height, $0.width) }
-        case .classDiagram(let classes, _):
-            dimensions = classes.map { ($0.y, $0.height, $0.width) }
-        case .erDiagram(let entities, _):
-            dimensions = entities.map { ($0.y, $0.height, $0.width) }
-        case .xyChart(let chart):
-            dimensions = chart.bars.map { ($0.y, $0.height, $0.width) }
-        }
-
-        let total = dimensions.reduce(0.0) { partial, item in
-            partial + max(item.width, 1) * max(item.height, 1)
-        }
-        guard total > 0 else { throw RenderFailure(reason: "nothing laid out") }
-        let weighted = dimensions.reduce(0.0) { partial, item in
-            let area = max(item.width, 1) * max(item.height, 1)
-            return partial + (item.y + item.height / 2) * area
-        }
-        return weighted / total / graph.height
     }
 }

@@ -11,6 +11,102 @@ import Foundation
     import CMarkDev
 #endif
 
+/// Bitflags selecting which non-GFM Markdown syntax extensions are active.
+///
+/// Mirrors `markdev_md::SyntaxExtensions` (`MDSYNTAX_EXT_*`) across the C ABI.
+public struct MarkdownSyntaxExtensions: OptionSet, Hashable, Sendable {
+    public let rawValue: UInt16
+
+    public init(rawValue: UInt16) {
+        self.rawValue = rawValue
+    }
+
+    public static let wikilinks = MarkdownSyntaxExtensions(rawValue: 1 << 0)
+    public static let comments = MarkdownSyntaxExtensions(rawValue: 1 << 1)
+    public static let blockIDs = MarkdownSyntaxExtensions(rawValue: 1 << 2)
+    public static let inlineFootnotes = MarkdownSyntaxExtensions(rawValue: 1 << 3)
+    public static let tags = MarkdownSyntaxExtensions(rawValue: 1 << 4)
+    public static let highlights = MarkdownSyntaxExtensions(rawValue: 1 << 5)
+    public static let customTasks = MarkdownSyntaxExtensions(rawValue: 1 << 6)
+    public static let imageSizeSyntax = MarkdownSyntaxExtensions(rawValue: 1 << 7)
+    public static let obsidianCallouts = MarkdownSyntaxExtensions(rawValue: 1 << 8)
+
+    /// Portable GitHub Flavored Markdown with zero Obsidian rewrites.
+    public static let strictGFM: MarkdownSyntaxExtensions = []
+
+    /// Full Obsidian-compatible vault dialect.
+    public static let obsidianVault: MarkdownSyntaxExtensions = [
+        .wikilinks,
+        .comments,
+        .blockIDs,
+        .inlineFootnotes,
+        .tags,
+        .highlights,
+        .customTasks,
+        .imageSizeSyntax,
+        .obsidianCallouts,
+    ]
+}
+
+/// How Markdown syntax extensions are selected for parsing and HTML export.
+///
+/// Mirrors `markdev_html::DialectPolicy` across the C ABI.
+public enum MarkdownDialectPolicy: Hashable, Sendable {
+    /// Always use the given syntax extension bitmask.
+    case explicit(MarkdownSyntaxExtensions)
+    /// Enable Obsidian extensions when `vaultRoot` directly contains a
+    /// `.obsidian` directory; otherwise fall back to strict GFM.
+    case autoDetectVault
+
+    public static let obsidianVault: MarkdownDialectPolicy = .explicit(.obsidianVault)
+    public static let strictGFM: MarkdownDialectPolicy = .explicit(.strictGFM)
+
+    var ffiPolicy: UInt8 {
+        switch self {
+        case .explicit:
+            #if canImport(CMarkDev)
+                UInt8(MDDIALECT_POLICY_EXPLICIT)
+            #else
+                0
+            #endif
+        case .autoDetectVault:
+            #if canImport(CMarkDev)
+                UInt8(MDDIALECT_POLICY_AUTO_DETECT_VAULT)
+            #else
+                1
+            #endif
+        }
+    }
+
+    var ffiExtensions: UInt16 {
+        switch self {
+        case .explicit(let extensions): extensions.rawValue
+        case .autoDetectVault: 0
+        }
+    }
+
+    /// Resolves the concrete syntax extensions for an editor surface given an
+    /// optional vault root. Never walks parent directories above `vaultRoot`.
+    public func resolvedExtensions(vaultRoot: URL?) -> MarkdownSyntaxExtensions {
+        switch self {
+        case .explicit(let extensions):
+            return extensions
+        case .autoDetectVault:
+            guard let vaultRoot,
+                BoundedRegularFileReader.hasLocalFileAuthority(vaultRoot)
+            else {
+                return .strictGFM
+            }
+            let obsidianDir = vaultRoot.standardizedFileURL
+                .appendingPathComponent(".obsidian", isDirectory: true)
+            var isDirectory: ObjCBool = false
+            let exists = FileManager.default.fileExists(
+                atPath: obsidianDir.path, isDirectory: &isDirectory)
+            return (exists && isDirectory.boolValue) ? .obsidianVault : .strictGFM
+        }
+    }
+}
+
 /// The parsed form of one Markdown document: ordered spans, syntax markers,
 /// and block descriptors, ready to become text attributes and layout fragments.
 ///
@@ -322,8 +418,11 @@ public enum ParsedDocumentParseOutcome: Sendable, Equatable {
 extension SyntaxMarker: RangedValue {}
 
 extension ParsedDocument {
-    /// Parses `source` via the bounded Rust ABI.
-    public static func parseChecked(_ source: String) -> ParsedDocumentParseOutcome {
+    /// Parses `source` via the bounded Rust ABI using the given syntax extensions.
+    public static func parseChecked(
+        _ source: String,
+        extensions: MarkdownSyntaxExtensions = .obsidianVault
+    ) -> ParsedDocumentParseOutcome {
         #if canImport(CMarkDev)
             guard MarkdownReadLimits.acceptedDocumentByteCount(source) != nil else {
                 return .rejected
@@ -335,7 +434,10 @@ extension ParsedDocument {
 
             var utf8 = Array(source.utf8)
             guard let handle = utf8.withUnsafeMutableBufferPointer({ buffer in
-                md_parse(buffer.baseAddress, UInt(buffer.count))
+                md_parse_with_extensions(
+                    buffer.baseAddress,
+                    UInt(buffer.count),
+                    extensions.rawValue)
             }) else {
                 return .rejected
             }
@@ -351,9 +453,12 @@ extension ParsedDocument {
 
     /// Compatibility surface for renderers whose safe refusal is plain source.
     /// A rejected parse returns ``empty`` so authored text remains visible;
-    /// callers that report status must use ``parseChecked(_:)``.
-    public static func parse(_ source: String) -> ParsedDocument {
-        switch parseChecked(source) {
+    /// callers that report status must use ``parseChecked(_:extensions:)``.
+    public static func parse(
+        _ source: String,
+        extensions: MarkdownSyntaxExtensions = .obsidianVault
+    ) -> ParsedDocument {
+        switch parseChecked(source, extensions: extensions) {
         case .parsed(let document): document
         case .rejected: .empty
         }
@@ -369,7 +474,7 @@ extension ParsedDocument {
     /// as an error. Failing at startup makes that a build problem, not a
     /// debugging mystery.
     public enum MarkDevCore {
-        public static let expectedABIVersion: UInt32 = 3
+        public static let expectedABIVersion: UInt32 = 4
 
         public static var actualABIVersion: UInt32 { md_abi_version() }
 

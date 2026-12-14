@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use super::svg::{clean_label, estimate_text_width, fmt_num, SvgBuilder};
+use super::svg::{clean_label, estimate_text_width, fmt_num, MermaidTheme, SvgBuilder};
 use super::{MermaidError, MAX_EDGES, MAX_NODES};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,7 +25,7 @@ struct Transition {
     label: String,
 }
 
-pub fn render(source: &str) -> Result<String, MermaidError> {
+pub fn render(source: &str, theme: Option<MermaidTheme>) -> Result<String, MermaidError> {
     let mut lines = source
         .lines()
         .map(strip_comment)
@@ -141,7 +141,7 @@ pub fn render(source: &str) -> Result<String, MermaidError> {
         ));
     }
 
-    Ok(draw_state_diagram(&nodes, &transitions, horizontal))
+    Ok(draw_state_diagram(&nodes, &transitions, horizontal, theme))
 }
 
 fn strip_comment(line: &str) -> &str {
@@ -244,7 +244,12 @@ fn upsert_normal(
     Ok(idx)
 }
 
-fn draw_state_diagram(nodes: &[StateNode], transitions: &[Transition], horizontal: bool) -> String {
+fn draw_state_diagram(
+    nodes: &[StateNode],
+    transitions: &[Transition],
+    horizontal: bool,
+    theme: Option<MermaidTheme>,
+) -> String {
     let n = nodes.len();
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut indeg = vec![0usize; n];
@@ -363,7 +368,7 @@ fn draw_state_diagram(nodes: &[StateNode], transitions: &[Transition], horizonta
         (x - gap_main + pad, th)
     };
 
-    let mut svg = SvgBuilder::new(
+    let mut svg = SvgBuilder::with_theme(
         total_w,
         total_h,
         format!(
@@ -371,6 +376,7 @@ fn draw_state_diagram(nodes: &[StateNode], transitions: &[Transition], horizonta
             nodes.len(),
             transitions.len()
         ),
+        theme,
     );
 
     // 1. Transitions

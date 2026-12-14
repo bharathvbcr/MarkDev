@@ -270,6 +270,17 @@ public final class MarkdownTextView: ScrollingTextView {
         }
     }
 
+    /// Syntax extensions enabled when parsing this document.
+    ///
+    /// Changing this updates the incremental parser and triggers a full reparse.
+    public var syntaxExtensions: MarkdownSyntaxExtensions = .obsidianVault {
+        didSet {
+            guard syntaxExtensions != oldValue else { return }
+            document.extensions = syntaxExtensions
+            reparse()
+        }
+    }
+
     #if !MARKDEV_QUICKLOOK
     /// Called when this view takes the keyboard.
     ///

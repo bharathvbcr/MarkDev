@@ -40,11 +40,15 @@ public final class IncrementalDocument {
     /// or UTF-16 range was outside MarkDev's bounded 32-bit contract.
     public private(set) var rejectedEdits = 0
 
+    /// Syntax extensions active for this incremental document.
+    public var extensions: MarkdownSyntaxExtensions
+
     #if canImport(CMarkDev)
         private var handle: OpaquePointer?
     #endif
 
-    public init(text: String) {
+    public init(text: String, extensions: MarkdownSyntaxExtensions = .obsidianVault) {
+        self.extensions = extensions
         rebuild(from: text)
     }
 
@@ -156,7 +160,10 @@ public final class IncrementalDocument {
         #if canImport(CMarkDev)
             var bytes = Array(text.utf8)
             let replacement = bytes.withUnsafeMutableBufferPointer { buffer in
-                md_document_new(buffer.baseAddress, UInt(buffer.count))
+                md_document_new_with_extensions(
+                    buffer.baseAddress,
+                    UInt(buffer.count),
+                    extensions.rawValue)
             }
             guard let replacement else {
                 rejectedEdits += 1

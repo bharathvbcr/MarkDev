@@ -15,7 +15,7 @@ use serde::Serialize;
 
 use crate::{
     encode_path_component, render_document, render_document_with_options, render_svg_wrapper_page,
-    svg, svg_wrapper_output_path, ExportOptions, FileAccess, LinkBase, SiteLayout,
+    svg, svg_wrapper_output_path, DialectPolicy, ExportOptions, FileAccess, LinkBase, SiteLayout,
     MAX_SOURCE_BYTES,
 };
 
@@ -47,11 +47,25 @@ pub enum SiteExportError {
     OutputUnwritable(String),
 }
 
-/// Renders every note under `vault_root` into `output_root`.
+/// Renders every note under `vault_root` into `output_root` using the default
+/// [`DialectPolicy`] (full Obsidian vault extensions).
 ///
 /// `output_root` is created if needed. It may sit inside the vault (its own
 /// pages are then skipped when collecting notes) but must not be the vault.
 pub fn export_site(vault_root: &Path, output_root: &Path) -> Result<SiteReport, SiteExportError> {
+    export_site_with_dialect(vault_root, output_root, DialectPolicy::default())
+}
+
+/// Renders every note under `vault_root` into `output_root` with an explicit
+/// [`DialectPolicy`] governing non-GFM syntax extensions.
+///
+/// `output_root` is created if needed. It may sit inside the vault (its own
+/// pages are then skipped when collecting notes) but must not be the vault.
+pub fn export_site_with_dialect(
+    vault_root: &Path,
+    output_root: &Path,
+    dialect_policy: DialectPolicy,
+) -> Result<SiteReport, SiteExportError> {
     let vault = fs::canonicalize(vault_root).map_err(|_| SiteExportError::VaultUnreadable)?;
     if !vault.is_dir() {
         return Err(SiteExportError::VaultUnreadable);
@@ -134,7 +148,7 @@ pub fn export_site(vault_root: &Path, output_root: &Path) -> Result<SiteReport, 
             file_access: FileAccess::Vault,
             remote_media: false,
             max_embedded_bytes: None,
-            ..Default::default()
+            dialect_policy,
         };
         let html = match render_document_with_options(&source, &title, &options) {
             Ok(html) => html,

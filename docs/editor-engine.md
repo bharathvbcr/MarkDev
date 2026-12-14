@@ -81,7 +81,7 @@ Columns are solved by lowering a common ceiling until the table fits, so a table
 For mathematical formulas (`$E=mc^2$` / `$$\int f(x)dx$$`) and Mermaid diagrams, `RichContentRenderer` renders high-resolution bitmaps directly into layout fragments.
 
 - **LaTeX**: Rendered using Core Text via `SwiftMath` (a native typesetter).
-- **Mermaid**: Rendered via `BeautifulMermaid` using layout engines ported from the Eclipse Layout Kernel (ELK).
+- **Mermaid**: Rendered via the unified pure-Rust Mermaid SVG engine (`md_mermaid_render_svg` in `markdev-html`, supporting flowchart, sequence, class, state, ER, Gantt, and XY chart diagrams with light/dark themes) and rasterized off the main actor through `RichContentRenderer`'s bounded vector pipeline.
 - **Bounded Shared Cache**: Rendered bitmaps are cached using the full render context under entry and pixel budgets. On-demand rendering occurs on the main actor. Each opportunistic prefetch step performs at most one render or one image filesystem probe; cheap dictionary-only hits and refusals for non-image content may drain in the same step. The Quick Look build compiles prefetch out.
 - **Relayout Invalidation**: When formula source code is edited, `invalidateFragments` forces TextKit to discard cached fragment heights and recalculate document bounds.
 

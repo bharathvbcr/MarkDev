@@ -67,12 +67,6 @@ packages:
   SwiftMath:
     url: https://github.com/mgriebling/SwiftMath
     exactVersion: 1.7.3
-  # Native Mermaid rendering, laid out by a Swift port of the Eclipse Layout
-  # Kernel. Covers flowchart, sequence, class, state, ER, and XY charts;
-  # anything else is surfaced as unsupported rather than rendered wrongly.
-  BeautifulMermaid:
-    url: https://github.com/lukilabs/beautiful-mermaid-swift
-    exactVersion: 1.0.4
   # The terminal drawer. A real VT100/xterm emulator in Swift — the point of
   # MarkDev's terminal is running coding CLIs, which need a working pty and
   # escape-sequence handling, not a text view that shells out.
@@ -98,8 +92,6 @@ targets:
     dependencies:
       - package: SwiftMath
         product: SwiftMath
-      - package: BeautifulMermaid
-        product: BeautifulMermaid
       - package: SwiftTerm
         product: SwiftTerm
     # A macOS framework without Versions/A/Resources/Info.plist is not a
@@ -271,7 +263,6 @@ targets:
       - path: app/MarkDevKit/Editor/MarkdownStyler.swift
       - path: app/MarkDevKit/Editor/MarkdownTextView.swift
       - path: app/MarkDevKit/Editor/MermaidHTML.swift
-      - path: app/MarkDevKit/Editor/MermaidSubgraphPack.swift
       - path: app/MarkDevKit/Editor/RenderedBlocks.swift
       - path: app/MarkDevKit/Editor/RevealPolicy.swift
       - path: app/MarkDevKit/Editor/RichContentRenderer.swift
@@ -283,8 +274,6 @@ targets:
     dependencies:
       - package: SwiftMath
         product: SwiftMath
-      - package: BeautifulMermaid
-        product: BeautifulMermaid
     info:
       path: app/MarkDevQuickLook/Info.plist
       properties:
@@ -341,8 +330,6 @@ targets:
       # typesetting traps at the first formula.
       - package: SwiftMath
         product: SwiftMath
-      - package: BeautifulMermaid
-        product: BeautifulMermaid
       # The terminal test launches a real process through SwiftTerm's pty,
       # which needs the module visible to the test target and not only to the
       # framework it links.

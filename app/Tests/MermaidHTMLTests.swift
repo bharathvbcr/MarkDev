@@ -6,7 +6,6 @@
 //  cannot format those tags, so they must not appear as text in the picture.
 //
 
-import BeautifulMermaid
 import XCTest
 
 @testable import MarkDevKit
@@ -73,101 +72,14 @@ final class MermaidHTMLTests: XCTestCase {
             end
         """
 
-    func testSanitizedGitPulseLabelsHaveNoHTML() throws {
-        let graph = try MermaidRenderer.parse(MermaidHTML.sanitized(gitpulse))
-        guard case .flowchart(let model) = graph.typedPayload else {
-            return XCTFail("expected a flowchart")
-        }
-        XCTAssertGreaterThanOrEqual(model.nodesInOrder.count, 14)
-        XCTAssertEqual(model.subgraphs.count, 3, "Work, Inspect, and System")
-        for (_, node) in model.nodesInOrder {
-            XCTAssertFalse(
-                node.label.contains("<"),
-                "\(node.id) still carries HTML: \(node.label.debugDescription)")
-            XCTAssertFalse(node.label.isEmpty, "\(node.id) lost its label")
-        }
-        for subgraph in model.subgraphs {
-            XCTAssertFalse(subgraph.label.contains("<"), subgraph.label)
-        }
-    }
-
-    func testDisconnectedLRSubgraphsSitInARow() throws {
-        // ELK ranks disconnected subgraphs on the cross-axis, so a
-        // `flowchart LR` with two groups and no edges arrives as a column
-        // unless packing restacks them.
-        let source = """
-            flowchart LR
-              subgraph Left["Left"]
-                L1[L1]
-              end
-              subgraph Right["Right"]
-                R1[R1]
-              end
-            """
-        let packed = MermaidSubgraphPack.applied(
-            to: try MermaidRenderer.layout(MermaidHTML.sanitized(source)))
-        guard case .flowchart(_, _, let groups) = packed.content,
-            let left = groups.first(where: { $0.id == "Left" }),
-            let right = groups.first(where: { $0.id == "Right" })
-        else { return XCTFail("expected both subgraphs") }
-        XCTAssertLessThan(
-            left.x + left.width, right.x + 1,
-            "Left should sit to the left of Right, not above it")
-        XCTAssertEqual(left.y, right.y, accuracy: 2, "sibling groups top-align")
-        XCTAssertGreaterThan(packed.width, packed.height)
-    }
-
-    func testDisconnectedTDSubgraphsAreNotPacked() throws {
-        // Packing is an LR/RL correction. A TD diagram must keep ELK's
-        // placement even when its subgraphs have no edges between them.
-        let source = """
-            flowchart TD
-              subgraph Top["Top"]
-                T1[T1]
-              end
-              subgraph Bottom["Bottom"]
-                B1[B1]
-              end
-            """
-        let laidOut = try MermaidRenderer.layout(source)
-        let packed = MermaidSubgraphPack.applied(to: laidOut)
-        guard case .flowchart(_, _, let before) = laidOut.content,
-            case .flowchart(_, _, let after) = packed.content,
-            let topBefore = before.first(where: { $0.id == "Top" }),
-            let topAfter = after.first(where: { $0.id == "Top" }),
-            let bottomBefore = before.first(where: { $0.id == "Bottom" }),
-            let bottomAfter = after.first(where: { $0.id == "Bottom" })
-        else { return XCTFail("expected both subgraphs") }
-        XCTAssertEqual(topBefore.x, topAfter.x, accuracy: 0.5)
-        XCTAssertEqual(topBefore.y, topAfter.y, accuracy: 0.5)
-        XCTAssertEqual(bottomBefore.x, bottomAfter.x, accuracy: 0.5)
-        XCTAssertEqual(bottomBefore.y, bottomAfter.y, accuracy: 0.5)
-    }
-
-    func testLinkedSubgraphsKeepELKsPlacement() throws {
-        let source = """
-            flowchart LR
-              subgraph Left["Left"]
-                L1[L1]
-              end
-              subgraph Right["Right"]
-                R1[R1]
-              end
-              L1 --> R1
-            """
-        let laidOut = try MermaidRenderer.layout(source)
-        let packed = MermaidSubgraphPack.applied(to: laidOut)
-        guard case .flowchart(_, _, let before) = laidOut.content,
-            case .flowchart(_, _, let after) = packed.content,
-            let leftBefore = before.first(where: { $0.id == "Left" }),
-            let leftAfter = after.first(where: { $0.id == "Left" }),
-            let rightBefore = before.first(where: { $0.id == "Right" }),
-            let rightAfter = after.first(where: { $0.id == "Right" })
-        else { return XCTFail("expected both subgraphs") }
-        XCTAssertEqual(leftBefore.x, leftAfter.x, accuracy: 0.5)
-        XCTAssertEqual(leftBefore.y, leftAfter.y, accuracy: 0.5)
-        XCTAssertEqual(rightBefore.x, rightAfter.x, accuracy: 0.5)
-        XCTAssertEqual(rightBefore.y, rightAfter.y, accuracy: 0.5)
+    func testSanitizedGitPulseLabelsHaveNoHTML() {
+        let cleaned = MermaidHTML.sanitized(gitpulse)
+        XCTAssertFalse(cleaned.contains("<b>"), cleaned)
+        XCTAssertFalse(cleaned.contains("<code>"), cleaned)
+        XCTAssertFalse(cleaned.contains("<br/>"), cleaned)
+        XCTAssertTrue(cleaned.contains("Work Views"), cleaned)
+        XCTAssertTrue(cleaned.contains("Inspect Views"), cleaned)
+        XCTAssertTrue(cleaned.contains("System & Ops"), cleaned)
     }
 
     func testTheGitPulseViewMapRendersAsAWideDiagram() {
@@ -241,20 +153,13 @@ final class MermaidHTMLTests: XCTestCase {
             Subsystems --> ManviSidecar
         """
 
-    func testTheArchitectureMapParsesWithNestedSubgraphsAndNoHTML() throws {
-        let graph = try MermaidRenderer.parse(MermaidHTML.sanitized(architecture))
-        guard case .flowchart(let model) = graph.typedPayload else {
-            return XCTFail("expected a flowchart")
-        }
-        XCTAssertGreaterThanOrEqual(model.nodesInOrder.count, 16)
-        XCTAssertEqual(model.subgraphs.count, 4, "Frontend, IPC, Backend, External")
-        XCTAssertEqual(
-            model.subgraphs.first(where: { $0.id == "Backend" })?.children.count, 1,
-            "Subsystems nests inside Backend")
-        for (_, node) in model.nodesInOrder {
-            XCTAssertFalse(node.label.contains("<"), node.label)
-            XCTAssertFalse(node.label.isEmpty, node.id)
-        }
+    func testTheArchitectureMapSanitizesNestedSubgraphsWithNoHTML() {
+        let cleaned = MermaidHTML.sanitized(architecture)
+        XCTAssertFalse(cleaned.contains("<code>"), cleaned)
+        XCTAssertFalse(cleaned.contains("<br/>"), cleaned)
+        XCTAssertTrue(cleaned.contains("Frontend"), cleaned)
+        XCTAssertTrue(cleaned.contains("Backend"), cleaned)
+        XCTAssertTrue(cleaned.contains("Subsystems"), cleaned)
     }
 
     func testAnEdgeToASubgraphStillRenders() {
@@ -292,17 +197,14 @@ final class MermaidHTMLTests: XCTestCase {
     }
 
     func testATaggedLabelDoesNotWidenTheNodeByItsMarkup() throws {
-        // The library sizes nodes from the label string. Leaving `<b></b>` in
-        // the source makes the box as wide as the tags, which is how a README
-        // map looked padded and wrong even when it parsed.
-        let tagged = try MermaidRenderer.layout(
-            MermaidHTML.sanitized("flowchart LR\n  A[\"<b>XXXX</b>\"]\n"))
-        let plain = try MermaidRenderer.layout("flowchart LR\n  A[\"XXXX\"]\n")
-        guard case .flowchart(let taggedNodes, _, _) = tagged.content,
-            case .flowchart(let plainNodes, _, _) = plain.content,
-            let taggedNode = taggedNodes.first,
-            let plainNode = plainNodes.first
-        else { return XCTFail("expected a node in each graph") }
-        XCTAssertEqual(taggedNode.width, plainNode.width, accuracy: 2)
+        // Leaving `<b></b>` in the source makes the box as wide as the tags;
+        // sanitizing strips them so the rendered width matches the plain label.
+        let renderer = RichContentRenderer()
+        guard case .success(let tagged) = renderer.diagram(
+            "flowchart LR\n  A[\"<b>XXXX</b>\"]\n", maxWidth: 600, dark: false),
+            case .success(let plain) = renderer.diagram(
+                "flowchart LR\n  A[\"XXXX\"]\n", maxWidth: 600, dark: false)
+        else { return XCTFail("both diagrams should render") }
+        XCTAssertEqual(tagged.size.width, plain.size.width, accuracy: 2)
     }
 }

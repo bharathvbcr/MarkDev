@@ -54,7 +54,8 @@ public enum HTMLExporter {
     /// location.
     public static func render(
         markdown: String, title: String, baseDirectory: URL? = nil, vaultRoot: URL? = nil,
-        outputDirectory: URL? = nil, fileURLs: Bool = false
+        outputDirectory: URL? = nil, fileURLs: Bool = false,
+        dialectPolicy: MarkdownDialectPolicy = .obsidianVault
     ) throws -> String {
         guard markdown.utf8.count <= maximumSourceBytes else {
             throw HTMLExporterError.sourceTooLarge(maximumBytes: maximumSourceBytes)
@@ -90,13 +91,15 @@ public enum HTMLExporter {
                     basePath.withUnsafeBufferPointer { baseBuffer in
                         vaultPath.withUnsafeBufferPointer { vaultBuffer in
                             outputPath.withUnsafeBufferPointer { outputBuffer in
-                                md_html_render_with_base(
+                                md_html_render_with_dialect(
                                     sourceBuffer.baseAddress, UInt(sourceBuffer.count),
                                     titleBuffer.baseAddress, UInt(titleBuffer.count),
                                     baseBuffer.baseAddress, UInt(baseBuffer.count),
                                     vaultBuffer.baseAddress, UInt(vaultBuffer.count),
                                     outputBuffer.baseAddress, UInt(outputBuffer.count),
-                                    fileURLs)
+                                    fileURLs,
+                                    dialectPolicy.ffiPolicy,
+                                    dialectPolicy.ffiExtensions)
                             }
                         }
                     }
@@ -125,7 +128,8 @@ public enum HTMLExporter {
     /// leave a plausible-looking partial export behind.
     public static func write(
         markdown: String, title: String, baseDirectory: URL? = nil, vaultRoot: URL? = nil,
-        fileURLs: Bool = false, to destination: URL
+        fileURLs: Bool = false, dialectPolicy: MarkdownDialectPolicy = .obsidianVault,
+        to destination: URL
     ) throws {
         // `isFileURL` alone is insufficient: Foundation exposes the local
         // path of `file://remote-host/path`, and its write APIs silently use
@@ -138,7 +142,8 @@ public enum HTMLExporter {
         // away from its note still reaches the note's neighbours.
         let output = try render(
             markdown: markdown, title: title, baseDirectory: baseDirectory, vaultRoot: vaultRoot,
-            outputDirectory: destination.deletingLastPathComponent(), fileURLs: fileURLs)
+            outputDirectory: destination.deletingLastPathComponent(), fileURLs: fileURLs,
+            dialectPolicy: dialectPolicy)
         try output.write(to: destination, atomically: true, encoding: .utf8)
     }
 
@@ -155,7 +160,8 @@ public enum HTMLExporter {
     /// Pictures are embedded, so the preview does not depend on its location
     /// relative to the note. Previews older than a day are removed first.
     public static func writeBrowserPreview(
-        markdown: String, title: String, baseDirectory: URL?, vaultRoot: URL? = nil
+        markdown: String, title: String, baseDirectory: URL?, vaultRoot: URL? = nil,
+        dialectPolicy: MarkdownDialectPolicy = .obsidianVault
     ) throws -> URL {
         let fileManager = FileManager.default
         let root = browserPreviewDirectory
@@ -170,7 +176,7 @@ public enum HTMLExporter {
         // point nowhere: address the vault by absolute `file://` URLs.
         try write(
             markdown: markdown, title: title, baseDirectory: baseDirectory, vaultRoot: vaultRoot,
-            fileURLs: true, to: destination)
+            fileURLs: true, dialectPolicy: dialectPolicy, to: destination)
         return destination
     }
 
@@ -223,7 +229,11 @@ public enum HTMLExporter {
     /// static site — each note a page at the same relative path, links
     /// between notes pointing at each other's pages, and an `index.html`
     /// listing everything. Blocking: call it off the main actor.
-    public static func exportVaultSite(vaultRoot: URL, to outputDirectory: URL) throws
+    public static func exportVaultSite(
+        vaultRoot: URL,
+        to outputDirectory: URL,
+        dialectPolicy: MarkdownDialectPolicy = .obsidianVault
+    ) throws
         -> VaultSiteReport
     {
         guard BoundedRegularFileReader.hasLocalFileAuthority(vaultRoot),
@@ -236,9 +246,11 @@ public enum HTMLExporter {
         #if canImport(CMarkDev)
             let handle = vault.withUnsafeBufferPointer { vaultBuffer in
                 output.withUnsafeBufferPointer { outputBuffer in
-                    md_site_export(
+                    md_site_export_with_dialect(
                         vaultBuffer.baseAddress, UInt(vaultBuffer.count),
-                        outputBuffer.baseAddress, UInt(outputBuffer.count))
+                        outputBuffer.baseAddress, UInt(outputBuffer.count),
+                        dialectPolicy.ffiPolicy,
+                        dialectPolicy.ffiExtensions)
                 }
             }
             guard let handle else { throw HTMLExporterError.renderingFailed }

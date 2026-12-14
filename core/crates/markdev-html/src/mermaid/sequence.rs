@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use super::svg::{clean_label, estimate_text_width, fmt_num, SvgBuilder};
+use super::svg::{clean_label, estimate_text_width, fmt_num, MermaidTheme, SvgBuilder};
 use super::{MermaidError, MAX_EDGES, MAX_NODES};
 
 #[derive(Clone, Debug)]
@@ -46,7 +46,7 @@ enum Step {
     BlockEnd,
 }
 
-pub fn render(source: &str) -> Result<String, MermaidError> {
+pub fn render(source: &str, theme: Option<MermaidTheme>) -> Result<String, MermaidError> {
     let mut lines = source
         .lines()
         .map(strip_comment)
@@ -150,7 +150,7 @@ pub fn render(source: &str) -> Result<String, MermaidError> {
         ));
     }
 
-    Ok(draw_sequence(&participants, &steps))
+    Ok(draw_sequence(&participants, &steps, theme))
 }
 
 fn strip_comment(line: &str) -> &str {
@@ -309,7 +309,11 @@ fn parse_message(
     )))
 }
 
-fn draw_sequence(participants: &[Participant], steps: &[Step]) -> String {
+fn draw_sequence(
+    participants: &[Participant],
+    steps: &[Step],
+    theme: Option<MermaidTheme>,
+) -> String {
     let n = participants.len();
     let pad_x = 36.0;
     let top_y = 20.0;
@@ -375,10 +379,11 @@ fn draw_sequence(participants: &[Participant], steps: &[Step]) -> String {
     let bottom_y = y + 12.0;
     let total_h = bottom_y + bottom_box_h + 20.0;
 
-    let mut svg = SvgBuilder::new(
+    let mut svg = SvgBuilder::with_theme(
         total_w,
         total_h,
         format!("Sequence diagram with {} participants", participants.len()),
+        theme,
     );
 
     // 1. Control block frames (drawn behind lifelines/messages)

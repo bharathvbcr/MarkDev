@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use super::svg::{clean_label, estimate_text_width, fmt_num, SvgBuilder};
+use super::svg::{clean_label, estimate_text_width, fmt_num, MermaidTheme, SvgBuilder};
 use super::{MermaidError, MAX_EDGES, MAX_NODES};
 
 #[derive(Clone, Debug)]
@@ -35,7 +35,7 @@ struct ClassRel {
     label: String,
 }
 
-pub fn render(source: &str) -> Result<String, MermaidError> {
+pub fn render(source: &str, theme: Option<MermaidTheme>) -> Result<String, MermaidError> {
     let mut lines = source
         .lines()
         .map(strip_comment)
@@ -127,7 +127,7 @@ pub fn render(source: &str) -> Result<String, MermaidError> {
         ));
     }
 
-    Ok(draw_class_diagram(&classes, &rels))
+    Ok(draw_class_diagram(&classes, &rels, theme))
 }
 
 fn strip_comment(line: &str) -> &str {
@@ -261,7 +261,11 @@ fn strip_cardinality(s: &str) -> &str {
     t
 }
 
-fn draw_class_diagram(classes: &[ClassBox], rels: &[ClassRel]) -> String {
+fn draw_class_diagram(
+    classes: &[ClassBox],
+    rels: &[ClassRel],
+    theme: Option<MermaidTheme>,
+) -> String {
     let n = classes.len();
     let row_h = 20.0;
     let pad = 32.0;
@@ -366,7 +370,7 @@ fn draw_class_diagram(classes: &[ClassBox], rels: &[ClassRel]) -> String {
     }
     let total_h = (y - gap_y + pad).max(120.0);
 
-    let mut svg = SvgBuilder::new(
+    let mut svg = SvgBuilder::with_theme(
         total_w,
         total_h,
         format!(
@@ -374,6 +378,7 @@ fn draw_class_diagram(classes: &[ClassBox], rels: &[ClassRel]) -> String {
             classes.len(),
             rels.len()
         ),
+        theme,
     );
 
     // 1. Relationships
