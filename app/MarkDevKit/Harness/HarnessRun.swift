@@ -372,7 +372,12 @@ final class HarnessProcess {
                 &actions, errors.fileHandleForWriting.fileDescriptor, STDERR_FILENO))
         let chdirResult = request.workingDirectory.withUnsafeFileSystemRepresentation { path in
             guard let path else { return EINVAL }
-            return posix_spawn_file_actions_addchdir(&actions, path)
+            // The portable spelling arrived in macOS 26; the _np form it
+            // replaces has the same semantics and exists from macOS 10.15.
+            if #available(macOS 26.0, *) {
+                return posix_spawn_file_actions_addchdir(&actions, path)
+            }
+            return posix_spawn_file_actions_addchdir_np(&actions, path)
         }
         try Self.require(chdirResult)
         try Self.require(posix_spawnattr_setpgroup(&attributes, 0))
