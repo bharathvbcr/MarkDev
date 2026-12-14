@@ -106,6 +106,204 @@ public struct SearchHit: Codable, Identifiable, Sendable, Hashable {
     public var id: String { "\(path):\(line)" }
 }
 
+/// Structured query options for vault-wide full-text search and replace.
+public struct VaultSearchQuery: Codable, Equatable, Hashable, Sendable {
+    public var query: String
+    public var caseSensitive: Bool
+    public var wholeWord: Bool
+    public var regex: Bool
+    public var pathPrefix: String?
+    public var tag: String?
+    public var replaceWith: String?
+    public var limit: UInt32?
+
+    enum CodingKeys: String, CodingKey {
+        case query
+        case caseSensitive = "case_sensitive"
+        case wholeWord = "whole_word"
+        case regex
+        case pathPrefix = "path_prefix"
+        case tag
+        case replaceWith = "replace_with"
+        case limit
+    }
+
+    public init(
+        query: String,
+        caseSensitive: Bool = false,
+        wholeWord: Bool = false,
+        regex: Bool = false,
+        pathPrefix: String? = nil,
+        tag: String? = nil,
+        replaceWith: String? = nil,
+        limit: UInt32? = nil
+    ) {
+        self.query = query
+        self.caseSensitive = caseSensitive
+        self.wholeWord = wholeWord
+        self.regex = regex
+        self.pathPrefix = pathPrefix
+        self.tag = tag
+        self.replaceWith = replaceWith
+        self.limit = limit
+    }
+}
+
+/// One matched occurrence inside a note, with UTF-16 offsets for the editor.
+public struct VaultSearchMatch: Codable, Identifiable, Equatable, Hashable, Sendable {
+    public let line: UInt32
+    public let offset: UInt32
+    public let length: UInt32
+    public let lineText: String
+    public let matchStart: UInt32
+    public let matchEnd: UInt32
+    public let replacement: String?
+
+    public var id: String { "\(line):\(offset):\(length)" }
+
+    enum CodingKeys: String, CodingKey {
+        case line
+        case offset
+        case length
+        case lineText = "line_text"
+        case matchStart = "match_start"
+        case matchEnd = "match_end"
+        case replacement
+    }
+
+    public init(
+        line: UInt32,
+        offset: UInt32,
+        length: UInt32,
+        lineText: String,
+        matchStart: UInt32,
+        matchEnd: UInt32,
+        replacement: String? = nil
+    ) {
+        self.line = line
+        self.offset = offset
+        self.length = length
+        self.lineText = lineText
+        self.matchStart = matchStart
+        self.matchEnd = matchEnd
+        self.replacement = replacement
+    }
+}
+
+/// All matches within a single note, ordered by offset.
+public struct VaultSearchFileGroup: Codable, Identifiable, Equatable, Hashable, Sendable {
+    public let path: String
+    public let title: String
+    public let matches: [VaultSearchMatch]
+
+    public var id: String { path }
+
+    public init(path: String, title: String, matches: [VaultSearchMatch]) {
+        self.path = path
+        self.title = title
+        self.matches = matches
+    }
+}
+
+/// File-grouped response for a structured vault search.
+public struct VaultSearchResponse: Codable, Equatable, Sendable {
+    public let files: [VaultSearchFileGroup]
+    public let totalMatches: UInt32
+    public let truncated: Bool
+    public let error: String?
+
+    public static let empty = VaultSearchResponse(
+        files: [],
+        totalMatches: 0,
+        truncated: false,
+        error: nil)
+
+    enum CodingKeys: String, CodingKey {
+        case files
+        case totalMatches = "total_matches"
+        case truncated
+        case error
+    }
+
+    public init(
+        files: [VaultSearchFileGroup],
+        totalMatches: UInt32,
+        truncated: Bool,
+        error: String?
+    ) {
+        self.files = files
+        self.totalMatches = totalMatches
+        self.truncated = truncated
+        self.error = error
+    }
+}
+
+/// Request payload for a cross-file replace operation across the vault.
+public struct VaultReplaceRequest: Codable, Equatable, Sendable {
+    public var query: VaultSearchQuery
+    public var replacement: String
+    public var includedPaths: [String]?
+    public var excludedPaths: [String]
+    public var excludedOffsets: [String: [UInt32]]
+
+    enum CodingKeys: String, CodingKey {
+        case query
+        case replacement
+        case includedPaths = "included_paths"
+        case excludedPaths = "excluded_paths"
+        case excludedOffsets = "excluded_offsets"
+    }
+
+    public init(
+        query: VaultSearchQuery,
+        replacement: String,
+        includedPaths: [String]? = nil,
+        excludedPaths: [String] = [],
+        excludedOffsets: [String: [UInt32]] = [:]
+    ) {
+        self.query = query
+        self.replacement = replacement
+        self.includedPaths = includedPaths
+        self.excludedPaths = excludedPaths
+        self.excludedOffsets = excludedOffsets
+    }
+}
+
+/// Result of a two-phase atomic cross-file replace across the vault.
+public struct VaultReplaceOutcome: Codable, Equatable, Sendable {
+    public let replacedFiles: UInt32
+    public let replacedMatches: UInt32
+    public let skippedFiles: [String]
+    public let failedFiles: [String]
+    public let complete: Bool
+    public let error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case replacedFiles = "replaced_files"
+        case replacedMatches = "replaced_matches"
+        case skippedFiles = "skipped_files"
+        case failedFiles = "failed_files"
+        case complete
+        case error
+    }
+
+    public init(
+        replacedFiles: UInt32,
+        replacedMatches: UInt32,
+        skippedFiles: [String],
+        failedFiles: [String],
+        complete: Bool,
+        error: String?
+    ) {
+        self.replacedFiles = replacedFiles
+        self.replacedMatches = replacedMatches
+        self.skippedFiles = skippedFiles
+        self.failedFiles = failedFiles
+        self.complete = complete
+        self.error = error
+    }
+}
+
 /// What a rename changed, so the UI can say "rewrote 3 links" instead of
 /// a bare success that reads like nothing happened.
 public struct RenameOutcome: Equatable, Sendable {
@@ -742,6 +940,144 @@ public final class VaultIndex {
                 return text.withCString {
                     decode(md_vault_search(handle, $0, limit)) as [SearchHit]?
                 } ?? []
+            }
+        }
+    #endif
+
+    /// Structured full-text search off the main actor, returning file-grouped
+    /// line matches with UTF-16 offsets while preserving cancellation and
+    /// ``coreIdentity`` checks.
+    public func searchVaultOffMain(_ query: VaultSearchQuery) async -> VaultSearchResponse {
+        #if canImport(CMarkDev)
+            guard !query.query.isEmpty,
+                query.query.utf8.count <= VaultBoundary.maximumQueryBytes,
+                (query.pathPrefix?.utf8.count ?? 0) <= VaultBoundary.maximumPathBytes,
+                (query.tag?.utf8.count ?? 0) <= VaultBoundary.maximumQueryBytes,
+                (query.replaceWith?.utf8.count ?? 0) <= VaultBoundary.maximumQueryBytes,
+                !Task.isCancelled
+            else { return .empty }
+            var boundedQuery = query
+            let requestedLimit = Int(query.limit ?? UInt32(VaultBoundary.maximumSearchResults))
+            guard requestedLimit > 0 else { return .empty }
+            boundedQuery.limit = UInt32(min(requestedLimit, VaultBoundary.maximumSearchResults))
+            guard let payload = try? JSONEncoder().encode(boundedQuery) else { return .empty }
+            let expectedIdentity = coreLock.withLock { coreIdentity }
+            let worker = Task.detached(priority: .userInitiated) { [self] in
+                lockedStructuredSearch(payload: payload, expectedIdentity: expectedIdentity)
+            }
+            return await withTaskCancellationHandler {
+                if Task.isCancelled { worker.cancel() }
+                let response = await worker.value
+                return Task.isCancelled ? .empty : response
+            } onCancel: {
+                worker.cancel()
+            }
+        #else
+            return .empty
+        #endif
+    }
+
+    #if canImport(CMarkDev)
+        private nonisolated func lockedStructuredSearch(
+            payload: Data,
+            expectedIdentity: UUID
+        ) -> VaultSearchResponse {
+            guard !Task.isCancelled else { return .empty }
+            return coreLock.withLock {
+                guard !Task.isCancelled,
+                    coreIdentity == expectedIdentity,
+                    let handle
+                else { return .empty }
+                return payload.withUnsafeBytes { buffer in
+                    decode(
+                        md_vault_search_structured(
+                            handle,
+                            buffer.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                            UInt(buffer.count)))
+                } ?? .empty
+            }
+        }
+    #endif
+
+    /// Runs a two-phase atomic cross-file replace off the main actor.
+    /// The vault handle identity is verified under ``coreLock`` so a delayed
+    /// replace can never mutate a replacement vault instance.
+    public func replaceInVaultOffMain(_ request: VaultReplaceRequest) async throws
+        -> VaultReplaceOutcome
+    {
+        guard !request.query.query.isEmpty,
+            request.query.query.utf8.count <= VaultBoundary.maximumQueryBytes,
+            request.replacement.utf8.count <= VaultBoundary.maximumQueryBytes,
+            (request.query.pathPrefix?.utf8.count ?? 0) <= VaultBoundary.maximumPathBytes,
+            (request.query.tag?.utf8.count ?? 0) <= VaultBoundary.maximumQueryBytes
+        else {
+            return VaultReplaceOutcome(
+                replacedFiles: 0,
+                replacedMatches: 0,
+                skippedFiles: [],
+                failedFiles: [],
+                complete: false,
+                error: "The search or replacement text exceeds the allowed size limit.")
+        }
+        try Task.checkCancellation()
+
+        #if canImport(CMarkDev)
+            let payload = try JSONEncoder().encode(request)
+            let expectedIdentity = coreLock.withLock { coreIdentity }
+            let worker = Task.detached(priority: .userInitiated) { [self] in
+                try lockedReplaceInVault(payload: payload, expectedIdentity: expectedIdentity)
+            }
+            let outcome = try await withTaskCancellationHandler {
+                try await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+
+            let stillCurrent = coreLock.withLock { coreIdentity == expectedIdentity }
+            guard stillCurrent else { throw VaultIndexError.superseded }
+            if outcome.replacedFiles > 0 {
+                contentVersion = contentVersion.advanced()
+            }
+            return outcome
+        #else
+            return VaultReplaceOutcome(
+                replacedFiles: 0,
+                replacedMatches: 0,
+                skippedFiles: [],
+                failedFiles: [],
+                complete: false,
+                error: "Vault replace is unavailable in this build.")
+        #endif
+    }
+
+    #if canImport(CMarkDev)
+        private nonisolated func lockedReplaceInVault(
+            payload: Data,
+            expectedIdentity: UUID
+        ) throws -> VaultReplaceOutcome {
+            try Task.checkCancellation()
+            return try coreLock.withLock {
+                try Task.checkCancellation()
+                guard coreIdentity == expectedIdentity, let handle else {
+                    throw VaultIndexError.superseded
+                }
+                let decoded: VaultReplaceOutcome? = payload.withUnsafeBytes { buffer in
+                    decode(
+                        md_vault_replace(
+                            handle,
+                            buffer.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                            UInt(buffer.count)))
+                }
+                guard let decoded else {
+                    return VaultReplaceOutcome(
+                        replacedFiles: 0,
+                        replacedMatches: 0,
+                        skippedFiles: [],
+                        failedFiles: [],
+                        complete: false,
+                        error: "The vault replace request could not be processed.")
+                }
+                return decoded
             }
         }
     #endif

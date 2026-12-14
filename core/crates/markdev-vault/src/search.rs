@@ -7,8 +7,145 @@
 
 use std::collections::{HashMap, HashSet};
 
+use regex::{Regex, RegexBuilder};
+use serde::{Deserialize, Serialize};
+
 use super::index::SearchHit;
 use super::note::Note;
+
+/// Maximum compiled NFA/DFA size for structured vault search regexes (2 MiB).
+const MAX_REGEX_SIZE_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum number of matches returned by a structured vault search.
+pub const MAX_STRUCTURED_SEARCH_RESULTS: usize = 1_000;
+/// Maximum display characters for a single matched line snippet.
+const MAX_LINE_SNIPPET_CHARS: usize = 240;
+
+/// Structured query options for vault-wide full-text search and replace.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultSearchQuery {
+    pub query: String,
+    #[serde(default)]
+    pub case_sensitive: bool,
+    #[serde(default)]
+    pub whole_word: bool,
+    #[serde(default)]
+    pub regex: bool,
+    #[serde(default)]
+    pub path_prefix: Option<String>,
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub replace_with: Option<String>,
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+/// One matched occurrence inside a note, with UTF-16 offsets for the editor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultSearchMatch {
+    /// 1-based line number in the note.
+    pub line: u32,
+    /// UTF-16 offset of the match start in the full note text.
+    pub offset: u32,
+    /// UTF-16 length of the match in the full note text.
+    pub length: u32,
+    /// Bounded display snippet for the matched line.
+    pub line_text: String,
+    /// UTF-16 start offset of the match inside `line_text`.
+    pub match_start: u32,
+    /// UTF-16 end offset of the match inside `line_text`.
+    pub match_end: u32,
+    /// Computed replacement text when `replace_with` was provided.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replacement: Option<String>,
+}
+
+/// All matches within one note, ordered by offset.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultSearchFileGroup {
+    pub path: String,
+    pub title: String,
+    pub matches: Vec<VaultSearchMatch>,
+}
+
+/// Structured response for vault-wide search.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultSearchResponse {
+    pub files: Vec<VaultSearchFileGroup>,
+    pub total_matches: u32,
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Compiles a linear-time `Regex` from a structured query, enforcing size bounds.
+pub(crate) fn compile_matcher(query: &VaultSearchQuery) -> Result<Option<Regex>, String> {
+    if query.query.is_empty() {
+        return Ok(None);
+    }
+    let core = if query.regex {
+        query.query.clone()
+    } else {
+        regex::escape(&query.query)
+    };
+    let pattern = if query.whole_word {
+        format!(r"\b(?:{core})\b")
+    } else {
+        core
+    };
+    RegexBuilder::new(&pattern)
+        .case_insensitive(!query.case_sensitive)
+        .multi_line(true)
+        .size_limit(MAX_REGEX_SIZE_BYTES)
+        .dfa_size_limit(MAX_REGEX_SIZE_BYTES)
+        .build()
+        .map(Some)
+        .map_err(|error| error.to_string())
+}
+
+/// Whether `note` passes the optional path prefix and tag filters.
+pub(crate) fn note_matches_filters(note: &Note, query: &VaultSearchQuery) -> bool {
+    if let Some(raw_prefix) = query.path_prefix.as_deref() {
+        let trimmed = raw_prefix.trim().trim_start_matches('/');
+        if !trimmed.is_empty() {
+            let needle = trimmed.to_lowercase();
+            let path_lower = note.path.to_lowercase();
+            if !path_lower.starts_with(&needle) {
+                return false;
+            }
+        }
+    }
+    if let Some(raw_tag) = query.tag.as_deref() {
+        let trimmed = raw_tag.trim().trim_start_matches('#');
+        if !trimmed.is_empty() {
+            let needle = trimmed.to_lowercase();
+            let hierarchical_prefix = format!("{needle}/");
+            let has_tag = note.tags.iter().any(|existing| {
+                let lower = existing.to_lowercase();
+                lower == needle || lower.starts_with(&hierarchical_prefix)
+            });
+            if !has_tag {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Computes the replacement string for a single regex match.
+pub(crate) fn expand_replacement(
+    captures: &regex::Captures<'_>,
+    replacement: &str,
+    is_regex: bool,
+) -> String {
+    if is_regex {
+        let mut out = String::new();
+        captures.expand(replacement, &mut out);
+        out
+    } else {
+        replacement.to_string()
+    }
+}
 
 /// Token to the notes containing it.
 #[derive(Debug, Default)]
@@ -94,6 +231,127 @@ impl SearchIndex {
         hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.path.cmp(&b.path)));
         hits.truncate(limit);
         hits
+    }
+
+    /// Structured full-text search returning multiple matches per note grouped
+    /// by file, with exact 1-based line numbers and UTF-16 offsets.
+    pub fn query_structured(
+        &self,
+        query: &VaultSearchQuery,
+        notes: &[Note],
+    ) -> VaultSearchResponse {
+        let matcher = match compile_matcher(query) {
+            Ok(Some(matcher)) => matcher,
+            Ok(None) => return VaultSearchResponse::default(),
+            Err(error) => {
+                return VaultSearchResponse {
+                    error: Some(error),
+                    ..VaultSearchResponse::default()
+                };
+            }
+        };
+
+        let limit = query
+            .limit
+            .map(|value| (value as usize).min(MAX_STRUCTURED_SEARCH_RESULTS))
+            .unwrap_or(MAX_STRUCTURED_SEARCH_RESULTS);
+        if limit == 0 {
+            return VaultSearchResponse::default();
+        }
+
+        let mut sorted_indices: Vec<usize> = notes
+            .iter()
+            .enumerate()
+            .filter(|(_, note)| note_matches_filters(note, query))
+            .map(|(index, _)| index)
+            .collect();
+        sorted_indices.sort_by(|&a, &b| notes[a].path.cmp(&notes[b].path));
+
+        let mut files: Vec<VaultSearchFileGroup> = Vec::new();
+        let mut total_matches: usize = 0;
+        let mut truncated = false;
+
+        'notes: for index in sorted_indices {
+            let note = &notes[index];
+            let mut note_matches: Vec<VaultSearchMatch> = Vec::new();
+            let mut line_number: u32 = 1;
+            let mut line_start_utf16: u32 = 0;
+            let mut byte_cursor: usize = 0;
+
+            while byte_cursor <= note.text.len() {
+                let remaining = &note.text[byte_cursor..];
+                let (line_end_rel, newline_bytes) = match remaining.find('\n') {
+                    Some(pos) => (pos, 1usize),
+                    None => (remaining.len(), 0usize),
+                };
+                let raw_line = &remaining[..line_end_rel];
+                let line_content = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+
+                for captures in matcher.captures_iter(line_content) {
+                    let Some(matched) = captures.get(0) else {
+                        continue;
+                    };
+                    if total_matches >= limit {
+                        truncated = true;
+                        if !note_matches.is_empty() {
+                            files.push(VaultSearchFileGroup {
+                                path: note.path.clone(),
+                                title: note.title.clone(),
+                                matches: note_matches,
+                            });
+                        }
+                        break 'notes;
+                    }
+
+                    let prefix_utf16 =
+                        line_content[..matched.start()].encode_utf16().count() as u32;
+                    let length_utf16 = line_content[matched.start()..matched.end()]
+                        .encode_utf16()
+                        .count() as u32;
+                    let (line_text, match_start, match_end) =
+                        format_line_snippet(line_content, matched.start(), matched.end());
+                    let replacement = query
+                        .replace_with
+                        .as_deref()
+                        .map(|rep| expand_replacement(&captures, rep, query.regex));
+
+                    note_matches.push(VaultSearchMatch {
+                        line: line_number,
+                        offset: line_start_utf16.saturating_add(prefix_utf16),
+                        length: length_utf16,
+                        line_text,
+                        match_start,
+                        match_end,
+                        replacement,
+                    });
+                    total_matches += 1;
+                }
+
+                let full_line_bytes = line_end_rel + newline_bytes;
+                line_start_utf16 = line_start_utf16
+                    .saturating_add(remaining[..full_line_bytes].encode_utf16().count() as u32);
+                line_number = line_number.saturating_add(1);
+                if newline_bytes == 0 {
+                    break;
+                }
+                byte_cursor += full_line_bytes;
+            }
+
+            if !note_matches.is_empty() {
+                files.push(VaultSearchFileGroup {
+                    path: note.path.clone(),
+                    title: note.title.clone(),
+                    matches: note_matches,
+                });
+            }
+        }
+
+        VaultSearchResponse {
+            files,
+            total_matches: total_matches as u32,
+            truncated,
+            error: None,
+        }
     }
 
     fn prefix_matches(&self, prefix: &str) -> HashSet<usize> {
@@ -250,4 +508,211 @@ fn snippet(text: &str, tokens: &[String]) -> Option<(u32, String)> {
         .map(|i| i as u32 + 1)
         .unwrap_or(1);
     Some((line_number, context))
+}
+
+/// Formats a bounded single-line snippet around `[match_start_byte..match_end_byte]`
+/// and returns `(snippet, match_start_utf16, match_end_utf16)`.
+fn format_line_snippet(
+    line: &str,
+    match_start_byte: usize,
+    match_end_byte: usize,
+) -> (String, u32, u32) {
+    let trimmed_start = line.len() - line.trim_start().len();
+    let trimmed_end = line.trim_end().len();
+    let effective_start = trimmed_start.min(match_start_byte);
+    let effective_end = trimmed_end.max(match_end_byte);
+    let trimmed = &line[effective_start..effective_end];
+    let rel_start = match_start_byte.saturating_sub(effective_start);
+    let rel_end = match_end_byte.saturating_sub(effective_start);
+
+    if trimmed.chars().count() <= MAX_LINE_SNIPPET_CHARS {
+        let match_start = trimmed[..rel_start].encode_utf16().count() as u32;
+        let match_end =
+            match_start.saturating_add(trimmed[rel_start..rel_end].encode_utf16().count() as u32);
+        return (trimmed.to_string(), match_start, match_end);
+    }
+
+    // Window around the match so long minified/prose lines remain bounded.
+    let char_indices: Vec<(usize, char)> = trimmed.char_indices().collect();
+    let start_char_idx = char_indices
+        .partition_point(|&(byte_idx, _)| byte_idx < rel_start)
+        .min(char_indices.len());
+    let end_char_idx = char_indices
+        .partition_point(|&(byte_idx, _)| byte_idx < rel_end)
+        .min(char_indices.len());
+
+    let context_before = 48usize;
+    let win_start_char = start_char_idx.saturating_sub(context_before);
+    let win_end_char = (win_start_char + MAX_LINE_SNIPPET_CHARS)
+        .max(end_char_idx)
+        .min(char_indices.len());
+    let win_start_byte = char_indices
+        .get(win_start_char)
+        .map_or(trimmed.len(), |&(b, _)| b);
+    let win_end_byte = char_indices
+        .get(win_end_char)
+        .map_or(trimmed.len(), |&(b, _)| b);
+
+    let mut out = String::new();
+    let mut prefix_utf16 = 0u32;
+    if win_start_char > 0 {
+        out.push('…');
+        prefix_utf16 += 1;
+    }
+    let slice = &trimmed[win_start_byte..win_end_byte];
+    out.push_str(slice);
+    if win_end_char < char_indices.len() {
+        out.push('…');
+    }
+
+    let clamped_start = rel_start.saturating_sub(win_start_byte).min(slice.len());
+    let clamped_end = rel_end.saturating_sub(win_start_byte).min(slice.len());
+    let match_start =
+        prefix_utf16.saturating_add(slice[..clamped_start].encode_utf16().count() as u32);
+    let match_end =
+        match_start.saturating_add(slice[clamped_start..clamped_end].encode_utf16().count() as u32);
+    (out, match_start, match_end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::note::Note;
+
+    fn sample_notes() -> Vec<Note> {
+        vec![
+            Note::parse(
+                "architecture/search.md",
+                "# Search\n#docs\nquery VaultIndex here\nvaultindex lowercase\nVaultIndexManager word\n😀 VaultIndex emoji\n",
+            ),
+            Note::parse(
+                "architecture/indexing.md",
+                "# Indexing\n#core\nbuild VaultIndex\nflush VaultIndex\n",
+            ),
+            Note::parse(
+                "guides/intro.md",
+                "# Intro\n#docs/public\nVaultIndex overview\n",
+            ),
+        ]
+    }
+
+    #[test]
+    fn structured_search_supports_case_whole_word_and_multiple_matches_per_file() {
+        let notes = sample_notes();
+        let index = SearchIndex::build(&notes);
+
+        let response = index.query_structured(
+            &VaultSearchQuery {
+                query: "VaultIndex".to_string(),
+                case_sensitive: true,
+                whole_word: true,
+                ..VaultSearchQuery::default()
+            },
+            &notes,
+        );
+
+        assert!(response.error.is_none());
+        assert!(!response.truncated);
+        assert_eq!(response.files.len(), 3);
+        assert_eq!(response.total_matches, 5);
+
+        let search_md = &response.files[1];
+        assert_eq!(search_md.path, "architecture/search.md");
+        assert_eq!(search_md.matches.len(), 2);
+        assert_eq!(search_md.matches[0].line, 3);
+        assert_eq!(search_md.matches[1].line, 6);
+
+        // Verify exact UTF-16 offset after surrogate-pair emoji `😀` (2 UTF-16 units).
+        let expected_offset =
+            "# Search\n#docs\nquery VaultIndex here\nvaultindex lowercase\nVaultIndexManager word\n😀 "
+                .encode_utf16()
+                .count() as u32;
+        assert_eq!(search_md.matches[1].offset, expected_offset);
+        assert_eq!(
+            search_md.matches[1].length,
+            "VaultIndex".encode_utf16().count() as u32
+        );
+    }
+
+    #[test]
+    fn structured_search_filters_by_path_prefix_and_tag() {
+        let notes = sample_notes();
+        let index = SearchIndex::build(&notes);
+
+        let by_path = index.query_structured(
+            &VaultSearchQuery {
+                query: "VaultIndex".to_string(),
+                path_prefix: Some("architecture/".to_string()),
+                ..VaultSearchQuery::default()
+            },
+            &notes,
+        );
+        assert_eq!(by_path.files.len(), 2);
+
+        let by_tag = index.query_structured(
+            &VaultSearchQuery {
+                query: "VaultIndex".to_string(),
+                tag: Some("#docs".to_string()),
+                ..VaultSearchQuery::default()
+            },
+            &notes,
+        );
+        // Matches both `#docs` and hierarchical `#docs/public`.
+        assert_eq!(by_tag.files.len(), 2);
+        assert_eq!(by_tag.files[0].path, "architecture/search.md");
+        assert_eq!(by_tag.files[1].path, "guides/intro.md");
+    }
+
+    #[test]
+    fn structured_search_handles_regex_replacement_preview_and_invalid_syntax() {
+        let notes = sample_notes();
+        let index = SearchIndex::build(&notes);
+
+        let regex_resp = index.query_structured(
+            &VaultSearchQuery {
+                query: r"(Vault)(Index)".to_string(),
+                regex: true,
+                case_sensitive: true,
+                replace_with: Some("Workspace$2".to_string()),
+                path_prefix: Some("guides/".to_string()),
+                ..VaultSearchQuery::default()
+            },
+            &notes,
+        );
+        assert!(regex_resp.error.is_none());
+        assert_eq!(regex_resp.total_matches, 1);
+        assert_eq!(
+            regex_resp.files[0].matches[0].replacement.as_deref(),
+            Some("WorkspaceIndex")
+        );
+
+        let invalid = index.query_structured(
+            &VaultSearchQuery {
+                query: "(unclosed".to_string(),
+                regex: true,
+                ..VaultSearchQuery::default()
+            },
+            &notes,
+        );
+        assert!(invalid.error.is_some());
+        assert!(invalid.files.is_empty());
+        assert_eq!(invalid.total_matches, 0);
+    }
+
+    #[test]
+    fn structured_search_respects_limit_and_sets_truncated() {
+        let notes = sample_notes();
+        let index = SearchIndex::build(&notes);
+
+        let limited = index.query_structured(
+            &VaultSearchQuery {
+                query: "VaultIndex".to_string(),
+                limit: Some(2),
+                ..VaultSearchQuery::default()
+            },
+            &notes,
+        );
+        assert_eq!(limited.total_matches, 2);
+        assert!(limited.truncated);
+    }
 }

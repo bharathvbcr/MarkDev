@@ -766,7 +766,7 @@ fn move_directory(from: &Path, to: &Path, destination_is_source: bool) -> io::Re
 }
 
 /// Resolves an existing regular file and proves it remains beneath `root`.
-fn existing_regular_file(root: &Path, relative: &Path) -> Option<PathBuf> {
+pub(crate) fn existing_regular_file(root: &Path, relative: &Path) -> Option<PathBuf> {
     let path = root.join(relative);
     let metadata = std::fs::symlink_metadata(&path).ok()?;
     if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
@@ -852,7 +852,7 @@ const TEMPORARY_ATTEMPTS: usize = 32;
 /// them. A fixed name made one stale crash artifact a permanent denial of
 /// service; process plus monotonic sequence avoids that without deleting an
 /// unknown file another process may still own.
-fn stage_atomic_write(path: &Path, text: &str) -> io::Result<PathBuf> {
+pub(crate) fn stage_atomic_write(path: &Path, text: &str) -> io::Result<PathBuf> {
     if text.len() > DEFAULT_MAX_NOTE_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -893,7 +893,7 @@ fn stage_atomic_write(path: &Path, text: &str) -> io::Result<PathBuf> {
     ))
 }
 
-fn commit_staged_write(temporary: &Path, path: &Path) -> io::Result<()> {
+pub(crate) fn commit_staged_write(temporary: &Path, path: &Path) -> io::Result<()> {
     std::fs::rename(temporary, path)
 }
 

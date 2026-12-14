@@ -579,6 +579,14 @@ impl Vault {
         self.search.query(query, &self.notes, limit)
     }
 
+    /// Structured full-text search returning file-grouped matches with UTF-16 offsets.
+    pub fn search_structured(
+        &self,
+        query: &super::search::VaultSearchQuery,
+    ) -> super::search::VaultSearchResponse {
+        self.search.query_structured(query, &self.notes)
+    }
+
     /// Every tag with the number of notes carrying it, most used first.
     pub fn tags(&self) -> Vec<TagCount> {
         let mut counts: BTreeMap<&str, u32> = BTreeMap::new();

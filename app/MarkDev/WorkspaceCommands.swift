@@ -141,6 +141,13 @@ struct WorkspaceCommands: Commands {
                 .keyboardShortcut("g", modifiers: [.command, .shift])
             Button("Use Selection for Find") { performFindAction(.setSearchString) }
                 .keyboardShortcut("e")
+            Divider()
+            actionButton(
+                "Find in Vault…", action: .findInVault, key: "f",
+                modifiers: [.command, .shift])
+            actionButton(
+                "Replace in Vault…", action: .replaceInVault, key: "f",
+                modifiers: [.command, .option, .shift])
         }
 
         // Added to the View menu AppKit already provides, not declared as a

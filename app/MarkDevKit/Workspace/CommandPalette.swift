@@ -67,6 +67,10 @@ public enum CommandAction: Sendable, Equatable {
     case previewInBrowser
     /// Exports every note in the open vault as a linked HTML site.
     case exportVaultSite
+    /// Opens the sidebar Vault Search tab and focuses the query field.
+    case findInVault
+    /// Opens the sidebar Vault Search tab with the Replace field expanded.
+    case replaceInVault
     /// Prints or exports the current document as PDF.
     case printDocument
 }
@@ -154,7 +158,7 @@ public struct CommandAvailability: Equatable, Sendable {
             return hasDocument
         case .saveVault:
             return canSaveVault
-        case .exportVaultSite:
+        case .exportVaultSite, .findInVault, .replaceInVault:
             return hasVault
         case .splitRight, .splitDown:
             return hasFocusedPane && paneCount < maximumPaneCount
@@ -182,6 +186,8 @@ public struct Command: Identifiable, Sendable {
         /// A note found because of what is *inside* it. Opens the file and
         /// scrolls to `line`, which the search index reports 1-based.
         case searchResult(URL, line: UInt32)
+        /// Hands the current query off to the sidebar Vault Search panel.
+        case searchInVault(String)
     }
 
     public let id: UUID
@@ -238,6 +244,8 @@ extension CommandAvailability {
             allows(action)
         case .file, .searchResult:
             !isPerformingDestructiveOperation
+        case .searchInVault:
+            hasVault && !isPerformingDestructiveOperation
         }
     }
 }
@@ -378,46 +386,61 @@ public struct CommandPalette: View {
     }
 
     private var searchRequest: CommandPaletteSearchRequest {
-        let matched = titleResults
-        return CommandPaletteSearchRequest(
+        CommandPaletteSearchRequest(
             query: query,
             contentRevision: contentRevision,
-            shouldSearch: contentSearch != nil
-                && query.count >= 2
-                && matched.count < Self.contentThreshold)
+            shouldSearch: contentSearch != nil && query.count >= 2)
     }
 
-    private var results: [Command] {
+    private var contentResults: [Command] {
         let matched = titleResults
         let request = searchRequest
-
-        // Content hits join only once the query could plausibly be a word,
-        // and never crowd out what a filename match already answers. A note
-        // already surfaced by its title is not offered twice below by its
-        // contents — the same file appearing in two shapes reads as a glitch.
-        guard request.shouldSearch else { return matched }
+        guard request.shouldSearch else { return [] }
 
         var seenURLs = Set(matched.compactMap { command -> URL? in
             switch command.kind {
             case .file(let url): url
             case .searchResult(let url, _): url
-            case .action: nil
+            case .action, .searchInVault: nil
             }
         })
-        return matched + contentState.hits(for: request).filter { command in
+        let rawHits = contentState.hits(for: request)
+        var filtered = rawHits.filter { command in
             guard availability.allows(command.kind) else { return false }
             switch command.kind {
             case .file(let url), .searchResult(let url, _):
                 return seenURLs.insert(url).inserted
-            case .action:
+            case .action, .searchInVault:
                 return true
             }
         }
+
+        // Offer a direct hand-off to the full sidebar Vault Search panel
+        // whenever content hits are capped or present in an open vault.
+        if !rawHits.isEmpty && availability.allows(.searchInVault(query)) {
+            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                let subtitle = rawHits.count >= Self.maximumContentHits
+                    ? "More matches available in the sidebar"
+                    : "Open full search with filters and replace"
+                filtered.append(
+                    Command(
+                        title: "Show all results in Vault Search",
+                        subtitle: subtitle,
+                        symbol: "text.magnifyingglass",
+                        kind: .searchInVault(trimmed),
+                        shortcut: "⇧⌘F"))
+            }
+        }
+        return filtered
     }
 
-    /// Below this many title matches, contents get a say; above it, the
-    /// reader is clearly narrowing a filename and hits would be noise.
-    private static let contentThreshold = 5
+    private var results: [Command] {
+        let matched = titleResults
+        let notes = contentResults
+        return matched + notes
+    }
+
     private static let maximumContentHits = 8
 
     public var body: some View {
@@ -502,10 +525,25 @@ public struct CommandPalette: View {
     }
 
     private func resultList(_ results: [Command]) -> some View {
+        let titleCount = titleResults.count
+        let hasContentSection = results.count > titleCount
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(spacing: 2) {
+                LazyVStack(alignment: .leading, spacing: 2) {
                     ForEach(Array(results.enumerated()), id: \.element.id) { index, command in
+                        if hasContentSection && index == titleCount {
+                            if titleCount > 0 {
+                                Divider()
+                                    .opacity(0.35)
+                                    .padding(.vertical, GlassTheme.Spacing.hairline)
+                            }
+                            Text("In Notes")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, GlassTheme.Spacing.regular)
+                                .padding(.top, GlassTheme.Spacing.hairline)
+                                .padding(.bottom, GlassTheme.Spacing.hairline)
+                        }
                         CommandRow(command: command, isHighlighted: index == highlighted) {
                             run(command)
                         }

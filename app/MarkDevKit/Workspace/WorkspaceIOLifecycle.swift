@@ -25,6 +25,7 @@ public final class WorkspaceIOLifecycle {
         case watcher
         case watchCatchUp
         case rename
+        case vaultReplace
         case externalDocument(UUID)
     }
 

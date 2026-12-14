@@ -1209,6 +1209,107 @@ pub unsafe extern "C" fn md_vault_search(
     handle.serve(&value)
 }
 
+/// Maximum UTF-8 bytes accepted for a structured vault search JSON payload.
+pub const VAULT_MAX_STRUCTURED_QUERY_JSON_BYTES: usize = 16 * 1024;
+/// Maximum UTF-8 bytes accepted for a cross-file replace JSON payload.
+pub const VAULT_MAX_REPLACE_JSON_BYTES: usize = 256 * 1024;
+
+/// JSON structured vault search response grouped by file with UTF-16 offsets.
+///
+/// Accepts a UTF-8 JSON [`crate::vault::VaultSearchQuery`] payload and returns
+/// a JSON [`crate::vault::VaultSearchResponse`]. Enforces
+/// [`VAULT_MAX_QUERY_BYTES`], [`VAULT_MAX_PATH_BYTES`], and
+/// [`VAULT_MAX_SEARCH_RESULTS`] across the FFI boundary.
+///
+/// # Safety
+///
+/// `handle` must be live; `request_json` must address `request_len` readable
+/// UTF-8 bytes (or be null when `request_len` is zero).
+#[no_mangle]
+pub unsafe extern "C" fn md_vault_search_structured(
+    handle: *mut VaultHandle,
+    request_json: *const u8,
+    request_len: usize,
+) -> *const c_char {
+    let (Some(handle), Some(raw)) = (
+        handle.as_mut(),
+        read_bounded_bytes(
+            request_json,
+            request_len,
+            VAULT_MAX_STRUCTURED_QUERY_JSON_BYTES,
+        ),
+    ) else {
+        return ptr::null();
+    };
+    let Ok(mut query) = serde_json::from_str::<crate::vault::VaultSearchQuery>(raw) else {
+        return ptr::null();
+    };
+    if query.query.len() > VAULT_MAX_QUERY_BYTES
+        || query
+            .path_prefix
+            .as_ref()
+            .is_some_and(|p| p.len() > VAULT_MAX_PATH_BYTES)
+        || query
+            .tag
+            .as_ref()
+            .is_some_and(|t| t.len() > VAULT_MAX_QUERY_BYTES)
+        || query
+            .replace_with
+            .as_ref()
+            .is_some_and(|r| r.len() > VAULT_MAX_QUERY_BYTES)
+    {
+        return ptr::null();
+    }
+    let clamped = query
+        .limit
+        .unwrap_or(VAULT_MAX_SEARCH_RESULTS)
+        .min(VAULT_MAX_SEARCH_RESULTS);
+    query.limit = Some(clamped);
+    let response = handle.vault.search_structured(&query);
+    handle.serve(&response)
+}
+
+/// Executes a two-phase atomic cross-file replace across the vault and returns
+/// JSON [`crate::vault::VaultReplaceOutcome`].
+///
+/// # Safety
+///
+/// `handle` must be live; `request_json` must address `request_len` readable
+/// UTF-8 bytes (or be null when `request_len` is zero).
+#[no_mangle]
+pub unsafe extern "C" fn md_vault_replace(
+    handle: *mut VaultHandle,
+    request_json: *const u8,
+    request_len: usize,
+) -> *const c_char {
+    let (Some(handle), Some(raw)) = (
+        handle.as_mut(),
+        read_bounded_bytes(request_json, request_len, VAULT_MAX_REPLACE_JSON_BYTES),
+    ) else {
+        return ptr::null();
+    };
+    let Ok(request) = serde_json::from_str::<crate::vault::VaultReplaceRequest>(raw) else {
+        return ptr::null();
+    };
+    if request.query.query.len() > VAULT_MAX_QUERY_BYTES
+        || request.replacement.len() > VAULT_MAX_QUERY_BYTES
+        || request
+            .query
+            .path_prefix
+            .as_ref()
+            .is_some_and(|p| p.len() > VAULT_MAX_PATH_BYTES)
+        || request
+            .query
+            .tag
+            .as_ref()
+            .is_some_and(|t| t.len() > VAULT_MAX_QUERY_BYTES)
+    {
+        return ptr::null();
+    }
+    let outcome = handle.vault.replace_in_vault(&request);
+    handle.serve(&outcome)
+}
+
 /// JSON array of tags with counts.
 ///
 /// # Safety
@@ -1928,6 +2029,8 @@ mod tests {
         assert!(unsafe { md_vault_links(ptr::null_mut(), ptr::null()) }.is_null());
         assert!(unsafe { md_vault_tags(ptr::null_mut()) }.is_null());
         assert!(unsafe { md_vault_notes_with_tag(ptr::null_mut(), ptr::null()) }.is_null());
+        assert!(unsafe { md_vault_search_structured(ptr::null_mut(), ptr::null(), 0) }.is_null());
+        assert!(unsafe { md_vault_replace(ptr::null_mut(), ptr::null(), 0) }.is_null());
         unsafe { md_vault_free(ptr::null_mut()) };
         assert!(unsafe { md_ignore_new(ptr::null()) }.is_null());
         assert!(!unsafe { md_ignore_is_ignored(ptr::null_mut(), ptr::null(), false) });
@@ -1971,6 +2074,84 @@ mod tests {
 
         unsafe { md_ignore_free(handle) };
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn vault_structured_search_and_replace_round_trip_and_bounds() {
+        let dir =
+            std::env::temp_dir().join(format!("markdev-ffi-search-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        std::fs::write(
+            dir.join("docs/alpha.md"),
+            "# Alpha\n#team\nVaultIndex one\nVaultIndex two\n",
+        )
+        .unwrap();
+
+        let root_cstr = CString::new(dir.to_string_lossy().as_bytes()).unwrap();
+        let handle = unsafe { md_vault_open(root_cstr.as_ptr()) };
+        assert!(!handle.is_null());
+
+        // Oversized query (> VAULT_MAX_QUERY_BYTES) must be rejected.
+        let huge_query = serde_json::json!({
+            "query": "a".repeat(VAULT_MAX_QUERY_BYTES + 1)
+        })
+        .to_string();
+        assert!(unsafe {
+            md_vault_search_structured(handle, huge_query.as_ptr(), huge_query.len())
+        }
+        .is_null());
+
+        // Valid structured search with replacement preview.
+        let search_json = serde_json::json!({
+            "query": "VaultIndex",
+            "case_sensitive": true,
+            "whole_word": true,
+            "path_prefix": "docs/",
+            "tag": "#team",
+            "replace_with": "WorkspaceIndex",
+            "limit": 5000
+        })
+        .to_string();
+        let raw_response = read(unsafe {
+            md_vault_search_structured(handle, search_json.as_ptr(), search_json.len())
+        })
+        .expect("structured search json");
+        let parsed: crate::vault::VaultSearchResponse =
+            serde_json::from_str(&raw_response).unwrap();
+        assert_eq!(parsed.total_matches, 2);
+        assert_eq!(parsed.files.len(), 1);
+        assert_eq!(
+            parsed.files[0].matches[0].replacement.as_deref(),
+            Some("WorkspaceIndex")
+        );
+
+        // Execute replace across vault.
+        let replace_json = serde_json::json!({
+            "query": {
+                "query": "VaultIndex",
+                "case_sensitive": true,
+                "whole_word": true,
+                "path_prefix": "docs/"
+            },
+            "replacement": "WorkspaceIndex"
+        })
+        .to_string();
+        let raw_outcome =
+            read(unsafe { md_vault_replace(handle, replace_json.as_ptr(), replace_json.len()) })
+                .expect("replace outcome json");
+        let outcome: crate::vault::VaultReplaceOutcome =
+            serde_json::from_str(&raw_outcome).unwrap();
+        assert!(outcome.complete);
+        assert_eq!(outcome.replaced_files, 1);
+        assert_eq!(outcome.replaced_matches, 2);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("docs/alpha.md")).unwrap(),
+            "# Alpha\n#team\nWorkspaceIndex one\nWorkspaceIndex two\n"
+        );
+
+        unsafe { md_vault_free(handle) };
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

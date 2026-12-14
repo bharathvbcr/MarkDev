@@ -171,4 +171,17 @@ final class CommandPaletteSearchWiringTests: XCTestCase {
         XCTAssertTrue(offMain.contains("withTaskCancellationHandler"))
         XCTAssertTrue(offMain.contains("expectedIdentity"))
     }
+
+    func testPaletteDoesNotSuppressContentSearchAndOffersVaultSearchHandoff() throws {
+        let paletteSource = try source("app/MarkDevKit/Workspace/CommandPalette.swift")
+        XCTAssertFalse(
+            paletteSource.contains("contentThreshold"),
+            "content search must not be silently suppressed when 5+ titles match")
+        XCTAssertTrue(
+            paletteSource.contains("Show all results in Vault Search"),
+            "palette should offer a hand-off to the sidebar Vault Search panel")
+        XCTAssertTrue(
+            paletteSource.contains("Text(\"In Notes\")"),
+            "palette should label note content hits under an In Notes section")
+    }
 }

@@ -5,6 +5,7 @@ pub mod ignore;
 pub mod index;
 pub mod note;
 pub mod rename;
+pub mod replace;
 pub mod search;
 
 pub use graph::{Graph, GraphEdge, GraphNode, GraphQuery};
@@ -14,3 +15,5 @@ pub use index::{
     Vault, VaultScanLimits, VaultScanStatus, DEFAULT_MAX_NOTE_BYTES, DEFAULT_MAX_VAULT_BYTES,
 };
 pub use note::{Heading, Note, NoteLinkKind, WikiLink};
+pub use replace::{VaultReplaceOutcome, VaultReplaceRequest};
+pub use search::{VaultSearchFileGroup, VaultSearchMatch, VaultSearchQuery, VaultSearchResponse};
