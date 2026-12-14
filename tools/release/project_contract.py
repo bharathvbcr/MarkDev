@@ -910,6 +910,18 @@ class ProjectVersionTests(unittest.TestCase):
             "Pages build must bake website/release.json into website/index.html before check_site.py",
         )
 
+    def test_release_manifest_minimum_macos_is_the_release_floor(self):
+        # The manifest drives release notes and the website; release.py drives
+        # what staging verifies in every bundle. Two floors would publish one
+        # and ship the other.
+        import release
+        import release_metadata
+
+        manifest = release_metadata.validate_release_manifest(
+            release_metadata.load_json_file(Path("release-manifest.json"), "release-manifest.json")
+        )
+        self.assertEqual(manifest["minimum_macos"], release.RELEASE_MINIMUM_MACOS)
+
     def test_release_docs_contain_no_references_to_the_unreleased_tag(self):
         import release_metadata
 
