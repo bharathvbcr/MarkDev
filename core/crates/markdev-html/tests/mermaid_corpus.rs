@@ -315,8 +315,7 @@ fn multibyte_text_at_any_position_never_panics() {
                     current.clone_from(&mutated);
                 }
                 renders += 1;
-                if panic::catch_unwind(AssertUnwindSafe(|| render_mermaid_svg(&mutated))).is_err()
-                {
+                if panic::catch_unwind(AssertUnwindSafe(|| render_mermaid_svg(&mutated))).is_err() {
                     panicked += 1;
                 }
             }
