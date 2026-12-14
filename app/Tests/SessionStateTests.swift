@@ -190,7 +190,7 @@ final class SessionStateTests: XCTestCase {
         original.setMode(.source, for: firstPane)
         let secondPane = original.split(firstPane, edge: .trailing)
         try original.open(second, in: secondPane)
-        original.setMode(.read, for: secondPane)
+        original.setMode(.reading, for: secondPane)
 
         let data = try JSONEncoder().encode(original.snapshot())
         let decoded = try JSONDecoder().decode(WorkspaceSnapshot.self, from: data)
@@ -201,11 +201,11 @@ final class SessionStateTests: XCTestCase {
         restored.restore(from: decoded)
 
         XCTAssertEqual(restored.mode(for: firstPane), .source)
-        XCTAssertEqual(restored.mode(for: secondPane), .read)
+        XCTAssertEqual(restored.mode(for: secondPane), .reading)
 
         // Legacy snapshots written before per-pane modes have no "mode" key.
         let legacyPaneID = PaneID()
-        let legacyJSON = #"{"pane":"\#(legacyPaneID.rawValue.uuidString)","documents":[],"selection":null}"#
+        let legacyJSON = #"{"pane":{"id":"\#(legacyPaneID.id.uuidString)"},"documents":[],"selection":null}"#
         let legacyDecoded = try JSONDecoder().decode(
             PaneSnapshot.self,
             from: Data(legacyJSON.utf8))

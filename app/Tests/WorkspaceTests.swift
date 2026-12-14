@@ -833,14 +833,14 @@ final class WorkspaceTests: XCTestCase {
         let second = workspace.split(first, edge: .trailing)
 
         workspace.setMode(.source, for: first)
-        workspace.setMode(.read, for: second)
+        workspace.setMode(.reading, for: second)
 
         XCTAssertEqual(workspace.mode(for: first), .source)
-        XCTAssertEqual(workspace.mode(for: second), .read)
+        XCTAssertEqual(workspace.mode(for: second), .reading)
 
-        workspace.setMode(.live, for: first)
-        XCTAssertEqual(workspace.mode(for: first), .live)
-        XCTAssertEqual(workspace.mode(for: second), .read)
+        workspace.setMode(.livePreview, for: first)
+        XCTAssertEqual(workspace.mode(for: first), .livePreview)
+        XCTAssertEqual(workspace.mode(for: second), .reading)
     }
 
     func testCreateDirectoryAsyncEnforcesVaultContainment() async throws {
