@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "description": "Canonical native-vs-HTML Mermaid capability matrix and divergence ledger.",
-  "native_engine": "BeautifulMermaid (1.0.4)",
+  "native_engine": "markdev pure-Rust Mermaid engine (BeautifulMermaid 1.0.4 for XY charts and for sources the Rust engine refuses)",
   "html_engine": "markdev-html pure-Rust SVG renderer",
   "diagrams": [
     {
@@ -50,16 +50,15 @@
       "native_editor": "supported",
       "html_export": "unsupported",
       "divergence": true,
-      "divergence_note": "BeautifulMermaid renders XY charts in the native editor; markdev-html leaves xychart-beta blocks as preserved source code.",
+      "divergence_note": "The native editor draws XY charts through BeautifulMermaid; markdev-html leaves xychart-beta blocks as preserved source code.",
       "sample": "xychart-beta\n  title \"Latency\"\n  x-axis [a, b, c]\n  y-axis \"ms\" 0 --> 20\n  bar [3, 5, 4]"
     },
     {
       "kind": "gantt",
       "label": "Gantt",
-      "native_editor": "unsupported",
+      "native_editor": "supported",
       "html_export": "supported",
-      "divergence": true,
-      "divergence_note": "markdev-html renders Gantt charts to inline SVG in HTML export; BeautifulMermaid does not support Gantt in the native editor.",
+      "divergence": false,
       "sample": "gantt\n  title Release Plan\n  dateFormat YYYY-MM-DD\n  section Core\n  Parser :done, p1, 2026-01-01, 5d"
     },
     {

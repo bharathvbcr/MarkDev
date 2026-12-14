@@ -13,7 +13,7 @@ MarkDev preserves Markdown source and renders it with native text and drawing AP
 | Footnotes | Superscript references and navigation |
 | Wikilinks | Note targets, heading and `^block` anchors, and display aliases |
 | Math | Inline/display math and supported LaTeX forms, rendered through SwiftMath |
-| Mermaid | Flowchart, sequence, class, state, ER, and Gantt diagrams rendered via the shared pure-Rust Mermaid engine both natively (with `xychart-beta` fallback) and as zero-JavaScript sanitized inline SVG in HTML export; unsupported or malformed input stays visible as a fallback notice with preserved source |
+| Mermaid | Supported flowchart, sequence, class, state, ER, XY charts, and Gantt rendered natively; flowchart, sequence, class, state, ER, and Gantt diagrams rendered as zero-JavaScript sanitized inline SVG in HTML export; unsupported or malformed input stays visible as a fallback notice with preserved source |
 | Code fences | Native highlighting for supported Rust, Swift, JavaScript, TypeScript, TSX, Python, Go, JSON, HTML, CSS, YAML, and Bash grammars |
 | Frontmatter | Structured YAML/TOML display; note indexing extracts supported metadata |
 | Callouts | GitHub alerts and every Obsidian callout type, custom titles, and `+`/`-` folding |
