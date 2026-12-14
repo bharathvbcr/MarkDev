@@ -329,6 +329,112 @@ mod tests {
     }
 
     #[test]
+    fn sequence_control_blocks_render_to_sanitized_svg() {
+        for kw in ["loop", "alt", "opt", "par", "critical", "break", "rect"] {
+            let src = format!(
+                "sequenceDiagram\n  Alice->>Bob: Start\n  {kw} Check <script>alert(1)</script>\n    Bob-->>Alice: OK\n  end"
+            );
+            let (kind, svg) =
+                render_mermaid_svg(&src).unwrap_or_else(|e| panic!("block `{kw}` failed: {e}"));
+            assert_eq!(kind, DiagramKind::Sequence);
+            assert!(
+                svg.contains("class=\"md-subgraph\""),
+                "block `{kw}` missing frame rect: {svg}"
+            );
+            assert!(
+                svg.contains(&format!(
+                    "{kw} [Check &lt;script&gt;alert(1)&lt;/script&gt;]"
+                )),
+                "block `{kw}` missing escaped badge: {svg}"
+            );
+            assert!(!svg.to_ascii_lowercase().contains("<script"));
+        }
+
+        let branching = r#"sequenceDiagram
+  Client->>Server: Request
+  alt Cache hit
+    Server-->>Client: 200 Cached
+  else Cache miss
+    par Fetch DB
+      Server->>DB: SELECT
+    and Warm metrics
+      Server->>Metrics: Increment
+    end
+    opt Retry
+      Server-->>Client: 200 Fresh
+    end
+  end"#;
+        let (kind, svg) =
+            render_mermaid_svg(branching).expect("alt/else and par/and should render");
+        assert_eq!(kind, DiagramKind::Sequence);
+        assert!(svg.contains("alt [Cache hit]"));
+        assert!(svg.contains("[Cache miss]"));
+        assert!(svg.contains("par [Fetch DB]"));
+        assert!(svg.contains("[Warm metrics]"));
+        assert!(svg.contains("opt [Retry]"));
+    }
+
+    #[test]
+    fn sequence_deeply_nested_blocks_clamp_frame_width_and_enforce_budget() {
+        let mut deeply_nested = String::from("sequenceDiagram\n  A->>B: Start\n");
+        for i in 0..25 {
+            deeply_nested.push_str(&format!("  loop Level {i}\n"));
+        }
+        deeply_nested.push_str("  B-->>A: Inner\n");
+        for _ in 0..25 {
+            deeply_nested.push_str("  end\n");
+        }
+        let (kind, svg) =
+            render_mermaid_svg(&deeply_nested).expect("deeply nested blocks should render");
+        assert_eq!(kind, DiagramKind::Sequence);
+        assert!(!svg.contains("width=\"-"), "negative rect width in {svg}");
+        assert!(!svg.contains("width=\"0\""), "zero rect width in {svg}");
+
+        let mut too_many_blocks = String::from("sequenceDiagram\n  A->>B: Start\n");
+        for _ in 0..=(MAX_EDGES / 2) {
+            too_many_blocks.push_str("  loop Tick\n  end\n");
+        }
+        assert!(matches!(
+            render_mermaid_svg(&too_many_blocks),
+            Err(MermaidError::BudgetExceeded(_))
+        ));
+    }
+
+    #[test]
+    fn sequence_unclosed_block_returns_parse_error() {
+        let src = "sequenceDiagram\n  loop Forever\n    Alice->>Bob: ping";
+        assert!(matches!(
+            render_mermaid_svg(src),
+            Err(MermaidError::Parse(_))
+        ));
+        let html = render_mermaid_block(src);
+        assert!(html.contains("class=\"mermaid-fallback\""));
+    }
+
+    #[test]
+    fn gantt_titles_with_special_punctuation_and_schemes_render_safely() {
+        let titles = [
+            "Release @team `v2.0` \\ core",
+            "Sync data: pipeline via https://example.test",
+            "<script>alert(1)</script> Q4 Roadmap",
+        ];
+        for title in titles {
+            let src = format!(
+                "gantt\n  title {title}\n  dateFormat YYYY-MM-DD\n  section Core\n  Build :done, b1, 2026-01-01, 2d"
+            );
+            let (kind, svg) =
+                render_mermaid_svg(&src).unwrap_or_else(|e| panic!("title `{title}` failed: {e}"));
+            assert_eq!(kind, DiagramKind::Gantt);
+            assert!(
+                svg.contains("aria-label=\"Gantt chart with 1 tasks\""),
+                "expected static aria-label for `{title}`: {svg}"
+            );
+            assert!(!svg.to_ascii_lowercase().contains("<script"));
+            assert!(svg.contains(&svg::escape_xml(title)));
+        }
+    }
+
+    #[test]
     fn malformed_syntax_falls_back_gracefully() {
         for bad in [
             "sequenceDiagram\n  Alice -> Bob\n  loop Forever\n    Alice->>Bob: hi",
