@@ -400,6 +400,35 @@ public final class MarkdownTextView: ScrollingTextView {
     /// Guards against reentrant styling.
     private var isStyling = false
 
+    /// Non-nil when the document hit a hard parser limit (or NUL byte) and the
+    /// editor is displaying editable monospace plain text until resolved.
+    public private(set) var fallbackError: ParseError?
+
+    /// Whether the editor is currently in plain-text fallback mode.
+    public var isInPlainTextFallback: Bool { fallbackError != nil }
+
+    /// Whether ``setMarkdown(_:)`` should open valid UTF-8 documents (≤ 16 MiB)
+    /// that hit hard parser limits in plain-text fallback mode instead of
+    /// refusing them. Disabled by read-only preview surfaces like Quick Look.
+    var allowsPlainTextFallback: Bool = {
+        #if MARKDEV_QUICKLOOK
+            return false
+        #else
+            return true
+        #endif
+    }()
+
+    /// Called whenever plain-text fallback mode is entered, updated, or cleared.
+    public var onFallbackStateChanged: ((ParseError?) -> Void)?
+
+    private func setFallbackError(_ error: ParseError?) {
+        let changed = fallbackError != error
+        fallbackError = error
+        if changed {
+            onFallbackStateChanged?(error)
+        }
+    }
+
     /// Holds the parse across edits so unchanged structure is not reparsed.
     private var document = IncrementalDocument(text: "")
 
@@ -901,21 +930,9 @@ public final class MarkdownTextView: ScrollingTextView {
     @discardableResult
     public func setMarkdown(_ markdown: String) -> Bool {
         guard let byteCount = MarkdownReadLimits.acceptedDocumentByteCount(markdown),
-            let storage = textStorage,
-            document.rebuild(from: markdown)
+            let storage = textStorage
         else {
             #if !MARKDEV_QUICKLOOK
-            // A refusal leaves the view holding whatever it had — for a fresh
-            // editor, nothing at all. That is indistinguishable from an empty
-            // note, and for a long time it was the *only* trace: no error, no
-            // log line, a reader looking at a blank page for a file they can
-            // see has content. Record it before returning, so the support
-            // export can say the document was refused rather than empty.
-            //
-            // The byte count is the one thing that separates the two reachable
-            // causes — a note past `maximumDocumentBytes`, or one the parser
-            // refused for its content (a NUL byte is the reachable case; it
-            // survives a UTF-8 read and dies at the FFI).
             diagnostics.emit(
                 severity: .error,
                 subsystem: .editor,
@@ -927,6 +944,30 @@ public final class MarkdownTextView: ScrollingTextView {
             #endif
             return false
         }
+
+        let rebuilt = document.rebuild(from: markdown)
+        let parseFailure: ParseError?
+        if rebuilt {
+            parseFailure = nil
+        } else {
+            let error = document.lastError ?? .invalidInput
+            guard allowsPlainTextFallback, error.supportsPlainTextFallback else {
+                #if !MARKDEV_QUICKLOOK
+                diagnostics.emit(
+                    severity: .error,
+                    subsystem: .editor,
+                    code: .editorDocumentRejected,
+                    operationID: DiagnosticOperationID(),
+                    metadata: DiagnosticMetadata([
+                        .byteCount: .integer(Int64(clamping: markdown.utf8.count))
+                    ]))
+                #endif
+                return false
+            }
+            document.clear()
+            parseFailure = error
+        }
+
         #if !MARKDEV_QUICKLOOK
         invalidateAssetIngestion()
         pendingAssetInsertion = nil
@@ -964,11 +1005,14 @@ public final class MarkdownTextView: ScrollingTextView {
         warmedGeometry = nil
         warmedContents = []
         #endif
-        parsed = document.parsed
+        setFallbackError(parseFailure)
+        parsed = parseFailure == nil ? document.parsed : .empty
         toggledFailedBlocks.removeAll()
         refreshRevealedBlocks()
         restyle()
-        prefetchRenderedContent()
+        if parseFailure == nil {
+            prefetchRenderedContent()
+        }
         onParse?(parsed)
         return true
     }
@@ -991,16 +1035,41 @@ public final class MarkdownTextView: ScrollingTextView {
     public func reparse(edit: TextEdit? = nil) {
         unparsedChange = nil
         let previous = parsed
+        let wasFallback = isInPlainTextFallback
         let delta = edit?.delta ?? 0
         let editedRange = edit?.range
         let text = markdown
         var onlyOffsetsMoved = false
+        var rejectionError: ParseError?
+
         if let edit {
-            onlyOffsetsMoved = document.apply(
+            switch document.apply(
                 range: edit.replacedRange, replacement: edit.replacement, fullText: text)
-        } else {
-            document.rebuild(from: text)
+            {
+            case .shifted:
+                onlyOffsetsMoved = true
+            case .reparsed:
+                onlyOffsetsMoved = false
+            case .rejected(let error):
+                rejectionError = error
+            }
+        } else if !document.rebuild(from: text) {
+            let error = document.lastError ?? .invalidInput
+            document.clear()
+            rejectionError = error
         }
+
+        if let rejectionError {
+            setFallbackError(rejectionError)
+            parsed = .empty
+            toggledFailedBlocks.removeAll()
+            revealedBlocks = []
+            restyle()
+            onParse?(parsed)
+            return
+        }
+
+        setFallbackError(nil)
         parsed = document.parsed
         if let editedRange, delta != 0, !toggledFailedBlocks.isEmpty {
             let replacedEnd = editedRange.location + editedRange.length - delta
@@ -1012,9 +1081,12 @@ public final class MarkdownTextView: ScrollingTextView {
                 })
         }
 
-        var scope = incrementalScope(
-            from: previous, to: parsed, edited: editedRange, delta: delta,
-            onlyOffsetsMoved: onlyOffsetsMoved)
+        var scope: NSRange? =
+            wasFallback
+            ? nil
+            : incrementalScope(
+                from: previous, to: parsed, edited: editedRange, delta: delta,
+                onlyOffsetsMoved: onlyOffsetsMoved)
 
         // The blocks whose syntax appeared or disappeared join the scope. An
         // edit that moves the caret into another block changes how that block
@@ -1149,6 +1221,30 @@ public final class MarkdownTextView: ScrollingTextView {
         isStyling = true
         defer { isStyling = false }
         lastRestyleScope = scope
+
+        if isInPlainTextFallback {
+            hiddenRanges = .none
+            let full = NSRange(location: 0, length: storage.length)
+            if full.length > 0 {
+                let paragraph = NSMutableParagraphStyle()
+                paragraph.lineSpacing = theme.lineSpacing
+                storage.beginEditing()
+                storage.setAttributes(
+                    [
+                        .font: theme.monoFont,
+                        .foregroundColor: theme.textColor,
+                        .paragraphStyle: paragraph,
+                    ],
+                    range: full
+                )
+                storage.endEditing()
+            }
+            invalidateFragments(scope: nil)
+            #if !MARKDEV_QUICKLOOK
+            repairTypingAttributes()
+            #endif
+            return
+        }
 
         #if MARKDEV_QUICKLOOK
         let isEditing = false
@@ -1394,6 +1490,12 @@ public final class MarkdownTextView: ScrollingTextView {
     /// there would be invisible, which looks exactly like dropped input.
     private func repairTypingAttributes() {
         var attributes = typingAttributes
+        if isInPlainTextFallback {
+            attributes[.font] = theme.monoFont
+            attributes[.foregroundColor] = theme.textColor
+            typingAttributes = attributes
+            return
+        }
         if let font = attributes[.font] as? NSFont,
             font.pointSize <= EditorTheme.hiddenMarkerFontSize
         {

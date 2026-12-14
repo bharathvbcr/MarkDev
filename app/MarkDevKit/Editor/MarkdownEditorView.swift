@@ -12,7 +12,7 @@ import SwiftUI
 ///
 /// The editor is AppKit because TextKit 2 is; the chrome around it is
 /// SwiftUI because that is where Liquid Glass lives. This is the seam.
-public struct MarkdownEditorView: NSViewRepresentable {
+public struct MarkdownEditorView: View {
     @Binding public var text: String
     public var mode: EditorMode
     public var theme: EditorTheme
@@ -44,14 +44,16 @@ public struct MarkdownEditorView: NSViewRepresentable {
     public var onSelectionStats: ((Int, Int) -> Void)?
     /// Called when a link is hovered or unhovered.
     public var onHoveredLink: ((String?) -> Void)?
-    /// Called when the editor refuses a document and is therefore showing
-    /// nothing. Wired to the window's alert, because a blank page is otherwise
-    /// the only thing the reader is told.
+    /// Called when the editor refuses a document that cannot be loaded at all
+    /// (for example, exceeding the 16 MiB size cap).
     public var onDocumentRejected: ((String) -> Void)?
     /// Called for a privacy-safe image paste/drop failure.
     public var onAssetIngestionError: ((String) -> Void)?
     /// Set to scroll the editor to an offset; applied once per request.
     public var reveal: RevealRequest?
+
+    @State private var fallbackError: ParseError?
+    @State private var showingFallbackHelp = false
 
     public init(
         text: Binding<String>,
@@ -89,142 +91,254 @@ public struct MarkdownEditorView: NSViewRepresentable {
         self.onHoveredLink = onHoveredLink
     }
 
-    public func makeNSView(context: Context) -> NSScrollView {
-        let textView = MarkdownTextView.make(theme: theme)
-        #if !MARKDEV_QUICKLOOK
-        if let prefetchOwner {
-            textView.setContentPrefetchOwner(prefetchOwner)
+    public var body: some View {
+        VStack(spacing: 0) {
+            if let fallbackError {
+                PlainTextFallbackBanner(
+                    error: fallbackError,
+                    showingHelp: $showingFallbackHelp
+                )
+            }
+            Representable(
+                text: $text,
+                mode: mode,
+                theme: theme,
+                prefetchOwner: prefetchOwner,
+                documentDirectory: documentDirectory,
+                reveal: reveal,
+                onParse: onParse,
+                onFollowWikiLink: onFollowWikiLink,
+                onFollowDocumentLink: onFollowDocumentLink,
+                onMount: onMount,
+                onFocus: onFocus,
+                onUnmount: onUnmount,
+                onSelectionStats: onSelectionStats,
+                onHoveredLink: onHoveredLink,
+                onDocumentRejected: onDocumentRejected,
+                onAssetIngestionError: onAssetIngestionError,
+                onFallbackStateChanged: { error in
+                    fallbackError = error
+                    if error == nil {
+                        showingFallbackHelp = false
+                    }
+                }
+            )
         }
-        #endif
-        // Assigning `mode` also sets editability, so this must come before
-        // any content is loaded.
-        textView.mode = mode
-        // Before `setMarkdown`, so the first layout pass can already resolve
-        // embedded images instead of drawing a failure and correcting itself.
-        textView.documentDirectory = documentDirectory
-        textView.delegate = context.coordinator
-        // Deferred: the first parse happens inside `setMarkdown` below, which
-        // runs during SwiftUI's view-update pass. Touching @State there is
-        // dropped, so observers would miss the initial document and show
-        // stale counts until the first keystroke.
-        textView.onParse = { document in
-            Task { @MainActor in context.coordinator.onParse?(document) }
-        }
-        textView.onFollowWikiLink = { [weak coordinator = context.coordinator] target in
-            coordinator?.onFollowWikiLink?(target)
-        }
-        textView.onFollowDocumentLink = { [weak coordinator = context.coordinator] destination in
-            coordinator?.onFollowDocumentLink?(destination)
-        }
-        textView.onSelectionStatsChanged = { [weak coordinator = context.coordinator] words, chars in
-            coordinator?.onSelectionStats?(words, chars)
-        }
-        textView.onHoveredLinkChanged = { [weak coordinator = context.coordinator] link in
-            coordinator?.onHoveredLink?(link)
-        }
-        textView.onAssetIngestionError = { [weak coordinator = context.coordinator] message in
-            coordinator?.onAssetIngestionError?(message)
-        }
-        textView.onFocus = { [weak coordinator = context.coordinator, weak textView] in
-            guard let textView else { return }
-            coordinator?.focus(textView)
-        }
-        textView.setMarkdown(text)
-
-        let scrollView = ScrollingTextView.scrollView(hosting: textView)
-
-        context.coordinator.textView = textView
-        // Registration mutates a plain weak registry, not SwiftUI view state,
-        // so it is deliberately synchronous. The old deferred callback could
-        // outlive dismantle and install a dead editor after its successor.
-        context.coordinator.mount(textView)
-        return scrollView
     }
 
-    public func updateNSView(_ scrollView: NSScrollView, context: Context) {
-        guard let textView = scrollView.documentView as? MarkdownTextView else { return }
+    /// Slim, non-blocking top banner naming the exact parser limit that paused
+    /// live preview. Automatically hidden once a subsequent edit parses cleanly.
+    private struct PlainTextFallbackBanner: View {
+        let error: ParseError
+        @Binding var showingHelp: Bool
 
-        context.coordinator.onParse = onParse
-        context.coordinator.onFollowWikiLink = onFollowWikiLink
-        context.coordinator.onFollowDocumentLink = onFollowDocumentLink
-        context.coordinator.onMount = onMount
-        context.coordinator.onFocus = onFocus
-        context.coordinator.onUnmount = onUnmount
-        context.coordinator.onSelectionStats = onSelectionStats
-        context.coordinator.onHoveredLink = onHoveredLink
-        context.coordinator.onDocumentRejected = onDocumentRejected
-        context.coordinator.onAssetIngestionError = onAssetIngestionError
-        context.coordinator.mount(textView)
-        #if !MARKDEV_QUICKLOOK
-        if let prefetchOwner {
-            textView.setContentPrefetchOwner(prefetchOwner)
+        var body: some View {
+            HStack(spacing: GlassTheme.Spacing.snug) {
+                Image(systemName: "info.circle")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(Color(nsColor: .systemOrange))
+                    .accessibilityHidden(true)
+                Text(error.fallbackBannerMessage)
+                    .font(.callout)
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: GlassTheme.Spacing.snug)
+                Button("Learn more") {
+                    showingHelp.toggle()
+                }
+                .buttonStyle(.plain)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(Color(nsColor: .systemOrange))
+                .popover(isPresented: $showingHelp, arrowEdge: .bottom) {
+                    VStack(alignment: .leading, spacing: GlassTheme.Spacing.tight) {
+                        Text("Plain-Text Fallback Mode")
+                            .font(.headline)
+                        Text(error.fallbackHelpText)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(GlassTheme.Spacing.regular)
+                    .frame(width: 320)
+                }
+            }
+            .padding(.horizontal, GlassTheme.Spacing.regular)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(nsColor: .systemOrange).opacity(0.14))
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(Color(nsColor: .systemOrange).opacity(0.32))
+                    .frame(height: 1)
+            }
+            .accessibilityElement(children: .contain)
         }
-        #endif
-        if textView.mode != mode { textView.mode = mode }
-        if textView.baseTheme.bodyFont != theme.bodyFont || textView.theme.lineSpacing != theme.lineSpacing {
-            textView.setBaseTheme(theme)
-        }
-        // Assigning re-renders only on a genuine change; the property guards
-        // itself, so a document switching folders repaints its images and one
-        // that did not costs nothing.
-        textView.documentDirectory = documentDirectory
+    }
 
-        // Only push text in when it genuinely differs, or every keystroke
-        // would reset the document and collapse the selection.
-        if context.coordinator.shouldPush(text, currentlyShowing: textView.markdown) {
-            let selection = textView.selectedRange()
-            let accepted = textView.setMarkdown(text)
-            context.coordinator.recordPush(of: text, accepted: accepted)
-            if accepted {
-                let length = (textView.markdown as NSString).length
-                textView.setSelectedRange(
-                    NSRange(location: min(selection.location, length), length: 0))
-            } else {
-                // Reported once per distinct document, not once per update
-                // pass: the alert is modal, and a window that re-raises it
-                // every time SwiftUI recomputes cannot be dismissed.
-                context.coordinator.onDocumentRejected?(
-                    "This document could not be opened. It is either larger than "
-                        + "MarkDev can edit safely, or it contains bytes that are not text.")
+    private struct Representable: NSViewRepresentable {
+        @Binding var text: String
+        var mode: EditorMode
+        var theme: EditorTheme
+        var prefetchOwner: ContentPrefetcher.Owner?
+        var documentDirectory: URL?
+        var reveal: RevealRequest?
+        var onParse: ((ParsedDocument) -> Void)?
+        var onFollowWikiLink: ((String) -> Void)?
+        var onFollowDocumentLink: ((String) -> Void)?
+        var onMount: ((MarkdownTextView) -> EditorSurfaceMountToken?)?
+        var onFocus: ((EditorSurfaceMountToken, MarkdownTextView) -> Void)?
+        var onUnmount: ((EditorSurfaceMountToken, MarkdownTextView) -> Void)?
+        var onSelectionStats: ((Int, Int) -> Void)?
+        var onHoveredLink: ((String?) -> Void)?
+        var onDocumentRejected: ((String) -> Void)?
+        var onAssetIngestionError: ((String) -> Void)?
+        var onFallbackStateChanged: ((ParseError?) -> Void)?
+
+        func makeNSView(context: Context) -> NSScrollView {
+            let textView = MarkdownTextView.make(theme: theme)
+            #if !MARKDEV_QUICKLOOK
+            if let prefetchOwner {
+                textView.setContentPrefetchOwner(prefetchOwner)
+            }
+            #endif
+            // Assigning `mode` also sets editability, so this must come before
+            // any content is loaded.
+            textView.mode = mode
+            // Before `setMarkdown`, so the first layout pass can already resolve
+            // embedded images instead of drawing a failure and correcting itself.
+            textView.documentDirectory = documentDirectory
+            textView.delegate = context.coordinator
+            // Deferred: the first parse happens inside `setMarkdown` below, which
+            // runs during SwiftUI's view-update pass. Touching @State there is
+            // dropped, so observers would miss the initial document and show
+            // stale counts until the first keystroke.
+            textView.onParse = { document in
+                Task { @MainActor in context.coordinator.onParse?(document) }
+            }
+            textView.onFallbackStateChanged = { [weak coordinator = context.coordinator] error in
+                Task { @MainActor in coordinator?.onFallbackStateChanged?(error) }
+            }
+            textView.onFollowWikiLink = { [weak coordinator = context.coordinator] target in
+                coordinator?.onFollowWikiLink?(target)
+            }
+            textView.onFollowDocumentLink = { [weak coordinator = context.coordinator] destination in
+                coordinator?.onFollowDocumentLink?(destination)
+            }
+            textView.onSelectionStatsChanged = { [weak coordinator = context.coordinator] words, chars in
+                coordinator?.onSelectionStats?(words, chars)
+            }
+            textView.onHoveredLinkChanged = { [weak coordinator = context.coordinator] link in
+                coordinator?.onHoveredLink?(link)
+            }
+            textView.onAssetIngestionError = { [weak coordinator = context.coordinator] message in
+                coordinator?.onAssetIngestionError?(message)
+            }
+            textView.onFocus = { [weak coordinator = context.coordinator, weak textView] in
+                guard let textView else { return }
+                coordinator?.focus(textView)
+            }
+            textView.setMarkdown(text)
+
+            let scrollView = ScrollingTextView.scrollView(hosting: textView)
+
+            context.coordinator.textView = textView
+            // Registration mutates a plain weak registry, not SwiftUI view state,
+            // so it is deliberately synchronous. The old deferred callback could
+            // outlive dismantle and install a dead editor after its successor.
+            context.coordinator.mount(textView)
+            return scrollView
+        }
+
+        func updateNSView(_ scrollView: NSScrollView, context: Context) {
+            guard let textView = scrollView.documentView as? MarkdownTextView else { return }
+
+            context.coordinator.onParse = onParse
+            context.coordinator.onFollowWikiLink = onFollowWikiLink
+            context.coordinator.onFollowDocumentLink = onFollowDocumentLink
+            context.coordinator.onMount = onMount
+            context.coordinator.onFocus = onFocus
+            context.coordinator.onUnmount = onUnmount
+            context.coordinator.onSelectionStats = onSelectionStats
+            context.coordinator.onHoveredLink = onHoveredLink
+            context.coordinator.onDocumentRejected = onDocumentRejected
+            context.coordinator.onAssetIngestionError = onAssetIngestionError
+            context.coordinator.onFallbackStateChanged = onFallbackStateChanged
+            context.coordinator.mount(textView)
+            #if !MARKDEV_QUICKLOOK
+            if let prefetchOwner {
+                textView.setContentPrefetchOwner(prefetchOwner)
+            }
+            #endif
+            if textView.mode != mode { textView.mode = mode }
+            if textView.baseTheme.bodyFont != theme.bodyFont || textView.theme.lineSpacing != theme.lineSpacing {
+                textView.setBaseTheme(theme)
+            }
+            // Assigning re-renders only on a genuine change; the property guards
+            // itself, so a document switching folders repaints its images and one
+            // that did not costs nothing.
+            textView.documentDirectory = documentDirectory
+
+            // Only push text in when it genuinely differs, or every keystroke
+            // would reset the document and collapse the selection.
+            if context.coordinator.shouldPush(text, currentlyShowing: textView.markdown) {
+                let selection = textView.selectedRange()
+                let accepted = textView.setMarkdown(text)
+                context.coordinator.recordPush(of: text, accepted: accepted)
+                if accepted {
+                    let length = (textView.markdown as NSString).length
+                    textView.setSelectedRange(
+                        NSRange(location: min(selection.location, length), length: 0))
+                } else {
+                    // Reported once per distinct document, not once per update
+                    // pass: the alert is modal, and a window that re-raises it
+                    // every time SwiftUI recomputes cannot be dismissed.
+                    context.coordinator.onDocumentRejected?(
+                        "This document could not be opened because it exceeds "
+                            + "MarkDev's 16 MiB editing limit.")
+                }
+            }
+
+            // Applied once per request. Comparing identities rather than offsets
+            // is what lets the same outline row be clicked twice in a row.
+            if let reveal, context.coordinator.appliedReveal != reveal.id {
+                context.coordinator.appliedReveal = reveal.id
+                // After the text push above, so the offset lands in the document
+                // the request was made against.
+                DispatchQueue.main.async { textView.reveal(offset: reveal.offset) }
             }
         }
 
-        // Applied once per request. Comparing identities rather than offsets
-        // is what lets the same outline row be clicked twice in a row.
-        if let reveal, context.coordinator.appliedReveal != reveal.id {
-            context.coordinator.appliedReveal = reveal.id
-            // After the text push above, so the offset lands in the document
-            // the request was made against.
-            DispatchQueue.main.async { textView.reveal(offset: reveal.offset) }
+        func makeCoordinator() -> MarkdownEditorView.Coordinator {
+            let coordinator = MarkdownEditorView.Coordinator(text: $text, onParse: onParse)
+            coordinator.onFollowWikiLink = onFollowWikiLink
+            coordinator.onFollowDocumentLink = onFollowDocumentLink
+            coordinator.onMount = onMount
+            coordinator.onFocus = onFocus
+            coordinator.onUnmount = onUnmount
+            coordinator.onSelectionStats = onSelectionStats
+            coordinator.onHoveredLink = onHoveredLink
+            coordinator.onDocumentRejected = onDocumentRejected
+            coordinator.onAssetIngestionError = onAssetIngestionError
+            coordinator.onFallbackStateChanged = onFallbackStateChanged
+            return coordinator
         }
-    }
 
-    public func makeCoordinator() -> Coordinator {
-        let coordinator = Coordinator(text: $text, onParse: onParse)
-        coordinator.onFollowWikiLink = onFollowWikiLink
-        coordinator.onFollowDocumentLink = onFollowDocumentLink
-        coordinator.onMount = onMount
-        coordinator.onFocus = onFocus
-        coordinator.onUnmount = onUnmount
-        coordinator.onSelectionStats = onSelectionStats
-        coordinator.onHoveredLink = onHoveredLink
-        coordinator.onAssetIngestionError = onAssetIngestionError
-        return coordinator
-    }
-
-    public static func dismantleNSView(
-        _ scrollView: NSScrollView,
-        coordinator: Coordinator
-    ) {
-        guard let textView = scrollView.documentView as? MarkdownTextView else { return }
-        coordinator.unmount(textView)
-        textView.onAssetIngestionError = nil
-        textView.cancelAssetIngestion()
-        #if !MARKDEV_QUICKLOOK
-        textView.cancelContentPrefetching()
-        #endif
-        textView.onFocus = nil
-        textView.delegate = nil
+        static func dismantleNSView(
+            _ scrollView: NSScrollView,
+            coordinator: MarkdownEditorView.Coordinator
+        ) {
+            guard let textView = scrollView.documentView as? MarkdownTextView else { return }
+            coordinator.unmount(textView)
+            textView.onFallbackStateChanged = nil
+            textView.onAssetIngestionError = nil
+            textView.cancelAssetIngestion()
+            #if !MARKDEV_QUICKLOOK
+            textView.cancelContentPrefetching()
+            #endif
+            textView.onFocus = nil
+            textView.delegate = nil
+        }
     }
 
     @MainActor
@@ -240,6 +354,7 @@ public struct MarkdownEditorView: NSViewRepresentable {
         var onHoveredLink: ((String?) -> Void)?
         var onDocumentRejected: ((String) -> Void)?
         var onAssetIngestionError: ((String) -> Void)?
+        var onFallbackStateChanged: ((ParseError?) -> Void)?
         /// The exact text the editor last refused.
         ///
         /// `updateNSView` pushes text in whenever it differs from the view's,

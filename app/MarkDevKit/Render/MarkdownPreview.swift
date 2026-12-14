@@ -41,6 +41,7 @@ public final class MarkdownPreviewController {
 
     public init(theme: EditorTheme = .standard) {
         textView = MarkdownTextView.make(theme: theme)
+        textView.allowsPlainTextFallback = false
         #if !MARKDEV_QUICKLOOK
         // Before any content: assigning the mode also drops editability, and
         // an in-app preview must never be typed into. The extension build has

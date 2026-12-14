@@ -7,7 +7,7 @@ pub mod obsidian;
 pub mod parse;
 
 pub use extensions::SyntaxExtensions;
-pub use incremental::{Document, Reparse};
+pub use incremental::{Document, Reparse, ReplaceError};
 pub use model::{
     BlockDescriptor, BlockKind, CalloutKind, ParseResult, SpanKind, StyleSpan, SyntaxMarker,
     Utf16Mapper, CALLOUT_FOLD_COLLAPSED, CALLOUT_FOLD_EXPANDED, CALLOUT_FOLD_SHIFT,
