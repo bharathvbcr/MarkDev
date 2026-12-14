@@ -3,6 +3,8 @@ import json
 from pathlib import Path
 import plistlib
 import re
+import shutil
+import subprocess
 import unittest
 
 from release import EXPECTED_PRIVACY_MANIFEST, metadata, run
@@ -685,7 +687,7 @@ class ProjectVersionTests(unittest.TestCase):
                         self.assertEqual(build_settings["MARKETING_VERSION"], expected["version"])
                         self.assertEqual(
                             build_settings.get("MACOSX_DEPLOYMENT_TARGET"),
-                            "26.0",
+                            "15.0",
                             "every shipped Mach-O must match the manifest's minimum macOS",
                         )
                         if configuration == "Debug":
@@ -851,6 +853,200 @@ class ProjectVersionTests(unittest.TestCase):
             source,
             "teardown must invalidate every late panel completion",
         )
+
+    def test_release_manifests_and_website_metadata_are_schema_valid_and_consistent(self):
+        import release_metadata
+
+        manifest, website_data = release_metadata.validate_repository_consistency(Path("."))
+        self.assertEqual(manifest["tag"], f"v{manifest['version']}")
+        self.assertEqual(website_data["source"]["version"], manifest["version"])
+        self.assertEqual(website_data["source"]["build"], manifest["build"])
+        self.assertEqual(website_data["published"]["tag"], manifest["published"]["tag"])
+
+        index_html = Path("website/index.html").read_text(encoding="utf-8")
+        rendered_html = release_metadata.render_website_index(index_html, website_data)
+        self.assertEqual(
+            index_html,
+            rendered_html,
+            "website/index.html must carry the exact static release metadata from website/release.json",
+        )
+
+    def test_release_workflows_isolate_write_credentials_and_use_app_token_for_tags(self):
+        release_yml = Path(".github/workflows/release.yml").read_text(encoding="utf-8")
+        stage_body = self._workflow_job(release_yml, "stage")
+        self.assertIsNotNone(stage_body, "missing stage job in release.yml")
+        self.assertNotIn(
+            "contents: write",
+            stage_body,
+            "build and staging jobs must never receive write credentials",
+        )
+        publish_body = self._workflow_job(release_yml, "publish")
+        self.assertIsNotNone(publish_body, "missing publish job in release.yml")
+        self.assertIn("just release-draft", publish_body)
+        self.assertIn("just release-publish", publish_body)
+        sync_body = self._workflow_job(release_yml, "sync-website")
+        self.assertIsNotNone(sync_body, "missing sync-website job in release.yml")
+        self.assertIn("actions/create-github-app-token@", sync_body)
+        self.assertIn("tools/release/release.py sync-published", sync_body)
+
+        prep_yml = Path(".github/workflows/release-prep.yml").read_text(encoding="utf-8")
+        prep_checkouts = prep_yml.count("uses: actions/checkout@")
+        self.assertGreater(prep_checkouts, 0)
+        self.assertEqual(
+            prep_yml.count("persist-credentials: false"),
+            prep_checkouts,
+            "every release-prep checkout must disable persisted credentials",
+        )
+        tag_body = self._workflow_job(prep_yml, "tag-release")
+        self.assertIsNotNone(tag_body, "missing tag-release job in release-prep.yml")
+        self.assertIn("actions/create-github-app-token@", tag_body)
+        self.assertIn("git tag -a", tag_body)
+
+        pages_yml = Path(".github/workflows/pages.yml").read_text(encoding="utf-8")
+        self.assertIn("tools/release/release_metadata.py render-site", pages_yml)
+        self.assertLess(
+            pages_yml.index("tools/release/release_metadata.py render-site"),
+            pages_yml.index("tools/docs/check_site.py"),
+            "Pages build must bake website/release.json into website/index.html before check_site.py",
+        )
+
+    def test_release_manifest_minimum_macos_is_the_release_floor(self):
+        # The manifest drives release notes and the website; release.py drives
+        # what staging verifies in every bundle. Two floors would publish one
+        # and ship the other.
+        import release
+        import release_metadata
+
+        manifest = release_metadata.validate_release_manifest(
+            release_metadata.load_json_file(Path("release-manifest.json"), "release-manifest.json")
+        )
+        self.assertEqual(manifest["minimum_macos"], release.RELEASE_MINIMUM_MACOS)
+
+    def test_release_docs_contain_no_references_to_the_unreleased_tag(self):
+        import release_metadata
+
+        self.assertEqual(release_metadata.unreleased_tag_reference_errors(Path(".")), [])
+
+    def test_project_declares_macos_15_deployment_target_and_weak_foundation_models(self):
+        project = Path("project.yml").read_text()
+        self.assertRegex(
+            project,
+            r'(?m)^\s*macOS:\s*"15\.0"\s*$',
+            "project.yml must set the macOS deployment target floor to 15.0",
+        )
+        self.assertIn(
+            'LSMinimumSystemVersion: "15.0"',
+            project,
+            "Info.plist minimum system version must declare macOS 15.0",
+        )
+        markdev_kit = self._target_block(project, "MarkDevKit")
+        self.assertIn(
+            "-weak_framework",
+            markdev_kit,
+            "MarkDevKit must weak-link macOS 26-only frameworks for macOS 15 compatibility",
+        )
+        self.assertIn(
+            "FoundationModels",
+            markdev_kit,
+            "MarkDevKit must weak-link FoundationModels",
+        )
+        quicklook = self._target_block(project, "MarkDevQuickLook")
+        self.assertNotIn(
+            "FoundationModels",
+            quicklook,
+            "MarkDevQuickLook must remain free of FoundationModels links",
+        )
+        just_source = Path("justfile").read_text()
+        self.assertIn(
+            'export MACOSX_DEPLOYMENT_TARGET := "15.0"',
+            just_source,
+            "justfile must export MACOSX_DEPLOYMENT_TARGET=15.0 for C/Rust builds",
+        )
+
+    def test_project_bundles_markdev_cli_without_an_update_feed(self):
+        cli_path = Path("app/MarkDev/CLI/markdev")
+        self.assertTrue(cli_path.is_file(), "markdev CLI launcher script must exist")
+        project = Path("project.yml").read_text()
+        markdev = self._target_block(project, "MarkDev")
+        self.assertRegex(
+            markdev,
+            r"- path: app/MarkDev/CLI/markdev\s+buildPhase: resources",
+            "MarkDev must bundle the markdev CLI launcher in Contents/Resources",
+        )
+        # No updater is linked into the app, so a feed declaration is a promise
+        # nothing keeps: Sparkle keys stay out until Sparkle itself is integrated.
+        for key in ("SUFeedURL", "SUPublicEDKey", "SUEnableAutomaticChecks"):
+            self.assertNotIn(key, project)
+
+    def test_every_workflow_parses_as_yaml(self):
+        # A line of an indented `run: |` block written at column 0 ends the block
+        # scalar and leaves the rest of the file unparseable, which disables every
+        # job in the workflow. Python carries no YAML parser; Ruby's Psych does.
+        ruby = shutil.which("ruby")
+        if ruby is None:
+            self.skipTest("ruby is not installed, so workflow YAML could not be parsed")
+        workflows = sorted(Path(".github/workflows").glob("*.yml"))
+        self.assertGreater(len(workflows), 0)
+        for path in workflows:
+            with self.subTest(workflow=str(path)):
+                result = subprocess.run(
+                    [ruby, "-ryaml", "-e", "YAML.safe_load(File.read(ARGV[0]), aliases: true)", str(path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                self.assertEqual(result.returncode, 0, f"{path} is not valid YAML: {result.stderr.strip()}")
+
+    def test_user_facing_docs_claim_no_distribution_channel_that_does_not_exist(self):
+        # No Sparkle updater is linked and no Cask is published to a tap.
+        sources = [Path("README.md"), *sorted(Path("docs").rglob("*.md")), *sorted(Path("website").glob("*.html"))]
+        for path in sources:
+            text = path.read_text(encoding="utf-8")
+            with self.subTest(path=str(path)):
+                self.assertNotRegex(text, r"(?i)sparkle|appcast|auto-?updat")
+                self.assertNotIn("brew install --cask", text)
+
+    def test_ci_includes_macos_15_compatibility_job(self):
+        ci_source = Path(".github/workflows/ci.yml").read_text()
+        body = self._workflow_job(ci_source, "macos-15-compat")
+        self.assertIsNotNone(body, "CI must include a macos-15-compat job")
+        if body is not None:
+            self.assertRegex(body, r"(?m)^\s*runs-on:\s*macos-15\s*$")
+            self.assertIn("test-without-building", body)
+            self.assertIn("LSMinimumSystemVersion", body)
+
+    def test_release_workflow_isolates_signing_and_notarization_secrets(self):
+        release_source = Path(".github/workflows/release.yml").read_text()
+        body = self._workflow_job(release_source, "notarize")
+        self.assertIsNotNone(
+            body,
+            "release workflow must include a notarized distribution channels job",
+        )
+        if body is not None:
+            self.assertRegex(body, r"(?m)^    needs: stage$")
+            self.assertNotIn(
+                "contents: write",
+                body,
+                "notarize builds and signs; only publish may write a release",
+            )
+            self.assertNotIn("gh release", body)
+            self.assertIn("actions/upload-artifact@", body)
+            self.assertIn("environment:", body)
+            self.assertIn("APPLE_DEVELOPER_ID_CERT_P12", body)
+            self.assertIn("APPLE_NOTARY_KEY_P8", body)
+            self.assertNotIn("SPARKLE", body)
+            self.assertNotIn("appcast", body)
+            # A secret decoded to disk must never exist with the default umask's
+            # group/other read bits, not even until a later chmod runs.
+            steps = re.split(r"(?m)^      - ", body)
+            secret_writers = [step for step in steps if "base64 --decode" in step]
+            self.assertGreater(len(secret_writers), 0)
+            for step in secret_writers:
+                with self.subTest(step=step.splitlines()[0]):
+                    self.assertIn("umask 077", step)
+                    self.assertLess(step.index("umask 077"), step.index("base64 --decode"))
+            self.assertIn("if: always()", body)
+            self.assertIn("delete-keychain", body)
 
 
 if __name__ == "__main__":

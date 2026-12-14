@@ -4,7 +4,7 @@
 
 ## A download does not run
 
-Check the artifact's macOS and CPU requirements in the [release index](releases/README.md). The published v0.0.3 archive is for Apple silicon and is ad-hoc signed, without notarization. A universal build setting in newer source does not add Intel support to an older archive.
+Check the artifact's macOS and CPU requirements in the [release index](releases/README.md). The published v0.0.3 archive is for Apple silicon on macOS 26 or later and is ad-hoc signed, without notarization. Newer source builds universal binaries for macOS 15.0 or later; that does not change an older archive.
 
 Report the exact version, macOS version, and visible error. Building from source is documented in [Getting started](getting-started.md); successful signing verification alone does not prove Gatekeeper acceptance.
 
@@ -25,7 +25,7 @@ Reconnect its volume or restore access to its folder, then try the saved entry a
 
 ## Writing tools are unavailable
 
-The Apple Intelligence panel distinguishes unsupported hardware, a disabled feature, a model still preparing, an unsupported language, and an unknown availability reason. Resolve the reason shown there. The optional MANVI engine has separate executable, provider, model, and authorization settings; choosing it does not enable Apple Intelligence.
+The Apple Intelligence panel distinguishes macOS 15 (where Apple's `FoundationModels` framework is unavailable and requires macOS 26 or later), unsupported hardware, a disabled feature, a model still preparing, an unsupported language, and an unknown availability reason. On macOS 15, the inspector displays this OS requirement and offers a one-click switch to the optional MANVI engine. MANVI has separate executable, provider, model, and authorization settings; choosing it does not require Apple Intelligence or macOS 26.
 
 ## Finder preview is missing
 

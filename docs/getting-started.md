@@ -10,8 +10,8 @@ Looking to use the app? Start with the [user guide](user-guide.md). For versions
 
 Before building MarkDev, ensure your development machine has the following tools installed:
 
-1. **macOS**: macOS 26.0 or later (Liquid Glass APIs are required for the full theme stack).
-2. **Xcode**: Xcode 27.x (full installation from the Mac App Store or Apple Developer portal, not just Command Line Tools).
+1. **macOS**: **macOS 15.0 (Sequoia) or later** to run MarkDev (Liquid Glass chrome and on-device Apple Intelligence activate automatically on macOS 26.0+; macOS 15 uses standard SwiftUI materials and keeps the optional MANVI engine available).
+2. **Xcode**: Xcode 27.x (full installation from the Mac App Store or Apple Developer portal, not just Command Line Tools) to build from source.
 3. **Rust Toolchain**: Rust 1.100.0 (managed via `rustup`):
    ```bash
    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
@@ -26,9 +26,15 @@ Before building MarkDev, ensure your development machine has the following tools
 4. **Build Tools**: CI and release validation require `just` 1.58.0 and
    XcodeGen >= 2.45.4 (CI installs pinned 2.45.4). Release publication additionally requires `gh 2.95.0`.
 
-Install XcodeGen from its official
-[2.45.4 release archive](https://github.com/yonaskolb/XcodeGen/releases/download/2.45.4/xcodegen.zip).
-Verify its SHA-256 as
+Bootstrap the exact checksum-pinned build tools locally into `build/pinned-tools/bin` using the canonical installer:
+
+```bash
+bash tools/ci/install-pinned-tools.sh all
+export PATH="$PWD/build/pinned-tools/bin:$PATH"
+```
+
+For release publication (which also installs checksum-pinned `gh 2.95.0`), run `bash tools/ci/install-pinned-tools.sh release`. Alternatively, you can install XcodeGen from its official
+[2.45.4 release archive](https://github.com/yonaskolb/XcodeGen/releases/download/2.45.4/xcodegen.zip) and verify its SHA-256 as
 `090ec29491aad50aec10631bf6e62253fed733c50f3aab0f5ffc86bc170bdbef`
 before placing the archive's `xcodegen/bin` directory on `PATH`. CI performs
 that download, checksum, layout, executable, and version validation itself.
@@ -67,6 +73,16 @@ slice:
 
 ```bash
 just build-release
+```
+
+### CLI Launcher (`markdev`)
+
+MarkDev bundles a `markdev` CLI launcher at `MarkDev.app/Contents/Resources/markdev`. Symlink it into a directory on your `PATH` to use it from any terminal:
+
+```bash
+markdev README.md          # Open a file
+markdev .                  # Open the current folder as a vault
+markdev --new-window notes # Open in a new window
 ```
 
 ---

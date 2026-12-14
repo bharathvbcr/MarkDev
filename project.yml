@@ -6,9 +6,9 @@ name: MarkDev
 options:
   bundleIdPrefix: dev.markdev
   deploymentTarget:
-    # macOS 26 is the floor for the Liquid Glass APIs (glassEffect,
-    # GlassEffectContainer) that the whole chrome layer is built on.
-    macOS: "26.0"
+    # macOS 15.0 (Sequoia) is the floor; Liquid Glass APIs and FoundationModels
+    # are availability-gated to macOS 26.0+ with native fallbacks on macOS 15.
+    macOS: "15.0"
   createIntermediateGroups: true
   generateEmptyDirectories: true
 
@@ -110,7 +110,7 @@ targets:
       properties:
         CFBundleName: MarkDevKit
         CFBundlePackageType: FMWK
-        LSMinimumSystemVersion: "26.0"
+        LSMinimumSystemVersion: "15.0"
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         CFBundleShortVersionString: $(MARKETING_VERSION)
     settings:
@@ -119,7 +119,7 @@ targets:
         # XcodeGen frameworks default to build 1 at target scope. Keep the
         # project value authoritative instead of duplicating the build number.
         CURRENT_PROJECT_VERSION: $(inherited)
-        OTHER_LDFLAGS: -lmarkdev
+        OTHER_LDFLAGS: "-lmarkdev -weak_framework FoundationModels"
         DEFINES_MODULE: true
       configs:
         # The Rust staticlib must match the Swift configuration, so each
@@ -139,6 +139,10 @@ targets:
     platform: macOS
     sources:
       - path: app/MarkDev
+        excludes:
+          - CLI/**
+      - path: app/MarkDev/CLI/markdev
+        buildPhase: resources
       - path: app/PrivacyInfo.xcprivacy
         buildPhase: resources
     dependencies:
@@ -152,7 +156,7 @@ targets:
         # Embedded at build time; staging rejects bundles from another commit.
         MarkDevSourceCommit: $(MARKDEV_SOURCE_COMMIT)
         CFBundlePackageType: APPL
-        LSMinimumSystemVersion: "26.0"
+        LSMinimumSystemVersion: "15.0"
         # xcodegen bakes its own CFBundleVersion of "1" unless told otherwise,
         # so bumping CURRENT_PROJECT_VERSION alone never reaches the bundle —
         # and Launch Services keeps serving the cached document icon.
@@ -352,6 +356,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.markdev.MarkDevKitTests
         GENERATE_INFOPLIST_FILE: true
+        OTHER_LDFLAGS: "-weak_framework FoundationModels"
 
   # ---------------------------------------------------------------------
   # Standalone Release benchmark runner.

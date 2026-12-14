@@ -108,8 +108,7 @@ public struct PeekPanel: View {
                 .labelStyle(.titleAndIcon)
             Spacer(minLength: 0)
             if onOpen != nil {
-                Button("Open") { onOpen?() }
-                    .buttonStyle(.glassProminent)
+                openButton
                     .controlSize(.small)
             }
         }
@@ -117,6 +116,17 @@ public struct PeekPanel: View {
         .foregroundStyle(.secondary)
         .padding(.horizontal, GlassTheme.Spacing.regular)
         .padding(.vertical, GlassTheme.Spacing.tight)
+    }
+
+    /// Glass button styles exist from macOS 26; earlier systems get the
+    /// standard prominent style rather than a style the runtime cannot load.
+    @ViewBuilder private var openButton: some View {
+        let button = Button("Open") { onOpen?() }
+        if #available(macOS 26.0, *) {
+            button.buttonStyle(.glassProminent)
+        } else {
+            button.buttonStyle(.borderedProminent)
+        }
     }
 
     private func load() async {

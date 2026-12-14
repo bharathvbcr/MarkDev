@@ -81,7 +81,7 @@ public struct PaneTabBar: View {
     }
 
     public var body: some View {
-        GlassEffectContainer(spacing: GlassTheme.Spacing.tight) {
+        GlassChromeContainer(spacing: GlassTheme.Spacing.tight) {
             HStack(spacing: GlassTheme.Spacing.tight) {
                 ScrollView(.horizontal) {
                     HStack(spacing: GlassTheme.Spacing.tight) {
@@ -97,7 +97,7 @@ public struct PaneTabBar: View {
                                 onSelect: { onSelect(document.id) },
                                 onClose: { onClose(document.id) }
                             )
-                            .glassEffectID(document.id, in: glass)
+                            .glassChromeID(document.id, in: glass)
                             .transition(
                                 reduceMotion
                                     ? .opacity
@@ -205,7 +205,7 @@ public struct PaneTabBar: View {
         }
         .padding(.horizontal, GlassTheme.Spacing.tight)
         .padding(.vertical, 3)
-        .glassEffect(.regular.interactive(), in: .capsule)
+        .glassChromeSurface(in: Capsule(), interactive: true)
         .animation(
             GlassTheme.motion(GlassTheme.quickSpring, reduceMotion: reduceMotion),
             value: availability.paneCount > 1)
@@ -313,9 +313,10 @@ private struct TabChip: View {
         }
         .padding(.horizontal, GlassTheme.Spacing.snug)
         .padding(.vertical, 5)
-        .glassEffect(
-            isCurrent ? .regular.tint(.accentColor.opacity(0.28)).interactive() : .regular,
-            in: .capsule
+        .glassChromeSurface(
+            in: Capsule(),
+            tint: isCurrent ? .accentColor.opacity(0.28) : nil,
+            interactive: isCurrent
         )
         .foregroundStyle(isCurrent ? Color.primary : Color.secondary)
         // Selecting a tab must work anywhere on the chip, including the gap

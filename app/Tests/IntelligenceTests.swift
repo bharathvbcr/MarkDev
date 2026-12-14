@@ -15,7 +15,10 @@ final class IntelligenceAvailabilityTests: XCTestCase {
     /// Each reason has to survive as itself. Folding two of them together is
     /// how someone with the feature switched off is told to wait for a
     /// download that is not happening.
-    func testEveryUnavailableReasonKeepsItsOwnState() {
+    func testEveryUnavailableReasonKeepsItsOwnState() throws {
+        guard #available(macOS 26.0, *) else {
+            throw XCTSkip("FoundationModels availability mapping requires macOS 26.0")
+        }
         XCTAssertEqual(
             IntelligenceAvailability.state(
                 of: .unavailable(.deviceNotEligible), supportsLocale: true),
@@ -29,12 +32,18 @@ final class IntelligenceAvailabilityTests: XCTestCase {
             .modelNotReady)
     }
 
-    func testAvailableAndSupportedIsReady() {
+    func testAvailableAndSupportedIsReady() throws {
+        guard #available(macOS 26.0, *) else {
+            throw XCTSkip("FoundationModels availability mapping requires macOS 26.0")
+        }
         XCTAssertEqual(
             IntelligenceAvailability.state(of: .available, supportsLocale: true), .ready)
     }
 
-    func testAvailableButUnsupportedLanguageIsNotReady() {
+    func testAvailableButUnsupportedLanguageIsNotReady() throws {
+        guard #available(macOS 26.0, *) else {
+            throw XCTSkip("FoundationModels availability mapping requires macOS 26.0")
+        }
         let state = IntelligenceAvailability.state(of: .available, supportsLocale: false)
         XCTAssertEqual(state, .languageUnsupported)
         XCTAssertFalse(state.isReady)
@@ -43,11 +52,25 @@ final class IntelligenceAvailabilityTests: XCTestCase {
     /// A Mac that cannot run the model at all must not be told its *language*
     /// is the problem — that sends someone to change a setting that will not
     /// help.
-    func testUnavailabilityIsReportedBeforeLanguage() {
+    func testUnavailabilityIsReportedBeforeLanguage() throws {
+        guard #available(macOS 26.0, *) else {
+            throw XCTSkip("FoundationModels availability mapping requires macOS 26.0")
+        }
         XCTAssertEqual(
             IntelligenceAvailability.state(
                 of: .unavailable(.deviceNotEligible), supportsLocale: false),
             .deviceNotEligible)
+    }
+
+    func testUnsupportedOSReportsClearGuidanceAndNotReady() {
+        let state = IntelligenceState.unsupportedOS
+        XCTAssertFalse(state.isReady)
+        XCTAssertTrue(state.headline.contains("26"))
+        XCTAssertTrue(state.guidance.contains("macOS 26"))
+        XCTAssertTrue(state.guidance.contains("MANVI"))
+        if #unavailable(macOS 26.0) {
+            XCTAssertEqual(IntelligenceAvailability.current(), .unsupportedOS)
+        }
     }
 
     func testEveryStateExceptReadyExplainsItself() {
@@ -705,19 +728,26 @@ final class ProofreadingIssuesTests: XCTestCase {
 }
 
 final class IntelligenceFailureTests: XCTestCase {
+    @available(macOS 26.0, *)
     private func context(_ text: String = "test")
         -> LanguageModelSession.GenerationError.Context
     {
         .init(debugDescription: text)
     }
 
-    func testContextOverflowIsReportedAsTooMuchText() {
+    func testContextOverflowIsReportedAsTooMuchText() throws {
+        guard #available(macOS 26.0, *) else {
+            throw XCTSkip("FoundationModels GenerationError requires macOS 26.0")
+        }
         let described = IntelligenceService.describe(
             LanguageModelSession.GenerationError.exceededContextWindowSize(context()))
         XCTAssertEqual(described as? IntelligenceFailure, .tooMuchText)
     }
 
-    func testGuardrailViolationIsReportedAsARefusal() {
+    func testGuardrailViolationIsReportedAsARefusal() throws {
+        guard #available(macOS 26.0, *) else {
+            throw XCTSkip("FoundationModels GenerationError requires macOS 26.0")
+        }
         XCTAssertEqual(
             IntelligenceService.describe(
                 LanguageModelSession.GenerationError.guardrailViolation(context()))
@@ -725,7 +755,10 @@ final class IntelligenceFailureTests: XCTestCase {
             .refused)
     }
 
-    func testRateLimitingAndConcurrencyBothReadAsBusy() {
+    func testRateLimitingAndConcurrencyBothReadAsBusy() throws {
+        guard #available(macOS 26.0, *) else {
+            throw XCTSkip("FoundationModels GenerationError requires macOS 26.0")
+        }
         XCTAssertEqual(
             IntelligenceService.describe(
                 LanguageModelSession.GenerationError.rateLimited(context()))
@@ -736,7 +769,10 @@ final class IntelligenceFailureTests: XCTestCase {
                 as? IntelligenceFailure, .busy)
     }
 
-    func testMissingAssetsPointAtTheDownload() {
+    func testMissingAssetsPointAtTheDownload() throws {
+        guard #available(macOS 26.0, *) else {
+            throw XCTSkip("FoundationModels GenerationError requires macOS 26.0")
+        }
         XCTAssertEqual(
             IntelligenceService.describe(
                 LanguageModelSession.GenerationError.assetsUnavailable(context()))
@@ -752,8 +788,9 @@ final class IntelligenceFailureTests: XCTestCase {
 
     func testEveryFailureHasSomethingToShow() {
         let failures: [IntelligenceFailure] = [
-            .unavailable(.notEnabled), .tooMuchText, .refused, .unsupportedLanguage,
-            .busy, .timedOut, .invalidInstruction, .invalidResponse, .failed("detail"),
+            .unavailable(.notEnabled), .unavailable(.unsupportedOS), .tooMuchText, .refused,
+            .unsupportedLanguage, .busy, .timedOut, .invalidInstruction, .invalidResponse,
+            .failed("detail"),
         ]
         for failure in failures {
             XCTAssertFalse(failure.localizedDescription.isEmpty, "\(failure) needs a message")
@@ -781,7 +818,10 @@ final class IntelligenceBudgetTests: XCTestCase {
 
     /// A rewrite of the same paragraph twice should not come back differently
     /// for no reason; a task that authors new prose needs the freedom.
-    func testRewritesRunColderThanCreations() {
+    func testRewritesRunColderThanCreations() throws {
+        guard #available(macOS 26.0, *) else {
+            throw XCTSkip("FoundationModels GenerationOptions requires macOS 26.0")
+        }
         let rewrite = IntelligenceService.options(for: .concise, inputLength: 100)
         let creation = IntelligenceService.options(for: .summarize, inputLength: 100)
         XCTAssertLessThan(rewrite.temperature ?? 1, creation.temperature ?? 0)

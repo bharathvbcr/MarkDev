@@ -9,7 +9,6 @@ import AppKit
 import FoundationModels
 
 /// The sort of mistake a finding describes.
-@Generable
 public enum ProofreadingKind: Equatable, Sendable {
     case spelling
     case grammar
@@ -53,35 +52,95 @@ public enum ProofreadingKind: Equatable, Sendable {
 /// indistinguishable from one that is right until it has already replaced the
 /// wrong word. A verbatim quote either occurs in the document or does not, and
 /// ``ProofreadingIssues/locate(_:in:within:)`` can check which.
-@Generable
 public struct ProofreadingFinding: Equatable, Sendable {
+    public var original: String
+    public var replacement: String
+    public var kind: ProofreadingKind
+    public var explanation: String
+
+    public init(
+        original: String,
+        replacement: String,
+        kind: ProofreadingKind,
+        explanation: String
+    ) {
+        self.original = original
+        self.replacement = replacement
+        self.kind = kind
+        self.explanation = explanation
+    }
+}
+
+/// What one proofreading request returns.
+public struct ProofreadingReport: Equatable, Sendable {
+    public var findings: [ProofreadingFinding]
+
+    public init(findings: [ProofreadingFinding]) {
+        self.findings = findings
+    }
+}
+
+/// FoundationModels wire schemas for proofreading, isolated behind macOS 26.0
+/// availability so public proofreading types carry no weak-linked conformances
+/// on macOS 15.
+@available(macOS 26.0, *)
+@Generable
+enum GeneratedProofreadingKind: Equatable, Sendable {
+    case spelling
+    case grammar
+    case punctuation
+
+    var value: ProofreadingKind {
+        switch self {
+        case .spelling: .spelling
+        case .grammar: .grammar
+        case .punctuation: .punctuation
+        }
+    }
+}
+
+@available(macOS 26.0, *)
+@Generable
+struct GeneratedProofreadingFinding: Equatable, Sendable {
     @Guide(
         description: """
             The shortest run of text containing the mistake, copied character \
             for character from the input. Usually two to six words. Never more \
             than one sentence, and never crossing a line break.
             """)
-    public var original: String
+    var original: String
 
     @Guide(description: "That same run with the mistake corrected, and nothing else changed.")
-    public var replacement: String
+    var replacement: String
 
-    public var kind: ProofreadingKind
+    var kind: GeneratedProofreadingKind
 
     @Guide(description: "Why it is wrong, in at most twelve words.")
-    public var explanation: String
+    var explanation: String
+
+    var value: ProofreadingFinding {
+        ProofreadingFinding(
+            original: original,
+            replacement: replacement,
+            kind: kind.value,
+            explanation: explanation)
+    }
 }
 
-/// What one proofreading request returns.
+@available(macOS 26.0, *)
 @Generable
-public struct ProofreadingReport: Equatable, Sendable {
+struct GeneratedProofreadingReport: Equatable, Sendable {
     @Guide(
         description: """
             Every objective mistake in the text, in the order they appear. \
             Empty if the text is already correct.
             """,
         .maximumCount(20))
-    public var findings: [ProofreadingFinding]
+    var findings: [GeneratedProofreadingFinding]
+
+    var value: ProofreadingReport {
+        ProofreadingReport(findings: findings.map(\.value))
+    }
 }
 
 /// Findings admitted from one model response plus the number refused.

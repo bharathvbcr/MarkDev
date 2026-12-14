@@ -480,7 +480,7 @@ struct WorkspaceView: View {
                         .padding(.top, Self.toolbarHeight)
                         // Content still runs under the chrome's edges, giving the
                         // glass something to refract instead of a flat panel.
-                        .backgroundExtensionEffect()
+                        .glassBackgroundExtension()
 
                         if showTerminal && terminalPlacement == .drawer {
                             ResizeHandle(
@@ -692,7 +692,8 @@ struct WorkspaceView: View {
                             .font(.headline)
                     }
                     .padding(GlassTheme.Spacing.loose)
-                    .glassEffect(.regular, in: .rect(cornerRadius: GlassTheme.Radius.large))
+                    .glassChromeSurface(
+                        in: RoundedRectangle(cornerRadius: GlassTheme.Radius.large))
                 }
                 .accessibilityAddTraits(.isModal)
                 .accessibilityElement(children: .combine)
@@ -1033,7 +1034,7 @@ struct WorkspaceView: View {
     /// the search capsule across the sidebar's edge, so the chrome no longer
     /// agreed with the layout it sat on.
     private func toolbar(_ chrome: WorkspaceChromeLayout) -> some View {
-        GlassEffectContainer(spacing: GlassTheme.Spacing.snug) {
+        GlassChromeContainer(spacing: GlassTheme.Spacing.snug) {
             ViewThatFits(in: .horizontal) {
                 regularToolbarContent(chrome)
                 compactToolbarContent
@@ -1141,7 +1142,7 @@ struct WorkspaceView: View {
             showSidebar.toggle()
             if showSidebar { preferredNarrowPanel = .sidebar }
         }
-        .glassEffectID("sidebar", in: glass)
+        .glassChromeID("sidebar", in: glass)
     }
 
     private var searchButton: some View {
@@ -1163,8 +1164,8 @@ struct WorkspaceView: View {
                     trailing: GlassTheme.Spacing.regular))
         }
         .buttonStyle(.plain)
-        .glassEffect(.regular.interactive(), in: .capsule)
-        .glassEffectID("palette", in: glass)
+        .glassChromeSurface(in: Capsule(), interactive: true)
+        .glassChromeID("palette", in: glass)
         .help("Search files and commands (⌘K)")
     }
 
@@ -1174,7 +1175,7 @@ struct WorkspaceView: View {
                 .controlTarget(Circle())
         }
         .buttonStyle(.plain)
-        .glassEffect(.regular.interactive(), in: .circle)
+        .glassChromeSurface(in: Circle(), interactive: true)
         .help("Search files and commands (⌘K)")
         .accessibilityLabel("Search files and commands")
         .accessibilityIdentifier("workspace.toolbar.search.compact")
@@ -1200,8 +1201,8 @@ struct WorkspaceView: View {
         ModeSwitcher(mode: focusedModeBinding)
             .padding(.horizontal, GlassTheme.Spacing.tight)
             .padding(.vertical, 3)
-            .glassEffect(.regular.interactive(), in: .capsule)
-            .glassEffectID("mode", in: glass)
+            .glassChromeSurface(in: Capsule(), interactive: true)
+            .glassChromeID("mode", in: glass)
     }
 
     private var compactModeMenu: some View {
@@ -1223,7 +1224,7 @@ struct WorkspaceView: View {
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
-        .glassEffect(.regular.interactive(), in: .circle)
+        .glassChromeSurface(in: Circle(), interactive: true)
         .help("Writing mode: \(currentMode.title)")
         .accessibilityLabel("Writing mode: \(currentMode.title)")
         .accessibilityIdentifier("workspace.toolbar.mode.compact")
@@ -1244,8 +1245,8 @@ struct WorkspaceView: View {
         .fixedSize()
         // Matched to the other toolbar controls. Left bare, it read as an
         // unstyled glyph dropped between two glass capsules.
-        .glassEffect(.regular.interactive(), in: .circle)
-        .glassEffectID("save", in: glass)
+        .glassChromeSurface(in: Circle(), interactive: true)
+        .glassChromeID("save", in: glass)
         .help("Save (⌘S)")
         .accessibilityLabel("Save options")
     }
@@ -1260,7 +1261,7 @@ struct WorkspaceView: View {
             showInspector.toggle()
             if showInspector { preferredNarrowPanel = .inspector }
         }
-        .glassEffectID("inspector", in: glass)
+        .glassChromeID("inspector", in: glass)
     }
 
     private var sidebar: some View {
@@ -1473,7 +1474,7 @@ struct WorkspaceView: View {
                         .font(.headline)
                         .padding(.horizontal, GlassTheme.Spacing.loose)
                         .padding(.vertical, GlassTheme.Spacing.regular)
-                        .glassEffect(.regular, in: .capsule)
+                        .glassChromeSurface(in: Capsule())
                 }
                 .padding(GlassTheme.Spacing.snug)
                 .allowsHitTesting(false)
@@ -4625,11 +4626,10 @@ private struct ChromeToggle: View {
                 .controlTarget(Circle())
         }
         .buttonStyle(.plain)
-        .glassEffect(
-            isOn
-                ? .regular.tint(.accentColor.opacity(0.22)).interactive()
-                : .regular.interactive(),
-            in: .circle
+        .glassChromeSurface(
+            in: Circle(),
+            tint: isOn ? .accentColor.opacity(0.22) : nil,
+            interactive: true
         )
         .scaleEffect(isHovering ? 1.06 : 1)
         .onHover { isHovering = $0 }

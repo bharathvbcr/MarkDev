@@ -662,7 +662,7 @@ checksum = "0ceec5bc11778974d1bcb055b18002eba7f4b3518b6a0081b3af5f21666da9ad"
 
 [[package]]
 name = "markdev"
-version = "0.1.0"
+version = "0.0.5"
 dependencies = [
  "cbindgen",
  "criterion",
@@ -690,7 +690,7 @@ dependencies = [
 
 [[package]]
 name = "markdev-highlight"
-version = "0.1.0"
+version = "0.0.5"
 dependencies = [
  "serde",
  "syntect",
@@ -713,7 +713,7 @@ dependencies = [
 
 [[package]]
 name = "markdev-html"
-version = "0.1.0"
+version = "0.0.5"
 dependencies = [
  "markdev-highlight",
  "markdev-md",
@@ -725,7 +725,7 @@ dependencies = [
 
 [[package]]
 name = "markdev-md"
-version = "0.1.0"
+version = "0.0.5"
 dependencies = [
  "pulldown-cmark",
  "serde",
@@ -733,7 +733,7 @@ dependencies = [
 
 [[package]]
 name = "markdev-sync"
-version = "0.1.0"
+version = "0.0.5"
 dependencies = [
  "base64",
  "blake3",
@@ -753,7 +753,7 @@ dependencies = [
 
 [[package]]
 name = "markdev-vault"
-version = "0.1.0"
+version = "0.0.5"
 dependencies = [
  "markdev-md",
  "pulldown-cmark",

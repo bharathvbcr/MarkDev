@@ -36,7 +36,7 @@ jobs:
     runs-on: xcode-27
     timeout-minutes: 60
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -58,8 +58,206 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
         run: just release-stage "$TAG"
+      - name: Upload staged release assets
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-assets-${{ github.ref_name }}
+          path: dist/
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    name: Verify and publish GitHub Release
+    needs: [stage, notarize]
+    # notarize is skipped unless the protected distribution channel is enabled;
+    # a skipped notarize publishes the staged release alone, a failed one publishes nothing.
+    if: ${{ always() && needs.stage.result == 'success' && (needs.notarize.result == 'success' || needs.notarize.result == 'skipped') }}
+    runs-on: macos-26
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Download staged release assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-assets-${{ github.ref_name }}
+          path: dist
+      - name: Download notarized distribution assets
+        if: needs.notarize.result == 'success'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: notarized-assets-${{ github.ref_name }}
+          path: dist-notarized
+      - name: Install pinned release CLI tools
+        run: bash tools/ci/install-pinned-tools.sh release
+      - name: Verify GitHub CLI
+        run: just verify-github-cli
       - name: Attach and verify draft release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: just release-draft "$TAG"
+      - name: Publish verified release as Latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: just release-publish "$TAG"
+
+  sync-website:
+    name: Sync published release metadata to main
+    needs: [publish, notarize]
+    if: ${{ always() && needs.publish.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Generate scoped Release App token
+        id: app-token
+        uses: actions/create-github-app-token@a8d616148505b5069dccd32f177bb87d7f39123b # v1.11.0
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Download staged release assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-assets-${{ github.ref_name }}
+          path: dist
+      - name: Download notarized distribution assets
+        if: needs.notarize.result == 'success'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: notarized-assets-${{ github.ref_name }}
+          path: dist-notarized
+      - name: Update release-manifest.json, website/release.json, website/index.html, and docs/releases/README.md
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 tools/release/release.py sync-published "$TAG"
+          python3 tools/release/release_metadata.py validate
+          python3 tools/docs/check_site.py
+      - name: Commit and push published release metadata
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          git config user.name "markdev-release-bot[bot]"
+          git config user.email "markdev-release-bot[bot]@users.noreply.github.com"
+          git add release-manifest.json website/release.json website/index.html docs/releases/README.md
+          if git diff --cached --quiet; then
+            echo "Website release metadata already up to date."
+            exit 0
+          fi
+          git commit -m "chore(release): sync published metadata for ${TAG}"
+          auth_header=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth_header}" \
+            push origin HEAD:main
+
+  # Protected notarized distribution channel pipeline. Requires the
+  # `release-distribution` GitHub Environment holding Apple Developer ID,
+  # and App Store Connect notarization API key secrets.
+  # It holds read-only repository credentials: what it builds is handed to
+  # publish as an artifact, and publish is the only job that writes a release.
+  notarize:
+    name: Sign, notarize, and package the DMG and Homebrew Cask
+    needs: stage
+    runs-on: xcode-27
+    timeout-minutes: 60
+    environment: release-distribution
+    if: ${{ vars.ENABLE_NOTARIZED_CHANNELS == 'true' }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master
+        with:
+          toolchain: 1.100.0
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Install pinned tools
+        run: bash tools/ci/install-pinned-tools.sh release
+      - name: Select pinned Xcode
+        run: bash tools/ci/select-pinned-xcode.sh
+      - name: Verify Release Toolchain
+        run: just verify-release-toolchain
+      - name: Import Developer ID Certificate into Ephemeral Keychain
+        env:
+          APPLE_DEVELOPER_ID_CERT_P12: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12 }}
+          APPLE_DEVELOPER_ID_CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cert_path="$RUNNER_TEMP/developer-id.p12"
+          keychain="$RUNNER_TEMP/markdev-signing.keychain-db"
+          printf '%s' "$APPLE_DEVELOPER_ID_CERT_P12" | base64 --decode > "$cert_path"
+          chmod 600 "$cert_path"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
+          security import "$cert_path" -P "$APPLE_DEVELOPER_ID_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+          security list-keychain -d user -s "$keychain"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$keychain"
+          rm -f "$cert_path"
+      - name: Build Developer ID Signed Universal Release
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: just build-release-signed "$APPLE_SIGNING_IDENTITY"
+      - name: Package Signed Universal DMG
+        env:
+          TAG: ${{ github.ref_name }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: just release-dmg "$TAG" "$APPLE_SIGNING_IDENTITY"
+      - name: Notarize, Staple, and Verify Gatekeeper
+        env:
+          TAG: ${{ github.ref_name }}
+          APPLE_NOTARY_KEY_P8: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key_path="$RUNNER_TEMP/AuthKey_${APPLE_NOTARY_KEY_ID}.p8"
+          printf '%s' "$APPLE_NOTARY_KEY_P8" | base64 --decode > "$key_path"
+          chmod 600 "$key_path"
+          APPLE_NOTARY_KEY_PATH="$key_path" just release-notarize "$TAG"
+          rm -f "$key_path"
+      - name: Generate Homebrew Cask
+        env:
+          TAG: ${{ github.ref_name }}
+        run: just release-cask "$TAG"
+      - name: Collect notarized distribution assets
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          stem="dist/MarkDev-${version}-macos/MarkDev-${version}-macos"
+          mkdir notarized-assets
+          cp "${stem}.dmg" "${stem}.dmg.sha256" "dist/MarkDev-${version}-macos/markdev.rb" notarized-assets/
+      - name: Upload notarized distribution assets
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: notarized-assets-${{ github.ref_name }}
+          path: notarized-assets/
+          retention-days: 7
+          if-no-files-found: error
+      - name: Clean Up Ephemeral Keychain and Temporary Secrets
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP"/AuthKey_*.p8 || true
+          security delete-keychain "$RUNNER_TEMP/markdev-signing.keychain-db" 2>/dev/null || true

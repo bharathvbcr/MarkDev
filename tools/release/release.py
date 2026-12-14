@@ -3,6 +3,7 @@
 import argparse
 from contextlib import contextmanager
 import ctypes
+from datetime import datetime, timezone
 import errno
 import fcntl
 import hashlib
@@ -32,13 +33,18 @@ EXPECTED_PRIVACY_MANIFEST = {
 
 RELEASE_ARCHITECTURES = ("arm64", "x86_64")
 RELEASE_DERIVED_DATA = "build/DerivedData/Release"
-RELEASE_MINIMUM_MACOS = "26.0"
+RELEASE_MINIMUM_MACOS = "15.0"
 RELEASE_XCODE_MAJOR = "27"
 RELEASE_SDK_MAJOR = "27"
 AUTOMATED_DISTRIBUTION = MappingProxyType({
     "signature": "ad-hoc",
     "hardened_runtime": False,
     "notarized": False,
+})
+NOTARIZED_DISTRIBUTION = MappingProxyType({
+    "signature": "developer-id",
+    "hardened_runtime": True,
+    "notarized": True,
 })
 RELEASE_TOOLCHAIN = MappingProxyType({
     "xcode_major": RELEASE_XCODE_MAJOR,
@@ -196,6 +202,23 @@ def preflight(tag):
     notes = Path(f"docs/releases/{tag}.md")
     if not notes.is_file() or not notes.read_text().strip():
         raise ReleaseError(f"missing release notes: {notes}")
+    manifest_path = Path("release-manifest.json")
+    if manifest_path.is_file():
+        script_dir = str(Path(__file__).resolve().parent)
+        if script_dir not in sys.path:
+            sys.path.insert(0, script_dir)
+        import release_metadata
+        try:
+            manifest = release_metadata.validate_release_manifest(
+                release_metadata.load_json_file(manifest_path, "release-manifest.json")
+            )
+        except release_metadata.MetadataError as error:
+            raise ReleaseError(str(error)) from error
+        if manifest["tag"] != tag or manifest["version"] != result["version"] or str(manifest["build"]) != result["build"]:
+            raise ReleaseError(
+                f"release-manifest.json ({manifest['tag']}, build {manifest['build']}) "
+                f"does not match {tag} / project.yml (build {result['build']})"
+            )
     return result
 
 
@@ -220,7 +243,7 @@ def signed_entitlements(bundle, architecture):
 
 def verify_quicklook_link_surface(executable):
     linked = run("otool", "-L", str(executable)).stdout
-    for forbidden in ("MarkDevKit.framework", "SwiftTerm"):
+    for forbidden in ("MarkDevKit.framework", "SwiftTerm", "FoundationModels"):
         if forbidden in linked:
             raise ReleaseError(
                 f"Quick Look executable links forbidden app authority: {forbidden}")
@@ -440,6 +463,40 @@ def verify_swiftterm_resource_bundle(path):
     return provenance
 
 
+def verify_framework_link_surface(executable):
+    """Ensure macOS 26-only frameworks are weak-linked so macOS 15 can load MarkDevKit."""
+    linked = run("otool", "-L", str(executable)).stdout
+    for line in linked.splitlines():
+        if "FoundationModels" in line and "weak" not in line.lower():
+            raise ReleaseError(
+                f"{executable}: FoundationModels must be weak-linked for macOS 15 compatibility: {line.strip()}"
+            )
+
+
+def verify_notarized_signature(bundle):
+    """Verify Developer ID Application signature with hardened runtime on every slice."""
+    for architecture in RELEASE_ARCHITECTURES:
+        result = run(
+            "codesign", "--display", "--arch", architecture, "--verbose=4", str(bundle)
+        )
+        output = result.stdout + result.stderr
+        authorities = re.findall(r"(?m)^Authority=([^\n]+)$", output)
+        flags = re.findall(r"(?m)^CodeDirectory\b[^\n]*\bflags=([^\s]+)", output)
+        teams = re.findall(r"(?m)^TeamIdentifier=([^\n]+)$", output)
+        if not any(auth.startswith("Developer ID Application:") for auth in authorities):
+            raise ReleaseError(
+                f"notarized release must be signed with Developer ID Application for {architecture}: {bundle}"
+            )
+        if len(flags) != 1 or "runtime" not in flags[0] or "adhoc" in flags[0]:
+            raise ReleaseError(
+                f"notarized release must enable hardened runtime for {architecture} (got {flags}): {bundle}"
+            )
+        if len(teams) != 1 or teams[0] in ("", "not set"):
+            raise ReleaseError(
+                f"notarized release must carry a valid TeamIdentifier for {architecture}: {bundle}"
+            )
+
+
 def verify_automated_signature(bundle):
     for architecture in RELEASE_ARCHITECTURES:
         result = run(
@@ -486,11 +543,15 @@ def verify_bundle(app, expected, signature_verifier=verify_automated_signature):
             "PrivacyInfo.xcprivacy",
             "SwiftMath_SwiftMath.bundle",
             "SwiftTerm_SwiftTerm.bundle",
+            "markdev",
         },
         "MarkDev.app/Contents/Resources",
     )
-    for name in ("AppIcon.icns", "Assets.car", "DocumentIcon.icns", "PrivacyInfo.xcprivacy"):
+    for name in ("AppIcon.icns", "Assets.car", "DocumentIcon.icns", "PrivacyInfo.xcprivacy", "markdev"):
         require_regular_file(contents / "Resources" / name, f"MarkDev resource {name}")
+    cli_launcher = contents / "Resources/markdev"
+    if not (cli_launcher.stat().st_mode & stat.S_IXUSR):
+        raise ReleaseError(f"MarkDev CLI launcher is not executable: {cli_launcher}")
     require_children(
         contents / "_CodeSignature", {"CodeResources"}, "MarkDev.app code signature")
     require_regular_file(
@@ -608,6 +669,8 @@ def verify_bundle(app, expected, signature_verifier=verify_automated_signature):
                 f"{sorted(framework_entitlements)}")
     quicklook_executable = quicklook / "Contents/MacOS/MarkDevQuickLook"
     verify_quicklook_link_surface(quicklook_executable)
+    framework_executable = framework / "Versions/A/MarkDevKit"
+    verify_framework_link_surface(framework_executable)
     bundles = [
         (app / "Contents/Info.plist", app / "Contents/MacOS/MarkDev", "dev.markdev.MarkDev",
          "MarkDev", "APPL", app / "Contents/Resources/PrivacyInfo.xcprivacy"),
@@ -1004,6 +1067,50 @@ def asset_paths(tag, directory=None):
     stem = asset_stem(tag)
     root = asset_directory(tag) if directory is None else Path(directory)
     return [root / (stem + suffix) for suffix in ASSET_SUFFIXES]
+
+
+NOTARIZED_ASSET_ROOT = Path("dist-notarized")
+MAX_RELEASE_CASK_BYTES = 64 * 1024
+
+
+def notarized_asset_names(tag):
+    stem = asset_stem(tag)
+    return (f"{stem}.dmg", f"{stem}.dmg.sha256", "markdev.rb")
+
+
+def notarized_asset_paths(tag, directory=None):
+    """The notarize job's DMG, checksum, and cask, or [] when that job did not run.
+
+    The workflow downloads them into dist-notarized only after notarize succeeded,
+    so a directory that is present must hold exactly these files, and they must
+    agree: a release must never carry a checksum or a cask for some other DMG.
+    """
+    names = notarized_asset_names(tag)
+    root = NOTARIZED_ASSET_ROOT if directory is None else Path(directory)
+    if not root.exists() and not root.is_symlink():
+        return []
+    if root.is_symlink() or not root.is_dir():
+        raise ReleaseError(f"notarized assets must be a real directory: {root}")
+    present = sorted(child.name for _, child in zip(range(len(names) + 1), root.iterdir()))
+    if present != sorted(names):
+        raise ReleaseError(f"notarized assets must be exactly {sorted(names)}, found {present}")
+    paths = [root / name for name in names]
+    for path in paths:
+        require_regular_file(path, "notarized release asset")
+    dmg, checksum, cask = paths
+    sha = digest(dmg)
+    if (checksum.stat().st_size > MAX_RELEASE_CHECKSUM_BYTES
+            or checksum.read_text(encoding="utf-8") != f"{sha}  {dmg.name}\n"):
+        raise ReleaseError(f"notarized checksum file does not match {dmg.name}")
+    if (cask.stat().st_size > MAX_RELEASE_CASK_BYTES
+            or f'sha256 "{sha}"' not in cask.read_text(encoding="utf-8")):
+        raise ReleaseError(f"Homebrew cask does not name the digest of {dmg.name}")
+    return paths
+
+
+def release_asset_paths(tag):
+    """Every asset a release carries: the staged generation, plus notarized assets when present."""
+    return asset_paths(tag) + notarized_asset_paths(tag)
 
 
 def _ensure_real_directory(path, mode=0o755):
@@ -1563,7 +1670,7 @@ def draft(tag):
 
 def _draft_locked(tag):
     expected = _verify_assets_locked(tag)
-    paths = asset_paths(tag)
+    paths = release_asset_paths(tag)
     frozen_assets = asset_snapshot(paths)
     remote = run("git", "ls-remote", "origin", f"refs/tags/{tag}", f"refs/tags/{tag}^{{}}", timeout=120).stdout.splitlines()
     refs = dict(line.split()[::-1] for line in remote)
@@ -1591,15 +1698,107 @@ def _draft_locked(tag):
     print(f"verified draft and all {len(paths)} assets: {release['url']}")
 
 
+def publish(tag):
+    with release_lock(tag):
+        return _publish_locked(tag)
+
+
+def _publish_locked(tag):
+    expected = _verify_assets_locked(tag)
+    paths = release_asset_paths(tag)
+    frozen_assets = asset_snapshot(paths)
+    remote = run(
+        "git", "ls-remote", "origin", f"refs/tags/{tag}", f"refs/tags/{tag}^{{}}", timeout=120
+    ).stdout.splitlines()
+    refs = dict(line.split()[::-1] for line in remote)
+    if refs.get(f"refs/tags/{tag}^{{}}", refs.get(f"refs/tags/{tag}")) != expected["commit"]:
+        raise ReleaseError("remote release tag does not point to the staged commit")
+    release = release_view(tag, allow_missing=False)
+    verify_remote_assets(release, frozen_assets, require_all=True)
+    require_unchanged_assets(paths, frozen_assets)
+    run("gh", "release", "edit", tag, "--draft=false", "--latest", timeout=120)
+    verified = run(
+        "gh", "release", "view", tag, "--json", "tagName,isDraft,isLatest,url,publishedAt",
+        timeout=120,
+    )
+    published = json.loads(verified.stdout)
+    if published.get("tagName") != tag or published.get("isDraft") is not False:
+        raise ReleaseError(f"release {tag} did not transition out of draft state")
+    print(f"published release {tag}: {published['url']}")
+    return published
+
+
+def sync_published(tag, manifest_path=None, published_at=None):
+    asset_stem(tag)
+    script_dir = str(Path(__file__).resolve().parent)
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    import release_metadata
+
+    staged_manifest_path = Path(manifest_path) if manifest_path else asset_paths(tag)[2]
+    try:
+        staged = release_metadata.load_json_file(staged_manifest_path, "staged release manifest")
+    except release_metadata.MetadataError as error:
+        raise ReleaseError(str(error)) from error
+    if staged.get("tag") != tag:
+        raise ReleaseError(
+            f"staged release manifest tag {staged.get('tag')!r} does not match {tag!r}"
+        )
+    notarized_assets = notarized_asset_paths(tag)
+    if notarized_assets:
+        # What the website links to is the notarized DMG, not the ad-hoc zip.
+        distribution = dict(NOTARIZED_DISTRIBUTION)
+        archive = notarized_assets[0].name
+    else:
+        distribution = staged.get("distribution") or {}
+        archive = staged.get("archive")
+    effective_date = published_at or datetime.now(timezone.utc).date().isoformat()
+    try:
+        updated = release_metadata.sync_published_release(
+            root=Path("."),
+            tag=tag,
+            build=int(staged["build"]),
+            published_at=effective_date,
+            architectures=staged["architectures"],
+            minimum_macos=staged["minimum_macos"],
+            archive=archive,
+            signature=distribution.get("signature", "ad-hoc"),
+            hardened_runtime=distribution.get("hardened_runtime", False),
+            notarized=distribution.get("notarized", False),
+        )
+    except (KeyError, ValueError, release_metadata.MetadataError) as error:
+        raise ReleaseError(f"cannot sync published metadata: {error}") from error
+    print(f"synced published metadata for {tag} ({effective_date})")
+    return updated
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["verify-tag", "preflight", "stage", "verify-assets", "draft"])
+    parser.add_argument(
+        "command",
+        choices=["verify-tag", "preflight", "stage", "verify-assets", "draft", "publish", "sync-published"],
+    )
     parser.add_argument("tag")
+    parser.add_argument("--manifest", dest="manifest_path", default=None)
+    parser.add_argument("--published-at", dest="published_at", default=None)
     args = parser.parse_args()
-    actions = {"verify-tag": metadata, "preflight": preflight, "stage": stage,
-               "verify-assets": verify_assets, "draft": draft}
+    actions = {
+        "verify-tag": metadata,
+        "preflight": preflight,
+        "stage": stage,
+        "verify-assets": verify_assets,
+        "draft": draft,
+        "publish": publish,
+    }
     try:
-        result = actions[args.command](args.tag)
+        if args.command == "sync-published":
+            result = sync_published(
+                args.tag,
+                manifest_path=args.manifest_path,
+                published_at=args.published_at,
+            )
+        else:
+            result = actions[args.command](args.tag)
         if result is not None:
             print(json.dumps(result, sort_keys=True))
     except (ReleaseError, OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile, subprocess.TimeoutExpired) as error:
