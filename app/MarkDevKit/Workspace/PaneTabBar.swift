@@ -166,7 +166,7 @@ public struct PaneTabBar: View {
         }
         .padding(.horizontal, 3)
         .padding(.vertical, 2)
-        .glassEffect(.regular.interactive(), in: .capsule)
+        .glassChromeSurface(in: Capsule(), interactive: true)
         .animation(
             GlassTheme.motion(GlassTheme.quickSpring, reduceMotion: reduceMotion),
             value: state.mode)
