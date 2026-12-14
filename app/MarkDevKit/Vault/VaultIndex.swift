@@ -194,13 +194,19 @@ public struct VaultSearchMatch: Codable, Identifiable, Equatable, Hashable, Send
 public struct VaultSearchFileGroup: Codable, Identifiable, Equatable, Hashable, Sendable {
     public let path: String
     public let title: String
+    /// The core's fingerprint of the exact text these matches were found in.
+    /// Replace sends it back, and a file whose disk text no longer has it is
+    /// left alone rather than rewritten from offsets that describe a
+    /// different document.
+    public let fingerprint: String
     public let matches: [VaultSearchMatch]
 
     public var id: String { path }
 
-    public init(path: String, title: String, matches: [VaultSearchMatch]) {
+    public init(path: String, title: String, fingerprint: String, matches: [VaultSearchMatch]) {
         self.path = path
         self.title = title
+        self.fingerprint = fingerprint
         self.matches = matches
     }
 }
@@ -245,6 +251,9 @@ public struct VaultReplaceRequest: Codable, Equatable, Sendable {
     public var includedPaths: [String]?
     public var excludedPaths: [String]
     public var excludedOffsets: [String: [UInt32]]
+    /// Each previewed file's ``VaultSearchFileGroup/fingerprint``. Only these
+    /// files are rewritten, and only while their disk text still matches.
+    public var expectedFingerprints: [String: String]
 
     enum CodingKeys: String, CodingKey {
         case query
@@ -252,6 +261,7 @@ public struct VaultReplaceRequest: Codable, Equatable, Sendable {
         case includedPaths = "included_paths"
         case excludedPaths = "excluded_paths"
         case excludedOffsets = "excluded_offsets"
+        case expectedFingerprints = "expected_fingerprints"
     }
 
     public init(
@@ -259,13 +269,15 @@ public struct VaultReplaceRequest: Codable, Equatable, Sendable {
         replacement: String,
         includedPaths: [String]? = nil,
         excludedPaths: [String] = [],
-        excludedOffsets: [String: [UInt32]] = [:]
+        excludedOffsets: [String: [UInt32]] = [:],
+        expectedFingerprints: [String: String] = [:]
     ) {
         self.query = query
         self.replacement = replacement
         self.includedPaths = includedPaths
         self.excludedPaths = excludedPaths
         self.excludedOffsets = excludedOffsets
+        self.expectedFingerprints = expectedFingerprints
     }
 }
 
@@ -274,6 +286,8 @@ public struct VaultReplaceOutcome: Codable, Equatable, Sendable {
     public let replacedFiles: UInt32
     public let replacedMatches: UInt32
     public let skippedFiles: [String]
+    /// Files whose disk text changed after the preview; left untouched.
+    public let staleFiles: [String]
     public let failedFiles: [String]
     public let complete: Bool
     public let error: String?
@@ -282,6 +296,7 @@ public struct VaultReplaceOutcome: Codable, Equatable, Sendable {
         case replacedFiles = "replaced_files"
         case replacedMatches = "replaced_matches"
         case skippedFiles = "skipped_files"
+        case staleFiles = "stale_files"
         case failedFiles = "failed_files"
         case complete
         case error
@@ -291,6 +306,7 @@ public struct VaultReplaceOutcome: Codable, Equatable, Sendable {
         replacedFiles: UInt32,
         replacedMatches: UInt32,
         skippedFiles: [String],
+        staleFiles: [String] = [],
         failedFiles: [String],
         complete: Bool,
         error: String?
@@ -298,6 +314,7 @@ public struct VaultReplaceOutcome: Codable, Equatable, Sendable {
         self.replacedFiles = replacedFiles
         self.replacedMatches = replacedMatches
         self.skippedFiles = skippedFiles
+        self.staleFiles = staleFiles
         self.failedFiles = failedFiles
         self.complete = complete
         self.error = error

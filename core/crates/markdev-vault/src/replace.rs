@@ -1,7 +1,9 @@
 //! Two-phase atomic cross-file find and replace for the vault.
 //!
-//! Phase 1 computes every replacement in memory, validates containment under
-//! the vault root, and stages every changed file to a unique sibling temporary.
+//! Phase 1 reads every previewed file from disk (bounded), refuses any whose
+//! text is no longer the text the preview searched, computes its replacements
+//! with the preview's own matcher, validates containment under the vault
+//! root, and stages every changed file to a unique sibling temporary.
 //! If any preflight or staging step fails, every staged temporary is removed
 //! and zero live files are modified.
 //!
@@ -15,9 +17,15 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::index::{validated_relative_path, Vault, DEFAULT_MAX_NOTE_BYTES};
+use super::index::{
+    read_regular_file, validated_relative_path, ReadRegularFile, Vault, DEFAULT_MAX_NOTE_BYTES,
+};
+use super::note::Note;
 use super::rename::{commit_staged_write, existing_regular_file, stage_atomic_write};
-use super::search::{compile_matcher, expand_replacement, note_matches_filters, VaultSearchQuery};
+use super::search::{
+    compile_matcher, expand_replacement, note_matches_filters, text_fingerprint,
+    VaultSearchQuery,
+};
 
 /// Request for a cross-file replace operation across the vault.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +41,13 @@ pub struct VaultReplaceRequest {
     /// Specific UTF-16 match offsets excluded by the user, keyed by vault-relative path.
     #[serde(default)]
     pub excluded_offsets: HashMap<String, Vec<u32>>,
+    /// The [`VaultSearchFileGroup::fingerprint`](super::search::VaultSearchFileGroup)
+    /// of every file the preview showed, keyed by vault-relative path. Only
+    /// these files are touched, and only while their disk text still has
+    /// this fingerprint: a file the reader was not shown, or that changed
+    /// after they were shown it, is never rewritten.
+    #[serde(default)]
+    pub expected_fingerprints: HashMap<String, String>,
 }
 
 /// Result of a cross-file replace operation.
@@ -41,6 +56,9 @@ pub struct VaultReplaceOutcome {
     pub replaced_files: u32,
     pub replaced_matches: u32,
     pub skipped_files: Vec<String>,
+    /// Files whose disk text no longer matched the preview, left untouched.
+    #[serde(default)]
+    pub stale_files: Vec<String>,
     pub failed_files: Vec<String>,
     pub complete: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -111,9 +129,11 @@ impl Vault {
             .map(|paths| paths.iter().map(String::as_str).collect());
         let excluded: HashSet<&str> = request.excluded_paths.iter().map(String::as_str).collect();
 
-        // Phase 1a: compute replacements in memory and preflight every target path.
+        // Phase 1a: read each previewed file from disk, prove it is still the
+        // text the preview searched, and compute its replacements from that.
         let mut planned: Vec<(usize, String, PathBuf, String, u32)> = Vec::new();
         let mut skipped_files: Vec<String> = Vec::new();
+        let mut stale_files: Vec<String> = Vec::new();
         let mut failed_files: Vec<String> = Vec::new();
 
         for (index, note) in self.notes.iter().enumerate() {
@@ -125,7 +145,33 @@ impl Vault {
                     continue;
                 }
             }
+            let Some(expected) = request.expected_fingerprints.get(&note.path) else {
+                continue;
+            };
             if !note_matches_filters(note, &request.query) {
+                continue;
+            }
+            let Some(relative) = validated_relative_path(&note.path) else {
+                failed_files.push(note.path.clone());
+                continue;
+            };
+            let Some(disk_path) = existing_regular_file(&root, relative) else {
+                failed_files.push(note.path.clone());
+                continue;
+            };
+            let disk_text = match read_regular_file(&disk_path, DEFAULT_MAX_NOTE_BYTES, usize::MAX) {
+                Ok(ReadRegularFile::Text(text)) => text,
+                Ok(ReadRegularFile::OversizedNote | ReadRegularFile::TotalBudgetExceeded) => {
+                    skipped_files.push(note.path.clone());
+                    continue;
+                }
+                Err(_) => {
+                    failed_files.push(note.path.clone());
+                    continue;
+                }
+            };
+            if text_fingerprint(&disk_text) != *expected {
+                stale_files.push(note.path.clone());
                 continue;
             }
 
@@ -136,7 +182,7 @@ impl Vault {
                 .unwrap_or_default();
 
             let (new_text, count) = apply_replacements_to_note(
-                &note.text,
+                &disk_text,
                 &matcher,
                 &request.replacement,
                 request.query.regex,
@@ -149,14 +195,6 @@ impl Vault {
                 skipped_files.push(note.path.clone());
                 continue;
             }
-            let Some(relative) = validated_relative_path(&note.path) else {
-                failed_files.push(note.path.clone());
-                continue;
-            };
-            let Some(disk_path) = existing_regular_file(&root, relative) else {
-                failed_files.push(note.path.clone());
-                continue;
-            };
             planned.push((index, note.path.clone(), disk_path, new_text, count));
         }
 
@@ -165,6 +203,7 @@ impl Vault {
                 replaced_files: 0,
                 replaced_matches: 0,
                 skipped_files,
+                stale_files,
                 failed_files,
                 complete: false,
                 error: Some("One or more target files could not be verified safely.".to_string()),
@@ -198,6 +237,7 @@ impl Vault {
                         replaced_files: 0,
                         replaced_matches: 0,
                         skipped_files,
+                        stale_files,
                         failed_files,
                         complete: false,
                         error: Some(format!("Could not stage replacement: {error}")),
@@ -211,6 +251,7 @@ impl Vault {
             replaced_files: 0,
             replaced_matches: 0,
             skipped_files,
+            stale_files,
             failed_files: Vec::new(),
             complete: true,
             error: None,
@@ -227,7 +268,7 @@ impl Vault {
                 outcome.complete = false;
                 continue;
             }
-            self.notes[item.index].text = item.text;
+            self.notes[item.index] = Note::parse(item.relative_path, &item.text);
             outcome.replaced_files = outcome.replaced_files.saturating_add(1);
             outcome.replaced_matches = outcome.replaced_matches.saturating_add(item.matches);
         }
@@ -235,7 +276,7 @@ impl Vault {
         if outcome.replaced_files > 0 {
             self.reindex();
         }
-        if !outcome.skipped_files.is_empty() {
+        if !outcome.skipped_files.is_empty() || !outcome.stale_files.is_empty() {
             outcome.complete = false;
         }
         outcome
@@ -314,6 +355,18 @@ mod tests {
         (root, vault)
     }
 
+    /// The request as the panel sends it: carrying the fingerprint of every
+    /// file the preview showed.
+    fn previewed(vault: &Vault, mut request: VaultReplaceRequest) -> VaultReplaceRequest {
+        let preview = vault.search_structured(&request.query);
+        request.expected_fingerprints = preview
+            .files
+            .into_iter()
+            .map(|group| (group.path, group.fingerprint))
+            .collect();
+        request
+    }
+
     #[test]
     fn replaces_across_multiple_notes_respecting_exclusions() {
         let (root, mut vault) = temp_vault(&[
@@ -338,8 +391,10 @@ mod tests {
             included_paths: None,
             excluded_paths: vec!["skip.md".to_string()],
             excluded_offsets,
+            expected_fingerprints: HashMap::new(),
         };
 
+        let request = previewed(&vault, request);
         let outcome = vault.replace_in_vault(&request);
         assert!(outcome.complete);
         assert_eq!(outcome.replaced_files, 2);
@@ -382,6 +437,7 @@ mod tests {
             ..VaultReplaceRequest::default()
         };
 
+        let request = previewed(&vault, request);
         let outcome = vault.replace_in_vault(&request);
         assert!(outcome.complete);
         assert_eq!(outcome.replaced_files, 1);
@@ -406,6 +462,7 @@ mod tests {
             ..VaultReplaceRequest::default()
         };
 
+        let request = previewed(&vault, request);
         let outcome = vault.replace_in_vault_with_commit(&request, |tmp, dst| {
             if dst.file_name().and_then(|n| n.to_str()) == Some("b.md") {
                 Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
@@ -438,11 +495,98 @@ mod tests {
             ..VaultReplaceRequest::default()
         };
 
+        let request = previewed(&vault, request);
         let outcome = vault.replace_in_vault(&request);
         assert!(!outcome.complete);
         assert!(outcome.error.is_some());
         assert_eq!(outcome.replaced_files, 0);
         assert_eq!(fs::read_to_string(root.join("a.md")).unwrap(), "hello\n");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn needle_request(query: &str) -> VaultReplaceRequest {
+        VaultReplaceRequest {
+            query: VaultSearchQuery {
+                query: query.to_string(),
+                ..VaultSearchQuery::default()
+            },
+            replacement: "pin".to_string(),
+            ..VaultReplaceRequest::default()
+        }
+    }
+
+    #[test]
+    fn a_file_edited_on_disk_after_the_preview_is_left_alone() {
+        let (root, mut vault) = temp_vault(&[("a.md", "needle a\n"), ("b.md", "needle b\n")]);
+        let request = previewed(&vault, needle_request("needle"));
+        // An external edit the watcher has not delivered: the index still
+        // holds the old text, and the preview was computed from it.
+        fs::write(root.join("b.md"), "needle b\nand a line someone added\n").unwrap();
+
+        let outcome = vault.replace_in_vault(&request);
+
+        assert_eq!(outcome.replaced_files, 1);
+        assert_eq!(outcome.stale_files, vec!["b.md".to_string()]);
+        assert!(!outcome.complete);
+        assert_eq!(fs::read_to_string(root.join("a.md")).unwrap(), "pin a\n");
+        assert_eq!(
+            fs::read_to_string(root.join("b.md")).unwrap(),
+            "needle b\nand a line someone added\n"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unsaved_editor_text_in_the_index_is_never_written_to_disk() {
+        let (root, mut vault) = temp_vault(&[("a.md", "needle on disk\n")]);
+        // The editor pushes its buffer into the index on every keystroke;
+        // that buffer is not what the file holds.
+        vault.update("a.md", "needle typed but not saved\n");
+        let request = previewed(&vault, needle_request("needle"));
+
+        let outcome = vault.replace_in_vault(&request);
+
+        assert_eq!(outcome.replaced_files, 0);
+        assert_eq!(outcome.stale_files, vec!["a.md".to_string()]);
+        assert_eq!(
+            fs::read_to_string(root.join("a.md")).unwrap(),
+            "needle on disk\n"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_file_the_preview_never_showed_is_never_touched() {
+        let (root, mut vault) = temp_vault(&[("a.md", "needle a\n"), ("b.md", "needle b\n")]);
+        let mut request = previewed(&vault, needle_request("needle"));
+        request.expected_fingerprints.remove("b.md");
+
+        let outcome = vault.replace_in_vault(&request);
+
+        assert_eq!(outcome.replaced_files, 1);
+        assert_eq!(fs::read_to_string(root.join("b.md")).unwrap(), "needle b\n");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_index_reparses_a_replaced_note() {
+        let (root, mut vault) = temp_vault(&[("a.md", "#draft needle\n")]);
+        let request = previewed(
+            &vault,
+            VaultReplaceRequest {
+                query: VaultSearchQuery {
+                    query: "#draft".to_string(),
+                    ..VaultSearchQuery::default()
+                },
+                replacement: "#final".to_string(),
+                ..VaultReplaceRequest::default()
+            },
+        );
+
+        let outcome = vault.replace_in_vault(&request);
+
+        assert_eq!(outcome.replaced_files, 1);
+        assert_eq!(vault.note("a.md").unwrap().tags, vec!["final".to_string()]);
         let _ = fs::remove_dir_all(&root);
     }
 }

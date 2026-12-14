@@ -3700,13 +3700,23 @@ struct WorkspaceView: View {
         let noteWord = plan.affectedPaths.count == 1 ? "note" : "notes"
         var message =
             "Replace \(plan.matchCount) \(matchWord) across \(plan.affectedPaths.count) \(noteWord)?"
-        let dirty = dirtyOpenTabs(for: plan.affectedPaths)
-        if !dirty.isEmpty {
-            let tabWord = dirty.count == 1 ? "open tab has" : "open tabs have"
+        let unsaved = unsavedVaultPaths(for: plan)
+        if !unsaved.isEmpty {
+            let noteWord = unsaved.count == 1 ? "note has" : "notes have"
             message +=
-                "\n\n\(dirty.count) \(tabWord) unsaved edits that will be overwritten on disk."
+                "\n\n\(unsaved.count) open \(noteWord) unsaved edits and will be skipped. Save first to include them."
         }
         return message
+    }
+
+    /// Vault paths in `plan` whose open tab holds unsaved edits. Replace
+    /// skips them: writing under a dirty buffer would either be lost at the
+    /// next save or replace text the reader has not saved.
+    private func unsavedVaultPaths(for plan: VaultReplacePlan) -> Set<String> {
+        Set(
+            dirtyOpenTabs(for: plan.affectedPaths).compactMap { document in
+                document.url.flatMap { vault.relativePath(for: $0) }
+            })
     }
 
     private func executeVaultReplace(_ plan: VaultReplacePlan) {
@@ -3718,6 +3728,14 @@ struct WorkspaceView: View {
         let scope = WorkspaceIOLifecycle.Scope.vaultReplace
         guard !workspaceIOTasks.isActive(scope) else {
             errorMessage = "Finish the current vault replacement before starting another."
+            return
+        }
+
+        let unsaved = unsavedVaultPaths(for: plan)
+        let runnable = plan.skipping(unsaved)
+        guard !runnable.matchCounts.isEmpty else {
+            vaultReplaceStatus =
+                "Nothing replaced: every affected note has unsaved edits. Save them and search again."
             return
         }
 
@@ -3735,7 +3753,7 @@ struct WorkspaceView: View {
                 workspaceIOLifecycle.finish(token)
             }
             do {
-                let outcome = try await index.replaceInVaultOffMain(plan.request)
+                let outcome = try await index.replaceInVaultOffMain(runnable.request)
                 guard workspaceIOLifecycle.isCurrent(token),
                     workspace.vaultRoot?.standardizedFileURL == root,
                     vault === index
@@ -3777,8 +3795,9 @@ struct WorkspaceView: View {
                 vaultReplaceStatus =
                     "Replaced \(outcome.replacedMatches) \(matchWord) in \(outcome.replacedFiles) \(fileWord)."
 
+                let skippedUnsaved = plan.matchCounts.count - runnable.matchCounts.count
                 if !outcome.complete || !outcome.failedFiles.isEmpty
-                    || !outcome.skippedFiles.isEmpty || rebaseIssues > 0
+                    || !outcome.skippedFiles.isEmpty || rebaseIssues > 0 || skippedUnsaved > 0
                 {
                     var parts: [String] = []
                     if !outcome.failedFiles.isEmpty {
@@ -3786,6 +3805,13 @@ struct WorkspaceView: View {
                     }
                     if !outcome.skippedFiles.isEmpty {
                         parts.append("\(outcome.skippedFiles.count) file(s) skipped")
+                    }
+                    if !outcome.staleFiles.isEmpty {
+                        parts.append(
+                            "\(outcome.staleFiles.count) file(s) changed since the preview and were left alone")
+                    }
+                    if skippedUnsaved > 0 {
+                        parts.append("\(skippedUnsaved) note(s) with unsaved edits skipped")
                     }
                     if rebaseIssues > 0 {
                         parts.append("\(rebaseIssues) open tab update(s) could not be rebased")

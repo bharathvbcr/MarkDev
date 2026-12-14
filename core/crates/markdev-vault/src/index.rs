@@ -865,13 +865,13 @@ fn collect(
     (notes, status)
 }
 
-enum ReadRegularFile {
+pub(crate) enum ReadRegularFile {
     Text(String),
     OversizedNote,
     TotalBudgetExceeded,
 }
 
-fn read_regular_file(
+pub(crate) fn read_regular_file(
     path: &Path,
     maximum_note_bytes: usize,
     remaining_total_bytes: usize,

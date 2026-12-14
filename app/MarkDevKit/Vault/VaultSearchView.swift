@@ -53,16 +53,72 @@ public struct VaultSearchFilter: Equatable, Sendable {
     }
 }
 
+/// Why Replace All cannot be offered for a preview.
+public enum VaultReplacePlanError: Error, Equatable, Sendable {
+    /// Every shown match is excluded.
+    case nothingToReplace
+}
+
 /// Summary of the exact scope about to be rewritten by Replace All.
 public struct VaultReplacePlan: Equatable, Sendable {
     public let request: VaultReplaceRequest
-    public let affectedPaths: [String]
-    public let matchCount: Int
+    /// Matches to be replaced, per vault-relative path.
+    public let matchCounts: [String: Int]
 
-    public init(request: VaultReplaceRequest, affectedPaths: [String], matchCount: Int) {
+    public var affectedPaths: [String] { matchCounts.keys.sorted() }
+    public var matchCount: Int { matchCounts.values.reduce(0, +) }
+
+    public init(request: VaultReplaceRequest, matchCounts: [String: Int]) {
         self.request = request
-        self.affectedPaths = affectedPaths
-        self.matchCount = matchCount
+        self.matchCounts = matchCounts
+    }
+
+    /// The plan for exactly what `response` showed, minus the reader's
+    /// exclusions. Only files in the preview are named, each with the
+    /// fingerprint of the text it was searched in.
+    public static func make(
+        response: VaultSearchResponse,
+        query: VaultSearchQuery,
+        replacement: String,
+        excludedPaths: Set<String>,
+        excludedOffsets: [String: Set<UInt32>]
+    ) throws -> VaultReplacePlan {
+        var counts: [String: Int] = [:]
+        var fingerprints: [String: String] = [:]
+        var excludedByPath: [String: [UInt32]] = [:]
+        for group in response.files where !excludedPaths.contains(group.path) {
+            let skipped = excludedOffsets[group.path] ?? []
+            let excluded = group.matches.map(\.offset).filter { skipped.contains($0) }
+            let count = group.matches.count - excluded.count
+            guard count > 0 else { continue }
+            counts[group.path] = count
+            fingerprints[group.path] = group.fingerprint
+            if !excluded.isEmpty { excludedByPath[group.path] = excluded }
+        }
+        guard !counts.isEmpty else { throw VaultReplacePlanError.nothingToReplace }
+        let request = VaultReplaceRequest(
+            query: query,
+            replacement: replacement,
+            excludedPaths: excludedPaths.sorted(),
+            excludedOffsets: excludedByPath,
+            expectedFingerprints: fingerprints)
+        return VaultReplacePlan(request: request, matchCounts: counts)
+    }
+
+    /// This plan with `paths` left out — open notes holding unsaved edits,
+    /// whose files Replace must not write under the reader.
+    public func skipping(_ paths: Set<String>) -> VaultReplacePlan {
+        let skipped = paths.intersection(matchCounts.keys)
+        guard !skipped.isEmpty else { return self }
+        var narrowed = request
+        narrowed.excludedPaths = Set(narrowed.excludedPaths).union(skipped).sorted()
+        for path in skipped {
+            narrowed.expectedFingerprints.removeValue(forKey: path)
+            narrowed.excludedOffsets.removeValue(forKey: path)
+        }
+        return VaultReplacePlan(
+            request: narrowed,
+            matchCounts: matchCounts.filter { !skipped.contains($0.key) })
     }
 }
 
@@ -652,29 +708,21 @@ public struct VaultSearchView: View {
     }
 
     private func triggerReplaceAll() {
-        let stats = includedStats
-        guard stats.matches > 0 else { return }
-
-        var excludedOffsetsByPath: [String: [UInt32]] = [:]
+        var excludedOffsets: [String: Set<UInt32>] = [:]
         for group in response.files {
-            if excludedPaths.contains(group.path) { continue }
-            let excluded = group.matches.compactMap { match -> UInt32? in
-                isMatchExcluded(path: group.path, offset: match.offset) ? match.offset : nil
-            }
-            if !excluded.isEmpty {
-                excludedOffsetsByPath[group.path] = excluded
+            for match in group.matches
+            where excludedMatchKeys.contains(matchKey(path: group.path, offset: match.offset)) {
+                excludedOffsets[group.path, default: []].insert(match.offset)
             }
         }
-
-        let request = VaultReplaceRequest(
-            query: activeQuery,
-            replacement: replacement,
-            excludedPaths: Array(excludedPaths).sorted(),
-            excludedOffsets: excludedOffsetsByPath)
-        let plan = VaultReplacePlan(
-            request: request,
-            affectedPaths: stats.paths,
-            matchCount: stats.matches)
+        guard
+            let plan = try? VaultReplacePlan.make(
+                response: response,
+                query: activeQuery,
+                replacement: replacement,
+                excludedPaths: excludedPaths,
+                excludedOffsets: excludedOffsets)
+        else { return }
         onReplaceAll(plan)
     }
 

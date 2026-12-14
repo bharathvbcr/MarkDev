@@ -392,12 +392,15 @@ final class VaultIndexTests: XCTestCase {
         let alphaFirstOffset = try XCTUnwrap(
             preview.files.first(where: { $0.path == "Alpha.md" })?.matches.first?.offset)
 
-        let request = VaultReplaceRequest(
+        let plan = try VaultReplacePlan.make(
+            response: preview,
             query: VaultSearchQuery(query: "old"),
             replacement: "new",
             excludedPaths: ["Beta.md"],
             excludedOffsets: ["Alpha.md": [alphaFirstOffset]])
-        let outcome = try await vault.replaceInVaultOffMain(request)
+        XCTAssertEqual(plan.affectedPaths, ["Alpha.md"])
+        XCTAssertEqual(plan.matchCount, 1)
+        let outcome = try await vault.replaceInVaultOffMain(plan.request)
 
         XCTAssertTrue(outcome.complete)
         XCTAssertEqual(outcome.replacedFiles, 1)
@@ -424,5 +427,65 @@ final class VaultIndexTests: XCTestCase {
         let empty = VaultSearchFilter.parse("   #  ")
         XCTAssertNil(empty.pathPrefix)
         XCTAssertNil(empty.tag)
+    }
+
+    func testReplaceLeavesAFileThatChangedOnDiskSinceThePreview() async throws {
+        let root = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
+        let alphaURL = root.appendingPathComponent("Alpha.md")
+        let betaURL = root.appendingPathComponent("Beta.md")
+        try write("old alpha\n", to: alphaURL)
+        try write("old beta\n", to: betaURL)
+
+        let vault = VaultIndex()
+        vault.open(root)
+        let preview = await vault.searchVaultOffMain(VaultSearchQuery(query: "old"))
+        let plan = try VaultReplacePlan.make(
+            response: preview,
+            query: VaultSearchQuery(query: "old"),
+            replacement: "new",
+            excludedPaths: [],
+            excludedOffsets: [:])
+        // Written behind the index's back, as an editor in another app would.
+        try write("old beta\nplus a line written elsewhere\n", to: betaURL)
+
+        let outcome = try await vault.replaceInVaultOffMain(plan.request)
+
+        XCTAssertFalse(outcome.complete)
+        XCTAssertEqual(outcome.replacedFiles, 1)
+        XCTAssertEqual(outcome.staleFiles, ["Beta.md"])
+        XCTAssertEqual(try String(contentsOf: alphaURL, encoding: .utf8), "new alpha\n")
+        XCTAssertEqual(
+            try String(contentsOf: betaURL, encoding: .utf8),
+            "old beta\nplus a line written elsewhere\n")
+    }
+
+    func testReplacePlanSkippingUnsavedNotesDropsThemFromTheRequest() throws {
+        func group(_ path: String) -> VaultSearchFileGroup {
+            VaultSearchFileGroup(
+                path: path,
+                title: path,
+                fingerprint: "fp-\(path)",
+                matches: [
+                    VaultSearchMatch(
+                        line: 1, offset: 0, length: 3, lineText: "old", matchStart: 0, matchEnd: 3)
+                ])
+        }
+        let response = VaultSearchResponse(
+            files: [group("A.md"), group("B.md")], totalMatches: 2, truncated: false, error: nil)
+        let plan = try VaultReplacePlan.make(
+            response: response,
+            query: VaultSearchQuery(query: "old"),
+            replacement: "new",
+            excludedPaths: [],
+            excludedOffsets: [:])
+        XCTAssertEqual(plan.request.expectedFingerprints, ["A.md": "fp-A.md", "B.md": "fp-B.md"])
+
+        let narrowed = plan.skipping(["B.md", "Unrelated.md"])
+
+        XCTAssertEqual(narrowed.affectedPaths, ["A.md"])
+        XCTAssertEqual(narrowed.matchCount, 1)
+        XCTAssertEqual(narrowed.request.expectedFingerprints, ["A.md": "fp-A.md"])
+        XCTAssertTrue(narrowed.request.excludedPaths.contains("B.md"))
     }
 }

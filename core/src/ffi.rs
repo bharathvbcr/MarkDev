@@ -2134,7 +2134,8 @@ mod tests {
                 "whole_word": true,
                 "path_prefix": "docs/"
             },
-            "replacement": "WorkspaceIndex"
+            "replacement": "WorkspaceIndex",
+            "expected_fingerprints": { "docs/alpha.md": parsed.files[0].fingerprint }
         })
         .to_string();
         let raw_outcome =

@@ -65,6 +65,10 @@ pub struct VaultSearchMatch {
 pub struct VaultSearchFileGroup {
     pub path: String,
     pub title: String,
+    /// [`text_fingerprint`] of the exact text these matches were found in.
+    /// Replace refuses a file whose disk text no longer has this fingerprint,
+    /// because its offsets and its preview describe a different document.
+    pub fingerprint: String,
     pub matches: Vec<VaultSearchMatch>,
 }
 
@@ -145,6 +149,19 @@ pub(crate) fn expand_replacement(
     } else {
         replacement.to_string()
     }
+}
+
+/// A content fingerprint: FNV-1a 64 over the UTF-8 bytes, plus the length.
+/// Not a security boundary — it answers "is this still the text the preview
+/// searched", for which an accidental collision would need both the same
+/// length and the same 64-bit hash.
+pub fn text_fingerprint(text: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}-{}", text.len())
 }
 
 /// Token to the notes containing it.
@@ -297,6 +314,7 @@ impl SearchIndex {
                             files.push(VaultSearchFileGroup {
                                 path: note.path.clone(),
                                 title: note.title.clone(),
+                                fingerprint: text_fingerprint(&note.text),
                                 matches: note_matches,
                             });
                         }
@@ -341,6 +359,7 @@ impl SearchIndex {
                 files.push(VaultSearchFileGroup {
                     path: note.path.clone(),
                     title: note.title.clone(),
+                    fingerprint: text_fingerprint(&note.text),
                     matches: note_matches,
                 });
             }
