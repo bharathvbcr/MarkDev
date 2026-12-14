@@ -1,0 +1,7 @@
+flowchart LR
+    A[Client] ----> B[Gateway]
+    B ===> C[Service]
+    C -.->|async| D[Queue]
+    D --o E[Metrics]
+    D --x F[DeadLetter]
+    E ~~~ F

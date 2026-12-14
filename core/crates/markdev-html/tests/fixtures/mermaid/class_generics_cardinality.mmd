@@ -1,0 +1,16 @@
+classDiagram
+    direction LR
+    class Repository~T~ {
+        +find(id) Option~T~
+        +save(item) Result~Unit~
+    }
+    class Order {
+        +id String
+    }
+    class LineItem {
+        +sku String
+        +qty Int
+    }
+    Repository~T~ ..> Order : manages
+    Order "1" *-- "1..*" LineItem : contains
+    Order "1" --> "0..*" LineItem : tracks

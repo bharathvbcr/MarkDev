@@ -178,3 +178,79 @@ proptest! {
         prop_assert_eq!(first.bytes, second.bytes);
     }
 }
+
+#[cfg(feature = "mermaid")]
+#[test]
+fn ffi_mermaid_render_handles_gantt_dark_light_unsupported_and_errors_safely() {
+    use markdev::ffi::{
+        md_mermaid_error_bytes, md_mermaid_free, md_mermaid_is_unsupported, md_mermaid_kind,
+        md_mermaid_render, md_mermaid_svg_bytes, MERMAID_KIND_GANTT, MERMAID_KIND_NONE,
+    };
+
+    unsafe {
+        // Null with nonzero len and invalid UTF-8 must return null cleanly.
+        assert!(md_mermaid_render(ptr::null(), 4, false).is_null());
+        let bad_utf8 = [0xFFu8, 0xFE, 0xFD];
+        assert!(md_mermaid_render(bad_utf8.as_ptr(), bad_utf8.len(), false).is_null());
+
+        // Null handle accessors are safe no-ops.
+        let mut count = 99usize;
+        assert!(md_mermaid_svg_bytes(ptr::null(), &mut count).is_null());
+        assert_eq!(count, 0);
+        assert!(md_mermaid_error_bytes(ptr::null(), &mut count).is_null());
+        assert_eq!(count, 0);
+        assert_eq!(md_mermaid_kind(ptr::null()), MERMAID_KIND_NONE);
+        assert!(!md_mermaid_is_unsupported(ptr::null()));
+        md_mermaid_free(ptr::null_mut());
+
+        // Valid Gantt renders cleanly in both light and dark modes with inline theme attrs.
+        let gantt = b"gantt\n  title Release\n  dateFormat YYYY-MM-DD\n  section S\n  Task :a1, 2024-01-01, 30d";
+        for dark in [false, true] {
+            let handle = md_mermaid_render(gantt.as_ptr(), gantt.len(), dark);
+            assert!(!handle.is_null());
+            assert_eq!(md_mermaid_kind(handle), MERMAID_KIND_GANTT);
+            assert!(!md_mermaid_is_unsupported(handle));
+
+            let mut svg_len = 0usize;
+            let svg_ptr = md_mermaid_svg_bytes(handle, &mut svg_len);
+            assert!(!svg_ptr.is_null());
+            assert!(svg_len > 0);
+            let svg = std::str::from_utf8(std::slice::from_raw_parts(svg_ptr, svg_len)).unwrap();
+            assert!(svg.starts_with("<svg "));
+            assert!(svg.ends_with("</svg>"));
+            assert!(svg.contains("fill=") || svg.contains("stroke="));
+            assert!(!svg.to_ascii_lowercase().contains("<script"));
+
+            let mut err_len = 99usize;
+            assert!(md_mermaid_error_bytes(handle, &mut err_len).is_null());
+            assert_eq!(err_len, 0);
+            md_mermaid_free(handle);
+        }
+
+        // Unsupported diagram type (e.g. xychart-beta) is flagged via md_mermaid_is_unsupported.
+        let xychart = b"xychart-beta\n  x-axis [a, b]\n  bar [1, 2]";
+        let handle = md_mermaid_render(xychart.as_ptr(), xychart.len(), false);
+        assert!(!handle.is_null());
+        assert_eq!(md_mermaid_kind(handle), MERMAID_KIND_NONE);
+        assert!(md_mermaid_is_unsupported(handle));
+        let mut svg_len = 99usize;
+        assert!(md_mermaid_svg_bytes(handle, &mut svg_len).is_null());
+        assert_eq!(svg_len, 0);
+        let mut err_len = 0usize;
+        assert!(!md_mermaid_error_bytes(handle, &mut err_len).is_null());
+        assert!(err_len > 0);
+        md_mermaid_free(handle);
+
+        // Malformed Gantt (no tasks) returns an error with unsupported == false.
+        let empty_gantt = b"gantt\n  title Empty";
+        let handle = md_mermaid_render(empty_gantt.as_ptr(), empty_gantt.len(), false);
+        assert!(!handle.is_null());
+        assert_eq!(md_mermaid_kind(handle), MERMAID_KIND_NONE);
+        assert!(!md_mermaid_is_unsupported(handle));
+        let mut err_len = 0usize;
+        let err_ptr = md_mermaid_error_bytes(handle, &mut err_len);
+        assert!(!err_ptr.is_null());
+        assert!(err_len > 0);
+        md_mermaid_free(handle);
+    }
+}

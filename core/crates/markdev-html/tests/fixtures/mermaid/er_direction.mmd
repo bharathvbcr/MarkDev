@@ -1,0 +1,16 @@
+erDiagram
+    direction LR
+    USER ||--o{ SESSION : opens
+    SESSION }o--|| DEVICE : uses
+    USER {
+        uuid id PK
+        string email
+    }
+    SESSION {
+        uuid id PK
+        uuid user_id FK
+    }
+    DEVICE {
+        uuid id PK
+        string platform
+    }

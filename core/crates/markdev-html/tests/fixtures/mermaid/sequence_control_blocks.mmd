@@ -1,0 +1,26 @@
+sequenceDiagram
+    participant Client
+    participant Server
+    participant Cache
+    loop Retry up to 3x
+        Client->>Server: Request
+        alt Cache hit
+            Server->>Cache: Get
+            Cache-->>Server: Value
+        else Cache miss
+            Server-->>Client: 404
+        end
+    end
+    opt Telemetry enabled
+        Client->>Server: Emit metric
+    end
+    par Audit
+        Server->>Cache: Log
+    and Notify
+        Server-->>Client: Done
+    end
+    critical Persist
+        Server->>Cache: Commit
+    option Timeout
+        Server-->>Client: Retry later
+    end

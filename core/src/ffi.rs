@@ -491,6 +491,192 @@ pub unsafe extern "C" fn md_svg_free(handle: *mut SVGHandle) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Pure-Rust Mermaid-to-SVG rendering
+// ---------------------------------------------------------------------------
+
+/// `md_mermaid_kind` result: diagram failed to render or is unsupported.
+pub const MERMAID_KIND_NONE: u8 = 0;
+/// `md_mermaid_kind` result: flowchart / graph diagram.
+pub const MERMAID_KIND_FLOWCHART: u8 = 1;
+/// `md_mermaid_kind` result: sequence diagram.
+pub const MERMAID_KIND_SEQUENCE: u8 = 2;
+/// `md_mermaid_kind` result: class diagram.
+pub const MERMAID_KIND_CLASS: u8 = 3;
+/// `md_mermaid_kind` result: state diagram.
+pub const MERMAID_KIND_STATE: u8 = 4;
+/// `md_mermaid_kind` result: entity-relationship diagram.
+pub const MERMAID_KIND_ER: u8 = 5;
+/// `md_mermaid_kind` result: Gantt chart.
+pub const MERMAID_KIND_GANTT: u8 = 6;
+
+/// Opaque handle owning a rendered, allowlist-sanitized standalone Mermaid SVG
+/// (or a UTF-8 diagnostic error message when rendering failed).
+pub struct MermaidHandle {
+    svg: Box<[u8]>,
+    error: Box<[u8]>,
+    kind: u8,
+    unsupported: bool,
+}
+
+/// Renders UTF-8 Mermaid source into a standalone themed, allowlist-sanitized
+/// SVG suitable for native hosts without external HTML/CSS stylesheets.
+///
+/// Returns null only on invalid pointer/length pairs or invalid UTF-8.
+/// Parse errors, budget overflows, disallowed directives, and unsupported
+/// diagram types return a non-null handle with an empty SVG buffer and a
+/// populated error buffer (distinguishable via [`md_mermaid_is_unsupported`]).
+///
+/// The returned handle is owned by the caller and must be released exactly
+/// once with [`md_mermaid_free`].
+///
+/// # Safety
+///
+/// A non-null `source` must point to at least `source_len` readable bytes.
+/// Null is accepted only when `source_len` is zero.
+#[no_mangle]
+pub unsafe extern "C" fn md_mermaid_render(
+    source: *const u8,
+    source_len: usize,
+    dark: bool,
+) -> *mut MermaidHandle {
+    let Some(source_str) = read_utf8(source, source_len) else {
+        return ptr::null_mut();
+    };
+
+    #[cfg(feature = "mermaid")]
+    let handle = match crate::html::mermaid::render_mermaid_standalone_svg(source_str, dark) {
+        Ok((kind, svg)) => {
+            let kind_code = match kind {
+                crate::html::mermaid::DiagramKind::Flowchart => MERMAID_KIND_FLOWCHART,
+                crate::html::mermaid::DiagramKind::Sequence => MERMAID_KIND_SEQUENCE,
+                crate::html::mermaid::DiagramKind::Class => MERMAID_KIND_CLASS,
+                crate::html::mermaid::DiagramKind::State => MERMAID_KIND_STATE,
+                crate::html::mermaid::DiagramKind::Er => MERMAID_KIND_ER,
+                crate::html::mermaid::DiagramKind::Gantt => MERMAID_KIND_GANTT,
+            };
+            MermaidHandle {
+                svg: svg.into_bytes().into_boxed_slice(),
+                error: Box::new([]),
+                kind: kind_code,
+                unsupported: false,
+            }
+        }
+        Err(err) => {
+            let unsupported = matches!(
+                err,
+                crate::html::mermaid::MermaidError::UnsupportedDiagram(_)
+            );
+            MermaidHandle {
+                svg: Box::new([]),
+                error: err.to_string().into_bytes().into_boxed_slice(),
+                kind: MERMAID_KIND_NONE,
+                unsupported,
+            }
+        }
+    };
+
+    #[cfg(not(feature = "mermaid"))]
+    let handle = {
+        let _ = (source_str, dark);
+        MermaidHandle {
+            svg: Box::new([]),
+            error: b"mermaid feature disabled".to_vec().into_boxed_slice(),
+            kind: MERMAID_KIND_NONE,
+            unsupported: true,
+        }
+    };
+
+    Box::into_raw(Box::new(handle))
+}
+
+/// Borrows the sanitized UTF-8 SVG bytes until [`md_mermaid_free`] is called.
+/// Returns null and writes 0 when rendering failed or `handle` is null.
+///
+/// # Safety
+///
+/// `handle` must be null or live, and `count` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn md_mermaid_svg_bytes(
+    handle: *const MermaidHandle,
+    count: *mut usize,
+) -> *const u8 {
+    if count.is_null() {
+        return ptr::null();
+    }
+    let Some(handle) = handle.as_ref() else {
+        *count = 0;
+        return ptr::null();
+    };
+    if handle.svg.is_empty() {
+        *count = 0;
+        return ptr::null();
+    }
+    *count = handle.svg.len();
+    handle.svg.as_ptr()
+}
+
+/// Borrows the UTF-8 diagnostic error message when rendering failed.
+/// Returns null and writes 0 when rendering succeeded or `handle` is null.
+///
+/// # Safety
+///
+/// `handle` must be null or live, and `count` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn md_mermaid_error_bytes(
+    handle: *const MermaidHandle,
+    count: *mut usize,
+) -> *const u8 {
+    if count.is_null() {
+        return ptr::null();
+    }
+    let Some(handle) = handle.as_ref() else {
+        *count = 0;
+        return ptr::null();
+    };
+    if handle.error.is_empty() {
+        *count = 0;
+        return ptr::null();
+    }
+    *count = handle.error.len();
+    handle.error.as_ptr()
+}
+
+/// Returns the rendered diagram kind (`MERMAID_KIND_*`), or `MERMAID_KIND_NONE`
+/// on failure or null handle.
+///
+/// # Safety
+///
+/// `handle` must be null or live.
+#[no_mangle]
+pub unsafe extern "C" fn md_mermaid_kind(handle: *const MermaidHandle) -> u8 {
+    handle.as_ref().map_or(MERMAID_KIND_NONE, |h| h.kind)
+}
+
+/// Returns `true` when the failure was specifically an unsupported diagram type
+/// (e.g. `xychart-beta` or `pie`) rather than a syntax or security error.
+///
+/// # Safety
+///
+/// `handle` must be null or live.
+#[no_mangle]
+pub unsafe extern "C" fn md_mermaid_is_unsupported(handle: *const MermaidHandle) -> bool {
+    handle.as_ref().is_some_and(|h| h.unsupported)
+}
+
+/// Releases a Mermaid handle. Passing null is a no-op; passing the same handle
+/// twice is undefined.
+///
+/// # Safety
+///
+/// `handle` must come from [`md_mermaid_render`] and must not be used after.
+#[no_mangle]
+pub unsafe extern "C" fn md_mermaid_free(handle: *mut MermaidHandle) {
+    if !handle.is_null() {
+        drop(Box::from_raw(handle));
+    }
+}
+
 /// `md_url_classify` result: unapproved, malformed, oversized, or empty URL.
 pub const URL_CLASS_DISALLOWED: u8 = 0;
 /// `md_url_classify` result: `http:` or `https:` network URL.

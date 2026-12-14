@@ -1,0 +1,264 @@
+//! Canonical Mermaid `.mmd` fixture corpus and deterministic golden SVG conformance tests.
+//!
+//! To intentionally regenerate golden `.svg` snapshots after a deliberate layout
+//! or rendering change, run:
+//!
+//! ```sh
+//! UPDATE_MERMAID_GOLDENS=1 cargo test --locked -p markdev-html --features mermaid --test mermaid_corpus
+//! ```
+
+#![cfg(feature = "mermaid")]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use markdev_html::mermaid::{
+    render_mermaid_block, render_mermaid_standalone_svg, render_mermaid_svg, DiagramKind,
+    MermaidError,
+};
+
+fn fixtures_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("mermaid")
+}
+
+fn collect_mmd_fixtures() -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = fs::read_dir(fixtures_dir())
+        .expect("fixtures/mermaid directory must exist")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("mmd"))
+        .collect();
+    files.sort();
+    assert!(
+        !files.is_empty(),
+        "expected at least one .mmd fixture in tests/fixtures/mermaid/"
+    );
+    files
+}
+
+fn expected_kind_from_filename(stem: &str) -> DiagramKind {
+    if stem.starts_with("flowchart_") {
+        DiagramKind::Flowchart
+    } else if stem.starts_with("sequence_") {
+        DiagramKind::Sequence
+    } else if stem.starts_with("class_") {
+        DiagramKind::Class
+    } else if stem.starts_with("state_") {
+        DiagramKind::State
+    } else if stem.starts_with("er_") {
+        DiagramKind::Er
+    } else if stem.starts_with("gantt_") {
+        DiagramKind::Gantt
+    } else {
+        panic!("fixture filename `{stem}.mmd` must start with a known diagram kind prefix");
+    }
+}
+
+#[test]
+fn corpus_matches_deterministic_golden_svgs() {
+    let update = std::env::var("UPDATE_MERMAID_GOLDENS").is_ok_and(|v| v == "1");
+    let fixtures = collect_mmd_fixtures();
+    assert!(
+        fixtures.len() >= 16,
+        "expected comprehensive corpus of >= 16 fixtures, found {}",
+        fixtures.len()
+    );
+
+    for mmd_path in &fixtures {
+        let stem = mmd_path.file_stem().unwrap().to_str().unwrap();
+        let expected_kind = expected_kind_from_filename(stem);
+        let source = fs::read_to_string(mmd_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", mmd_path.display()));
+
+        let (kind, svg) = render_mermaid_svg(&source)
+            .unwrap_or_else(|e| panic!("fixture `{stem}` failed to render: {e}"));
+        assert_eq!(kind, expected_kind, "fixture `{stem}` kind mismatch");
+
+        // Determinism: a second render must be byte-for-byte identical.
+        let (kind2, svg2) = render_mermaid_svg(&source).expect("second render");
+        assert_eq!(kind, kind2);
+        assert_eq!(svg, svg2, "fixture `{stem}` rendered non-deterministically");
+
+        // Basic SVG hygiene invariants.
+        assert!(svg.starts_with("<svg "), "fixture `{stem}` missing <svg>");
+        assert!(svg.ends_with("</svg>"), "fixture `{stem}` missing </svg>");
+        let lower = svg.to_ascii_lowercase();
+        assert!(
+            !lower.contains("<script"),
+            "fixture `{stem}` contains <script"
+        );
+        assert!(
+            !lower.contains("foreignobject"),
+            "fixture `{stem}` contains foreignObject"
+        );
+        assert!(
+            !lower.contains("javascript:"),
+            "fixture `{stem}` contains javascript:"
+        );
+
+        // Standalone themed renders (light & dark) must also succeed and pass sanitizer.
+        for dark in [false, true] {
+            let (s_kind, standalone) = render_mermaid_standalone_svg(&source, dark)
+                .unwrap_or_else(|e| panic!("standalone render `{stem}` (dark={dark}) failed: {e}"));
+            assert_eq!(s_kind, expected_kind);
+            assert!(standalone.starts_with("<svg "));
+            assert!(standalone.ends_with("</svg>"));
+            assert!(
+                standalone.contains("fill=") || standalone.contains("stroke="),
+                "standalone SVG for `{stem}` (dark={dark}) must carry inline theme attributes"
+            );
+        }
+
+        // Golden SVG snapshot comparison.
+        let golden_path = mmd_path.with_extension("svg");
+        if update {
+            fs::write(&golden_path, format!("{svg}\n"))
+                .unwrap_or_else(|e| panic!("failed to write {}: {e}", golden_path.display()));
+        } else {
+            let expected_svg = fs::read_to_string(&golden_path).unwrap_or_else(|e| {
+                panic!(
+                    "missing golden snapshot {} ({e}); run with UPDATE_MERMAID_GOLDENS=1",
+                    golden_path.display()
+                )
+            });
+            assert_eq!(
+                svg.trim(),
+                expected_svg.trim(),
+                "golden SVG mismatch for `{stem}` (run with UPDATE_MERMAID_GOLDENS=1 if intentional)"
+            );
+        }
+    }
+}
+
+#[test]
+fn corpus_structural_invariants_hold() {
+    let dir = fixtures_dir();
+
+    // Flowchart nested subgraphs & subgraph-targeted edges
+    let fc_sub = fs::read_to_string(dir.join("flowchart_nested_subgraphs.mmd")).unwrap();
+    let (_, svg) = render_mermaid_svg(&fc_sub).unwrap();
+    assert!(svg.matches("class=\"md-subgraph\"").count() >= 2);
+    assert!(!svg.contains(">Backend</text>")); // titled "Backend Services", never phantom node
+
+    // Flowchart multiline <br/> + allowlisted formatting + YAML frontmatter + quoted %%
+    let fc_fmt = fs::read_to_string(dir.join("flowchart_multiline_formatting.mmd")).unwrap();
+    let (_, svg) = render_mermaid_svg(&fc_fmt).unwrap();
+    assert!(
+        svg.contains("<tspan"),
+        "expected multiline <tspan> in {svg}"
+    );
+    assert!(
+        !svg.contains("&lt;b&gt;"),
+        "benign <b> should be stripped: {svg}"
+    );
+    assert!(
+        !svg.contains("&lt;code&gt;"),
+        "benign <code> should be stripped: {svg}"
+    );
+    assert!(!svg.contains("&lt;br"), "<br/> should split lines: {svg}");
+    assert!(
+        svg.contains("100%% Done"),
+        "quoted %% must be preserved: {svg}"
+    );
+
+    // Sequence control blocks
+    let seq_ctrl = fs::read_to_string(dir.join("sequence_control_blocks.mmd")).unwrap();
+    let (_, svg) = render_mermaid_svg(&seq_ctrl).unwrap();
+    assert!(svg.matches("class=\"md-subgraph\"").count() >= 5);
+    assert!(svg.contains("loop [Retry up to 3x]"));
+    assert!(svg.contains("alt [Cache hit]"));
+    assert!(svg.contains("opt [Telemetry enabled]"));
+    assert!(svg.contains("par [Audit]"));
+    assert!(svg.contains("critical [Persist]"));
+
+    // Sequence activations: leading/trailing +/- shorthands must not create phantom participants
+    let seq_act = fs::read_to_string(dir.join("sequence_activations.mmd")).unwrap();
+    let (_, svg) = render_mermaid_svg(&seq_act).unwrap();
+    assert!(svg.contains("aria-label=\"Sequence diagram with 3 participants\""));
+    assert!(!svg.contains(">+B<"));
+    assert!(!svg.contains(">-A<"));
+
+    // Class generics & cardinality
+    let cls = fs::read_to_string(dir.join("class_generics_cardinality.mmd")).unwrap();
+    let (_, svg) = render_mermaid_svg(&cls).unwrap();
+    assert!(
+        svg.contains("&lt;T&gt;"),
+        "generic ~T~ should render as <T>: {svg}"
+    );
+    assert!(
+        svg.contains("0..*"),
+        "cardinality 0..* should render: {svg}"
+    );
+
+    // Composite state container
+    let st = fs::read_to_string(dir.join("state_composite.mmd")).unwrap();
+    let (_, svg) = render_mermaid_svg(&st).unwrap();
+    assert!(svg.contains("class=\"md-subgraph\""));
+    assert!(svg.contains(">Active</text>"));
+
+    // ER direction directive does not create phantom entity
+    let er = fs::read_to_string(dir.join("er_direction.mmd")).unwrap();
+    let (_, svg) = render_mermaid_svg(&er).unwrap();
+    assert!(
+        !svg.contains(">direction<"),
+        "phantom direction entity in {svg}"
+    );
+
+    // Gantt non-ISO dateFormat & excludes
+    let gantt = fs::read_to_string(dir.join("gantt_non_iso_excludes.mmd")).unwrap();
+    let (_, svg) = render_mermaid_svg(&gantt).unwrap();
+    assert!(svg.contains("Design"));
+    assert!(svg.contains("Launch"));
+}
+
+#[test]
+fn adversarial_and_security_inputs_are_inert_or_rejected() {
+    // 1. Unsafe HTML/SVG tags inside labels must be XML-escaped, never stripped or active.
+    let xss = r#"flowchart LR
+  A["<script>alert(1)</script>"] --> B["<img src=x onerror=alert(1)>"]
+  B --> C["<b onclick=\"alert(1)\">bold</b>"]
+  C --> D["<svg onload=alert(1)>"]"#;
+    let (_, svg) = render_mermaid_svg(xss).expect("XSS labels must render safely escaped");
+    assert!(!svg.contains("<script>"));
+    assert!(!svg.contains("<img "));
+    assert!(!svg.contains("<b "));
+    assert!(!svg.contains("<svg onload"));
+    assert!(svg.contains("&lt;script&gt;"));
+    assert!(svg.contains("&lt;b onclick="));
+
+    // 2. Multiline malicious %%{init:...}%% directive must be rejected.
+    let multiline_evil_init = "\
+%%{init: {
+  'theme': 'base',
+  'themeURL': 'https://evil.example/theme.css'
+}}%%
+flowchart TD
+  A --> B";
+    assert!(matches!(
+        render_mermaid_svg(multiline_evil_init),
+        Err(MermaidError::UnsupportedDirective(_))
+    ));
+
+    // 3. Click callbacks must be rejected.
+    let click_cb = "flowchart TD\n  A --> B\n  click A call evilFn()";
+    assert!(matches!(
+        render_mermaid_svg(click_cb),
+        Err(MermaidError::UnsupportedDirective(_))
+    ));
+
+    // 4. Unsupported diagram types stay plain escaped code blocks without error banner.
+    for unsupported in [
+        "pie\n  \"A\" : 40",
+        "xychart-beta\n  x-axis [a, b]\n  bar [1, 2]",
+    ] {
+        assert!(matches!(
+            render_mermaid_svg(unsupported),
+            Err(MermaidError::UnsupportedDiagram(_))
+        ));
+        let html = render_mermaid_block(unsupported);
+        assert!(html.starts_with("<pre><code class=\"language-mermaid\">"));
+        assert!(!html.contains("mermaid-error"));
+    }
+}

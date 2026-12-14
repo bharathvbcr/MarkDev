@@ -1,0 +1,8 @@
+gantt
+    title Release Plan
+    dateFormat YYYY-MM-DD
+    section Core
+    Parser :done, p1, 2026-01-01, 5d
+    Sanitizer :active, s1, after p1, 3d
+    section Release
+    Tag v1.0 :milestone, m1, after s1, 0d

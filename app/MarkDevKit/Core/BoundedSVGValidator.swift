@@ -95,3 +95,56 @@ enum BoundedSVGValidator {
         sanitize(data, maximumBytes: maximumBytes) != nil
     }
 }
+
+/// Outcome of rendering Mermaid source via MarkDev's shared pure-Rust FFI engine.
+enum RustMermaidRenderResult {
+    /// Sanitized standalone SVG bytes ready for vector rasterisation.
+    case svg(Data)
+    /// Diagram kind is outside the six canonical Rust types (e.g. `xychart-beta`).
+    case unsupported
+    /// Syntax error, budget overflow, or disallowed directive (`click`, remote theme).
+    case failure(String)
+    /// `CMarkDev` C FFI is not linked in this build target.
+    case unavailable
+}
+
+/// Bridges MarkDevKit's native diagram pipeline to `markdev-html`'s shared
+/// pure-Rust Mermaid IR and allowlist-sanitized standalone SVG renderer.
+enum RustMermaidRenderer {
+    static func render(_ source: String, dark: Bool) -> RustMermaidRenderResult {
+        #if canImport(CMarkDev)
+            let utf8 = Data(source.utf8)
+            let handle = utf8.withUnsafeBytes { rawBuffer in
+                if utf8.isEmpty {
+                    return md_mermaid_render(nil, 0, dark)
+                }
+                return rawBuffer.bindMemory(to: UInt8.self).baseAddress.flatMap { base in
+                    md_mermaid_render(base, UInt(utf8.count), dark)
+                }
+            }
+            guard let handle else {
+                return .failure("Could not decode Mermaid diagram source")
+            }
+            defer { md_mermaid_free(handle) }
+
+            var svgCount: UInt = 0
+            if let svgPtr = md_mermaid_svg_bytes(handle, &svgCount), svgCount > 0 {
+                return .svg(Data(bytes: svgPtr, count: Int(svgCount)))
+            }
+            if md_mermaid_is_unsupported(handle) {
+                return .unsupported
+            }
+            var errorCount: UInt = 0
+            if let errPtr = md_mermaid_error_bytes(handle, &errorCount), errorCount > 0 {
+                let message = String(
+                    decoding: UnsafeBufferPointer(start: errPtr, count: Int(errorCount)),
+                    as: UTF8.self
+                )
+                return .failure(message)
+            }
+            return .failure("Could not render Mermaid diagram")
+        #else
+            return .unavailable
+        #endif
+    }
+}
