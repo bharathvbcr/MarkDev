@@ -114,6 +114,25 @@ def first_parent_manifest_tag(root):
     return tag if isinstance(tag, str) else None
 
 
+def tag_exists(root, tag):
+    return _git(root, "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}", check=False).returncode == 0
+
+
+def untagged_release_introduced_by_head(root, manifest):
+    """The tag HEAD moved the manifest to, while that tag has not been created yet.
+
+    That is a merged Release PR waiting for tag-release. Its merge commit's subject is
+    GitHub's "Merge pull request ...", so the subject guard does not catch it, and the
+    commits it releases still look unreleased until the tag exists.
+    """
+    tag = manifest["tag"]
+    if first_parent_manifest_tag(root) in (None, tag):
+        return None
+    if tag_exists(root, tag):
+        return None
+    return tag
+
+
 def head_is_release_commit(root):
     subject = _git(root, "log", "-1", "--format=%s", "HEAD").stdout.strip()
     return is_release_commit_subject(subject)
@@ -310,9 +329,11 @@ def plan_release(root, bump="auto"):
     next_version = compute_next_version(base_version, commits, bump=bump)
     next_tag = f"v{next_version}"
     next_build = manifest["build"] + 1
-    should_prep = bool(commits) and not head_is_release_commit(root)
+    pending_tag = untagged_release_introduced_by_head(root, manifest)
+    should_prep = bool(commits) and not head_is_release_commit(root) and pending_tag is None
     return {
         "should_prepare": should_prep,
+        "pending_release_tag": pending_tag,
         "previous_tag": prev_tag,
         "current_version": manifest["version"],
         "current_build": manifest["build"],

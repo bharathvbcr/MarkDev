@@ -269,6 +269,49 @@ class ReleasePrepTests(unittest.TestCase):
             self.assertEqual(plan["next_version"], "0.0.6")
             self.assertEqual(plan["next_build"], 12)
 
+    def test_merging_the_release_pr_does_not_open_the_next_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _create_fixture_repo(Path(tmp))
+            (root / "feature.txt").write_text("feature\n", encoding="utf-8")
+            _git(root, "add", "feature.txt")
+            _git(root, "commit", "-m", "feat(editor): fold callouts")
+            _git(root, "checkout", "-b", "release/next")
+            tag = release_prep.prepare_release(root, bump="auto")["tag"]
+            _git(root, "add", ".")
+            _git(root, "commit", "-m", f"chore(release): prepare {tag} (build 12)")
+            _git(root, "checkout", "main")
+            # GitHub's merge commit subject passes the workflow's chore(release): guard.
+            _git(root, "merge", "--no-ff", "-m", "Merge pull request #12 from bharathvbcr/release/next", "release/next")
+
+            plan = release_prep.plan_release(root, bump="auto")
+            self.assertFalse(plan["should_prepare"])
+            self.assertEqual(plan["pending_release_tag"], tag)
+            self.assertFalse(release_prep.prepare_release(root, bump="auto")["prepared"])
+
+            # Once the tag exists, the next change to main is a release candidate again.
+            _git(root, "tag", "-a", tag, "-m", tag)
+            (root / "next.txt").write_text("next\n", encoding="utf-8")
+            _git(root, "add", "next.txt")
+            _git(root, "commit", "-m", "fix(editor): keep the caret visible")
+            plan_next = release_prep.plan_release(root, bump="auto")
+            self.assertTrue(plan_next["should_prepare"])
+            self.assertIsNone(plan_next["pending_release_tag"])
+            self.assertEqual(plan_next["previous_tag"], tag)
+
+    def test_an_ordinary_merge_still_prepares_a_release(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _create_fixture_repo(Path(tmp))
+            _git(root, "checkout", "-b", "topic")
+            (root / "fix.txt").write_text("fix\n", encoding="utf-8")
+            _git(root, "add", "fix.txt")
+            _git(root, "commit", "-m", "fix(core): handle empty table cells")
+            _git(root, "checkout", "main")
+            _git(root, "merge", "--no-ff", "-m", "Merge pull request #13 from bharathvbcr/topic", "topic")
+
+            plan = release_prep.plan_release(root, bump="auto")
+            self.assertTrue(plan["should_prepare"])
+            self.assertIsNone(plan["pending_release_tag"])
+
     def test_verify_tag_target_refuses_a_merge_that_did_not_change_the_manifest(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = _create_fixture_repo(Path(tmp))
