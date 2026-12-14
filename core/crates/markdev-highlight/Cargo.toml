@@ -6,6 +6,12 @@ description = "Tree-sitter syntax highlighting for MarkDev's fenced code blocks"
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+# Optional pure-Rust TextMate fallback (`syntect` with `fancy-regex`) for
+# languages without a compiled tree-sitter grammar. Kept opt-in so minimal
+# embedders and MarkDev.app do not pay the extra binary size unless requested.
+fallback-syntect = ["dep:syntect"]
+
 [dependencies]
 serde.workspace = true
 # Real grammars rather than a hand-rolled tokenizer: they get raw strings,
@@ -24,3 +30,6 @@ tree-sitter-html = "0.23"
 tree-sitter-css = "0.25"
 tree-sitter-yaml = "0.7"
 tree-sitter-bash = "0.25"
+tree-sitter-toml-ng = "0.7"
+tree-sitter-md = "0.5"
+syntect = { version = "5.2", optional = true, default-features = false, features = ["default-syntaxes", "regex-fancy"] }

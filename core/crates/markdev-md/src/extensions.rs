@@ -1,10 +1,11 @@
-//! Composable bitflags for non-GFM Markdown syntax extensions.
+//! Composable bitflags for non-CommonMark Markdown syntax extensions.
 //!
-//! MarkDev's default dialect enables every Obsidian extension (see
-//! [`SyntaxExtensions::obsidian_vault`]). Embedders that render portable
-//! Markdown such as Git repository READMEs or commit messages can select
-//! [`SyntaxExtensions::strict_gfm`] or compose individual visual extensions
-//! with bitwise operators (e.g.
+//! MarkDev's default dialect enables every extension (see
+//! [`SyntaxExtensions::obsidian_vault`]). Embedders that render strict
+//! CommonMark 0.31.2 can select [`SyntaxExtensions::commonmark`]; embedders
+//! that render portable GitHub Flavored Markdown such as Git repository
+//! READMEs or commit messages can select [`SyntaxExtensions::strict_gfm`] or
+//! compose individual extensions with bitwise operators (e.g.
 //! `SyntaxExtensions::strict_gfm() | SyntaxExtensions::HIGHLIGHTS | SyntaxExtensions::TAGS`).
 
 use std::ops::{
@@ -13,15 +14,14 @@ use std::ops::{
 
 use serde::{Deserialize, Serialize};
 
-/// Bitflags selecting which non-GFM Markdown syntax extensions are active.
+/// Bitflags selecting which non-CommonMark Markdown syntax extensions are active.
 ///
-/// Standard CommonMark + GFM constructs (tables, footnotes, strikethrough,
-/// standard `- [ ]`/`- [x]` task lists, math, GFM alerts, definition lists,
-/// and frontmatter) are always parsed; these flags govern Obsidian-specific
-/// extensions that may otherwise rewrite portable Markdown prose.
+/// With zero bits set ([`SyntaxExtensions::commonmark`]), MarkDev parses pure
+/// CommonMark 0.31.2. Individual GFM, math, footnote, metadata, media-embed,
+/// and Obsidian extensions are toggled independently via bitwise operators.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct SyntaxExtensions(u16);
+pub struct SyntaxExtensions(u32);
 
 impl SyntaxExtensions {
     /// `[[wikilink]]`, `[[note|alias]]`, and `![[embed]]` syntax.
@@ -41,12 +41,31 @@ impl SyntaxExtensions {
     /// Obsidian image display size suffixes (`![alt|300](img.png)`, `![[img.png|300x200]]`).
     pub const IMAGE_SIZE_SYNTAX: Self = Self(1 << 7);
     /// Extended Obsidian callouts (extra types, custom titles, and `+`/`-` folding).
-    ///
-    /// Standard GitHub alerts (`> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`,
-    /// `> [!WARNING]`, `> [!CAUTION]`) remain active even when this flag is off.
     pub const OBSIDIAN_CALLOUTS: Self = Self(1 << 8);
+    /// GFM pipe tables.
+    pub const TABLES: Self = Self(1 << 9);
+    /// GFM `~strikethrough~` / `~~strikethrough~~` spans.
+    pub const STRIKETHROUGH: Self = Self(1 << 10);
+    /// GFM `- [ ]` / `- [x]` task list checkboxes.
+    pub const TASKLISTS: Self = Self(1 << 11);
+    /// Standard GitHub alerts (`> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`,
+    /// `> [!WARNING]`, `> [!CAUTION]`).
+    pub const GFM_ALERTS: Self = Self(1 << 12);
+    /// `$...$` / `$$...$$`, `\(...\)` / `\[...\]`, and fenced ```` ```math ```` blocks.
+    pub const MATH: Self = Self(1 << 13);
+    /// Footnote references (`[^label]`) and definitions (`[^label]: ...`).
+    ///
+    /// [`Self::INLINE_FOOTNOTES`] turns footnote parsing on as well, since an
+    /// inline footnote is exported as one.
+    pub const FOOTNOTES: Self = Self(1 << 14);
+    /// Pandoc/PHP Markdown Extra definition lists (`term\n: definition`).
+    pub const DEFINITION_LISTS: Self = Self(1 << 15);
+    /// Leading YAML (`---`) and TOML (`+++`) metadata frontmatter blocks.
+    pub const FRONTMATTER: Self = Self(1 << 16);
+    /// Rewriting `.mp3`/audio, `.mp4`/video, and `.pdf` image syntax into rich media embeds.
+    pub const MEDIA_EMBEDS: Self = Self(1 << 17);
 
-    const ALL_BITS: u16 = Self::WIKILINKS.0
+    const ALL_BITS: u32 = Self::WIKILINKS.0
         | Self::COMMENTS.0
         | Self::BLOCK_IDS.0
         | Self::INLINE_FOOTNOTES.0
@@ -54,24 +73,52 @@ impl SyntaxExtensions {
         | Self::HIGHLIGHTS.0
         | Self::CUSTOM_TASKS.0
         | Self::IMAGE_SIZE_SYNTAX.0
-        | Self::OBSIDIAN_CALLOUTS.0;
+        | Self::OBSIDIAN_CALLOUTS.0
+        | Self::TABLES.0
+        | Self::STRIKETHROUGH.0
+        | Self::TASKLISTS.0
+        | Self::GFM_ALERTS.0
+        | Self::MATH.0
+        | Self::FOOTNOTES.0
+        | Self::DEFINITION_LISTS.0
+        | Self::FRONTMATTER.0
+        | Self::MEDIA_EMBEDS.0;
 
-    /// Returns an empty flag set with all Obsidian extensions disabled.
+    /// Returns an empty flag set with all extensions disabled (pure CommonMark 0.31.2).
     #[inline]
     pub const fn empty() -> Self {
         Self(0)
     }
 
-    /// Returns a flag set with every Obsidian extension enabled.
+    /// Returns a flag set with every MarkDev extension enabled.
     #[inline]
     pub const fn all() -> Self {
         Self(Self::ALL_BITS)
     }
 
-    /// Preset for portable GitHub Flavored Markdown with zero Obsidian rewrites.
+    /// Preset for pure CommonMark 0.31.2 with zero syntax extensions enabled.
+    #[inline]
+    pub const fn commonmark() -> Self {
+        Self::empty()
+    }
+
+    /// Preset for portable GitHub Flavored Markdown: tables, strikethrough,
+    /// task lists, standard GFM alerts, footnotes and YAML/TOML frontmatter,
+    /// with no Obsidian, definition-list, or media-embed rewrites.
+    ///
+    /// Math is off: portable changelogs and shell prose are full of `$`, and
+    /// a README is not where a formula is expected. Opt in with
+    /// `SyntaxExtensions::strict_gfm() | SyntaxExtensions::MATH`.
     #[inline]
     pub const fn strict_gfm() -> Self {
-        Self::empty()
+        Self(
+            Self::TABLES.0
+                | Self::STRIKETHROUGH.0
+                | Self::TASKLISTS.0
+                | Self::GFM_ALERTS.0
+                | Self::FOOTNOTES.0
+                | Self::FRONTMATTER.0,
+        )
     }
 
     /// Preset for MarkDev's full Obsidian-compatible vault dialect.
@@ -82,13 +129,13 @@ impl SyntaxExtensions {
 
     /// Returns the underlying bit representation.
     #[inline]
-    pub const fn bits(self) -> u16 {
+    pub const fn bits(self) -> u32 {
         self.0
     }
 
     /// Constructs flags from raw bits, ignoring any unknown high bits.
     #[inline]
-    pub const fn from_bits_truncate(bits: u16) -> Self {
+    pub const fn from_bits_truncate(bits: u32) -> Self {
         Self(bits & Self::ALL_BITS)
     }
 
@@ -240,11 +287,34 @@ mod tests {
             SyntaxExtensions::default(),
             SyntaxExtensions::obsidian_vault()
         );
-        assert!(SyntaxExtensions::strict_gfm().is_empty());
-        assert_eq!(SyntaxExtensions::strict_gfm(), SyntaxExtensions::empty());
+        assert!(SyntaxExtensions::commonmark().is_empty());
+        assert_eq!(SyntaxExtensions::commonmark(), SyntaxExtensions::empty());
+        assert_eq!(
+            SyntaxExtensions::strict_gfm(),
+            SyntaxExtensions::TABLES
+                | SyntaxExtensions::STRIKETHROUGH
+                | SyntaxExtensions::TASKLISTS
+                | SyntaxExtensions::GFM_ALERTS
+                | SyntaxExtensions::FOOTNOTES
+                | SyntaxExtensions::FRONTMATTER
+        );
+        assert!(!SyntaxExtensions::strict_gfm().intersects(
+            SyntaxExtensions::MATH
+                | SyntaxExtensions::DEFINITION_LISTS
+                | SyntaxExtensions::MEDIA_EMBEDS
+                | SyntaxExtensions::WIKILINKS
+                | SyntaxExtensions::COMMENTS
+                | SyntaxExtensions::BLOCK_IDS
+                | SyntaxExtensions::INLINE_FOOTNOTES
+                | SyntaxExtensions::TAGS
+                | SyntaxExtensions::HIGHLIGHTS
+                | SyntaxExtensions::CUSTOM_TASKS
+                | SyntaxExtensions::IMAGE_SIZE_SYNTAX
+                | SyntaxExtensions::OBSIDIAN_CALLOUTS
+        ));
         assert_eq!(SyntaxExtensions::obsidian_vault(), SyntaxExtensions::all());
         assert_eq!(
-            !SyntaxExtensions::strict_gfm(),
+            !SyntaxExtensions::commonmark(),
             SyntaxExtensions::obsidian_vault()
         );
     }

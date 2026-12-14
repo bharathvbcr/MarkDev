@@ -8,11 +8,21 @@
 //! Offsets are UTF-16 and relative to the code block's own text, matching the
 //! rest of the FFI so Swift never converts anything.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 use tree_sitter_highlight::{HighlightConfiguration, HighlightEvent, Highlighter};
+
+thread_local! {
+    /// Reused per-thread tree-sitter highlighter so multi-block documents do
+    /// not rebuild parser state on every fenced code block.
+    static HIGHLIGHTER: RefCell<Highlighter> = RefCell::new(Highlighter::new());
+}
+
+#[cfg(feature = "fallback-syntect")]
+mod fallback;
 
 /// Maximum UTF-8 bytes admitted to one tree-sitter highlight pass.
 pub const MAX_HIGHLIGHT_CODE_BYTES: usize = 1024 * 1024;
@@ -127,9 +137,16 @@ const CAPTURES: &[(&str, HighlightKind)] = &[
     ("punctuation.bracket", HighlightKind::Punctuation),
     ("punctuation.delimiter", HighlightKind::Punctuation),
     ("punctuation.special", HighlightKind::Punctuation),
+    ("string.escape", HighlightKind::String),
     ("string.special", HighlightKind::String),
     ("string", HighlightKind::String),
     ("tag", HighlightKind::Type),
+    ("text.emphasis", HighlightKind::String),
+    ("text.literal", HighlightKind::String),
+    ("text.reference", HighlightKind::Type),
+    ("text.strong", HighlightKind::Keyword),
+    ("text.title", HighlightKind::Keyword),
+    ("text.uri", HighlightKind::Attribute),
     ("type.builtin", HighlightKind::Type),
     ("type", HighlightKind::Type),
     ("variable.builtin", HighlightKind::Constant),
@@ -275,9 +292,46 @@ fn configurations() -> &'static HashMap<&'static str, HighlightConfiguration> {
             "",
             "",
         );
+        add(
+            &["toml"],
+            tree_sitter_toml_ng::LANGUAGE.into(),
+            tree_sitter_toml_ng::HIGHLIGHTS_QUERY,
+            "",
+            "",
+        );
+        let md_highlights = format!(
+            "{}\n(html_block) @tag\n((html_block) @comment (#match? @comment \"^<!--\"))\n",
+            tree_sitter_md::HIGHLIGHT_QUERY_BLOCK
+        );
+        add(
+            &["markdown", "md"],
+            tree_sitter_md::LANGUAGE.into(),
+            &md_highlights,
+            tree_sitter_md::INJECTION_QUERY_BLOCK,
+            "",
+        );
 
         map
     })
+}
+
+fn markdown_inline_configuration() -> Option<&'static HighlightConfiguration> {
+    static INLINE: OnceLock<Option<HighlightConfiguration>> = OnceLock::new();
+    INLINE
+        .get_or_init(|| {
+            let names = capture_names();
+            let mut config = HighlightConfiguration::new(
+                tree_sitter_md::INLINE_LANGUAGE.into(),
+                "markdown_inline",
+                tree_sitter_md::HIGHLIGHT_QUERY_INLINE,
+                tree_sitter_md::INJECTION_QUERY_INLINE,
+                "",
+            )
+            .ok()?;
+            config.configure(&names);
+            Some(config)
+        })
+        .as_ref()
 }
 
 /// Whether a language has a grammar available.
@@ -288,7 +342,14 @@ pub fn supports(language: &str) -> bool {
 /// Bounded language lookup used by untrusted-input boundaries.
 pub fn supports_checked(language: &str) -> Result<bool, HighlightError> {
     let key = normalized_language(language)?;
-    Ok(configurations().contains_key(key.as_str()))
+    #[cfg(feature = "fallback-syntect")]
+    {
+        Ok(configurations().contains_key(key.as_str()) || fallback::supports(key.as_str()))
+    }
+    #[cfg(not(feature = "fallback-syntect"))]
+    {
+        Ok(configurations().contains_key(key.as_str()))
+    }
 }
 
 /// Languages MarkDev can highlight, for diagnostics and tests.
@@ -318,12 +379,49 @@ pub fn highlight_bytes_checked(
     }
     let key = normalized_language(language)?;
     let Some(config) = configurations().get(key.as_str()) else {
+        #[cfg(feature = "fallback-syntect")]
+        {
+            return fallback::highlight_bytes(key.as_str(), code);
+        }
+        #[cfg(not(feature = "fallback-syntect"))]
         return Ok(Vec::new());
     };
 
-    let mut highlighter = Highlighter::new();
+    HIGHLIGHTER.with(|cell| {
+        if let Ok(mut cached) = cell.try_borrow_mut() {
+            let result = highlight_with(&mut cached, config, code);
+            if result.is_err() {
+                *cached = Highlighter::new();
+            }
+            result
+        } else {
+            let mut fallback = Highlighter::new();
+            highlight_with(&mut fallback, config, code)
+        }
+    })
+}
+
+fn highlight_with(
+    highlighter: &mut Highlighter,
+    config: &HighlightConfiguration,
+    code: &str,
+) -> Result<Vec<ByteSpan>, HighlightError> {
+    // Only Markdown resolves injections: its fences name the language of the
+    // code inside them, and its inline grammar is a second grammar of its own.
+    // Rust, JavaScript and HTML carry injection queries too (macro bodies,
+    // tagged templates, `<script>`/`<style>`), and resolving those would
+    // change what every block in those languages draws.
+    let resolves_injections = matches!(config.language_name.as_str(), "markdown" | "md");
     let events = highlighter
-        .highlight(config, code.as_bytes(), None, |_| None)
+        .highlight(config, code.as_bytes(), None, |injection| {
+            if !resolves_injections {
+                None
+            } else if injection == "markdown_inline" {
+                markdown_inline_configuration()
+            } else {
+                configurations().get(injection)
+            }
+        })
         .map_err(|_| HighlightError::Grammar)?;
 
     let mut spans: Vec<ByteSpan> = Vec::new();
@@ -586,5 +684,120 @@ mod limit_tests {
                 assert_eq!(mapper.to_utf16(byte), expected);
             }
         }
+    }
+
+    #[test]
+    fn reentrant_call_falls_back_to_temporary_highlighter() {
+        let code = "fn main() { let x = \"hello\"; }\n";
+        let expected = highlight_bytes_checked("rust", code).expect("baseline highlight");
+
+        let reentrant = HIGHLIGHTER.with(|cell| {
+            let _active_borrow = cell.borrow_mut();
+            highlight_bytes_checked("rust", code).expect("reentrant fallback highlight")
+        });
+
+        assert_eq!(reentrant, expected);
+
+        let after = highlight_bytes_checked("rust", code).expect("post-reentrancy highlight");
+        assert_eq!(after, expected);
+    }
+
+    #[test]
+    fn cached_highlighter_recovers_after_span_limit_error() {
+        let rust_code = "fn main() { let answer = 42; }\n";
+        let expected_rust = highlight_bytes_checked("rust", rust_code).expect("baseline rust");
+
+        // Each `1` in JSON is a distinct Number span separated by unhighlighted `,`,
+        // exceeding MAX_HIGHLIGHT_SPANS (250_000) while staying under MAX_HIGHLIGHT_CODE_BYTES.
+        let mut oversized_json = String::with_capacity(520_000);
+        oversized_json.push('[');
+        for _ in 0..255_000 {
+            oversized_json.push_str("1,");
+        }
+        oversized_json.push_str("1]");
+        assert!(oversized_json.len() <= MAX_HIGHLIGHT_CODE_BYTES);
+
+        assert_eq!(
+            highlight_bytes_checked("json", &oversized_json),
+            Err(HighlightError::TooManySpans)
+        );
+
+        let recovered_rust =
+            highlight_bytes_checked("rust", rust_code).expect("recovered rust highlight");
+        assert_eq!(recovered_rust, expected_rust);
+    }
+}
+
+#[cfg(test)]
+mod injection_tests {
+    use super::*;
+
+    /// The same grammar configured with no injection query at all, so no
+    /// injection callback can ever be consulted for it.
+    fn without_injections(
+        language: tree_sitter::Language,
+        highlights: &str,
+        locals: &str,
+    ) -> HighlightConfiguration {
+        let mut config = HighlightConfiguration::new(language, "reference", highlights, "", locals)
+            .expect("reference grammar configures");
+        config.configure(&capture_names());
+        config
+    }
+
+    /// Injections are resolved for Markdown, whose fences name a language, and
+    /// for nothing else. Rust, JavaScript and HTML ship injection queries of
+    /// their own — macro bodies, tagged templates, `<script>` and `<style>` —
+    /// and resolving them changes what every code block in those languages
+    /// draws, which is not what adding a Markdown grammar asked for.
+    #[test]
+    fn only_markdown_resolves_injections() {
+        let cases = [
+            (
+                "rust",
+                without_injections(
+                    tree_sitter_rust::LANGUAGE.into(),
+                    tree_sitter_rust::HIGHLIGHTS_QUERY,
+                    "",
+                ),
+                "fn main() { println!(\"{}\", value); let v = vec![1, 2, 3]; }\n",
+            ),
+            (
+                "javascript",
+                without_injections(
+                    tree_sitter_javascript::LANGUAGE.into(),
+                    tree_sitter_javascript::HIGHLIGHT_QUERY,
+                    tree_sitter_javascript::LOCALS_QUERY,
+                ),
+                "const style = css`a { color: red; }`;\nconst page = html`<p>${x}</p>`;\n",
+            ),
+            (
+                "html",
+                without_injections(
+                    tree_sitter_html::LANGUAGE.into(),
+                    tree_sitter_html::HIGHLIGHTS_QUERY,
+                    "",
+                ),
+                "<script>const x = 1; function f() { return x; }</script>\n<style>a { color: red; }</style>\n",
+            ),
+        ];
+        for (language, reference, code) in cases {
+            let expected = highlight_with(&mut Highlighter::new(), &reference, code)
+                .expect("reference highlight");
+            let actual = highlight_bytes_checked(language, code).expect("highlight");
+            assert_eq!(actual, expected, "{language} output changed by injections");
+        }
+
+        // Markdown still resolves its own: a fenced block is highlighted in
+        // the fence's language.
+        let md = "# Title\n\n```rust\nfn main() {}\n```\n";
+        let spans = highlight_bytes_checked("markdown", md).expect("markdown highlight");
+        let fn_at = md.find("fn main").expect("fixture");
+        assert!(
+            spans.iter().any(|s| s.start <= fn_at
+                && fn_at + 2 <= s.end
+                && s.kind == HighlightKind::Keyword),
+            "{spans:?}"
+        );
     }
 }

@@ -173,7 +173,7 @@ public final class MarkdownTextView: ScrollingTextView {
     /// panes warming against separate budgets would between them exceed the
     /// one budget there is. Injectable so a test can watch what a view asks
     /// for without competing with every other test for it.
-    var contentPrefetcher: ContentPrefetcher = .shared
+    public var contentPrefetcher: ContentPrefetcher = .shared
 
     /// Stable queue ownership for this mounted editor. Sharing the renderer
     /// does not make replacement or cancellation global: a second split must
@@ -1128,7 +1128,7 @@ public final class MarkdownTextView: ScrollingTextView {
     /// what every performance gate in this target is really asserting, and
     /// asking the editor directly answers it deterministically — a timing
     /// budget can only infer it, and infers it worst on a busy machine.
-    private(set) var lastRestyleScope: NSRange?
+    public private(set) var lastRestyleScope: NSRange?
 
     /// Foldable callouts the reader has clicked open or shut, keyed by where
     /// the callout starts. A click flips the callout from how its `+`/`-`
@@ -3426,7 +3426,7 @@ extension MarkdownTextView {
     #if MARKDEV_QUICKLOOK
     /// Quick Look renders only what TextKit asks for. It does not compile the
     /// editor's background task/queue surface into the extension process.
-    func prefetchRenderedContent() {}
+    public func prefetchRenderedContent() {}
     #else
     /// Warms every picture in the document, not only the ones on screen.
     ///
@@ -3438,7 +3438,7 @@ extension MarkdownTextView {
     /// Skipped without a window. A view built to measure something, or one
     /// under test, has no reader to smooth a scroll for, and spending the
     /// shared cache's budget on it takes room from a window that has.
-    func prefetchRenderedContent() {
+    public func prefetchRenderedContent() {
         // Not guarded on there being anything to draw: a document that has
         // *stopped* having pictures — the last diagram deleted, or a note
         // replaced by a plainer one — still has to say so, or the queue goes

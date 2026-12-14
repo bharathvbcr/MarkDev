@@ -171,15 +171,36 @@ pub fn options() -> Options {
 
 /// Parser options corresponding to `extensions`.
 pub fn options_for(extensions: SyntaxExtensions) -> Options {
-    let mut opts = Options::ENABLE_TABLES
-        | Options::ENABLE_FOOTNOTES
-        | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_MATH
-        | Options::ENABLE_GFM
-        | Options::ENABLE_DEFINITION_LIST
-        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
-        | Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS;
+    let mut opts = Options::empty();
+    if extensions.contains(SyntaxExtensions::TABLES) {
+        opts |= Options::ENABLE_TABLES;
+    }
+    // An inline footnote is rewritten into an ordinary footnote reference and
+    // definition, so it needs footnote parsing whether or not the reader also
+    // asked for `[^label]` footnotes; without it the rewrite is left on the page
+    // as a literal `[^markdev-inline-N]`.
+    if extensions.intersects(SyntaxExtensions::FOOTNOTES | SyntaxExtensions::INLINE_FOOTNOTES) {
+        opts |= Options::ENABLE_FOOTNOTES;
+    }
+    if extensions.contains(SyntaxExtensions::STRIKETHROUGH) {
+        opts |= Options::ENABLE_STRIKETHROUGH;
+    }
+    if extensions.contains(SyntaxExtensions::TASKLISTS) {
+        opts |= Options::ENABLE_TASKLISTS;
+    }
+    if extensions.contains(SyntaxExtensions::MATH) {
+        opts |= Options::ENABLE_MATH;
+    }
+    if extensions.contains(SyntaxExtensions::GFM_ALERTS) {
+        opts |= Options::ENABLE_GFM;
+    }
+    if extensions.contains(SyntaxExtensions::DEFINITION_LISTS) {
+        opts |= Options::ENABLE_DEFINITION_LIST;
+    }
+    if extensions.contains(SyntaxExtensions::FRONTMATTER) {
+        opts |= Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
+            | Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS;
+    }
     if extensions.contains(SyntaxExtensions::WIKILINKS) {
         opts |= Options::ENABLE_WIKILINKS;
     }
@@ -308,6 +329,9 @@ pub fn parse_checked_with_extensions(
     // contents arrive as `Text` events but must not be scanned for `#tag` or
     // `==highlight==` — a `#` inside a code fence is code, not a tag.
     let mut verbatim: usize = 0;
+    // Depth of enclosing Markdown links. Link labels like `[#a169b67](url)`
+    // are link text, not Obsidian tags.
+    let mut link_depth: usize = 0;
     let mut tables = TableState::default();
     let mut event_count = 0usize;
 
@@ -320,6 +344,9 @@ pub fn parse_checked_with_extensions(
                 }
                 if is_verbatim_tag(&tag) {
                     verbatim += 1;
+                }
+                if matches!(tag, Tag::Link { .. }) {
+                    link_depth += 1;
                 }
                 let frame = open_frame(
                     &tag,
@@ -359,6 +386,9 @@ pub fn parse_checked_with_extensions(
             Event::End(end) => {
                 if is_verbatim_end(&end) {
                     verbatim = verbatim.saturating_sub(1);
+                }
+                if end == TagEnd::Link {
+                    link_depth = link_depth.saturating_sub(1);
                 }
                 if end == TagEnd::Table {
                     tables.close();
@@ -516,6 +546,7 @@ pub fn parse_checked_with_extensions(
                         &mut result,
                         &block_stack,
                         extensions,
+                        link_depth > 0,
                     )?;
                 }
                 cover(&mut stack, range);
@@ -540,7 +571,9 @@ pub fn parse_checked_with_extensions(
         }
     }
 
-    collect_delimited_math(source, &mapper, &mut result)?;
+    if extensions.contains(SyntaxExtensions::MATH) {
+        collect_delimited_math(source, &mapper, &mut result)?;
+    }
     collect_link_reference_definitions(source, &mapper, &mut result)?;
     collect_obsidian_extensions(source, &mapper, &mut result, extensions)?;
     if extensions.contains(SyntaxExtensions::HIGHLIGHTS) {
@@ -653,7 +686,9 @@ fn open_frame(
                     // Routed by kind so the editor never string-compares.
                     if lang.eq_ignore_ascii_case("mermaid") {
                         (BlockKind::MermaidBlock, info)
-                    } else if lang.eq_ignore_ascii_case("math") {
+                    } else if extensions.contains(SyntaxExtensions::MATH)
+                        && lang.eq_ignore_ascii_case("math")
+                    {
                         (BlockKind::MathBlock, info)
                     } else {
                         (BlockKind::CodeBlock, info)
@@ -936,10 +971,68 @@ pub fn inline_math_is_valid(source: &str, range: &Range<usize>) -> bool {
     {
         return false;
     }
+    // Shell / JS template interpolation (`${var}...$` or `${a} to ${b}`):
+    // a `{` right after the closer is the next `${...}`, and `${ident}` at
+    // the opener whose `}` is not followed by LaTeX `^` or `_` is variable
+    // expansion rather than math.
+    if bytes.get(range.end) == Some(&b'{') {
+        return false;
+    }
+    if bytes[opener + 1] == b'{' && is_template_interpolation(bytes, opener + 1, closer) {
+        return false;
+    }
+    // Regex end-of-line anchor followed by regex flags (`$/g`, `$/gi`, `$/gm`, ...).
+    if is_regex_flag_suffix(&bytes[range.end..]) {
+        return false;
+    }
     if crosses_link_destination(bytes, opener + 1..closer) {
         return false;
     }
     true
+}
+
+/// Whether `bytes[brace..closer]` starts with a shell/JS `${ident}` interpolation
+/// rather than a LaTeX grouped expression like `${x}^2$` or `${a + b}$`.
+fn is_template_interpolation(bytes: &[u8], brace: usize, closer: usize) -> bool {
+    let mut j = brace + 1;
+    while j < closer && bytes[j] != b'}' {
+        let b = bytes[j];
+        if !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b':')) {
+            return false;
+        }
+        j += 1;
+    }
+    if j == brace + 1 || j >= closer || bytes[j] != b'}' {
+        return false;
+    }
+    // In `${x}^2$` or `${x}_i$`, `}` is immediately followed by `^` or `_`.
+    // In `${distDir}/index.html ...`, `}` is followed by `/`, whitespace, or
+    // other prose before the closing `$`.
+    j + 1 < closer && !matches!(bytes[j + 1], b'^' | b'_')
+}
+
+/// Whether `after` starts with `/<flags>` where `<flags>` is one or more
+/// JavaScript/PCRE regex flag letters (`g`, `i`, `m`, `s`, `u`, `v`, `y`, `d`)
+/// ending at a non-word boundary.
+fn is_regex_flag_suffix(after: &[u8]) -> bool {
+    if after.first() != Some(&b'/') {
+        return false;
+    }
+    let mut i = 1;
+    while i < after.len()
+        && matches!(
+            after[i],
+            b'g' | b'i' | b'm' | b's' | b'u' | b'v' | b'y' | b'd'
+        )
+    {
+        i += 1;
+    }
+    if i == 1 {
+        return false;
+    }
+    after
+        .get(i)
+        .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
 }
 
 /// Whether a `$`/`$$` pair spans from a Markdown label into its destination.
@@ -1253,6 +1346,11 @@ fn collect_delimited_math(
     if !bytes.contains(&b'\\') {
         return Ok(());
     }
+    let has_display_close = bytes.windows(2).any(|w| w == b"\\]");
+    let has_inline_close = bytes.windows(2).any(|w| w == b"\\)");
+    if !has_display_close && !has_inline_close {
+        return Ok(());
+    }
     let occupied = occupied_byte_ranges(mapper, result);
     let mut innermost = InnermostCursor::new(result);
     let mut i = 0;
@@ -1276,6 +1374,8 @@ fn collect_delimited_math(
             &mut innermost,
             i,
             &mut added_block,
+            has_display_close,
+            has_inline_close,
         )?;
         i = if taken > i { taken } else { i + 1 };
     }
@@ -1285,6 +1385,7 @@ fn collect_delimited_math(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn take_delimited_math(
     source: &str,
     mapper: &Utf16Mapper,
@@ -1293,6 +1394,8 @@ fn take_delimited_math(
     innermost: &mut InnermostCursor,
     i: usize,
     added_block: &mut bool,
+    has_display_close: bool,
+    has_inline_close: bool,
 ) -> Result<usize, ParseError> {
     let bytes = source.as_bytes();
     // Longer openers first so `\\[` is not eaten as `\[` starting one later.
@@ -1303,6 +1406,9 @@ fn take_delimited_math(
         (b"\\(", b"\\)", false),
     ];
     for &(opener, closer, display) in &candidates {
+        if (display && !has_display_close) || (!display && !has_inline_close) {
+            continue;
+        }
         if !bytes[i..].starts_with(opener) {
             continue;
         }
@@ -2038,18 +2144,38 @@ fn scan_link_reference_definition(source: &str, start: usize) -> Option<usize> {
     i += 1;
     let label_start = i;
     let mut escaped = false;
+    let mut has_non_ws = false;
+    let mut label_chars = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
-        if b == b'\n' || b == b'\r' {
-            return None;
-        }
         if escaped {
+            if b == b'\n' || b == b'\r' {
+                // Backslash before newline is literal, not an escape of the newline.
+                escaped = false;
+                continue;
+            }
+            if !b.is_ascii_whitespace() {
+                has_non_ws = true;
+            }
             escaped = false;
-            i += 1;
+            label_chars += 1;
+            if label_chars > 999 {
+                return None;
+            }
+            // The escaped character may be several bytes long. `i` follows an
+            // ASCII backslash, so it is on a character boundary here; stepping
+            // one byte would leave it inside the character and the next
+            // `source[i..]` would panic.
+            i += source[i..].chars().next().map_or(1, char::len_utf8);
             continue;
         }
         if b == b'\\' {
             escaped = true;
+            has_non_ws = true;
+            label_chars += 1;
+            if label_chars > 999 {
+                return None;
+            }
             i += 1;
             continue;
         }
@@ -2059,9 +2185,32 @@ fn scan_link_reference_definition(source: &str, start: usize) -> Option<usize> {
         if b == b']' {
             break;
         }
-        i += 1;
+        if b == b'\n' || b == b'\r' {
+            let next = skip_one_newline(bytes, i);
+            let after_ws = skip_spaces(bytes, next);
+            if after_ws >= bytes.len() || bytes[after_ws] == b'\n' || bytes[after_ws] == b'\r' {
+                // Blank line inside link label is invalid per CommonMark §4.7.
+                return None;
+            }
+            label_chars += next - i;
+            if label_chars > 999 {
+                return None;
+            }
+            i = next;
+            continue;
+        }
+        if !b.is_ascii_whitespace() {
+            has_non_ws = true;
+        }
+        // Advance one UTF-8 scalar so `label_chars` counts characters, not bytes.
+        let ch_len = source[i..].chars().next().map_or(1, char::len_utf8);
+        label_chars += 1;
+        if label_chars > 999 {
+            return None;
+        }
+        i += ch_len;
     }
-    if i >= bytes.len() || bytes[i] != b']' || i == label_start {
+    if i >= bytes.len() || bytes[i] != b']' || i == label_start || !has_non_ws {
         return None;
     }
     i += 1;
@@ -2073,10 +2222,31 @@ fn scan_link_reference_definition(source: &str, start: usize) -> Option<usize> {
     if i >= bytes.len() || bytes[i] == b'\n' || bytes[i] == b'\r' {
         return None;
     }
-    // Destination: <...> or a run of non-space.
+    // Destination: <...> or a run of non-space/non-control with balanced parens.
     if bytes[i] == b'<' {
         i += 1;
-        while i < bytes.len() && bytes[i] != b'>' && bytes[i] != b'\n' {
+        let mut dest_escaped = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'\n' || b == b'\r' {
+                return None;
+            }
+            if dest_escaped {
+                dest_escaped = false;
+                i += 1;
+                continue;
+            }
+            if b == b'\\' {
+                dest_escaped = true;
+                i += 1;
+                continue;
+            }
+            if b == b'<' {
+                return None;
+            }
+            if b == b'>' {
+                break;
+            }
             i += 1;
         }
         if i >= bytes.len() || bytes[i] != b'>' {
@@ -2085,27 +2255,56 @@ fn scan_link_reference_definition(source: &str, start: usize) -> Option<usize> {
         i += 1;
     } else {
         let dest_start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+        let mut parens = 0usize;
+        let mut dest_escaped = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b.is_ascii_whitespace() || b.is_ascii_control() {
+                break;
+            }
+            if dest_escaped {
+                dest_escaped = false;
+                i += 1;
+                continue;
+            }
+            if b == b'\\' {
+                dest_escaped = true;
+                i += 1;
+                continue;
+            }
+            if b == b'(' {
+                parens += 1;
+            } else if b == b')' {
+                if parens == 0 {
+                    return None;
+                }
+                parens -= 1;
+            }
             i += 1;
         }
-        if i == dest_start {
+        if i == dest_start || parens != 0 {
             return None;
         }
     }
+    let dest_end = i;
     while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
         i += 1;
     }
-    if let Some(after_title) = scan_link_title(bytes, i) {
-        return finish_definition_line(bytes, after_title);
+    if i > dest_end {
+        if let Some(after_title) = scan_link_title(bytes, i) {
+            return finish_definition_line(bytes, after_title);
+        }
     }
-    // Optional title on the next line. If that line is not a title, the
-    // definition ended on the destination line — do not swallow the paragraph
-    // that follows.
+    // Optional title on the next line. If that line is not a valid title (or
+    // has trailing non-whitespace characters), the definition ended on the
+    // destination line — do not swallow the paragraph that follows.
     if i < bytes.len() && (bytes[i] == b'\n' || bytes[i] == b'\r') {
         let dest_line_end = skip_one_newline(bytes, i);
         let after = skip_spaces(bytes, dest_line_end);
         if let Some(after_title) = scan_link_title(bytes, after) {
-            return finish_definition_line(bytes, after_title);
+            if let Some(end) = finish_definition_line(bytes, after_title) {
+                return Some(end);
+            }
         }
         return Some(dest_line_end);
     }
@@ -2139,19 +2338,49 @@ fn scan_link_title(bytes: &[u8], mut i: usize) -> Option<usize> {
     if i >= bytes.len() {
         return None;
     }
-    let closer = match bytes[i] {
-        b'"' | b'\'' => bytes[i],
+    let opener = bytes[i];
+    let closer = match opener {
+        b'"' | b'\'' => opener,
         b'(' => b')',
         _ => return None,
     };
     i += 1;
-    while i < bytes.len() && bytes[i] != closer && bytes[i] != b'\n' && bytes[i] != b'\r' {
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            if b == b'\n' || b == b'\r' {
+                escaped = false;
+                continue;
+            }
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if b == closer {
+            return Some(skip_spaces(bytes, i + 1));
+        }
+        if opener == b'(' && b == b'(' {
+            return None;
+        }
+        if b == b'\n' || b == b'\r' {
+            let next = skip_one_newline(bytes, i);
+            let after_ws = skip_spaces(bytes, next);
+            if after_ws >= bytes.len() || bytes[after_ws] == b'\n' || bytes[after_ws] == b'\r' {
+                // Blank line inside link title is invalid per CommonMark §4.7.
+                return None;
+            }
+            i = next;
+            continue;
+        }
         i += 1;
     }
-    if i >= bytes.len() || bytes[i] != closer {
-        return None;
-    }
-    Some(skip_spaces(bytes, i + 1))
+    None
 }
 
 fn finish_definition_line(bytes: &[u8], i: usize) -> Option<usize> {
@@ -2244,9 +2473,9 @@ fn scan_text_extensions(
     result: &mut ParseAccumulator,
     block_stack: &[usize],
     extensions: SyntaxExtensions,
+    in_link: bool,
 ) -> Result<(), ParseError> {
     let text = &source[range.clone()];
-    let bytes = text.as_bytes();
     let base = range.start;
 
     // ==highlight==
@@ -2283,24 +2512,17 @@ fn scan_text_extensions(
         }
     }
 
-    // #tag — must start a word, and needs at least one non-digit so that
-    // "#1" reads as a number rather than a tag.
-    if extensions.contains(SyntaxExtensions::TAGS) {
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'#' && (i == 0 || is_boundary(bytes[i - 1])) {
-                let start = i + 1;
-                let mut j = start;
-                while j < bytes.len() && is_tag_byte(bytes[j]) {
-                    j += 1;
-                }
-                if j > start && text[start..j].bytes().any(|b| !b.is_ascii_digit()) {
-                    push_span(result, mapper, &(base + i..base + j), SpanKind::Tag, 0, 0)?;
-                    i = j;
-                    continue;
-                }
-            }
-            i += 1;
+    // #tag — unified onto `scan_tags`, skipping Markdown link labels.
+    if extensions.contains(SyntaxExtensions::TAGS) && !in_link {
+        for tag in scan_tags(text) {
+            push_span(
+                result,
+                mapper,
+                &(base + tag.start..base + tag.end),
+                SpanKind::Tag,
+                0,
+                0,
+            )?;
         }
     }
     Ok(())
@@ -2377,9 +2599,10 @@ fn highlight_is_valid(text: &str, open: usize, close: usize) -> bool {
 
 /// Byte ranges of `#tag` occurrences in `text`.
 ///
-/// Shared with the vault indexer so a tag means the same thing in the editor
-/// and in the tag browser. Two implementations would drift the moment either
-/// gained a rule.
+/// Shared with the parser, HTML renderer, and vault indexer so a tag means the
+/// same thing everywhere. A tag must contain at least one Unicode letter,
+/// must not end with `/`, and must not read as a lowercase hex commit SHA
+/// (`#a169b67`; see [`is_lowercase_hex_sha`]).
 pub fn scan_tags(text: &str) -> Vec<Range<usize>> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
@@ -2391,15 +2614,33 @@ pub fn scan_tags(text: &str) -> Vec<Range<usize>> {
             while j < bytes.len() && is_tag_byte(bytes[j]) {
                 j += 1;
             }
-            if j > start && text[start..j].bytes().any(|b| !b.is_ascii_digit()) {
-                out.push(i..j);
-                i = j;
-                continue;
+            if j > start {
+                let candidate = &text[start..j];
+                if !candidate.ends_with('/')
+                    && candidate.chars().any(char::is_alphabetic)
+                    && !is_lowercase_hex_sha(candidate)
+                {
+                    out.push(i..j);
+                    i = j;
+                    continue;
+                }
             }
         }
         i += 1;
     }
     out
+}
+
+/// A commit SHA as people paste it: seven or more lowercase hex characters
+/// with at least one digit among them. Requiring the digit is what keeps
+/// ordinary words spelled from a–f (`#defaced`, `#effaced`, `#acceded`)
+/// tags; a tag of nothing but digits is already refused for having no letter.
+fn is_lowercase_hex_sha(candidate: &str) -> bool {
+    candidate.len() >= 7
+        && candidate.bytes().any(|b| b.is_ascii_digit())
+        && candidate
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn is_boundary(b: u8) -> bool {
@@ -2743,8 +2984,16 @@ mod extension_tests {
         assert_eq!(count_span(&highlights, SpanKind::Highlight), 2);
         assert!(!has_span(&highlights, SpanKind::Tag));
 
-        let tasks = parse_checked_with_extensions(source, SyntaxExtensions::CUSTOM_TASKS).unwrap();
+        let tasks = parse_checked_with_extensions(
+            source,
+            SyntaxExtensions::TASKLISTS | SyntaxExtensions::CUSTOM_TASKS,
+        )
+        .unwrap();
         assert_eq!(count_span(&tasks, SpanKind::TaskMarker), 2);
+
+        let custom_tasks_only =
+            parse_checked_with_extensions(source, SyntaxExtensions::CUSTOM_TASKS).unwrap();
+        assert_eq!(count_span(&custom_tasks_only, SpanKind::TaskMarker), 1);
 
         let callouts =
             parse_checked_with_extensions(source, SyntaxExtensions::OBSIDIAN_CALLOUTS).unwrap();
@@ -2819,5 +3068,37 @@ Visible ==hi== #tag %%secret #hidden ==nope==%% ^blk
                 assert_eq!(count_span(&parsed, SpanKind::Tag), 2, "mask={mask}");
             }
         }
+    }
+
+    #[test]
+    fn scan_tags_rejects_trailing_slash_no_letters_and_hex_shas() {
+        assert!(scan_tags("xterm.js #5847/#5883").is_empty());
+        assert!(scan_tags("trailing #foo/ slash").is_empty());
+        assert!(scan_tags("commit #a169b67 and #deadbeef01").is_empty());
+        assert!(scan_tags("#123-456 #___ #///").is_empty());
+        let valid = scan_tags("keep #tag #nested/tag #2024/q1 #日本語 #facade");
+        assert_eq!(valid.len(), 5);
+    }
+
+    /// A commit SHA is refused as a tag only when it reads like one: seven or
+    /// more lowercase hex characters *with a digit among them*. A word spelled
+    /// entirely from a–f (`#defaced`, `#effaced`) is a word, and a tag.
+    #[test]
+    fn scan_tags_keeps_words_spelled_in_hex_letters() {
+        let text = "#defaced #effaced #accede #a169b67 #deadbeef01 #0a1b2c3d";
+        let found: Vec<&str> = scan_tags(text).into_iter().map(|r| &text[r]).collect();
+        assert_eq!(found, ["#defaced", "#effaced", "#accede"]);
+        let parsed =
+            parse_checked_with_extensions(text, SyntaxExtensions::obsidian_vault()).unwrap();
+        assert_eq!(count_span(&parsed, SpanKind::Tag), 3);
+    }
+
+    #[test]
+    fn parse_skips_tags_inside_markdown_link_labels() {
+        let src =
+            "See [#a169b67](https://example.com) and [#release](https://example.com) and #real.";
+        let parsed =
+            parse_checked_with_extensions(src, SyntaxExtensions::obsidian_vault()).unwrap();
+        assert_eq!(count_span(&parsed, SpanKind::Tag), 1);
     }
 }

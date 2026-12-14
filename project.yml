@@ -353,6 +353,42 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: dev.markdev.MarkDevKitTests
         GENERATE_INFOPLIST_FILE: true
 
+  # ---------------------------------------------------------------------
+  # Standalone Release benchmark runner.
+  #
+  # Deliberately NOT embedded in MarkDev.app or MarkDevQuickLook.appex:
+  # links shipping Release MarkDevKit and universal libmarkdev.a via the
+  # public API (no @testable import, no XCTest debug coupling).
+  #
+  # It depends on MarkDevKit alone. Listing SwiftMath and BeautifulMermaid
+  # here as well changes MarkDevKit's own Release link line: ElkSwift drops
+  # off it and MarkDevKit fails to link with an undefined
+  # `ElkSwift.version` (the same build-graph inconsistency CLAUDE.md records
+  # for ENABLE_TESTABILITY). Nor does it need `-lmarkdev`: it calls no C ABI
+  # directly, and MarkDevKit already links the Rust core.
+  # ---------------------------------------------------------------------
+  MarkDevBench:
+    type: tool
+    platform: macOS
+    sources:
+      - path: app/MarkDevBench
+    dependencies:
+      - target: MarkDevKit
+        embed: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.markdev.MarkDevBench
+        LD_RUNPATH_SEARCH_PATHS:
+          - $(inherited)
+          - "@executable_path"
+          - "@loader_path"
+        SKIP_INSTALL: true
+      configs:
+        debug:
+          LIBRARY_SEARCH_PATHS: $(SRCROOT)/core/target/debug
+        release:
+          LIBRARY_SEARCH_PATHS: $(SRCROOT)/core/target/release
+
 schemes:
   MarkDev:
     build:
@@ -364,3 +400,9 @@ schemes:
       config: Debug
       targets:
         - MarkDevKitTests
+  MarkDevBench:
+    build:
+      targets:
+        MarkDevBench: all
+    run:
+      config: Release

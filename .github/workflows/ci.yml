@@ -39,6 +39,41 @@ jobs:
         run: bash tools/ci/install-pinned-tools.sh just
       - name: Rust, performance, and release checks
         run: just ci-core
+      - name: Collect Rust Criterion and conformance snapshot
+        run: |
+          mkdir -p build/perf
+          python3 tools/perf/trend_store.py collect-rust \
+            --criterion-dir core/target/criterion \
+            --conformance-dir contracts/conformance \
+            --runner "${{ matrix.runner }}" \
+            --commit "${{ github.sha }}" \
+            --output "build/perf/rust-${{ matrix.runner }}.json"
+      - name: Compare against rolling 10-commit baseline window
+        run: |
+          perf_dir=""
+          if git fetch --depth=1 origin perf-data:refs/remotes/origin/perf-data 2>/dev/null; then
+            mkdir -p build/perf-data
+            git archive origin/perf-data | tar -x -C build/perf-data
+            perf_dir="--perf-data-dir build/perf-data"
+          fi
+          python3 tools/perf/trend_store.py compare \
+            --candidate "build/perf/rust-${{ matrix.runner }}.json" \
+            $perf_dir \
+            --baseline contracts/perf/baseline.json \
+            --window 10 \
+            --markdown-out "build/perf/rust-${{ matrix.runner }}-summary.md" \
+            --json-out "build/perf/rust-${{ matrix.runner }}-compare.json"
+          cat "build/perf/rust-${{ matrix.runner }}-summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload Rust benchmark and Criterion artifacts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: perf-rust-${{ matrix.runner }}
+          path: |
+            build/perf/rust-${{ matrix.runner }}.json
+            build/perf/rust-${{ matrix.runner }}-compare.json
+            build/perf/rust-${{ matrix.runner }}-summary.md
+            core/target/criterion
 
   # The app needs Xcode 27.0 (27A266a), which `just verify-toolchain` pins and
   # the macos-26 images do not carry. `xcode-27` does, as its default, and is
@@ -67,3 +102,88 @@ jobs:
         run: just test-app
       - name: Build Universal Release
         run: just build-release
+      - name: Run Release Swift Editor Benchmarks
+        run: just bench-app-release build/perf/swift-bench.json
+      - name: Collect Release Swift benchmark snapshot
+        run: |
+          python3 tools/perf/trend_store.py collect-swift \
+            --input build/perf/swift-bench.json \
+            --runner xcode-27 \
+            --commit "${{ github.sha }}" \
+            --output build/perf/swift-xcode-27.json
+      - name: Compare Release Swift benchmarks against rolling 10-commit window
+        run: |
+          perf_dir=""
+          if git fetch --depth=1 origin perf-data:refs/remotes/origin/perf-data 2>/dev/null; then
+            mkdir -p build/perf-data
+            git archive origin/perf-data | tar -x -C build/perf-data
+            perf_dir="--perf-data-dir build/perf-data"
+          fi
+          python3 tools/perf/trend_store.py compare \
+            --candidate build/perf/swift-xcode-27.json \
+            $perf_dir \
+            --baseline contracts/perf/baseline.json \
+            --window 10 \
+            --markdown-out build/perf/swift-xcode-27-summary.md \
+            --json-out build/perf/swift-xcode-27-compare.json
+          cat build/perf/swift-xcode-27-summary.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload Release Swift benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: perf-swift-xcode-27
+          path: |
+            build/perf/swift-bench.json
+            build/perf/swift-xcode-27.json
+            build/perf/swift-xcode-27-compare.json
+            build/perf/swift-xcode-27-summary.md
+
+  publish-perf-data:
+    name: Append Main Performance & Conformance Snapshots
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [rust-checks, macos-app]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Download benchmark snapshots
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: perf-*
+          path: build/downloaded-perf
+      - name: Append snapshots to perf-data branch
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')"
+          worktree_dir="$(mktemp -d)"
+          trap 'rm -rf "$worktree_dir"' EXIT
+
+          if git -c "http.extraheader=$auth_header" fetch --depth=1 origin perf-data:refs/remotes/origin/perf-data 2>/dev/null; then
+            git worktree add --detach "$worktree_dir" origin/perf-data
+          else
+            git worktree add --orphan -b perf-data "$worktree_dir"
+          fi
+
+          for snap in \
+            build/downloaded-perf/perf-rust-macos-26/rust-macos-26.json \
+            build/downloaded-perf/perf-rust-macos-26-intel/rust-macos-26-intel.json \
+            build/downloaded-perf/perf-swift-xcode-27/swift-xcode-27.json; do
+            if [ -f "$snap" ]; then
+              python3 tools/perf/trend_store.py append --perf-data-dir "$worktree_dir" --snapshot "$snap"
+            fi
+          done
+
+          cd "$worktree_dir"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add snapshots index.json dashboard/index.html
+          if ! git diff --cached --quiet; then
+            git commit -m "perf: append snapshots for ${{ github.sha }}"
+            git -c "http.extraheader=$auth_header" push origin HEAD:refs/heads/perf-data
+          fi

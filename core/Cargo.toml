@@ -11,6 +11,7 @@ members = [
     "crates/markdev-html",
     "crates/markdev-vault",
     "crates/markdev-sync",
+    "crates/markdev-corpus",
 ]
 # Every member, so a bare `cargo test` / `cargo clippy` in core/ — what the
 # justfile and CI run — still covers the module crates' own unit tests. With a
@@ -56,6 +57,8 @@ default = ["ffi", "highlight", "mathml", "mermaid"]
 ffi = ["dep:cbindgen"]
 # Gates tree-sitter highlighting, which lives in `markdev-highlight`.
 highlight = ["dep:markdev-highlight", "markdev-html/highlight"]
+# Opt-in pure-Rust syntect fallback for languages without a tree-sitter grammar.
+fallback-syntect = ["highlight", "markdev-highlight/fallback-syntect", "markdev-html/fallback-syntect"]
 # Typesets `$…$` / `$$…$$` as MathML in HTML export, so browsers draw real
 # math without script. Forwarded to `markdev-html`.
 mathml = ["markdev-html/mathml"]
@@ -77,11 +80,16 @@ serde_json.workspace = true
 cbindgen = { version = "0.29", optional = true }
 
 [dev-dependencies]
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
 proptest = "1"
 pulldown-cmark.workspace = true
 
 # These integration targets exercise optional APIs. Keep the default suite
 # intact while allowing parser-only and highlight-only embedding builds.
+[[test]]
+name = "conformance_ledger"
+required-features = ["mermaid"]
+
 [[test]]
 name = "highlight"
 required-features = ["highlight"]
@@ -101,6 +109,15 @@ required-features = ["ffi"]
 [[test]]
 name = "parser_limits"
 required-features = ["ffi"]
+
+[[test]]
+name = "export_performance"
+required-features = ["highlight", "mathml", "mermaid"]
+
+[[bench]]
+name = "pipeline_stages"
+harness = false
+required-features = ["highlight", "mermaid"]
 
 [profile.release]
 opt-level = 3

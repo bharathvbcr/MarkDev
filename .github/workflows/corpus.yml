@@ -1,0 +1,73 @@
+name: Cross-Repo Corpus Scan
+
+on:
+  schedule:
+    # Run daily at 06:00 UTC to catch parser, highlighter, or latency regressions
+    # across live MarkDev and GitPulse Markdown documentation.
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+    inputs:
+      gitpulse_ref:
+        description: "GitPulse commit SHA or ref to scan"
+        required: false
+        default: "0cbecaf59962430e44ab7f47fb831b8d2c5a460f"
+      max_latency_ratio:
+        description: "Maximum allowed total latency multiplier vs baseline (0 disables)"
+        required: false
+        default: "3.0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: corpus-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  corpus-scan:
+    name: MarkDev + GitPulse Corpus Scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout MarkDev
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          path: MarkDev
+          persist-credentials: false
+
+      - name: Checkout pinned GitPulse ref
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: bharathvbcr/GitPulse
+          ref: ${{ inputs.gitpulse_ref || '0cbecaf59962430e44ab7f47fb831b8d2c5a460f' }}
+          path: GitPulse
+          token: ${{ secrets.CORPUS_REPO_TOKEN || github.token }}
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master
+        with:
+          toolchain: 1.100.0
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          workspaces: MarkDev/core
+
+      - name: Run markdev-corpus against MarkDev and GitPulse
+        working-directory: MarkDev/core
+        run: |
+          cargo run --locked --release -p markdev-corpus --features fallback-syntect -- \
+            --root MarkDev="$GITHUB_WORKSPACE/MarkDev" \
+            --root GitPulse="$GITHUB_WORKSPACE/GitPulse" \
+            --baseline "$GITHUB_WORKSPACE/MarkDev/tools/corpus/baseline.json" \
+            --max-latency-ratio "${{ inputs.max_latency_ratio || '3.0' }}" \
+            --output "$GITHUB_WORKSPACE/corpus-report.json" \
+            --fail-on-errors
+
+      - name: Upload corpus JSON report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: corpus-report
+          path: corpus-report.json
+          if-no-files-found: warn

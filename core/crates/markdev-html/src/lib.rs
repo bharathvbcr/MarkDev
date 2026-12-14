@@ -387,7 +387,8 @@ fn prepare_source(source: &str, extensions: SyntaxExtensions) -> Prepared<'_> {
     let has_comment = extensions.contains(SyntaxExtensions::COMMENTS) && source.contains("%%");
     let has_inline_note =
         extensions.contains(SyntaxExtensions::INLINE_FOOTNOTES) && source.contains("^[");
-    let has_delimited_math = source.contains("\\(") || source.contains("\\[");
+    let has_delimited_math = extensions.contains(SyntaxExtensions::MATH)
+        && (source.contains("\\(") || source.contains("\\["));
     let has_highlight = extensions.contains(SyntaxExtensions::HIGHLIGHTS) && source.contains("==");
     let has_placeholder_chars = source.contains(PLACEHOLDERS);
     if !has_comment
@@ -1420,6 +1421,8 @@ struct ExportEvents<'a, 'c> {
     outline: Vec<FragmentHeading>,
     /// The text of the note's first frontmatter block.
     frontmatter: Option<String>,
+    /// Depth of enclosing Markdown links so link labels never become `#tag` pills.
+    in_link: usize,
 }
 
 impl<'a, 'c> ExportEvents<'a, 'c> {
@@ -1446,6 +1449,7 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
             skip: None,
             outline: Vec::new(),
             frontmatter: None,
+            in_link: 0,
         }
     }
 
@@ -1721,6 +1725,7 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                 title,
                 id,
             }) => {
+                self.in_link += 1;
                 let dest_url = if matches!(link_type, LinkType::WikiLink { .. }) {
                     CowStr::Boxed(self.wikilink_href(&dest_url).into_boxed_str())
                 } else {
@@ -1736,6 +1741,10 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                     title,
                     id,
                 }));
+            }
+            Event::End(TagEnd::Link) => {
+                self.in_link = self.in_link.saturating_sub(1);
+                self.pending.push_back(Event::End(TagEnd::Link));
             }
             Event::InlineMath(latex) => {
                 // The editor's currency rules decide, not pulldown's: `$5 and
@@ -1754,7 +1763,8 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                 }
             }
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(language)))
-                if language.trim().eq_ignore_ascii_case("math") =>
+                if self.context.extensions.contains(SyntaxExtensions::MATH)
+                    && language.trim().eq_ignore_ascii_case("math") =>
             {
                 let mut body: Vec<Event<'a>> = Vec::new();
                 let mut latex = String::new();
@@ -1983,16 +1993,21 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
         } else {
             (text, None)
         };
+        let allow_tags = extensions.contains(SyntaxExtensions::TAGS) && self.in_link == 0;
         let has_math = body.contains(MATH_OPEN);
         let has_highlight = extensions.contains(SyntaxExtensions::HIGHLIGHTS)
             && body.contains([MARK_OPEN, MARK_CLOSE]);
-        let has_tag = extensions.contains(SyntaxExtensions::TAGS)
-            && body.contains('#')
-            && !scan_tags(body).is_empty();
+        let has_tag = allow_tags && body.contains('#') && !scan_tags(body).is_empty();
         if !has_math && !has_highlight && !has_tag && block_id.is_none() {
             self.pending.push_back(Event::Text(value));
             return;
         }
+
+        let effective_ext = if allow_tags {
+            extensions
+        } else {
+            extensions - SyntaxExtensions::TAGS
+        };
 
         let mut pieces: Vec<Event<'a>> = Vec::new();
         let mut rest = body;
@@ -2005,7 +2020,7 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                 .parse::<usize>()
                 .ok()
                 .and_then(|index| self.math.get(index));
-            push_rich(&rest[..open], &mut pieces, extensions);
+            push_rich(&rest[..open], &mut pieces, effective_ext);
             match token {
                 Some(token) => pieces.push(Event::Html(CowStr::Boxed(
                     math_html(&token.latex, token.display).into_boxed_str(),
@@ -2016,7 +2031,7 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
             }
             rest = &after[close + MATH_CLOSE.len_utf8()..];
         }
-        push_rich(rest, &mut pieces, extensions);
+        push_rich(rest, &mut pieces, effective_ext);
         if let Some(id) = block_id {
             // Ids are `[A-Za-z0-9-]`, safe inside the attribute as written.
             pieces.push(Event::Html(CowStr::Boxed(
@@ -2260,28 +2275,34 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
             String::new()
         };
 
-        if obsidian::is_audio_target(destination) {
-            return format!(
-                "<audio class=\"media-embed\" controls src=\"{href}\"{withheld}{title_attr}></audio>"
-            );
-        }
-        if obsidian::is_video_target(destination) {
-            return format!(
-                "<video class=\"media-embed\" controls src=\"{href}\"{withheld}{size_attrs}{title_attr}></video>"
-            );
-        }
-        if destination
-            .to_ascii_lowercase()
-            .split('#')
-            .next()
-            .is_some_and(|d| d.ends_with(".pdf"))
+        if self
+            .context
+            .extensions
+            .contains(SyntaxExtensions::MEDIA_EMBEDS)
         {
-            let name = destination.rsplit('/').next().unwrap_or(destination);
-            let label = if alt_text.is_empty() { name } else { alt_text };
-            return format!(
-                "<a class=\"embed-link pdf-embed\" href=\"{href}\"{title_attr}>{}</a>",
-                escape_html(label)
-            );
+            if obsidian::is_audio_target(destination) {
+                return format!(
+                    "<audio class=\"media-embed\" controls src=\"{href}\"{withheld}{title_attr}></audio>"
+                );
+            }
+            if obsidian::is_video_target(destination) {
+                return format!(
+                    "<video class=\"media-embed\" controls src=\"{href}\"{withheld}{size_attrs}{title_attr}></video>"
+                );
+            }
+            if destination
+                .to_ascii_lowercase()
+                .split('#')
+                .next()
+                .is_some_and(|d| d.ends_with(".pdf"))
+            {
+                let name = destination.rsplit('/').next().unwrap_or(destination);
+                let label = if alt_text.is_empty() { name } else { alt_text };
+                return format!(
+                    "<a class=\"embed-link pdf-embed\" href=\"{href}\"{title_attr}>{}</a>",
+                    escape_html(label)
+                );
+            }
         }
 
         let src = found

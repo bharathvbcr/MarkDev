@@ -63,6 +63,9 @@ build-core-debug:
 test-core:
     cd core && cargo test --locked
 
+bench-core:
+    cd core && cargo bench --locked --bench pipeline_stages
+
 # Exercise every optional-library configuration used by embedding hosts.
 # Default ffi+highlight is covered by test-core; these cover the other three.
 test-core-features:
@@ -214,6 +217,14 @@ test-app $TEST_FILTER="": build-core-debug generate
     python3 tools/release/project_contract.py -v
     xcodebuild -project MarkDev.xcodeproj -scheme MarkDev -configuration Debug {{ locked_package_flags }} -skipPackagePluginValidation -derivedDataPath build/DerivedData/Debug test ${TEST_FILTER:+"-only-testing:$TEST_FILTER"}
 
+# Build and run the standalone Release Swift benchmark executable linked
+# against shipping Release MarkDevKit and universal libmarkdev.a.
+bench-app-release OUTPUT="build/perf/swift-bench.json": verify-toolchain build-core generate
+    python3 tools/release/project_contract.py -v
+    xcodebuild -project MarkDev.xcodeproj -scheme MarkDevBench -configuration Release {{ locked_package_flags }} -skipPackagePluginValidation -derivedDataPath build/DerivedData/Release build
+    mkdir -p "$(dirname "{{ OUTPUT }}")"
+    build/DerivedData/Release/Build/Products/Release/MarkDevBench --output "{{ OUTPUT }}"
+
 run: build
     open "$(xcodebuild -project MarkDev.xcodeproj -scheme MarkDev -configuration Debug {{ locked_package_flags }} -derivedDataPath build/DerivedData/Debug -showBuildSettings 2>/dev/null | awk -F' = ' '/ BUILT_PRODUCTS_DIR/ {print $2; exit}')/MarkDev.app"
 
@@ -302,7 +313,10 @@ check: check-site check-specs test-release fmt-check lint-core test
 
 # Run full CI suite locally (matches GitHub Actions CI workflow)
 ci-core: verify-core-toolchain check-site test-release fmt-check lint-core test-core test-core-features build-core
-    host_target=$(rustc -vV | awk -F': ' '/^host:/ {print $2}') && cd core && cargo test --locked --release --target "$host_target" --test performance
+    python3 tools/docs/sync_contracts.py --check
+    python3 -m unittest discover -s tools/perf -p 'test_*.py' -v
+    host_target=$(rustc -vV | awk -F': ' '/^host:/ {print $2}') && cd core && cargo test --locked --release --target "$host_target" --test performance --test export_performance -- --nocapture
+    cd core && cargo bench --locked --bench pipeline_stages
 
 verify-core-toolchain:
     #!/usr/bin/env zsh
@@ -392,7 +406,11 @@ check-site:
 check-specs:
     devcouncil spec validate --all --strict
 
+sync-docs:
+    python3 tools/docs/sync_contracts.py
+
 check-docs: check-site
+    python3 tools/docs/sync_contracts.py --check
     cd core && cargo test --locked --test docs_contract
 
 # Static preview: no build or package installation, loopback only.

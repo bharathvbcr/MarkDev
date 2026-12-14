@@ -4,7 +4,12 @@
 //! span counts: a grammar update legitimately changes how many spans a file
 //! produces, but `fn` must never stop being a keyword.
 
-use markdev::highlight::{highlight, highlight_bytes_checked, languages, supports, HighlightKind};
+use std::thread;
+
+use markdev::highlight::{
+    highlight, highlight_bytes_checked, highlight_checked, languages, supports, HighlightError,
+    HighlightKind, MAX_HIGHLIGHT_CODE_BYTES, MAX_HIGHLIGHT_LANGUAGE_BYTES,
+};
 
 /// The kind covering the first occurrence of `token` in `code`.
 fn kind_of(language: &str, code: &str, token: &str) -> Option<HighlightKind> {
@@ -46,6 +51,8 @@ fn the_expected_languages_are_available() {
         "css",
         "yaml",
         "bash",
+        "toml",
+        "markdown",
     ] {
         assert!(supports(language), "{language} should have a grammar");
     }
@@ -211,4 +218,210 @@ fn byte_spans_slice_utf8_directly_across_non_ascii() {
         .find(|span| span.kind == HighlightKind::Keyword)
         .expect("keyword span");
     assert_eq!(&code[kw.start..kw.end], "fn");
+}
+
+#[test]
+fn repeated_calls_and_language_switches_produce_identical_utf8_and_utf16_spans() {
+    let samples: &[(&str, &str)] = &[
+        ("rust", "// 🎉\nfn add(a: i32, b: i32) -> i32 { a + b }\n"),
+        ("swift", "let title = \"MarkDev ✨\"\nfunc render() {}\n"),
+        ("javascript", "const sum = (a, b) => a + b; // ok\n"),
+        ("typescript", "interface User { readonly id: number }\n"),
+        (
+            "tsx",
+            "export function Badge({ text }: { text: string }) { return <span>{text}</span>; }\n",
+        ),
+        (
+            "python",
+            "def greet(name: str) -> str:\n    return f\"hi {name}\"\n",
+        ),
+        ("go", "package main\nfunc main() { println(42) }\n"),
+        ("json", "{\"name\": \"markdev\", \"items\": [1, 2, true]}\n"),
+        ("html", "<div class=\"note\"><p>Hello</p></div>\n"),
+        ("css", "/* theme */\n.note { color: #333; }\n"),
+        ("yaml", "name: markdev\nenabled: true\ncount: 7\n"),
+        ("bash", "echo \"hello\" | grep -q hello\n"),
+    ];
+
+    let baseline_utf8: Vec<_> = samples
+        .iter()
+        .map(|(lang, code)| highlight_bytes_checked(lang, code).expect("utf-8 baseline"))
+        .collect();
+    let baseline_utf16: Vec<_> = samples
+        .iter()
+        .map(|(lang, code)| highlight_checked(lang, code).expect("utf-16 baseline"))
+        .collect();
+
+    // Repeat in reverse and interleaved order on the same thread to ensure
+    // thread-local Highlighter reuse never leaks grammar or parser state.
+    for round in 0..4 {
+        for index in 0..samples.len() {
+            let idx = if round % 2 == 0 {
+                samples.len() - 1 - index
+            } else {
+                index
+            };
+            let (lang, code) = samples[idx];
+            assert_eq!(
+                highlight_bytes_checked(lang, code).expect("repeated utf-8"),
+                baseline_utf8[idx],
+                "UTF-8 spans drifted for {lang} on round {round}"
+            );
+            assert_eq!(
+                highlight_checked(lang, code).expect("repeated utf-16"),
+                baseline_utf16[idx],
+                "UTF-16 spans drifted for {lang} on round {round}"
+            );
+        }
+    }
+}
+
+#[test]
+fn thread_local_highlighter_recovers_after_limit_errors() {
+    let rust_code = "// 🚀\nfn compute(n: usize) -> usize { n * 2 }\n";
+    let expected_utf8 = highlight_bytes_checked("rust", rust_code).expect("baseline utf-8");
+    let expected_utf16 = highlight_checked("rust", rust_code).expect("baseline utf-16");
+
+    let too_large = " ".repeat(MAX_HIGHLIGHT_CODE_BYTES + 1);
+    assert_eq!(
+        highlight_bytes_checked("rust", &too_large),
+        Err(HighlightError::CodeTooLarge)
+    );
+
+    let too_long_lang = "r".repeat(MAX_HIGHLIGHT_LANGUAGE_BYTES + 1);
+    assert_eq!(
+        highlight_bytes_checked(&too_long_lang, rust_code),
+        Err(HighlightError::LanguageTooLong)
+    );
+
+    assert_eq!(
+        highlight_bytes_checked("rust\0", rust_code),
+        Err(HighlightError::InteriorNul)
+    );
+
+    // Trigger an in-parser TooManySpans error so the cached Highlighter resets.
+    let mut too_many_spans = String::with_capacity(520_000);
+    too_many_spans.push('[');
+    for _ in 0..255_000 {
+        too_many_spans.push_str("1,");
+    }
+    too_many_spans.push_str("1]");
+    assert_eq!(
+        highlight_bytes_checked("json", &too_many_spans),
+        Err(HighlightError::TooManySpans)
+    );
+
+    assert_eq!(
+        highlight_bytes_checked("rust", rust_code).expect("recovered utf-8"),
+        expected_utf8
+    );
+    assert_eq!(
+        highlight_checked("rust", rust_code).expect("recovered utf-16"),
+        expected_utf16
+    );
+}
+
+#[test]
+fn concurrent_threads_produce_identical_utf8_and_utf16_spans() {
+    let samples: Vec<(&'static str, &'static str)> = vec![
+        ("rust", "// 🎉\nfn main() { let v = vec![1, 2, 3]; }\n"),
+        ("typescript", "const fn1 = (x: number): string => `${x}`;\n"),
+        (
+            "python",
+            "class Item:\n    def __init__(self, n):\n        self.n = n\n",
+        ),
+        ("swift", "struct Note { let title: String = \"Hi ✨\" }\n"),
+        ("json", "{\"ok\": true, \"values\": [10, 20, 30]}\n"),
+    ];
+
+    let expected_utf8: Vec<_> = samples
+        .iter()
+        .map(|(lang, code)| highlight_bytes_checked(lang, code).expect("expected utf-8"))
+        .collect();
+    let expected_utf16: Vec<_> = samples
+        .iter()
+        .map(|(lang, code)| highlight_checked(lang, code).expect("expected utf-16"))
+        .collect();
+
+    let handles: Vec<_> = (0..6)
+        .map(|worker| {
+            let samples = samples.clone();
+            let expected_utf8 = expected_utf8.clone();
+            let expected_utf16 = expected_utf16.clone();
+            thread::spawn(move || {
+                for iteration in 0..10 {
+                    let idx = (worker + iteration) % samples.len();
+                    let (lang, code) = samples[idx];
+                    assert_eq!(
+                        highlight_bytes_checked(lang, code).expect("thread utf-8"),
+                        expected_utf8[idx],
+                        "worker {worker} iteration {iteration} utf-8 mismatch for {lang}"
+                    );
+                    assert_eq!(
+                        highlight_checked(lang, code).expect("thread utf-16"),
+                        expected_utf16[idx],
+                        "worker {worker} iteration {iteration} utf-16 mismatch for {lang}"
+                    );
+                }
+            })
+        })
+        .collect();
+
+    for handle in handles {
+        handle.join().expect("highlight worker thread panicked");
+    }
+}
+
+#[test]
+fn toml_and_markdown_are_highlighted_with_tree_sitter() {
+    let toml = "[package]\nname = \"markdev\"\nversion = \"0.1.0\"\n# comment\nenabled = true\n";
+    assert_eq!(
+        kind_of("toml", toml, "# comment"),
+        Some(HighlightKind::Comment)
+    );
+    assert_eq!(
+        kind_of("toml", toml, "\"markdev\""),
+        Some(HighlightKind::String)
+    );
+    assert_eq!(kind_of("toml", toml, "true"), Some(HighlightKind::Constant));
+
+    let md = "# Heading\n\nA **bold** and `code` line.\n";
+    assert!(!highlight("markdown", md).is_empty());
+    assert!(!highlight("md", md).is_empty());
+    assert_eq!(
+        kind_of("markdown", "<!-- comment -->\n", "<!-- comment -->"),
+        Some(HighlightKind::Comment)
+    );
+}
+
+#[cfg(feature = "fallback-syntect")]
+#[test]
+fn fallback_syntect_highlights_non_treesitter_corpus_languages() {
+    let samples = [
+        (
+            "powershell",
+            "Get-ChildItem -Path . | Where-Object { $_.Length -gt 0 }\n",
+        ),
+        ("sql", "SELECT id, name FROM notes WHERE archived = 0;\n"),
+        (
+            "kotlin",
+            "fun main() {\n    val x = 42\n    println(x)\n}\n",
+        ),
+        (
+            "nix",
+            "{ pkgs ? import <nixpkgs> {} }: pkgs.mkShell { buildInputs = [ pkgs.rustc ]; }\n",
+        ),
+        ("scheme", "(define (square x) (* x x))\n"),
+    ];
+    for (lang, code) in samples {
+        assert!(
+            supports(lang),
+            "{lang} should be supported with fallback-syntect"
+        );
+        let spans = highlight_bytes_checked(lang, code).expect("valid highlight");
+        assert!(
+            !spans.is_empty(),
+            "{lang} should produce non-empty highlight spans"
+        );
+    }
 }

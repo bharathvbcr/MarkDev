@@ -1,0 +1,611 @@
+//! Export-stage performance gates.
+//!
+//! Covers the rendering stages beyond `markdev::parse_checked`:
+//! - `markdev-html` (`render_document` and `render_fragment`) on 10k mixed,
+//!   10k code-heavy, 10k math-heavy, and 20-diagram Mermaid documents.
+//! - `markdev-highlight` (100 blocks across 11 languages in UTF-8 and UTF-16,
+//!   plus 1k-to-4k Rust linear scaling).
+//! - MathML (`pulldown-latex`) typesetting through `markdev-html`.
+//! - All six `markdev-html::mermaid` diagram kinds near `MAX_NODES` (128) and
+//!   `MAX_EDGES` (256).
+//!
+//! Run in release mode to enforce the shipping budgets from
+//! `core/tests/perf_baselines.json`:
+//!
+//! ```sh
+//! cargo test --locked --release --test export_performance -- --nocapture
+//! ```
+
+use std::collections::BTreeMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
+
+use markdev::highlight::{highlight_bytes_checked, highlight_checked};
+use markdev::html::mermaid::{render_mermaid_svg, DiagramKind};
+use markdev::html::{render_document, render_fragment, ExportOptions};
+use serde::Deserialize;
+
+#[derive(Debug, Deserialize)]
+struct PerfBaselines {
+    scaling_ratio_release_max: f64,
+    scaling_ratio_debug_max: f64,
+    benchmarks: BTreeMap<String, BenchmarkBudget>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BenchmarkBudget {
+    baseline_ms: f64,
+    release_budget_ms: f64,
+    debug_budget_ms: f64,
+}
+
+fn baselines() -> &'static PerfBaselines {
+    static BASELINES: OnceLock<PerfBaselines> = OnceLock::new();
+    BASELINES.get_or_init(|| {
+        serde_json::from_str(include_str!("perf_baselines.json"))
+            .expect("core/tests/perf_baselines.json must be valid JSON")
+    })
+}
+
+/// Serializes timed benchmark sections so parallel `cargo test` threads do not
+/// contend for CPU cores and distort wall-clock samples.
+static BENCH_LOCK: Mutex<()> = Mutex::new(());
+
+/// The fastest and slowest of a set of timed runs, in milliseconds.
+#[derive(Debug, Clone, Copy)]
+struct Timing {
+    fastest: f64,
+    worst: f64,
+}
+
+/// Times `iterations` runs of `body` after one warm-up.
+///
+/// Gates assert `fastest`: contention is one-directional — a second build
+/// saturating the cores can only make a sample slower — so the fastest run is
+/// the closest estimate of what the code costs. `worst` is printed alongside
+/// it, because a wide spread on a quiet machine is a finding, not noise.
+fn time_millis(iterations: usize, mut body: impl FnMut()) -> Timing {
+    let _guard = BENCH_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // One warm-up run initializes static grammar tables and thread-local state
+    // so cold-start cost does not skew the sample set.
+    body();
+    let mut samples: Vec<f64> = Vec::with_capacity(iterations);
+    for _ in 0..iterations {
+        let start = Instant::now();
+        body();
+        samples.push(start.elapsed().as_secs_f64() * 1000.0);
+    }
+    samples.sort_by(|a, b| a.partial_cmp(b).expect("no NaN timings"));
+    Timing {
+        fastest: samples[0],
+        worst: samples[samples.len() - 1],
+    }
+}
+
+fn sample_count() -> usize {
+    if cfg!(debug_assertions) {
+        1
+    } else {
+        7
+    }
+}
+
+fn assert_stage_budget(name: &str, body: impl FnMut()) -> f64 {
+    let budget = baselines()
+        .benchmarks
+        .get(name)
+        .unwrap_or_else(|| panic!("missing baseline entry {name:?} in perf_baselines.json"));
+    let Timing { fastest, worst } = time_millis(sample_count(), body);
+    let ceiling = if cfg!(debug_assertions) {
+        budget.debug_budget_ms
+    } else {
+        budget.release_budget_ms
+    };
+    println!(
+        "[export-perf] {name}: fastest {fastest:.3}ms, worst {worst:.3}ms (baseline: {:.3}ms, ceiling: {ceiling:.1}ms)",
+        budget.baseline_ms
+    );
+    assert!(
+        fastest < ceiling,
+        "{name} took {fastest:.3}ms at its fastest (worst {worst:.3}ms), exceeding {} budget of {ceiling:.1}ms (baseline {:.3}ms)",
+        if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        },
+        budget.baseline_ms
+    );
+    fastest
+}
+
+fn mixed_document(lines: usize) -> String {
+    let mut out: Vec<String> = Vec::with_capacity(lines);
+    let mut i = 0usize;
+    while out.len() < lines {
+        out.push(format!("## Section {i}"));
+        out.push(String::new());
+        out.push(format!(
+            "Body with **bold**, *italic*, `code`, $x_{i}^2 + y_{i}^2$, and [[Wiki Link {i}]]."
+        ));
+        out.push(format!(
+            "Tagged #section{i} and ==highlighted== for good measure."
+        ));
+        out.push(String::new());
+        out.push(format!("- [ ] task {i}"));
+        out.push(format!("- item with [a link](https://example.com/{i})"));
+        out.push(String::new());
+        out.push("```rust".to_string());
+        out.push(format!("fn item_{i}(n: usize) -> usize {{ n + {i} }}"));
+        out.push("```".to_string());
+        out.push(String::new());
+        out.push("> [!NOTE]".to_string());
+        out.push(format!("> A callout in section {i}."));
+        out.push(String::new());
+        i += 1;
+    }
+    out.truncate(lines);
+    out.join("\n")
+}
+
+fn code_heavy_document(lines: usize) -> String {
+    let languages = [
+        ("rust", "fn compute(x: i32) -> i32 { let y = x * 2; y + 1 }"),
+        (
+            "swift",
+            "func compute(_ x: Int) -> Int { let y = x * 2; return y + 1 }",
+        ),
+        (
+            "javascript",
+            "export function compute(x) { const y = x * 2; return y + 1; }",
+        ),
+        (
+            "typescript",
+            "export function compute(x: number): number { return x * 2 + 1; }",
+        ),
+        (
+            "python",
+            "def compute(x: int) -> int:\n    return x * 2 + 1",
+        ),
+        ("go", "func compute(x int) int { y := x * 2; return y + 1 }"),
+        ("json", "{\"compute\": true, \"factor\": 2, \"offset\": 1}"),
+        (
+            "html",
+            "<section class=\"code\"><span>compute</span></section>",
+        ),
+        ("css", ".code { color: #222; background: #fff; }"),
+        ("yaml", "name: compute\nfactor: 2\nenabled: true"),
+        ("bash", "compute() { echo $(( $1 * 2 + 1 )); }"),
+    ];
+    let mut out: Vec<String> = Vec::with_capacity(lines);
+    let mut i = 0usize;
+    while out.len() < lines {
+        let (lang, body) = languages[i % languages.len()];
+        out.push(format!("### Snippet {i} ({lang})"));
+        out.push(format!("```{lang}"));
+        for line in body.lines() {
+            out.push(line.to_string());
+        }
+        out.push("```".to_string());
+        out.push(String::new());
+        i += 1;
+    }
+    out.truncate(lines);
+    out.join("\n")
+}
+
+fn math_heavy_document(lines: usize) -> String {
+    let mut out: Vec<String> = Vec::with_capacity(lines);
+    let mut i = 0usize;
+    while out.len() < lines {
+        out.push(format!("### Formula {i}"));
+        out.push(format!(
+            "Inline identity $\\alpha_{i} + \\beta_{i} = \\frac{{{i}}}{{n + 1}}$ and $\\sqrt{{x^2 + {i}}}$."
+        ));
+        out.push(String::new());
+        out.push("$$".to_string());
+        out.push(format!(
+            "\\sum_{{k=1}}^{{n}} \\frac{{k^{{2}} + {i}}}{{k!}} = \\int_{{0}}^{{1}} x^{{{}}} \\, dx",
+            i % 9 + 1
+        ));
+        out.push("$$".to_string());
+        out.push(String::new());
+        i += 1;
+    }
+    out.truncate(lines);
+    out.join("\n")
+}
+
+fn twenty_mermaid_diagrams_document() -> String {
+    let samples = [
+        "flowchart TD\n  A[Start] --> B{Valid?}\n  B -->|Yes| C[Export]\n  B -->|No| D[Fallback]\n  C --> E[Done]",
+        "sequenceDiagram\n  participant Author\n  participant Core\n  participant Export\n  Author->>Core: Edit Markdown\n  Core->>Export: Render HTML\n  Export-->>Author: Static Document",
+        "classDiagram\n  class Document {\n    +String title\n    +render()\n  }\n  class Fragment {\n    +String html\n  }\n  Document --> Fragment : produces",
+        "stateDiagram-v2\n  [*] --> Idle\n  Idle --> Parsing : edit\n  Parsing --> Rendered : ok\n  Rendered --> [*]",
+        "erDiagram\n  NOTE ||--o{ TAG : carries\n  NOTE ||--o{ LINK : references\n  NOTE {\n    string id PK\n    string title\n  }",
+        "gantt\n  title Export Pipeline\n  dateFormat YYYY-MM-DD\n  section Core\n  Parse :done, p1, 2026-01-01, 2d\n  Render :active, r1, after p1, 3d",
+    ];
+    let mut out = String::new();
+    for i in 0..20 {
+        out.push_str(&format!("## Diagram {i}\n\n```mermaid\n"));
+        out.push_str(samples[i % samples.len()]);
+        out.push_str("\n```\n\n");
+    }
+    out
+}
+
+fn highlight_100_blocks() -> Vec<(&'static str, String)> {
+    let templates: &[(&'static str, &'static str)] = &[
+        (
+            "rust",
+            "// block\npub fn fib(n: u64) -> u64 {\n    match n {\n        0 | 1 => n,\n        _ => fib(n - 1) + fib(n - 2),\n    }\n}\n",
+        ),
+        (
+            "swift",
+            "// block\nstruct EditorState {\n    let title: String = \"MarkDev ✨\"\n    var lines: Int = 42\n}\n",
+        ),
+        (
+            "javascript",
+            "// block\nexport const format = (items) => items.map((x, i) => `${i}: ${x}`).join(', ');\n",
+        ),
+        (
+            "typescript",
+            "export interface RenderResult {\n    readonly html: string;\n    readonly count: number;\n}\n",
+        ),
+        (
+            "python",
+            "def normalize(values: list[int]) -> list[float]:\n    total = sum(values) or 1\n    return [v / total for v in values]\n",
+        ),
+        (
+            "go",
+            "package main\nfunc sum(xs []int) int {\n    total := 0\n    for _, x := range xs {\n        total += x\n    }\n    return total\n}\n",
+        ),
+        (
+            "json",
+            "{\n  \"name\": \"markdev\",\n  \"version\": 1,\n  \"features\": [\"highlight\", \"mathml\", \"mermaid\"],\n  \"safe\": true\n}\n",
+        ),
+        (
+            "html",
+            "<article class=\"note\" data-id=\"42\">\n  <h1>Title</h1>\n  <p>Body with <strong>bold</strong> text.</p>\n</article>\n",
+        ),
+        (
+            "css",
+            "/* stylesheet */\n.note pre > code {\n  font-family: monospace;\n  color: #1f2937;\n}\n",
+        ),
+        (
+            "yaml",
+            "project: markdev\nversion: 1\nfeatures:\n  - highlight\n  - mathml\n  - mermaid\nenabled: true\n",
+        ),
+        (
+            "bash",
+            "#!/usr/bin/env bash\nset -euo pipefail\nfor file in *.md; do\n  echo \"processing $file\"\ndone\n",
+        ),
+    ];
+
+    (0..100)
+        .map(|i| {
+            let (lang, body) = templates[i % templates.len()];
+            (lang, format!("{body}// block {i}\n"))
+        })
+        .collect()
+}
+
+fn rust_source_lines(lines: usize) -> String {
+    let mut out = Vec::with_capacity(lines);
+    let mut i = 0usize;
+    while out.len() < lines {
+        out.push(format!("/// Helper function {i}."));
+        out.push(format!(
+            "pub fn compute_{i}(input: &[u64], scale: u64) -> u64 {{"
+        ));
+        out.push(format!("    let mut acc: u64 = {i};"));
+        out.push("    for &value in input {".to_string());
+        out.push("        acc = acc.wrapping_add(value.wrapping_mul(scale));".to_string());
+        out.push("    }".to_string());
+        out.push("    acc".to_string());
+        out.push("}".to_string());
+        i += 1;
+    }
+    out.truncate(lines);
+    out.join("\n")
+}
+
+fn mathml_batch_markdown() -> String {
+    let formulas = [
+        r"$E = mc^2$",
+        r"$\int_{-\infty}^{\infty} e^{-x^2}\,dx = \sqrt{\pi}$",
+        r"$\sum_{n=1}^{\infty} \frac{1}{n^2} = \frac{\pi^2}{6}$",
+        r"$$\begin{pmatrix} a & b \\ c & d \end{pmatrix} \begin{pmatrix} x \\ y \end{pmatrix} = \begin{pmatrix} ax + by \\ cx + dy \end{pmatrix}$$",
+        r"$$\frac{\partial u}{\partial t} = \alpha \nabla^2 u + f(x, t)$$",
+    ];
+    let mut out = String::new();
+    for i in 0..400 {
+        out.push_str(formulas[i % formulas.len()]);
+        out.push_str("\n\n");
+    }
+    out
+}
+
+fn large_flowchart_near_limits() -> String {
+    // 120 nodes (limit 128) and 237 edges (limit 256).
+    let mut src = String::from("flowchart TD\n");
+    for i in 0..120 {
+        src.push_str(&format!("  N{i}[Node {i}]\n"));
+    }
+    for i in 0..119 {
+        src.push_str(&format!("  N{i} --> N{}\n", i + 1));
+    }
+    for i in 0..118 {
+        src.push_str(&format!("  N{i} --> N{}\n", i + 2));
+    }
+    src
+}
+
+fn large_sequence_near_limits() -> String {
+    // 120 participants (limit 128) and 240 messages (limit 256).
+    let mut src = String::from("sequenceDiagram\n");
+    for i in 0..120 {
+        src.push_str(&format!("  participant P{i}\n"));
+    }
+    for i in 0..240 {
+        let from = i % 120;
+        let to = (i + 1) % 120;
+        src.push_str(&format!("  P{from}->>P{to}: msg {i}\n"));
+    }
+    src
+}
+
+fn large_class_near_limits() -> String {
+    // 120 classes (limit 128) and 237 relationships (limit 256).
+    let mut src = String::from("classDiagram\n");
+    for i in 0..120 {
+        src.push_str(&format!("  class C{i}\n"));
+    }
+    for i in 0..119 {
+        src.push_str(&format!("  C{i} --> C{}\n", i + 1));
+    }
+    for i in 0..118 {
+        src.push_str(&format!("  C{i} <|-- C{}\n", i + 2));
+    }
+    src
+}
+
+fn large_state_near_limits() -> String {
+    // 120 named states + [*] (limit 128) and 238 transitions (limit 256).
+    let mut src = String::from("stateDiagram-v2\n  [*] --> S0\n");
+    for i in 0..119 {
+        src.push_str(&format!("  S{i} --> S{}\n", i + 1));
+    }
+    for i in 0..117 {
+        src.push_str(&format!("  S{i} --> S{}\n", i + 2));
+    }
+    src.push_str("  S119 --> [*]\n");
+    src
+}
+
+fn large_er_near_limits() -> String {
+    // 120 entities (limit 128) and 237 relationships (limit 256).
+    let mut src = String::from("erDiagram\n");
+    for i in 0..119 {
+        src.push_str(&format!("  E{i} ||--o{{ E{} : link_{i}\n", i + 1));
+    }
+    for i in 0..118 {
+        src.push_str(&format!("  E{i} }}o--|| E{} : ref_{i}\n", i + 2));
+    }
+    src
+}
+
+fn large_gantt_near_limits() -> String {
+    // 120 tasks (limit 128) across 6 sections.
+    let mut src = String::from("gantt\n  title Large Release Schedule\n  dateFormat YYYY-MM-DD\n");
+    for i in 0..120 {
+        if i % 20 == 0 {
+            src.push_str(&format!("  section Phase {}\n", i / 20 + 1));
+        }
+        if i == 0 {
+            src.push_str("  Task 0 :t0, 2026-01-01, 2d\n");
+        } else {
+            src.push_str(&format!("  Task {i} :t{i}, after t{}, 2d\n", i - 1));
+        }
+    }
+    src
+}
+
+#[test]
+fn html_export_10k_mixed_document_and_fragment_within_budget() {
+    let source = mixed_document(10_000);
+    let options = ExportOptions::default();
+
+    assert_stage_budget("html_render_document_10k_mixed", || {
+        let html = render_document(&source, "Mixed 10k").expect("mixed document export");
+        assert!(html.contains("<span class=\"hl-"));
+        assert!(html.contains("<math"));
+    });
+
+    assert_stage_budget("html_render_fragment_10k_mixed", || {
+        let fragment = render_fragment(&source, &options).expect("mixed fragment export");
+        assert!(!fragment.headings.is_empty());
+        assert!(fragment.html.contains("<span class=\"hl-"));
+    });
+}
+
+#[test]
+fn html_export_10k_code_heavy_document_and_fragment_within_budget() {
+    let source = code_heavy_document(10_000);
+    let options = ExportOptions::default();
+
+    assert_stage_budget("html_render_document_10k_code_heavy", || {
+        let html = render_document(&source, "Code Heavy 10k").expect("code-heavy document export");
+        assert!(html.contains("<span class=\"hl-keyword\">"));
+    });
+
+    assert_stage_budget("html_render_fragment_10k_code_heavy", || {
+        let fragment = render_fragment(&source, &options).expect("code-heavy fragment export");
+        assert!(fragment.html.contains("<span class=\"hl-keyword\">"));
+    });
+}
+
+#[test]
+fn html_export_10k_math_heavy_document_and_fragment_within_budget() {
+    let source = math_heavy_document(10_000);
+    let options = ExportOptions::default();
+
+    assert_stage_budget("html_render_document_10k_math_heavy", || {
+        let html = render_document(&source, "Math Heavy 10k").expect("math-heavy document export");
+        assert!(html.contains("<math"));
+    });
+
+    assert_stage_budget("html_render_fragment_10k_math_heavy", || {
+        let fragment = render_fragment(&source, &options).expect("math-heavy fragment export");
+        assert!(fragment.html.contains("<math"));
+    });
+}
+
+#[test]
+fn html_export_20_mermaid_diagrams_document_and_fragment_within_budget() {
+    let source = twenty_mermaid_diagrams_document();
+    let options = ExportOptions::default();
+
+    assert_stage_budget("html_render_document_20_mermaid", || {
+        let html = render_document(&source, "Mermaid 20").expect("mermaid document export");
+        assert_eq!(html.matches("class=\"mermaid-diagram\"").count(), 20);
+    });
+
+    assert_stage_budget("html_render_fragment_20_mermaid", || {
+        let fragment = render_fragment(&source, &options).expect("mermaid fragment export");
+        assert_eq!(
+            fragment.html.matches("class=\"mermaid-diagram\"").count(),
+            20
+        );
+    });
+}
+
+#[test]
+fn highlight_100_blocks_across_11_languages_utf8_and_utf16_within_budget() {
+    let blocks = highlight_100_blocks();
+
+    assert_stage_budget("highlight_100_blocks_11_langs_utf8", || {
+        let mut total_spans = 0usize;
+        for (lang, code) in &blocks {
+            let spans = highlight_bytes_checked(lang, code).expect("utf-8 highlight");
+            total_spans += spans.len();
+        }
+        assert!(total_spans > 500);
+    });
+
+    assert_stage_budget("highlight_100_blocks_11_langs_utf16", || {
+        let mut total_spans = 0usize;
+        for (lang, code) in &blocks {
+            let spans = highlight_checked(lang, code).expect("utf-16 highlight");
+            total_spans += spans.len();
+        }
+        assert!(total_spans > 500);
+    });
+}
+
+#[test]
+fn highlight_rust_1k_to_4k_lines_scales_linearly() {
+    let small = rust_source_lines(1_000);
+    let large = rust_source_lines(4_000);
+
+    let t_small = assert_stage_budget("highlight_rust_1k_lines", || {
+        let spans = highlight_bytes_checked("rust", &small).expect("1k rust highlight");
+        assert!(!spans.is_empty());
+    });
+
+    let t_large = assert_stage_budget("highlight_rust_4k_lines", || {
+        let spans = highlight_bytes_checked("rust", &large).expect("4k rust highlight");
+        assert!(!spans.is_empty());
+    });
+
+    let ratio = t_large / t_small.max(0.0001);
+    let ceiling = if cfg!(debug_assertions) {
+        baselines().scaling_ratio_debug_max
+    } else {
+        baselines().scaling_ratio_release_max
+    };
+    println!(
+        "[export-perf] highlight_rust_1k_to_4k_scaling: {ratio:.2}x ({t_small:.3}ms -> {t_large:.3}ms, ceiling: {ceiling:.1}x)"
+    );
+    assert!(
+        ratio < ceiling,
+        "4x Rust highlight input cost {ratio:.2}x time ({t_small:.3}ms -> {t_large:.3}ms), exceeding {ceiling:.1}x"
+    );
+}
+
+#[test]
+fn mathml_pulldown_latex_batch_within_budget() {
+    let source = mathml_batch_markdown();
+    let options = ExportOptions::default();
+
+    assert_stage_budget("mathml_pulldown_latex_batch", || {
+        let fragment = render_fragment(&source, &options).expect("mathml batch");
+        assert!(fragment.html.matches("<math").count() >= 400);
+    });
+}
+
+#[test]
+fn mermaid_all_six_diagram_kinds_near_limits_within_budget() {
+    let cases: &[(&str, DiagramKind, String)] = &[
+        (
+            "mermaid_flowchart_near_limits",
+            DiagramKind::Flowchart,
+            large_flowchart_near_limits(),
+        ),
+        (
+            "mermaid_sequence_near_limits",
+            DiagramKind::Sequence,
+            large_sequence_near_limits(),
+        ),
+        (
+            "mermaid_class_near_limits",
+            DiagramKind::Class,
+            large_class_near_limits(),
+        ),
+        (
+            "mermaid_state_near_limits",
+            DiagramKind::State,
+            large_state_near_limits(),
+        ),
+        (
+            "mermaid_er_near_limits",
+            DiagramKind::Er,
+            large_er_near_limits(),
+        ),
+        (
+            "mermaid_gantt_near_limits",
+            DiagramKind::Gantt,
+            large_gantt_near_limits(),
+        ),
+    ];
+
+    for (name, expected_kind, source) in cases {
+        assert_stage_budget(name, || {
+            let (kind, svg) =
+                render_mermaid_svg(source).unwrap_or_else(|err| panic!("{name} failed: {err}"));
+            assert_eq!(kind, *expected_kind);
+            assert!(svg.starts_with("<svg "));
+        });
+    }
+}
+
+/// Contention only ever makes a sample slower, so the fastest of N is the
+/// closest estimate of what the code costs; a median of N reports whatever
+/// else the machine happened to be doing. One fast sample among slow ones
+/// must therefore be the figure a gate asserts.
+#[test]
+fn gate_figure_is_the_fastest_sample() {
+    let delays = [0u64, 40, 2, 40];
+    let mut call = 0usize;
+    let timing = time_millis(3, || {
+        std::thread::sleep(std::time::Duration::from_millis(delays[call]));
+        call += 1;
+    });
+    assert!(
+        timing.fastest < 20.0,
+        "gate asserted {:.3}ms, not the fastest sample",
+        timing.fastest
+    );
+    assert!(timing.worst >= 40.0, "worst sample lost: {timing:?}");
+}

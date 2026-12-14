@@ -149,6 +149,9 @@ fn each_individual_flag_toggles_only_its_target_construct() {
     // INLINE_FOOTNOTES
     let footnotes = render_with_extensions(sample, SyntaxExtensions::INLINE_FOOTNOTES);
     assert!(footnotes.contains("markdev-inline-1"), "{footnotes}");
+    // The rewrite must land as a footnote, not as its own spelling.
+    assert!(!footnotes.contains("[^markdev-inline-"), "{footnotes}");
+    assert!(footnotes.contains("footnote-reference"), "{footnotes}");
     assert!(!footnotes.contains("^[foot]"), "{footnotes}");
     assert!(footnotes.contains("%%hidden%%"), "{footnotes}");
 
@@ -348,4 +351,91 @@ fn auto_detect_vault_checks_only_configured_vault_root_without_climbing() {
     .unwrap()
     .html;
     assert!(no_access.contains("%%comment%%"), "{no_access}");
+}
+
+#[test]
+fn math_flag_gates_inline_display_and_delimited_math() {
+    use markdev::md::options_for;
+    use pulldown_cmark::Options;
+
+    assert!(
+        !options_for(SyntaxExtensions::strict_gfm()).contains(Options::ENABLE_MATH),
+        "strict_gfm() must omit Options::ENABLE_MATH"
+    );
+    assert!(
+        options_for(SyntaxExtensions::obsidian_vault()).contains(Options::ENABLE_MATH),
+        "obsidian_vault() must enable Options::ENABLE_MATH"
+    );
+    assert!(
+        options_for(SyntaxExtensions::MATH).contains(Options::ENABLE_MATH),
+        "SyntaxExtensions::MATH must enable Options::ENABLE_MATH"
+    );
+
+    let source = "Inline $x + 1$ and \\(y + 2\\) and $$z^2$$ and \\[w^2\\].\n";
+    let gfm_html = render_with_extensions(source, SyntaxExtensions::strict_gfm());
+    assert!(!gfm_html.contains("class=\"math"), "{gfm_html}");
+    assert!(gfm_html.contains("$x + 1$"), "{gfm_html}");
+
+    let math_html = render_with_extensions(source, SyntaxExtensions::MATH);
+    assert!(math_html.contains("class=\"math"), "{math_html}");
+}
+
+#[test]
+fn tags_reject_issue_pairs_hex_shas_and_link_labels_in_obsidian_mode() {
+    let source = "\
+- WebGL atlas corruption (xterm.js #5847/#5883, not transparency).
+- Added async support on commit [#a169b67](https://github.com/tauri-apps/tauri/commit/a169b67).
+- Linked tag [#not-a-tag](https://example.com) vs real #valid/tag and #日本語.
+";
+    let html = render_with_extensions(source, SyntaxExtensions::obsidian_vault());
+    assert!(
+        !html.contains("<span class=\"tag\">#5847/</span>"),
+        "{html}"
+    );
+    assert!(
+        !html.contains("<span class=\"tag\">#a169b67</span>"),
+        "{html}"
+    );
+    assert!(
+        !html.contains("<span class=\"tag\">#not-a-tag</span>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<span class=\"tag\">#valid/tag</span>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<span class=\"tag\">#日本語</span>"),
+        "{html}"
+    );
+}
+
+/// A ```math fence is math only when MATH is on. Without it the fence is an
+/// ordinary code block in the parse and in the export, never a formula.
+#[test]
+fn math_fence_is_code_without_the_math_flag() {
+    use markdev::md::model::BlockKind;
+    use markdev::md::parse_checked_with_extensions;
+
+    let source = "```math\nx^2 + y^2\n```\n";
+    let strict = parse_checked_with_extensions(source, SyntaxExtensions::strict_gfm()).unwrap();
+    assert!(strict
+        .blocks
+        .iter()
+        .any(|b| b.kind == BlockKind::CodeBlock as u16));
+    assert!(!strict
+        .blocks
+        .iter()
+        .any(|b| b.kind == BlockKind::MathBlock as u16));
+    let html = render_with_extensions(source, SyntaxExtensions::strict_gfm());
+    assert!(html.contains("<pre"), "{html}");
+    assert!(html.contains("x^2 + y^2"), "{html}");
+    assert!(!html.contains("<math"), "{html}");
+
+    let with_math = SyntaxExtensions::strict_gfm() | SyntaxExtensions::MATH;
+    let parsed = parse_checked_with_extensions(source, with_math).unwrap();
+    assert!(parsed
+        .blocks
+        .iter()
+        .any(|b| b.kind == BlockKind::MathBlock as u16));
 }
