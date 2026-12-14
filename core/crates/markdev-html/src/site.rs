@@ -80,9 +80,12 @@ pub struct SiteExportOptions {
     /// Emit `rss.xml` at site root.
     pub rss: bool,
     /// How Markdown syntax extensions are selected for exported notes.
-    /// Defaults to [`DialectPolicy::AutoDetectVault`], enabling Obsidian
-    /// extensions only when `vault_root` directly contains `.obsidian` and
-    /// falling back to [`SyntaxExtensions::strict_gfm()`] otherwise.
+    /// Defaults to [`DialectPolicy::Explicit`] with
+    /// [`SyntaxExtensions::obsidian_vault()`], the dialect every other surface
+    /// renders by default. [`DialectPolicy::AutoDetectVault`] is opt-in: it
+    /// enables Obsidian extensions only when `vault_root` directly contains
+    /// `.obsidian` and falls back to [`SyntaxExtensions::strict_gfm()`]
+    /// otherwise, which drops wikilinks from a plain folder of notes.
     #[serde(skip)]
     pub dialect_policy: DialectPolicy,
 }
@@ -102,7 +105,7 @@ impl Default for SiteExportOptions {
             robots: true,
             llms_txt: true,
             rss: true,
-            dialect_policy: DialectPolicy::AutoDetectVault,
+            dialect_policy: DialectPolicy::Explicit(SyntaxExtensions::obsidian_vault()),
         }
     }
 }

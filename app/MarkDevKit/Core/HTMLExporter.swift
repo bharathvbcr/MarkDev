@@ -233,7 +233,7 @@ public enum HTMLExporter {
     public static func render(
         markdown: String, title: String, baseDirectory: URL? = nil, vaultRoot: URL? = nil,
         outputDirectory: URL? = nil, fileURLs: Bool = false,
-        dialectPolicy: MarkdownDialectPolicy = .autoDetectVault,
+        dialectPolicy: MarkdownDialectPolicy = .obsidianVault,
         fileAccess: MarkdownFileAccess = .unrestricted
     ) throws -> String {
         guard markdown.utf8.count <= maximumSourceBytes else {
@@ -317,7 +317,7 @@ public enum HTMLExporter {
     /// leave a plausible-looking partial export behind.
     public static func write(
         markdown: String, title: String, baseDirectory: URL? = nil, vaultRoot: URL? = nil,
-        fileURLs: Bool = false, dialectPolicy: MarkdownDialectPolicy = .autoDetectVault,
+        fileURLs: Bool = false, dialectPolicy: MarkdownDialectPolicy = .obsidianVault,
         fileAccess: MarkdownFileAccess = .unrestricted, to destination: URL
     ) throws {
         // `isFileURL` alone is insufficient: Foundation exposes the local
@@ -350,7 +350,7 @@ public enum HTMLExporter {
     /// relative to the note. Previews older than a day are removed first.
     public static func writeBrowserPreview(
         markdown: String, title: String, baseDirectory: URL?, vaultRoot: URL? = nil,
-        dialectPolicy: MarkdownDialectPolicy = .autoDetectVault,
+        dialectPolicy: MarkdownDialectPolicy = .obsidianVault,
         fileAccess: MarkdownFileAccess = .unrestricted
     ) throws -> URL {
         let fileManager = FileManager.default
@@ -592,7 +592,7 @@ public enum HTMLExporter {
     /// listing everything. Blocking: call it off the main actor.
     public static func exportVaultSite(
         vaultRoot: URL, to outputDirectory: URL,
-        dialectPolicy: MarkdownDialectPolicy = .autoDetectVault
+        dialectPolicy: MarkdownDialectPolicy = .obsidianVault
     ) throws
         -> VaultSiteReport
     {

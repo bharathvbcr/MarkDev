@@ -65,7 +65,7 @@ public final class MarkdownPreviewController {
     public func load(
         contentsOf url: URL,
         vaultRoot: URL? = nil,
-        dialectPolicy: MarkdownDialectPolicy = .autoDetectVault
+        dialectPolicy: MarkdownDialectPolicy = .obsidianVault
     ) throws {
         let data = try NoteTextCache.shared.read(
             url, maximumBytes: MarkdownReadLimits.maximumPreviewBytes)
@@ -99,7 +99,7 @@ public final class MarkdownPreviewController {
         _ markdown: String,
         directory: URL?,
         vaultRoot: URL? = nil,
-        dialectPolicy: MarkdownDialectPolicy = .autoDetectVault
+        dialectPolicy: MarkdownDialectPolicy = .obsidianVault
     ) {
         // Set first: dialect rules and embedded images resolve against these,
         // and setting them afterwards would reparse or invalidate the layout.

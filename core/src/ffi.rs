@@ -149,7 +149,8 @@ pub struct HTMLRenderOptions {
 /// Options for [`md_site_export`].
 ///
 /// Passing a null pointer selects canonical defaults
-/// (`dialect_mode = DIALECT_MODE_AUTO_DETECT_VAULT`, `extensions = 0`, `_reserved = 0`).
+/// (`dialect_mode = DIALECT_MODE_EXPLICIT`, `extensions = SYNTAX_EXT_OBSIDIAN_VAULT`,
+/// `_reserved = 0`). `DIALECT_MODE_AUTO_DETECT_VAULT` is opt-in.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SiteExportOptions {
@@ -584,10 +585,11 @@ pub unsafe extern "C" fn md_html_render_configured(
 
 /// Exports every note under `vault` as a linked static site in `output`.
 ///
-/// `options` may be null for canonical defaults
-/// (`DIALECT_MODE_AUTO_DETECT_VAULT`, which enables Obsidian extensions only
-/// when `vault` directly contains `.obsidian` and falls back to strict GFM
-/// otherwise).
+/// `options` may be null for canonical defaults (`DIALECT_MODE_EXPLICIT` with
+/// `SYNTAX_EXT_OBSIDIAN_VAULT`, as every other render uses).
+/// `DIALECT_MODE_AUTO_DETECT_VAULT` is opt-in: it enables Obsidian extensions
+/// only when `vault` directly contains `.obsidian` and falls back to strict
+/// GFM otherwise.
 ///
 /// Returns UTF-8 JSON, read with `md_html_bytes` and released with
 /// `md_html_free`: on success `{"pages", "skipped", "index", "truncated", ...}`,

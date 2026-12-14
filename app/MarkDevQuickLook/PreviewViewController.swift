@@ -49,7 +49,7 @@ final class PreviewViewController: NSViewController, QLPreviewingController {
                     markdown,
                     directory: committedURL.deletingLastPathComponent(),
                     vaultRoot: nil,
-                    dialectPolicy: .autoDetectVault)
+                    dialectPolicy: .obsidianVault)
             })
 
         do {

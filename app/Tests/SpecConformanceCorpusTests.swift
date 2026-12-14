@@ -388,11 +388,12 @@ final class SpecConformanceCorpusTests: XCTestCase {
             markdown: source, title: "Vault", vaultRoot: obsidianVault, dialectPolicy: .autoDetectVault)
         XCTAssertTrue(extractMainBody(vaultHTML).contains("<mark>marked</mark>"))
 
-        // HTMLExporter site export (AutoDetectVault default)
+        // HTMLExporter site export (AutoDetectVault, opted into)
         try Data(source.utf8).write(to: plainChild.appendingPathComponent("Index.md"))
         try Data("# Note".utf8).write(to: plainChild.appendingPathComponent("Note.md"))
         let plainSiteOut = root.appendingPathComponent("PlainSiteOut", isDirectory: true)
-        _ = try HTMLExporter.exportVaultSite(vaultRoot: plainChild, to: plainSiteOut)
+        _ = try HTMLExporter.exportVaultSite(
+            vaultRoot: plainChild, to: plainSiteOut, dialectPolicy: .autoDetectVault)
         let plainSiteHTML = try String(
             contentsOf: plainSiteOut.appendingPathComponent("Index.html"), encoding: .utf8)
         XCTAssertFalse(extractMainBody(plainSiteHTML).contains("<mark>marked</mark>"))
@@ -400,9 +401,66 @@ final class SpecConformanceCorpusTests: XCTestCase {
         try Data(source.utf8).write(to: obsidianVault.appendingPathComponent("Index.md"))
         try Data("# Note".utf8).write(to: obsidianVault.appendingPathComponent("Note.md"))
         let vaultSiteOut = root.appendingPathComponent("VaultSiteOut", isDirectory: true)
-        _ = try HTMLExporter.exportVaultSite(vaultRoot: obsidianVault, to: vaultSiteOut)
+        _ = try HTMLExporter.exportVaultSite(
+            vaultRoot: obsidianVault, to: vaultSiteOut, dialectPolicy: .autoDetectVault)
         let vaultSiteHTML = try String(
             contentsOf: vaultSiteOut.appendingPathComponent("Index.html"), encoding: .utf8)
         XCTAssertTrue(extractMainBody(vaultSiteHTML).contains("<mark>marked</mark>"))
+    }
+
+    /// Auto-detection is opt-in. Every shipped surface renders a note as the
+    /// Obsidian dialect by default — a folder of notes without `.obsidian`,
+    /// and Quick Look, which never has a vault root at all, included — or a
+    /// note's `[[links]]` read as literal brackets in one place and links in
+    /// the next.
+    @MainActor
+    func testEverySurfaceDefaultsToTheObsidianDialectOutsideAVault() throws {
+        let root = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("MarkDevDialectDefault-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let source = "See [[Note]] and ==marked==.\n"
+        let note = root.appendingPathComponent("Index.md")
+        try Data(source.utf8).write(to: note)
+        try Data("# Note".utf8).write(to: root.appendingPathComponent("Note.md"))
+
+        let preview = MarkdownPreviewController()
+        preview.view.frame = NSRect(x: 0, y: 0, width: 520, height: 420)
+        preview.show(source, directory: root)
+        let previewText = try XCTUnwrap(preview.view.documentView as? MarkdownTextView)
+        XCTAssertTrue(previewText.parsed.spans.contains { $0.kind == .wikiLink }, "preview show")
+        try preview.load(contentsOf: note)
+        XCTAssertTrue(previewText.parsed.spans.contains { $0.kind == .wikiLink }, "preview load")
+
+        let html = try HTMLExporter.render(markdown: source, title: "Plain", vaultRoot: root)
+        XCTAssertTrue(extractMainBody(html).contains("<mark>marked</mark>"), "HTML render")
+
+        let site = root.appendingPathComponent("Site", isDirectory: true)
+        _ = try HTMLExporter.exportVaultSite(vaultRoot: root, to: site)
+        let page = try String(contentsOf: site.appendingPathComponent("Index.html"), encoding: .utf8)
+        XCTAssertTrue(extractMainBody(page).contains("<mark>marked</mark>"), "site export")
+    }
+
+    /// The call sites that pass a policy explicitly are held to the same
+    /// default: the workspace editor, the browser preview and Quick Look.
+    func testShippedCallSitesDoNotOptIntoVaultAutoDetection() throws {
+        let repository = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()  // Tests
+            .deletingLastPathComponent()  // app
+            .deletingLastPathComponent()  // repository
+        for path in [
+            "app/MarkDev/WorkspaceView.swift",
+            "app/MarkDevQuickLook/PreviewViewController.swift",
+            "app/MarkDevKit/Render/MarkdownPreview.swift",
+            "app/MarkDevKit/Core/HTMLExporter.swift",
+            "app/MarkDevKit/Editor/MarkdownEditorView.swift",
+        ] {
+            let text = try String(
+                contentsOf: repository.appendingPathComponent(path), encoding: .utf8)
+            XCTAssertFalse(
+                text.contains("dialectPolicy: .autoDetectVault")
+                    || text.contains("MarkdownDialectPolicy = .autoDetectVault"),
+                "\(path) opts into vault auto-detection by default")
+        }
     }
 }

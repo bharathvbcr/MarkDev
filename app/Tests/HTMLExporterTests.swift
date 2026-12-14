@@ -125,14 +125,12 @@ final class HTMLExporterTests: XCTestCase {
 
         let destination = exports.appendingPathComponent("Page.html")
         try HTMLExporter.write(
-            markdown: "[[Other]]", title: "Page", baseDirectory: notes,
-            dialectPolicy: .obsidianVault, to: destination)
+            markdown: "[[Other]]", title: "Page", baseDirectory: notes, to: destination)
         let saved = try String(contentsOf: destination, encoding: .utf8)
         XCTAssertTrue(saved.contains("href=\"../Notes/Other.md\""))
 
         let preview = try HTMLExporter.writeBrowserPreview(
-            markdown: "[[Other]]", title: "Page", baseDirectory: notes,
-            dialectPolicy: .obsidianVault)
+            markdown: "[[Other]]", title: "Page", baseDirectory: notes)
         defer { try? FileManager.default.removeItem(at: preview.deletingLastPathComponent()) }
         let previewed = try String(contentsOf: preview, encoding: .utf8)
         XCTAssertTrue(previewed.contains("href=\"file://"))
@@ -145,9 +143,6 @@ final class HTMLExporterTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let vault = root.appendingPathComponent("Vault", isDirectory: true)
         let projects = vault.appendingPathComponent("Projects", isDirectory: true)
-        try FileManager.default.createDirectory(
-            at: vault.appendingPathComponent(".obsidian", isDirectory: true),
-            withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: projects, withIntermediateDirectories: true)
         try Data("Go to [[Plan]].".utf8).write(to: vault.appendingPathComponent("Home.md"))
         try Data("# Plan".utf8).write(to: projects.appendingPathComponent("Plan.md"))

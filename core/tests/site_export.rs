@@ -749,7 +749,7 @@ fn site_export_of_a_moderate_vault_matches_the_golden_fingerprint() {
 }
 
 #[test]
-fn site_export_default_auto_detects_obsidian_vs_strict_gfm_without_climbing() {
+fn site_export_auto_detect_is_opt_in_and_never_climbs_to_a_parent_dot_obsidian() {
     let scratch = Scratch::new("dialect-auto");
     let outer = scratch.0.join("outer_obsidian");
     let plain_child = outer.join("plain_docs");
@@ -759,9 +759,17 @@ fn site_export_default_auto_detects_obsidian_vs_strict_gfm_without_climbing() {
     let probe = b"Keep %%hidden%% and ==hi== and #tag and [[Wiki]].\n";
     std::fs::write(plain_child.join("README.md"), probe).unwrap();
 
-    // Default SiteExportOptions uses AutoDetectVault and does NOT climb to `outer/.obsidian`.
+    // Opted-in AutoDetectVault does NOT climb to `outer/.obsidian`.
     let out_strict = scratch.0.join("site_strict");
-    let report = export_site(&plain_child, &out_strict, &SiteExportOptions::default()).unwrap();
+    let report = export_site(
+        &plain_child,
+        &out_strict,
+        &SiteExportOptions {
+            dialect_policy: DialectPolicy::AutoDetectVault,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     assert_eq!(report.pages, 1);
     let strict_html = read(&out_strict.join("README.html"));
     assert!(strict_html.contains("%%hidden%%"), "{strict_html}");
@@ -801,4 +809,57 @@ fn site_export_default_auto_detects_obsidian_vs_strict_gfm_without_climbing() {
     let forced_strict = read(&out_explicit_strict.join("Note.html"));
     assert!(forced_strict.contains("%%hidden%%"), "{forced_strict}");
     assert!(!forced_strict.contains("<mark>"), "{forced_strict}");
+}
+
+/// A folder of notes is an Obsidian vault to every other surface whether or
+/// not it carries `.obsidian`, so the site must render it as one too:
+/// auto-detection is opt-in, and a default that silently fell back to strict
+/// GFM published every `[[link]]` as literal brackets.
+#[test]
+fn site_export_defaults_to_the_obsidian_dialect_in_a_folder_without_dot_obsidian() {
+    assert_eq!(
+        SiteExportOptions::default().dialect_policy,
+        DialectPolicy::Explicit(SyntaxExtensions::obsidian_vault())
+    );
+
+    let scratch = Scratch::new("dialect-default");
+    let vault = Scratch(scratch.0.join("plain"));
+    std::fs::create_dir_all(&vault.0).unwrap();
+    vault.write(
+        "Home.md",
+        b"Keep %%hidden%% and ==hi== and #tag and [[Other]].\n",
+    );
+    vault.write("Other.md", b"# Other\n");
+
+    let check = |html: &str| {
+        assert!(!html.contains("%%hidden%%"), "{html}");
+        assert!(html.contains("<mark>hi</mark>"), "{html}");
+        assert!(html.contains("class=\"tag\""), "{html}");
+        assert!(!html.contains("[[Other]]"), "{html}");
+        assert!(html.contains("href=\"Other.html\""), "{html}");
+    };
+
+    let out = scratch.0.join("site");
+    export_site(&vault.0, &out, &SiteExportOptions::default()).unwrap();
+    check(&read(&out.join("Home.html")));
+
+    #[cfg(feature = "ffi")]
+    {
+        use markdev::ffi::{md_html_free, md_site_export};
+        let out_ffi = scratch.0.join("site-ffi");
+        let vault_s = vault.0.to_string_lossy();
+        let out_s = out_ffi.to_string_lossy();
+        let handle = unsafe {
+            md_site_export(
+                vault_s.as_ptr(),
+                vault_s.len(),
+                out_s.as_ptr(),
+                out_s.len(),
+                std::ptr::null(),
+            )
+        };
+        assert!(!handle.is_null());
+        unsafe { md_html_free(handle) };
+        check(&read(&out_ffi.join("Home.html")));
+    }
 }
