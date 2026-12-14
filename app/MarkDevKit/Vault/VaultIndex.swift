@@ -15,6 +15,9 @@ private enum VaultBoundary {
     static let maximumPathBytes = 4 * 1_024
     static let maximumQueryBytes = 4 * 1_024
     static let maximumSearchResults = 1_000
+    /// Target JSON chunk size for `md_vault_apply_batch` (well under Rust's
+    /// 32 MiB `VAULT_MAX_BATCH_BYTES` cap after JSON escaping overhead).
+    static let maximumBatchChunkBytes = 12 * 1_024 * 1_024
 
     static func acceptsCString(_ value: String, maximumBytes: Int, allowEmpty: Bool = false)
         -> Bool
@@ -29,6 +32,81 @@ private enum VaultBoundary {
         return acceptsCString(value, maximumBytes: maximumBytes)
     }
 }
+
+/// Consistent inspector results read from a single immutable vault snapshot.
+public struct InspectorSnapshot: Sendable, Equatable {
+    public let revision: UInt64
+    public let backlinks: [Backlink]
+    public let unlinkedMentions: [UnlinkedMention]
+    public let outgoingLinks: [OutgoingLink]
+
+    public init(
+        revision: UInt64,
+        backlinks: [Backlink],
+        unlinkedMentions: [UnlinkedMention],
+        outgoingLinks: [OutgoingLink]
+    ) {
+        self.revision = revision
+        self.backlinks = backlinks
+        self.unlinkedMentions = unlinkedMentions
+        self.outgoingLinks = outgoingLinks
+    }
+
+    public static let empty = InspectorSnapshot(
+        revision: 0, backlinks: [], unlinkedMentions: [], outgoingLinks: [])
+}
+
+#if canImport(CMarkDev)
+    /// Reference-counted owner of a Rust `MDVaultHandle`.
+    ///
+    /// Keeping the raw pointer inside an ARC class lets readers and background
+    /// tasks retain the handle for the duration of an FFI call without holding
+    /// a mutex across Rust work. When a vault closes or switches, `VaultIndex`
+    /// detaches the snapshot callback and swaps the pointer immediately; the
+    /// underlying Rust service stops and frees once the last in-flight caller
+    /// releases its reference.
+    private final class ManagedVaultHandle: @unchecked Sendable {
+        let raw: OpaquePointer
+        let identity: UUID
+        /// Serializes only `md_vault_rename`'s handle-owned JSON scratch buffer.
+        /// Read queries use private `MDVaultSnapshotHandle`s and never touch this.
+        let renameScratchLock = NSLock()
+
+        init(_ raw: OpaquePointer, identity: UUID = UUID()) {
+            self.raw = raw
+            self.identity = identity
+        }
+
+        func detachCallback() {
+            md_vault_set_on_snapshot(raw, nil, nil, nil)
+        }
+
+        deinit {
+            md_vault_set_on_snapshot(raw, nil, nil, nil)
+            md_vault_free(raw)
+        }
+    }
+
+    private final class SnapshotCallbackBox: @unchecked Sendable {
+        weak var owner: VaultIndex?
+        let identity: UUID
+
+        init(owner: VaultIndex, identity: UUID) {
+            self.owner = owner
+            self.identity = identity
+        }
+    }
+
+    private struct VaultBatchUpdateItem: Encodable, Sendable {
+        let path: String
+        let text: String
+    }
+
+    private struct VaultBatchPayload: Encodable, Sendable {
+        let updates: [VaultBatchUpdateItem]
+        let removals: [String]
+    }
+#endif
 
 private func vaultSaturatedAdd(_ lhs: Int, _ rhs: Int) -> Int {
     let (sum, overflow) = lhs.addingReportingOverflow(rhs)
@@ -328,28 +406,24 @@ public final class VaultIndex {
     /// Canonical cache authority. Unlike the public finite revision, this
     /// remains distinguishable across every accepted content transition.
     private(set) var contentVersion = VaultContentVersion()
+    /// Published Rust snapshot revision for the currently open vault.
+    public private(set) var snapshotRevision: UInt64 = 0
     /// Retains coverage evidence for diagnostics and callers using the legacy
     /// integer-returning reconciliation entry point.
     public private(set) var lastReconciliationResult: VaultReconciliationResult?
     /// Coverage of the Rust scan that populated this instance at open time.
     public private(set) var initialScanStatus: VaultInitialScanStatus?
     private let diagnostics: DiagnosticsEmitter
+    private var lastPublishedRevision: UInt64 = 0
+    private var snapshotObservers: [UUID: @MainActor (UInt64) -> Void] = [:]
 
     #if canImport(CMarkDev)
-        // Every dereference of `handle` — on the main actor or off it, via
-        // ``lockedGraph`` below — happens under ``coreLock``. That is what
-        // makes the cross-actor graph computation safe rather than merely
-        // hopeful: a layout running on a background thread and an index
-        // update on the main actor can interleave at the lock, never inside
-        // the Rust structure.
-        private let coreLock = NSLock()
-        // All mutation remains main-actor isolated. Deinitialization is
-        // nonisolated in Swift 6, so this annotation permits only the final
-        // ownership release there; it does not make query methods concurrent.
-        nonisolated(unsafe) private var handle: OpaquePointer?
-        /// Identity of the exact Rust handle under `coreLock`. Detached
-        /// mutations capture it before work and refuse a replacement handle.
-        nonisolated(unsafe) private var coreIdentity = UUID()
+        // Guards only reading or swapping `managedHandle` (nanoseconds, never
+        // held across any Rust FFI call). All reads execute concurrently
+        // against immutable `MDVaultSnapshotHandle`s without acquiring any
+        // write mutex; all mutations run on Rust's background indexing worker.
+        private let handleLock = NSLock()
+        nonisolated(unsafe) private var managedHandle: ManagedVaultHandle?
     #endif
 
     public init(diagnostics: DiagnosticsEmitter = .shared) {
@@ -358,13 +432,103 @@ public final class VaultIndex {
 
     deinit {
         #if canImport(CMarkDev)
-            // A background layout may still hold ``coreLock``; taking it here
-            // means freeing waits for that compute to finish instead of
-            // pulling the pointer out from under it.
-            coreLock.lock()
-            if let handle { md_vault_free(handle) }
-            coreLock.unlock()
+            let old: ManagedVaultHandle? = handleLock.withLock {
+                let existing = managedHandle
+                managedHandle = nil
+                return existing
+            }
+            old?.detachCallback()
         #endif
+    }
+
+    /// Registers a `@MainActor` observer invoked whenever the background Rust
+    /// indexing service publishes a newer immutable snapshot revision.
+    @discardableResult
+    public func observeSnapshots(_ handler: @escaping @MainActor (UInt64) -> Void) -> UUID {
+        let token = UUID()
+        snapshotObservers[token] = handler
+        return token
+    }
+
+    /// Unregisters a previously registered snapshot observer.
+    public func removeSnapshotObserver(_ token: UUID) {
+        snapshotObservers.removeValue(forKey: token)
+    }
+
+    #if canImport(CMarkDev)
+        private nonisolated func currentHandle() -> ManagedVaultHandle? {
+            handleLock.withLock { managedHandle }
+        }
+
+        private func replaceHandle(with newHandle: ManagedVaultHandle?) {
+            let old: ManagedVaultHandle? = handleLock.withLock {
+                let existing = managedHandle
+                managedHandle = newHandle
+                return existing
+            }
+            old?.detachCallback()
+            if let newHandle {
+                attachSnapshotCallback(to: newHandle)
+            }
+        }
+
+        private func attachSnapshotCallback(to managed: ManagedVaultHandle) {
+            let box = SnapshotCallbackBox(owner: self, identity: managed.identity)
+            let rawBox = Unmanaged.passRetained(box).toOpaque()
+            md_vault_set_on_snapshot(
+                managed.raw,
+                { context, revision, noteCount in
+                    guard let context else { return }
+                    let box = Unmanaged<SnapshotCallbackBox>
+                        .fromOpaque(context)
+                        .takeUnretainedValue()
+                    let identity = box.identity
+                    Task { @MainActor [weak owner = box.owner] in
+                        owner?.handlePublishedSnapshot(
+                            identity: identity,
+                            revision: revision,
+                            noteCount: Int(noteCount))
+                    }
+                },
+                rawBox,
+                { context in
+                    guard let context else { return }
+                    Unmanaged<SnapshotCallbackBox>.fromOpaque(context).release()
+                })
+        }
+
+        private func handlePublishedSnapshot(
+            identity: UUID,
+            revision: UInt64,
+            noteCount: Int
+        ) {
+            guard currentHandle()?.identity == identity else { return }
+            guard revision > lastPublishedRevision else { return }
+            lastPublishedRevision = revision
+            snapshotRevision = revision
+            self.noteCount = noteCount
+            contentVersion = contentVersion.advanced()
+            notifySnapshotObservers(revision: revision)
+        }
+
+        private func recordSyncRevision(for managed: ManagedVaultHandle) {
+            let rev = md_vault_revision(managed.raw)
+            let count = Int(md_vault_note_count(managed.raw))
+            noteCount = count
+            if rev > lastPublishedRevision {
+                lastPublishedRevision = rev
+                snapshotRevision = rev
+            }
+            contentVersion = contentVersion.advanced()
+            notifySnapshotObservers(revision: snapshotRevision)
+        }
+    #endif
+
+    private func notifySnapshotObservers(revision: UInt64) {
+        let observers = Array(snapshotObservers.values)
+        for observer in observers {
+            observer(revision)
+        }
     }
 
     /// Indexes every Markdown file under `root`.
@@ -374,48 +538,61 @@ public final class VaultIndex {
     public func open(_ root: URL) {
         guard BoundedRegularFileReader.hasLocalFileAuthority(root) else {
             #if canImport(CMarkDev)
-                coreLock.withLock {
-                    if let handle { md_vault_free(handle) }
-                    handle = nil
-                    coreIdentity = UUID()
-                    noteCount = 0
-                    initialScanStatus = nil
-                }
-            #else
-                noteCount = 0
-                initialScanStatus = nil
+                replaceHandle(with: nil)
             #endif
+            noteCount = 0
+            initialScanStatus = nil
+            snapshotRevision = 0
+            lastPublishedRevision = 0
             self.root = nil
             lastReconciliationResult = nil
             contentVersion = contentVersion.advanced()
+            notifySnapshotObservers(revision: 0)
             return
         }
         let root = root.standardizedFileURL.resolvingSymlinksInPath()
         lastReconciliationResult = nil
         #if canImport(CMarkDev)
-            coreLock.lock()
-            if let handle { md_vault_free(handle) }
+            let rawHandle: OpaquePointer?
             if VaultBoundary.acceptsCString(
                 root.path, maximumBytes: VaultBoundary.maximumPathBytes)
             {
-                handle = root.path.withCString { md_vault_open($0) }
+                rawHandle = root.path.withCString { md_vault_open($0) }
             } else {
-                handle = nil
+                rawHandle = nil
             }
-            coreIdentity = UUID()
-            noteCount = handle.map { Int(md_vault_note_count($0)) } ?? 0
-            initialScanStatus = handle.flatMap { decode(md_vault_scan_status($0)) }
-            coreLock.unlock()
+            let managed = rawHandle.map { ManagedVaultHandle($0) }
+            let initialCount: Int
+            let initialStatus: VaultInitialScanStatus?
+            let initialRev: UInt64
+            if let managed, let snap = md_vault_snapshot(managed.raw) {
+                defer { md_vault_snapshot_free(snap) }
+                initialCount = Int(md_vault_snapshot_note_count(snap))
+                initialStatus = decode(md_vault_snapshot_scan_status(snap))
+                initialRev = md_vault_snapshot_revision(snap)
+            } else {
+                initialCount = 0
+                initialStatus = nil
+                initialRev = 0
+            }
+            replaceHandle(with: managed)
+            noteCount = initialCount
+            initialScanStatus = initialStatus
+            snapshotRevision = initialRev
+            lastPublishedRevision = initialRev
             self.root = root
             contentVersion = contentVersion.advanced()
+            notifySnapshotObservers(revision: initialRev)
         #else
             self.root = root
             initialScanStatus = nil
+            snapshotRevision = 0
+            lastPublishedRevision = 0
         #endif
     }
 
     /// Opens and scans a vault outside MainActor, then swaps the complete Rust
-    /// handle in one locked commit. Cancellation before or after the blocking
+    /// handle in one atomic commit. Cancellation before or after the blocking
     /// scan frees the prepared handle and leaves the live index untouched.
     public func openAsync(_ root: URL) async throws {
         try Task.checkCancellation()
@@ -433,20 +610,23 @@ public final class VaultIndex {
             guard let preparedHandle = prepared.core.take() else {
                 throw VaultIndexError.superseded
             }
-            coreLock.withLock {
-                if let handle { md_vault_free(handle) }
-                handle = preparedHandle
-                coreIdentity = UUID()
-                noteCount = prepared.noteCount
-                initialScanStatus = prepared.scanStatus
-            }
+            let managed = ManagedVaultHandle(preparedHandle)
+            let initialRev = md_vault_revision(managed.raw)
+            replaceHandle(with: managed)
+            noteCount = prepared.noteCount
+            initialScanStatus = prepared.scanStatus
+            snapshotRevision = initialRev
+            lastPublishedRevision = initialRev
         #else
             noteCount = prepared.noteCount
             initialScanStatus = prepared.scanStatus
+            snapshotRevision = 0
+            lastPublishedRevision = 0
         #endif
         self.root = prepared.root
         lastReconciliationResult = nil
         contentVersion = contentVersion.advanced()
+        notifySnapshotObservers(revision: snapshotRevision)
     }
 
     private nonisolated static func prepareOpen(_ requestedRoot: URL) throws
@@ -513,24 +693,94 @@ public final class VaultIndex {
         }
     #endif
 
-    /// Re-indexes one note from text held in the editor rather than on disk,
-    /// so backlinks track what is on screen and not the last save.
+    /// Enqueues a note update into Rust's background coalescing channel without
+    /// blocking `@MainActor` on parsing or indexing. Repeated edits to the same
+    /// path before the worker drains collapse to the latest content, and
+    /// registered snapshot observers are notified on `@MainActor` when the new
+    /// immutable snapshot is published.
+    public func enqueueUpdate(path: String, text: String) {
+        #if canImport(CMarkDev)
+            guard !path.isEmpty,
+                path.utf8.count <= VaultBoundary.maximumPathBytes,
+                text.utf8.count <= FileTree.defaultMaximumNoteBytes,
+                let managed = currentHandle()
+            else { return }
+            let pathBytes = Array(path.utf8)
+            let textBytes = Array(text.utf8)
+            _ = pathBytes.withUnsafeBytes { pathBuffer in
+                textBytes.withUnsafeBytes { textBuffer in
+                    md_vault_enqueue_update(
+                        managed.raw,
+                        pathBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                        UInt(pathBuffer.count),
+                        textBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                        UInt(textBuffer.count))
+                }
+            }
+        #endif
+    }
+
+    /// Enqueues a note removal into Rust's background coalescing channel
+    /// without blocking `@MainActor`.
+    public func enqueueRemove(_ path: String) {
+        #if canImport(CMarkDev)
+            guard VaultBoundary.acceptsCString(
+                path, maximumBytes: VaultBoundary.maximumPathBytes),
+                let managed = currentHandle()
+            else { return }
+            _ = path.withCString { md_vault_enqueue_remove(managed.raw, $0) }
+        #endif
+    }
+
+    /// Awaits publication of all mutations enqueued before this call without
+    /// blocking `@MainActor`.
+    @discardableResult
+    public func flushAsync() async -> UInt64 {
+        #if canImport(CMarkDev)
+            guard let managed = currentHandle() else { return snapshotRevision }
+            let expectedIdentity = managed.identity
+            let worker = Task.detached(priority: .userInitiated) {
+                md_vault_flush(managed.raw)
+            }
+            let revision = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+            if currentHandle()?.identity == expectedIdentity {
+                let count = Int(md_vault_note_count(managed.raw))
+                if revision > lastPublishedRevision {
+                    lastPublishedRevision = revision
+                    snapshotRevision = revision
+                    noteCount = count
+                    contentVersion = contentVersion.advanced()
+                    notifySnapshotObservers(revision: revision)
+                }
+            }
+            return revision
+        #else
+            return snapshotRevision
+        #endif
+    }
+
+    /// Re-indexes one note synchronously from text held in the editor.
+    ///
+    /// Prefer ``enqueueUpdate(path:text:)`` on interactive typing paths so
+    /// `@MainActor` never waits on indexing.
     @discardableResult
     public func update(path: String, text: String) -> VaultUpdateResult {
         #if canImport(CMarkDev)
             guard !path.isEmpty,
                 path.utf8.count <= VaultBoundary.maximumPathBytes,
-                text.utf8.count <= FileTree.defaultMaximumNoteBytes
+                text.utf8.count <= FileTree.defaultMaximumNoteBytes,
+                let managed = currentHandle()
             else { return .rejected }
             let pathBytes = Array(path.utf8)
             let textBytes = Array(text.utf8)
-            coreLock.lock()
-            defer { coreLock.unlock() }
-            guard let handle else { return .rejected }
             let rawResult = pathBytes.withUnsafeBytes { pathBuffer in
                 textBytes.withUnsafeBytes { textBuffer in
                     md_vault_update(
-                        handle,
+                        managed.raw,
                         pathBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self),
                         UInt(pathBuffer.count),
                         textBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self),
@@ -539,8 +789,7 @@ public final class VaultIndex {
             }
             switch rawResult {
             case 2:
-                noteCount = Int(md_vault_note_count(handle))
-                contentVersion = contentVersion.advanced()
+                recordSyncRevision(for: managed)
                 return .changed
             case 1:
                 return .unchanged
@@ -579,7 +828,7 @@ public final class VaultIndex {
     // MARK: - Queries
 
     public func backlinks(for path: String) -> [Backlink] {
-        query(path) { md_vault_backlinks($0, $1) }
+        query(path) { md_vault_snapshot_backlinks($0, $1) }
     }
 
     /// The links `path` points out at, in the order they appear in the note.
@@ -589,23 +838,76 @@ public final class VaultIndex {
     /// when it indexed it, and a second parse of text already on screen is
     /// work in service of nothing.
     public func links(for path: String) -> [OutgoingLink] {
-        query(path) { md_vault_links($0, $1) }
+        query(path) { md_vault_snapshot_links($0, $1) }
     }
 
     public func unlinkedMentions(for path: String) -> [UnlinkedMention] {
-        query(path) { md_vault_unlinked_mentions($0, $1) }
+        query(path) { md_vault_snapshot_unlinked_mentions($0, $1) }
     }
 
     public func outline(for path: String) -> [VaultHeading] {
-        query(path) { md_vault_outline($0, $1) }
+        query(path) { md_vault_snapshot_outline($0, $1) }
     }
+
+    /// Queries backlinks, unlinked mentions, and outgoing links off `@MainActor`
+    /// against a single consistent immutable snapshot without acquiring a write
+    /// mutex.
+    public func inspectorSnapshotOffMain(for path: String) async -> InspectorSnapshot {
+        #if canImport(CMarkDev)
+            guard !Task.isCancelled,
+                VaultBoundary.acceptsCString(
+                    path, maximumBytes: VaultBoundary.maximumPathBytes),
+                let managed = currentHandle()
+            else { return .empty }
+            let worker = Task.detached(priority: .userInitiated) { [self] in
+                snapshotInspector(for: path, managed: managed)
+            }
+            return await withTaskCancellationHandler {
+                if Task.isCancelled { worker.cancel() }
+                let result = await worker.value
+                return Task.isCancelled ? .empty : result
+            } onCancel: {
+                worker.cancel()
+            }
+        #else
+            return .empty
+        #endif
+    }
+
+    #if canImport(CMarkDev)
+        private nonisolated func snapshotInspector(
+            for path: String,
+            managed: ManagedVaultHandle
+        ) -> InspectorSnapshot {
+            guard !Task.isCancelled,
+                let snapshot = md_vault_snapshot(managed.raw)
+            else { return .empty }
+            defer { md_vault_snapshot_free(snapshot) }
+            let revision = md_vault_snapshot_revision(snapshot)
+            return path.withCString { pointer in
+                guard !Task.isCancelled else { return .empty }
+                let backlinks: [Backlink] =
+                    decode(md_vault_snapshot_backlinks(snapshot, pointer)) ?? []
+                guard !Task.isCancelled else { return .empty }
+                let mentions: [UnlinkedMention] =
+                    decode(md_vault_snapshot_unlinked_mentions(snapshot, pointer)) ?? []
+                guard !Task.isCancelled else { return .empty }
+                let links: [OutgoingLink] =
+                    decode(md_vault_snapshot_links(snapshot, pointer)) ?? []
+                return InspectorSnapshot(
+                    revision: revision,
+                    backlinks: backlinks,
+                    unlinkedMentions: mentions,
+                    outgoingLinks: links)
+            }
+        }
+    #endif
 
     public func tags() -> [TagCount] {
         #if canImport(CMarkDev)
-            return coreLock.withLock {
-                guard let handle else { return [] }
-                return decode(md_vault_tags(handle)) ?? []
-            }
+            return withSnapshot { snapshot in
+                decode(md_vault_snapshot_tags(snapshot)) ?? []
+            } ?? []
         #else
             return []
         #endif
@@ -618,34 +920,33 @@ public final class VaultIndex {
                     text, maximumBytes: VaultBoundary.maximumQueryBytes)
             else { return [] }
             let boundedLimit = UInt32(min(limit, VaultBoundary.maximumSearchResults))
-            return coreLock.withLock {
-                guard let handle else { return [] }
-                return text.withCString { decode(md_vault_search(handle, $0, boundedLimit)) }
-                    ?? []
-            }
+            return withSnapshot { snapshot in
+                text.withCString {
+                    decode(md_vault_snapshot_search(snapshot, $0, boundedLimit))
+                } ?? []
+            } ?? []
         #else
             return []
         #endif
     }
 
-    /// Full-text search without running the synchronous Rust query on
-    /// MainActor. The live handle is still protected by ``coreLock`` and the
-    /// captured identity prevents queued work from searching a replacement
-    /// vault. Cancellation is forwarded to the detached owner and sampled
-    /// both before the lock and immediately before entering the FFI.
+    /// Full-text search off MainActor against an immutable snapshot without
+    /// acquiring any write mutex.
     public func searchOffMain(_ text: String, limit: Int = 50) async -> [SearchHit] {
         #if canImport(CMarkDev)
             guard limit > 0,
                 VaultBoundary.acceptsCString(
                     text, maximumBytes: VaultBoundary.maximumQueryBytes),
-                !Task.isCancelled
+                !Task.isCancelled,
+                let managed = currentHandle()
             else { return [] }
             let boundedLimit = UInt32(min(limit, VaultBoundary.maximumSearchResults))
-            let expectedIdentity = coreLock.withLock { coreIdentity }
+            let expectedIdentity = managed.identity
             let worker = Task.detached(priority: .userInitiated) { [self] in
-                lockedSearch(
+                snapshotSearch(
                     text,
                     limit: boundedLimit,
+                    managed: managed,
                     expectedIdentity: expectedIdentity)
             }
             return await withTaskCancellationHandler {
@@ -661,21 +962,21 @@ public final class VaultIndex {
     }
 
     #if canImport(CMarkDev)
-        private nonisolated func lockedSearch(
+        private nonisolated func snapshotSearch(
             _ text: String,
             limit: UInt32,
+            managed: ManagedVaultHandle,
             expectedIdentity: UUID
         ) -> [SearchHit] {
+            guard !Task.isCancelled,
+                currentHandle()?.identity == expectedIdentity,
+                let snapshot = md_vault_snapshot(managed.raw)
+            else { return [] }
+            defer { md_vault_snapshot_free(snapshot) }
             guard !Task.isCancelled else { return [] }
-            return coreLock.withLock {
-                guard !Task.isCancelled,
-                    coreIdentity == expectedIdentity,
-                    let handle
-                else { return [] }
-                return text.withCString {
-                    decode(md_vault_search(handle, $0, limit)) as [SearchHit]?
-                } ?? []
-            }
+            return text.withCString {
+                decode(md_vault_snapshot_search(snapshot, $0, limit)) as [SearchHit]?
+            } ?? []
         }
     #endif
 
@@ -687,7 +988,9 @@ public final class VaultIndex {
                 VaultBoundary.acceptsOptionalCString(
                     anchor, maximumBytes: VaultBoundary.maximumQueryBytes)
             else { return nil }
-            return coreLock.withLock { resolveLocked(handle, target: target, anchor: anchor) }
+            return withSnapshot { snapshot in
+                resolveSnapshot(snapshot, target: target, anchor: anchor)
+            } ?? nil
         #else
             return nil
         #endif
@@ -705,26 +1008,24 @@ public final class VaultIndex {
                 VaultBoundary.acceptsOptionalCString(
                     anchor, maximumBytes: VaultBoundary.maximumQueryBytes)
             else { return nil }
-            return coreLock.withLock {
-                resolveFromLocked(handle, from: from, target: target, anchor: anchor)
-            }
+            return withSnapshot { snapshot in
+                resolveFromSnapshot(snapshot, from: from, target: target, anchor: anchor)
+            } ?? nil
         #else
             return nil
         #endif
     }
 
-    /// The body of ``resolve(target:anchor:)``, called with ``coreLock`` held.
-    private nonisolated func resolveLocked(
-        _ handle: OpaquePointer?, target: String, anchor: String?
+    private nonisolated func resolveSnapshot(
+        _ snapshot: OpaquePointer, target: String, anchor: String?
     ) -> LinkResolution? {
         #if canImport(CMarkDev)
-            guard let handle else { return nil }
             return target.withCString { targetPointer -> LinkResolution? in
                 guard let anchor else {
-                    return decode(md_vault_resolve(handle, targetPointer, nil))
+                    return decode(md_vault_snapshot_resolve(snapshot, targetPointer, nil))
                 }
                 return anchor.withCString { anchorPointer in
-                    decode(md_vault_resolve(handle, targetPointer, anchorPointer))
+                    decode(md_vault_snapshot_resolve(snapshot, targetPointer, anchorPointer))
                 }
             }
         #else
@@ -732,20 +1033,21 @@ public final class VaultIndex {
         #endif
     }
 
-    private nonisolated func resolveFromLocked(
-        _ handle: OpaquePointer?, from: String, target: String, anchor: String?
+    private nonisolated func resolveFromSnapshot(
+        _ snapshot: OpaquePointer, from: String, target: String, anchor: String?
     ) -> LinkResolution? {
         #if canImport(CMarkDev)
-            guard let handle else { return nil }
             return from.withCString { fromPointer -> LinkResolution? in
                 target.withCString { targetPointer -> LinkResolution? in
                     guard let anchor else {
-                        return decode(md_vault_resolve_from(handle, fromPointer, targetPointer, nil))
+                        return decode(
+                            md_vault_snapshot_resolve_from(
+                                snapshot, fromPointer, targetPointer, nil))
                     }
                     return anchor.withCString { anchorPointer in
                         decode(
-                            md_vault_resolve_from(
-                                handle, fromPointer, targetPointer, anchorPointer))
+                            md_vault_snapshot_resolve_from(
+                                snapshot, fromPointer, targetPointer, anchorPointer))
                     }
                 }
             }
@@ -772,14 +1074,11 @@ public final class VaultIndex {
     public func removeNote(_ path: String) {
         #if canImport(CMarkDev)
             guard VaultBoundary.acceptsCString(
-                path, maximumBytes: VaultBoundary.maximumPathBytes)
+                path, maximumBytes: VaultBoundary.maximumPathBytes),
+                let managed = currentHandle()
             else { return }
-            coreLock.lock()
-            defer { coreLock.unlock() }
-            guard let handle else { return }
-            path.withCString { md_vault_remove(handle, $0) }
-            noteCount = Int(md_vault_note_count(handle))
-            contentVersion = contentVersion.advanced()
+            path.withCString { md_vault_remove(managed.raw, $0) }
+            recordSyncRevision(for: managed)
         #endif
     }
 
@@ -936,40 +1235,68 @@ public final class VaultIndex {
 
         var touched = 0
         let onDisk = Set(scan.files.map(\.standardizedFileURL.path))
-        for note in snapshot {
-            if let relative = relativePath(for: note.url) {
-                switch update(path: relative, text: note.text) {
-                case .changed:
-                    touched = vaultSaturatedAdd(touched, 1)
-                case .unchanged:
-                    break
-                case .rejected:
+        #if canImport(CMarkDev)
+            var batchUpdates: [VaultBatchUpdateItem] = []
+            batchUpdates.reserveCapacity(snapshot.count)
+            for note in snapshot {
+                if let relative = relativePath(for: note.url),
+                    !relative.isEmpty,
+                    relative.utf8.count <= VaultBoundary.maximumPathBytes,
+                    note.text.utf8.count <= FileTree.defaultMaximumNoteBytes
+                {
+                    batchUpdates.append(VaultBatchUpdateItem(path: relative, text: note.text))
+                } else {
                     unreadableFiles = vaultSaturatedAdd(unreadableFiles, 1)
                 }
-            } else {
-                unreadableFiles = vaultSaturatedAdd(unreadableFiles, 1)
             }
-        }
 
-        // A note gone from the disk is gone from the index — but only on
-        // proven absence. A read that failed for permission reasons must not
-        // masquerade as a deletion.
-        let scanWasComplete =
-            scan.isComplete && unreadableFiles == 0 && oversizedFilesDuringRead == 0
-            && !hitTotalByteLimitDuringRead
-        if scanWasComplete {
-            for path in notePaths() {
-                guard let url = url(for: path) else { continue }
-                let absolutePath = url.standardizedFileURL.path
-                if !excluded.contains(absolutePath),
-                    !onDisk.contains(absolutePath),
-                    !FileManager.default.fileExists(atPath: url.path)
-                {
-                    removeNote(path)
-                    touched = vaultSaturatedAdd(touched, 1)
+            // A note gone from the disk is gone from the index — but only on
+            // proven absence. A read that failed for permission reasons must not
+            // masquerade as a deletion.
+            let scanWasComplete =
+                scan.isComplete && unreadableFiles == 0 && oversizedFilesDuringRead == 0
+                && !hitTotalByteLimitDuringRead
+            var batchRemovals: [String] = []
+            if scanWasComplete {
+                for path in notePaths() {
+                    guard let url = url(for: path) else { continue }
+                    let absolutePath = url.standardizedFileURL.path
+                    if !excluded.contains(absolutePath),
+                        !onDisk.contains(absolutePath),
+                        !FileManager.default.fileExists(atPath: url.path)
+                    {
+                        batchRemovals.append(path)
+                    }
                 }
             }
-        }
+
+            if (!batchUpdates.isEmpty || !batchRemovals.isEmpty),
+                let managed = currentHandle()
+            {
+                let expectedIdentity = managed.identity
+                let updatesToApply = batchUpdates
+                let removalsToApply = batchRemovals
+                let applyWorker = Task.detached(priority: .utility) {
+                    Self.applyReconciliationBatches(
+                        managed: managed,
+                        updates: updatesToApply,
+                        removals: removalsToApply)
+                }
+                let batchOutcome = await withTaskCancellationHandler {
+                    await applyWorker.value
+                } onCancel: {
+                    applyWorker.cancel()
+                }
+                touched = batchOutcome.changed
+                unreadableFiles = vaultSaturatedAdd(unreadableFiles, batchOutcome.rejected)
+                if currentHandle()?.identity == expectedIdentity, touched > 0 {
+                    recordSyncRevision(for: managed)
+                }
+            }
+        #else
+            _ = onDisk
+            _ = snapshot
+        #endif
         let result = VaultReconciliationResult(
             changedNotes: touched,
             scan: scan,
@@ -1008,6 +1335,63 @@ public final class VaultIndex {
             ]))
     }
 
+    #if canImport(CMarkDev)
+        /// Submits reconciliation updates and removals to Rust's background
+        /// worker in bounded JSON chunks so `@MainActor` is never blocked and
+        /// large vaults stay under `VAULT_MAX_BATCH_BYTES`.
+        private nonisolated static func applyReconciliationBatches(
+            managed: ManagedVaultHandle,
+            updates: [VaultBatchUpdateItem],
+            removals: [String]
+        ) -> (changed: Int, rejected: Int) {
+            var totalChanged = 0
+            var totalRejected = 0
+            var chunkUpdates: [VaultBatchUpdateItem] = []
+            var chunkBytes = 0
+
+            func flushChunk(includeRemovals: [String]) {
+                guard !Task.isCancelled, !chunkUpdates.isEmpty || !includeRemovals.isEmpty else {
+                    return
+                }
+                let payload = VaultBatchPayload(
+                    updates: chunkUpdates,
+                    removals: includeRemovals)
+                chunkUpdates.removeAll(keepingCapacity: true)
+                chunkBytes = 0
+                guard let encoded = try? JSONEncoder().encode(payload) else {
+                    totalRejected = vaultSaturatedAdd(totalRejected, payload.updates.count)
+                    return
+                }
+                var changed: UInt32 = 0
+                let accepted = encoded.withUnsafeBytes { buffer in
+                    md_vault_apply_batch(
+                        managed.raw,
+                        buffer.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                        UInt(buffer.count),
+                        &changed)
+                }
+                if accepted {
+                    totalChanged = vaultSaturatedAdd(totalChanged, Int(changed))
+                } else {
+                    totalRejected = vaultSaturatedAdd(totalRejected, payload.updates.count)
+                }
+            }
+
+            for item in updates {
+                let itemBytes = item.path.utf8.count + item.text.utf8.count + 64
+                if !chunkUpdates.isEmpty
+                    && chunkBytes + itemBytes > VaultBoundary.maximumBatchChunkBytes
+                {
+                    flushChunk(includeRemovals: [])
+                }
+                chunkUpdates.append(item)
+                chunkBytes = vaultSaturatedAdd(chunkBytes, itemBytes)
+            }
+            flushChunk(includeRemovals: removals)
+            return (totalChanged, totalRejected)
+        }
+    #endif
+
     /// Moves a note and rewrites every link that resolved to it.
     ///
     /// - Returns: how many notes and individual links were rewritten, or
@@ -1020,31 +1404,31 @@ public final class VaultIndex {
             guard VaultBoundary.acceptsCString(
                 from, maximumBytes: VaultBoundary.maximumPathBytes),
                 VaultBoundary.acceptsCString(
-                    to, maximumBytes: VaultBoundary.maximumPathBytes)
+                    to, maximumBytes: VaultBoundary.maximumPathBytes),
+                let managed = currentHandle()
             else { return nil }
-            return coreLock.withLock {
-                guard let handle else { return nil }
-                let payload: RenameOutcomePayload? = from.withCString { fromPointer in
+            let payload: RenameOutcomePayload? = managed.renameScratchLock.withLock {
+                from.withCString { fromPointer in
                     to.withCString { toPointer in
-                        decode(md_vault_rename(handle, fromPointer, toPointer))
+                        decode(md_vault_rename(managed.raw, fromPointer, toPointer))
                     }
                 }
-                guard let payload else { return nil }
-                contentVersion = contentVersion.advanced()
-                return RenameOutcome(
-                    rewrittenNotes: Int(payload.rewritten_notes),
-                    rewrittenLinks: Int(payload.rewritten_links),
-                    failedRewrites: Int(payload.failed_rewrites),
-                    isComplete: payload.complete)
             }
+            guard let payload else { return nil }
+            recordSyncRevision(for: managed)
+            return RenameOutcome(
+                rewrittenNotes: Int(payload.rewritten_notes),
+                rewrittenLinks: Int(payload.rewritten_links),
+                failedRewrites: Int(payload.failed_rewrites),
+                isComplete: payload.complete)
         #else
             return nil
         #endif
     }
 
     /// Runs the Rust file move/link rewrite away from MainActor. The exact
-    /// handle identity is checked under the same lock as the mutation, so a
-    /// delayed rename can never land on a newly opened vault instance.
+    /// handle identity is checked before and after the mutation, so a delayed
+    /// rename can never land on a newly opened vault instance.
     public func renameNoteOffMain(from: String, to: String) async throws -> RenameOutcome {
         guard VaultBoundary.acceptsCString(
             from, maximumBytes: VaultBoundary.maximumPathBytes),
@@ -1054,11 +1438,15 @@ public final class VaultIndex {
         try Task.checkCancellation()
 
         #if canImport(CMarkDev)
-            let expectedIdentity = coreLock.withLock { coreIdentity }
+            guard let managed = currentHandle() else {
+                throw VaultIndexError.renameRefused
+            }
+            let expectedIdentity = managed.identity
             let worker = Task.detached(priority: .userInitiated) { [self] in
-                try renameLocked(
+                try renameOffMain(
                     from: from,
                     to: to,
+                    managed: managed,
                     expectedIdentity: expectedIdentity)
             }
             let outcome = try await withTaskCancellationHandler {
@@ -1070,9 +1458,10 @@ public final class VaultIndex {
             // Cancellation after `md_vault_rename` began cannot undo its disk
             // effect. Return and settle that exact result instead of reporting
             // cancellation and inviting a duplicate retry.
-            let stillCurrent = coreLock.withLock { coreIdentity == expectedIdentity }
-            guard stillCurrent else { throw VaultIndexError.superseded }
-            contentVersion = contentVersion.advanced()
+            guard currentHandle()?.identity == expectedIdentity else {
+                throw VaultIndexError.superseded
+            }
+            recordSyncRevision(for: managed)
             return outcome
         #else
             throw VaultIndexError.renameRefused
@@ -1080,21 +1469,21 @@ public final class VaultIndex {
     }
 
     #if canImport(CMarkDev)
-        private nonisolated func renameLocked(
+        private nonisolated func renameOffMain(
             from: String,
             to: String,
+            managed: ManagedVaultHandle,
             expectedIdentity: UUID
         ) throws -> RenameOutcome {
-            try coreLock.withLock {
+            try managed.renameScratchLock.withLock {
                 guard !Task.isCancelled else { throw CancellationError() }
-                guard coreIdentity == expectedIdentity else {
+                guard currentHandle()?.identity == expectedIdentity else {
                     throw VaultIndexError.superseded
                 }
-                guard let handle else { throw VaultIndexError.renameRefused }
                 let payload: RenameOutcomePayload? = from.withCString { fromPointer in
                     to.withCString { toPointer in
                         Self.decodeBorrowed(
-                            md_vault_rename(handle, fromPointer, toPointer))
+                            md_vault_rename(managed.raw, fromPointer, toPointer))
                     }
                 }
                 guard let payload else { throw VaultIndexError.renameRefused }
@@ -1107,36 +1496,9 @@ public final class VaultIndex {
         }
     #endif
 
-    /// The link graph, laid out and ready to draw.
-    ///
-    /// One call rather than nodes-then-edges-then-positions: the layout is a
-    /// property of the whole graph, and fetching it in pieces would let a view
-    /// draw edges against coordinates from a different build.
-    ///
-    /// - Parameters:
-    ///   - focus: limits the graph to notes within `depth` hops of this one.
-    ///     Accepts either a vault-relative path or a wikilink-style name.
-    ///   - tag: keeps only notes carrying this tag; the leading `#` is optional.
-    ///   - folder: keeps only notes under this vault-relative folder.
-
-    /// The laid-out graph, computed off the main actor.
-    ///
-    /// The layout is an all-pairs force simulation over up to `MAX_NODES`
-    /// notes — seconds of work for a vault at the cap. Running it against the
-    /// shared handle would hold ``coreLock`` the whole time, and every
-    /// keystroke-path query takes that lock: typing would freeze behind a
-    /// picture. The compute therefore runs against a **clone** taken under
-    /// the lock (see `md_vault_clone`) — microseconds — and holds nothing
-    /// while it simulates.
-    ///
-    /// Cancellation is honoured before and after every cancellable boundary.
-    /// A simulation already inside Rust runs to completion because that ABI is
-    /// synchronous, but its result is discarded and it holds only its private
-    /// clone — never the live index lock or the reader's canvas.
-    ///
-    /// Determinism makes this safe to prefer over ``graph(focus:depth:tag:
-    /// folder:)`` wherever a caller can await: same inputs, same picture,
-    /// different thread.
+    /// The laid-out graph, computed off the main actor against an immutable
+    /// structurally-shared snapshot (`md_vault_snapshot`) without cloning the
+    /// vault or acquiring any write mutex.
     public func graphOffMain(
         focus: String? = nil,
         depth: Int = 2,
@@ -1145,35 +1507,32 @@ public final class VaultIndex {
     ) async -> VaultGraph {
         guard !Task.isCancelled else { return .empty }
         let worker = Task.detached(priority: .userInitiated) { [self] in
-            clonedGraph(focus: focus, depth: depth, tag: tag, folder: folder)
+            snapshotGraph(focus: focus, depth: depth, tag: tag, folder: folder)
         }
         return await withTaskCancellationHandler {
             if Task.isCancelled { worker.cancel() }
             let result = await worker.value
             return Task.isCancelled ? .empty : result
         } onCancel: {
-            // Detached tasks do not inherit cancellation. Explicitly forward
-            // it so queued work can stop before cloning and completed stale
-            // work can never be returned to a superseded caller.
             worker.cancel()
         }
     }
 
-    /// The synchronous path, against the shared index under ``coreLock``.
+    /// Synchronous graph query against the latest immutable snapshot.
     ///
-    /// Kept for tests and for callers that want the answer against exactly
-    /// the live index; UI code should use ``graphOffMain``.
+    /// Kept for tests and synchronous callers; UI code should prefer
+    /// ``graphOffMain``.
     public func graph(
         focus: String? = nil,
         depth: Int = 2,
         tag: String? = nil,
         folder: String? = nil
     ) -> VaultGraph {
-        lockedGraph(focus: focus, depth: depth, tag: tag, folder: folder)
+        snapshotGraph(focus: focus, depth: depth, tag: tag, folder: folder)
     }
 
-    /// Graph layout against a private clone, holding nothing but itself.
-    nonisolated private func clonedGraph(
+    /// Graph layout against an immutable `MDVaultSnapshotHandle`.
+    nonisolated private func snapshotGraph(
         focus: String?,
         depth: Int,
         tag: String?,
@@ -1186,27 +1545,19 @@ public final class VaultIndex {
                 VaultBoundary.acceptsOptionalCString(
                     tag, maximumBytes: VaultBoundary.maximumQueryBytes),
                 VaultBoundary.acceptsOptionalCString(
-                    folder, maximumBytes: VaultBoundary.maximumPathBytes)
+                    folder, maximumBytes: VaultBoundary.maximumPathBytes),
+                let managed = currentHandle(),
+                let snapshot = md_vault_snapshot(managed.raw)
             else { return .empty }
-
-            coreLock.lock()
-            let snapshot = handle.map { md_vault_clone($0) }
-            coreLock.unlock()
-            guard !Task.isCancelled, let snapshot else {
-                if let snapshot { md_vault_free(snapshot) }
-                return .empty
-            }
-            defer { md_vault_free(snapshot) }
+            defer { md_vault_snapshot_free(snapshot) }
+            guard !Task.isCancelled else { return .empty }
 
             let bounded = UInt32(max(0, min(depth, 16)))
-            // Nested `withCString` rather than a helper: the pointers must all
-            // stay alive across the single call, and a helper returning them
-            // would hand back memory already freed.
             let graph: VaultGraph = withOptionalCString(focus) { focusPointer in
                 withOptionalCString(tag) { tagPointer in
                     withOptionalCString(folder) { folderPointer in
                         decode(
-                            md_vault_graph(
+                            md_vault_snapshot_graph(
                                 snapshot, focusPointer, bounded, tagPointer, folderPointer))
                             ?? .empty
                     }
@@ -1218,50 +1569,12 @@ public final class VaultIndex {
         #endif
     }
 
-    /// The body of the synchronous graph path; called with ``coreLock`` held.
-    nonisolated private func lockedGraph(
-        focus: String?,
-        depth: Int,
-        tag: String?,
-        folder: String?
-    ) -> VaultGraph {
-        #if canImport(CMarkDev)
-            guard VaultBoundary.acceptsOptionalCString(
-                focus, maximumBytes: VaultBoundary.maximumQueryBytes),
-                VaultBoundary.acceptsOptionalCString(
-                    tag, maximumBytes: VaultBoundary.maximumQueryBytes),
-                VaultBoundary.acceptsOptionalCString(
-                    folder, maximumBytes: VaultBoundary.maximumPathBytes)
-            else { return .empty }
-            coreLock.lock()
-            defer { coreLock.unlock() }
-            guard let handle else { return .empty }
-            let bounded = UInt32(max(0, min(depth, 16)))
-            // Nested `withCString` rather than a helper: the pointers must all
-            // stay alive across the single call, and a helper returning them
-            // would hand back memory already freed.
-            return withOptionalCString(focus) { focusPointer in
-                withOptionalCString(tag) { tagPointer in
-                    withOptionalCString(folder) { folderPointer in
-                        decode(
-                            md_vault_graph(
-                                handle, focusPointer, bounded, tagPointer, folderPointer))
-                            ?? .empty
-                    }
-                }
-            }
-        #else
-            return .empty
-        #endif
-    }
-
     /// Every note path, for the palette and link autocomplete.
     public func notePaths() -> [String] {
         #if canImport(CMarkDev)
-            return coreLock.withLock {
-                guard let handle else { return [] }
-                return decode(md_vault_note_paths(handle)) ?? []
-            }
+            return withSnapshot { snapshot in
+                decode(md_vault_snapshot_note_paths(snapshot)) ?? []
+            } ?? []
         #else
             return []
         #endif
@@ -1270,6 +1583,16 @@ public final class VaultIndex {
     // MARK: - Decoding
 
     #if canImport(CMarkDev)
+        private nonisolated func withSnapshot<Result>(
+            _ body: (OpaquePointer) -> Result
+        ) -> Result? {
+            guard let managed = currentHandle(),
+                let snapshot = md_vault_snapshot(managed.raw)
+            else { return nil }
+            defer { md_vault_snapshot_free(snapshot) }
+            return body(snapshot)
+        }
+
         private func query<T: Decodable>(
             _ path: String,
             _ call: (OpaquePointer, UnsafePointer<CChar>) -> UnsafePointer<CChar>?
@@ -1277,12 +1600,11 @@ public final class VaultIndex {
             guard VaultBoundary.acceptsCString(
                 path, maximumBytes: VaultBoundary.maximumPathBytes)
             else { return [] }
-            return coreLock.withLock {
-                guard let handle else { return [] }
-                return path.withCString { pointer -> [T]? in
-                    decode(call(handle, pointer))
+            return withSnapshot { snapshot in
+                path.withCString { pointer -> [T]? in
+                    decode(call(snapshot, pointer))
                 } ?? []
-            }
+            } ?? []
         }
 
         /// Runs `body` with a C string for `value`, or with null when it is
@@ -1320,11 +1642,12 @@ public final class VaultIndex {
     #endif
 }
 
-/// Sendability is earned by the lock, not by the type: every dereference of
-/// the Rust handle happens under ``coreLock``, on whichever actor asks, so a
-/// reference handed to a detached task is a hand-off of *turns* rather than
-/// of unsynchronised memory. Everything else mutable (`root`, `noteCount`)
-/// stays main-actor isolated and is never read from the off-main path.
+/// Sendability is earned by reference-counted handle ownership and Rust's
+/// lock-free immutable snapshot architecture: ``handleLock`` only guards
+/// swapping the ``ManagedVaultHandle`` reference, read queries execute
+/// concurrently against private `MDVaultSnapshotHandle`s without a write lock,
+/// and all mutable UI state (`root`, `noteCount`, `snapshotRevision`) stays
+/// `@MainActor`-isolated.
 extension VaultIndex: @unchecked Sendable {}
 
 /// A request to scroll an editor to a UTF-16 offset.
