@@ -517,6 +517,91 @@ fn ffi_site_export_and_preview_configured_work_end_to_end() {
     unsafe { md_html_free(preview_handle) };
 }
 
+/// An attachment the vault reaches only through a symlink pointing outside it
+/// is not the vault's to publish — even when a note links to it by name, which
+/// is the only way it would ever be considered for copying at all.
+#[test]
+fn site_export_copies_pdf_audio_and_video_attachments_but_never_a_symlink_escaping_the_vault() {
+    let scratch = Scratch::new("site-assets");
+    let outside = scratch.0.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    let outside_pdf = outside.join("secret.pdf");
+    std::fs::write(&outside_pdf, b"%PDF-1.4 SECRET-OUTSIDE").unwrap();
+
+    let vault_dir = scratch.0.join("vault");
+    std::fs::create_dir_all(&vault_dir).unwrap();
+    let vault = Scratch(vault_dir);
+    vault.write("docs/spec.pdf", b"%PDF-1.4 INSIDE-SPEC");
+    vault.write("media/clip.mp3", b"ID3-AUDIO-BYTES");
+    vault.write("media/demo.mp4", b"FTYP-VIDEO-BYTES");
+    vault.write(
+        "Home.md",
+        b"# Media\n\n![[spec.pdf]]\n\n![[clip.mp3]]\n\n![[demo.mp4]]\n\n[Read Spec](docs/spec.pdf)\n\n\
+          [Escape](docs/escaping.pdf)\n\n![[escaping.pdf]]\n",
+    );
+    vault.write(
+        "Sub/Nested.md",
+        b"# Nested\n\n![[spec.pdf]]\n\n[Escape again](../docs/escaping.pdf)\n",
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(&outside_pdf, vault.0.join("docs/escaping.pdf")).unwrap();
+    }
+
+    let out = scratch.0.join("site");
+    let report = export_site(&vault.0, &out).unwrap();
+    assert_eq!(report.pages, 2);
+    assert_eq!(
+        report.copied_assets, 3,
+        "only the three in-vault attachments"
+    );
+
+    assert_eq!(
+        std::fs::read(out.join("docs/spec.pdf")).unwrap(),
+        b"%PDF-1.4 INSIDE-SPEC"
+    );
+    assert_eq!(
+        std::fs::read(out.join("media/clip.mp3")).unwrap(),
+        b"ID3-AUDIO-BYTES"
+    );
+    assert_eq!(
+        std::fs::read(out.join("media/demo.mp4")).unwrap(),
+        b"FTYP-VIDEO-BYTES"
+    );
+    assert!(
+        !out.join("docs/escaping.pdf").exists(),
+        "a referenced symlink escaping the vault must not be copied into output"
+    );
+    let mut stack = vec![out.clone()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                let bytes = std::fs::read(&path).unwrap();
+                assert!(
+                    !bytes.windows(14).any(|w| w == b"SECRET-OUTSIDE"),
+                    "outside bytes leaked into {}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    let home = read(&out.join("Home.html"));
+    assert!(
+        home.contains("href=\"docs/spec.pdf\""),
+        "Home PDF link: {home}"
+    );
+    assert!(
+        home.contains("src=\"media/clip.mp3\""),
+        "Home audio embed: {home}"
+    );
+}
+
 /// FNV-1a over the bytes: a stable, dependency-free fingerprint for the
 /// golden comparison below. `DefaultHasher` is not guaranteed stable across
 /// Rust releases, so it cannot back a committed fixture.
