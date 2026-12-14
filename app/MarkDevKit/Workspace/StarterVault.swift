@@ -32,7 +32,13 @@ public enum StarterVaultInstaller {
     }
 
     /// Resolves the bundled `StarterVault` directory inside `bundle`.
-    public static func bundledSourceDirectory(in bundle: Bundle = .main) -> URL? {
+    ///
+    /// The folder is a resource of MarkDevKit itself, so the default is the
+    /// framework's own bundle rather than `.main`: the app and the test
+    /// runner then resolve it through the same lookup.
+    public static func bundledSourceDirectory(
+        in bundle: Bundle = Bundle(for: StarterVaultBundleToken.self)
+    ) -> URL? {
         bundle.url(forResource: bundledResourceName, withExtension: nil)
     }
 
@@ -127,6 +133,9 @@ public enum StarterVaultInstaller {
         return (st.st_mode & S_IFMT) == S_IFREG
     }
 }
+
+/// Anchors `Bundle(for:)` to MarkDevKit.framework.
+public final class StarterVaultBundleToken {}
 
 /// Persists whether first-run welcome onboarding has already been shown or
 /// suppressed (e.g. via session restore or opening a file from Finder).

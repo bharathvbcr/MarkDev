@@ -95,6 +95,11 @@ targets:
       - path: app/MarkDevKit
       - path: app/PrivacyInfo.xcprivacy
         buildPhase: resources
+      # The starter vault ships in the framework that installs it, so the
+      # lookup the app makes is the one the tests make.
+      - path: app/StarterVault
+        type: folder
+        buildPhase: resources
     dependencies:
       - package: SwiftMath
         product: SwiftMath
@@ -140,9 +145,6 @@ targets:
     sources:
       - path: app/MarkDev
       - path: app/PrivacyInfo.xcprivacy
-        buildPhase: resources
-      - path: app/StarterVault
-        type: folder
         buildPhase: resources
     dependencies:
       - target: MarkDevKit

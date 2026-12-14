@@ -195,6 +195,38 @@ final class WelcomeOnboardingTests: XCTestCase {
         XCTAssertTrue(shortcuts.contains("⌥⌘G"))
     }
 
+    /// The resources the app actually ships, resolved the way the app resolves
+    /// them — not the repository copy the tests above read. A starter vault
+    /// that is missing from the built bundle fails here rather than as a
+    /// disabled button on a reader's first launch.
+    func testStarterVaultResolvesFromTheBuiltMarkDevKitBundle() throws {
+        let kitBundle = Bundle(for: Workspace.self)
+        let shipped = try XCTUnwrap(
+            StarterVaultInstaller.bundledSourceDirectory(in: kitBundle),
+            "StarterVault must be a resource of MarkDevKit.framework")
+        XCTAssertTrue(shipped.path.hasPrefix(kitBundle.bundlePath))
+
+        // The default lookup — the one WorkspaceView calls — is the same bundle.
+        XCTAssertEqual(
+            StarterVaultInstaller.bundledSourceDirectory()?.standardizedFileURL,
+            shipped.standardizedFileURL)
+
+        for filename in StarterVaultInstaller.expectedFilenames {
+            let shippedNote = try String(
+                contentsOf: shipped.appendingPathComponent(filename), encoding: .utf8)
+            let sourceNote = try String(
+                contentsOf: bundledStarterVaultURL.appendingPathComponent(filename),
+                encoding: .utf8)
+            XCTAssertEqual(shippedNote, sourceNote, "\(filename) shipped differs from source")
+        }
+
+        let parent = try makeTempDirectory()
+        let installed = try StarterVaultInstaller.install(from: shipped, into: parent)
+        XCTAssertEqual(
+            try StarterVaultInstaller.loadSampleNote(from: shipped),
+            try String(contentsOf: installed.welcomeURL, encoding: .utf8))
+    }
+
     // MARK: - In-memory sample note
 
     @MainActor
