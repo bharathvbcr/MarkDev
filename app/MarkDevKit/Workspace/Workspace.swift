@@ -3251,6 +3251,28 @@ public final class Workspace {
                 throw WorkspaceError.unsupportedLocation(url)
             }
         }
+        let source = sourceURL.standardizedFileURL
+        let destination = destinationURL.standardizedFileURL
+        return try await rebaseFromDiskAsync(
+            within: root,
+            maximumDocuments: maximumDocuments
+        ) { url in
+            url == source ? destination : url
+        }
+    }
+
+    /// The one body behind every rename's open-document phase. `relocate`
+    /// maps an open document's current URL to where the rename left it (or
+    /// back to itself); every in-vault open document is then re-read from
+    /// there and given that read's exact authority.
+    private func rebaseFromDiskAsync(
+        within root: URL,
+        maximumDocuments: Int,
+        relocate: (URL) -> URL
+    ) async throws -> WorkspaceDiskRebaseReport {
+        guard BoundedRegularFileReader.hasLocalFileAuthority(root) else {
+            throw WorkspaceError.unsupportedLocation(root)
+        }
         let capturedRoot = root.standardizedFileURL
         guard let liveRoot = vaultRoot else {
             throw WorkspaceError.documentOperationSuperseded(root)
@@ -3261,8 +3283,6 @@ public final class Workspace {
         guard liveRoot.standardizedFileURL == capturedRoot else {
             throw WorkspaceError.documentOperationSuperseded(root)
         }
-        let source = sourceURL.standardizedFileURL
-        let destination = destinationURL.standardizedFileURL
         let limit = min(max(0, maximumDocuments), SessionStateLimits.maximumDocuments)
         let candidates = allDocuments.compactMap { document -> ExternalDocumentExpectation? in
             guard let url = document.url?.standardizedFileURL,
@@ -3289,7 +3309,7 @@ public final class Workspace {
         var omittedFailureCount = 0
         for expectation in admitted {
             try Task.checkCancellation()
-            let requested = expectation.url == source ? destination : expectation.url
+            let requested = relocate(expectation.url)
             do {
                 let snapshot = try await documentReadAsync(
                     requested,
@@ -3370,113 +3390,15 @@ public final class Workspace {
                 throw WorkspaceError.unsupportedLocation(url)
             }
         }
-        let capturedRoot = root.standardizedFileURL
-        guard let liveRoot = vaultRoot else {
-            throw WorkspaceError.documentOperationSuperseded(root)
-        }
-        guard BoundedRegularFileReader.hasLocalFileAuthority(liveRoot) else {
-            throw WorkspaceError.unsupportedLocation(liveRoot)
-        }
-        guard liveRoot.standardizedFileURL == capturedRoot else {
-            throw WorkspaceError.documentOperationSuperseded(root)
-        }
         let sourceDir = sourceDirectory.standardizedFileURL
         let destinationDir = destinationDirectory.standardizedFileURL
-        let limit = min(max(0, maximumDocuments), SessionStateLimits.maximumDocuments)
-        let candidates = allDocuments.compactMap { document -> ExternalDocumentExpectation? in
-            guard let url = document.url?.standardizedFileURL,
-                Self.relativePath(of: url, inside: capturedRoot) != nil
-            else { return nil }
-            return ExternalDocumentExpectation(
-                id: document.id,
-                url: url,
-                editGeneration: document.editGeneration,
-                persistedText: document.persistedText,
-                persistedVersion: document.persistedVersion,
-                hasUnsavedChanges: document.hasUnsavedChanges)
+        return try await rebaseFromDiskAsync(
+            within: root,
+            maximumDocuments: maximumDocuments
+        ) { url in
+            guard let subpath = Self.relativePath(of: url, inside: sourceDir) else { return url }
+            return destinationDir.appendingPathComponent(subpath).standardizedFileURL
         }
-        let admitted = Array(candidates.prefix(limit))
-        let omittedDocumentCount = max(0, candidates.count - admitted.count)
-
-        struct RebaseRead: Sendable {
-            let expectation: ExternalDocumentExpectation
-            let requestedURL: URL
-            let snapshot: WorkspaceDocumentReadSnapshot
-        }
-        var reads: [RebaseRead] = []
-        var failedItemNames: [String] = []
-        var omittedFailureCount = 0
-        for expectation in admitted {
-            try Task.checkCancellation()
-            let requested: URL
-            if let subpath = Self.relativePath(of: expectation.url, inside: sourceDir) {
-                requested = destinationDir.appendingPathComponent(subpath).standardizedFileURL
-            } else {
-                requested = expectation.url
-            }
-            do {
-                let snapshot = try await documentReadAsync(
-                    requested,
-                    MarkdownReadLimits.maximumDocumentBytes)
-                guard Self.relativePath(of: snapshot.canonicalURL, inside: capturedRoot) != nil else {
-                    throw WorkspaceError.unsafeDestination(snapshot.canonicalURL)
-                }
-                reads.append(
-                    RebaseRead(
-                        expectation: expectation,
-                        requestedURL: requested,
-                        snapshot: snapshot))
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                if failedItemNames.count < WorkspaceIOBounds.maximumFailureItems {
-                    failedItemNames.append(WorkspaceIOFailure.safeDisplayName(requested))
-                } else {
-                    omittedFailureCount = Self.saturatingAdd(omittedFailureCount, 1)
-                }
-            }
-        }
-        try Task.checkCancellation()
-        guard vaultRoot?.standardizedFileURL == capturedRoot else {
-            throw WorkspaceError.documentOperationSuperseded(root)
-        }
-
-        var appliedCount = 0
-        var staleDocumentCount = 0
-        for read in reads {
-            guard let current = allDocuments.first(where: { $0.id == read.expectation.id }),
-                current.url?.standardizedFileURL == read.expectation.url,
-                current.editGeneration == read.expectation.editGeneration
-            else {
-                staleDocumentCount = Self.saturatingAdd(staleDocumentCount, 1)
-                continue
-            }
-            do {
-                try refuseAuthorityCollision(
-                    documentID: current.id,
-                    canonicalURL: read.snapshot.canonicalURL,
-                    identity: read.snapshot.version.identity)
-                propagate(
-                    current.rebased(
-                        on: read.snapshot.text,
-                        at: read.snapshot.canonicalURL,
-                        version: read.snapshot.version))
-                appliedCount = Self.saturatingAdd(appliedCount, 1)
-            } catch {
-                if failedItemNames.count < WorkspaceIOBounds.maximumFailureItems {
-                    failedItemNames.append(
-                        WorkspaceIOFailure.safeDisplayName(read.requestedURL))
-                } else {
-                    omittedFailureCount = Self.saturatingAdd(omittedFailureCount, 1)
-                }
-            }
-        }
-        return WorkspaceDiskRebaseReport(
-            appliedCount: appliedCount,
-            staleDocumentCount: staleDocumentCount,
-            failedItemNames: failedItemNames,
-            omittedFailureCount: omittedFailureCount,
-            omittedDocumentCount: omittedDocumentCount)
     }
 
     public func select(_ document: OpenDocument.ID, in pane: PaneID) {
