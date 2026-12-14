@@ -2,7 +2,7 @@
 //! `.markdevignore` evaluation, BFS traversal, symlink safety, and scan
 //! coverage diagnostics.
 
-use markdev::vault::{Vault, VaultScanLimits};
+use markdev::vault::{IgnoreOptions, Vault, VaultScanLimits};
 use std::path::PathBuf;
 
 fn sandbox(label: &str) -> PathBuf {
@@ -32,13 +32,16 @@ fn gitignored_vendor_dist_venv_do_not_consume_entry_budget() {
 
     // Total files in ignored folders (600) far exceeds `max_entries` (50),
     // yet the scan must complete cleanly without counting their descendants.
-    let vault = Vault::open_with_limits(
+    let vault = Vault::open_with_options(
         &root,
         VaultScanLimits {
             max_depth: 48,
             max_entries: 50,
             max_note_bytes: 1_048_576,
             max_total_bytes: 8 * 1_048_576,
+        },
+        IgnoreOptions {
+            honor_git_ignore: true,
         },
     );
     let status = vault.scan_status();
@@ -90,7 +93,13 @@ fn git_info_exclude_markdevignore_nested_and_negation_rules_apply() {
     std::fs::write(root.join("sub/visible.md"), "# Sub visible").unwrap();
     std::fs::write(root.join("node_modules/pkg/README.md"), "# Dep").unwrap();
 
-    let vault = Vault::open(&root);
+    let vault = Vault::open_with_options(
+        &root,
+        VaultScanLimits::default(),
+        IgnoreOptions {
+            honor_git_ignore: true,
+        },
+    );
     let paths: Vec<_> = vault.notes().iter().map(|n| n.path.as_str()).collect();
     let _ = std::fs::remove_dir_all(&root);
 
@@ -151,7 +160,13 @@ fn oversized_gitignore_is_bounded_and_does_not_hang() {
     std::fs::write(root.join("ignored_early/Skip.md"), "# Skip").unwrap();
     std::fs::write(root.join("Keep.md"), "# Keep").unwrap();
 
-    let vault = Vault::open(&root);
+    let vault = Vault::open_with_options(
+        &root,
+        VaultScanLimits::default(),
+        IgnoreOptions {
+            honor_git_ignore: true,
+        },
+    );
     let paths: Vec<_> = vault.notes().iter().map(|n| n.path.as_str()).collect();
     let _ = std::fs::remove_dir_all(&root);
 
@@ -211,4 +226,47 @@ fn bfs_traversal_indexes_root_and_shallow_docs_before_deep_subdirectories_and_re
         "top_skipped_directories should report budget-consuming dirs"
     );
     assert_eq!(status.top_skipped_directories[0].path, "aaa_massive");
+}
+
+/// Git's ignore files describe what a *repository* tracks, not what a reader
+/// wants to see: a vault kept in Git routinely ignores its private journal.
+/// They are honoured only when the caller opts in.
+#[test]
+fn gitignore_and_git_info_exclude_are_opt_in() {
+    let root = sandbox("opt-in");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join(".git/info")).unwrap();
+    std::fs::create_dir_all(root.join("journal")).unwrap();
+    std::fs::create_dir_all(root.join("private")).unwrap();
+    std::fs::create_dir_all(root.join("drafts")).unwrap();
+    std::fs::write(root.join(".gitignore"), "journal/\n").unwrap();
+    std::fs::write(root.join(".git/info/exclude"), "private/\n").unwrap();
+    std::fs::write(root.join(".markdevignore"), "drafts/\n").unwrap();
+    std::fs::write(root.join("README.md"), "# Root").unwrap();
+    std::fs::write(root.join("journal/2026-12-14.md"), "# Today").unwrap();
+    std::fs::write(root.join("private/Secret.md"), "# Secret").unwrap();
+    std::fs::write(root.join("drafts/wip.md"), "# Draft").unwrap();
+
+    let default_vault = Vault::open(&root);
+    let default_paths: Vec<_> = default_vault
+        .notes()
+        .iter()
+        .map(|n| n.path.clone())
+        .collect();
+    let opted_in = Vault::open_with_options(
+        &root,
+        VaultScanLimits::default(),
+        IgnoreOptions {
+            honor_git_ignore: true,
+        },
+    );
+    let opted_in_paths: Vec<_> = opted_in.notes().iter().map(|n| n.path.clone()).collect();
+    let _ = std::fs::remove_dir_all(&root);
+
+    assert_eq!(
+        default_paths,
+        ["README.md", "journal/2026-12-14.md", "private/Secret.md"],
+        "by default only .markdevignore and the built-in folders apply"
+    );
+    assert_eq!(opted_in_paths, ["README.md"]);
 }

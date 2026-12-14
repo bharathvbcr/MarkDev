@@ -457,9 +457,9 @@ final class FileTreeWalkTests: XCTestCase {
         XCTAssertFalse(scan.isComplete)
     }
 
-    func testFileTreeChildrenAndScanRespectGitignoreWithoutConsumingEntryBudget() throws {
+    func testFileTreeChildrenAndScanRespectMarkDevIgnoreWithoutConsumingEntryBudget() throws {
         let root = URL(fileURLWithPath: NSTemporaryDirectory())
-            .appendingPathComponent("MarkDevGitignore-\(UUID().uuidString)")
+            .appendingPathComponent("MarkDevIgnore-\(UUID().uuidString)")
         try FileManager.default.createDirectory(
             at: root.appendingPathComponent("vendor"), withIntermediateDirectories: true)
         try FileManager.default.createDirectory(
@@ -467,6 +467,10 @@ final class FileTreeWalkTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
 
         try "vendor/\n".write(
+            to: root.appendingPathComponent(".markdevignore"), atomically: true, encoding: .utf8)
+        // Git's ignore file is not MarkDev's: a vault kept in Git still shows
+        // what its repository leaves untracked.
+        try "docs/\n".write(
             to: root.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
         try "# Root".write(
             to: root.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
@@ -525,7 +529,7 @@ final class FileTreeWalkTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
 
         try "vendor/\n".write(
-            to: root.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
+            to: root.appendingPathComponent(".markdevignore"), atomically: true, encoding: .utf8)
         let realNote = root.appendingPathComponent("Real.md")
         try "# Real".write(to: realNote, atomically: true, encoding: .utf8)
 

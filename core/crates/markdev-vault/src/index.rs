@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::ignore::IgnoreEngine;
+use super::ignore::{IgnoreEngine, IgnoreOptions};
 
 use super::note::{
     has_url_scheme, percent_decode_once, strip_markdown_extension, Note, NoteLinkKind, WikiLink,
@@ -239,6 +239,17 @@ impl Vault {
     /// before it is read. See [`Vault::scan_status`] before treating absence
     /// from the returned index as proof that a path is absent from disk.
     pub fn open_with_limits(root: impl AsRef<Path>, limits: VaultScanLimits) -> Vault {
+        Self::open_with_options(root, limits, IgnoreOptions::default())
+    }
+
+    /// [`Vault::open_with_limits`], choosing which ignore files the walk
+    /// honours. `.gitignore` and `.git/info/exclude` are read only when
+    /// `ignore` opts in; see [`IgnoreOptions`].
+    pub fn open_with_options(
+        root: impl AsRef<Path>,
+        limits: VaultScanLimits,
+        ignore: IgnoreOptions,
+    ) -> Vault {
         let requested_root = root.as_ref().to_path_buf();
         let Ok(root) = std::fs::canonicalize(&requested_root) else {
             let mut vault = Vault::build(requested_root, Vec::new());
@@ -247,7 +258,7 @@ impl Vault {
             return vault;
         };
 
-        let (notes, scan_status) = collect(&root, limits);
+        let (notes, scan_status) = collect(&root, limits, ignore);
         let mut vault = Vault::build(root, notes);
         vault.scan_status = scan_status;
         vault
@@ -616,13 +627,17 @@ const MAX_TOP_SKIPPED_DIRECTORIES: usize = 5;
 
 /// Walks the in-policy tree in lexically sorted breadth-first order without
 /// following filesystem aliases.
-fn collect(root: &Path, limits: VaultScanLimits) -> (Vec<Note>, VaultScanStatus) {
+fn collect(
+    root: &Path,
+    limits: VaultScanLimits,
+    ignore_options: IgnoreOptions,
+) -> (Vec<Note>, VaultScanStatus) {
     let mut notes = Vec::new();
     let mut status = VaultScanStatus {
         scan_performed: true,
         ..VaultScanStatus::default()
     };
-    let mut ignore = IgnoreEngine::new(root);
+    let mut ignore = IgnoreEngine::with_options(root, ignore_options);
     let mut pending: VecDeque<(PathBuf, String, usize)> = VecDeque::new();
     pending.push_back((root.to_path_buf(), String::new(), 0_usize));
     let mut top_dir_counts: HashMap<String, usize> = HashMap::new();
@@ -713,8 +728,8 @@ fn collect(root: &Path, limits: VaultScanLimits) -> (Vec<Note>, VaultScanStatus)
             };
             let is_dir = file_type.is_dir();
 
-            // Evaluate `.gitignore`, `.git/info/exclude`, `.markdevignore`,
-            // and baseline ignore rules before counting or descending into any
+            // Evaluate `.markdevignore`, baseline, and (when opted in) Git's
+            // ignore rules before counting or descending into any
             // directory so ignored trees never consume `max_entries`.
             if ignore.is_entry_ignored(&entry_rel, is_dir) {
                 continue;

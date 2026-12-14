@@ -934,8 +934,9 @@ pub unsafe extern "C" fn md_vault_update(
     }
 }
 
-/// Opaque handle to a vault ignore matcher backed by `.gitignore`,
-/// `.git/info/exclude`, `.markdevignore`, and baseline artifact rules.
+/// Opaque handle to a vault ignore matcher backed by `.markdevignore` and
+/// baseline artifact rules, with the default [`crate::vault::IgnoreOptions`]:
+/// Git's ignore files are not read, matching the vault scan.
 pub struct IgnoreHandle {
     engine: IgnoreEngine,
 }
@@ -1928,7 +1929,7 @@ mod tests {
     }
 
     #[test]
-    fn ignore_ffi_evaluates_gitignore_dot_paths_and_rejects_traversal() {
+    fn ignore_ffi_evaluates_markdevignore_dot_paths_and_rejects_traversal() {
         let root = std::env::temp_dir().join(format!(
             "markdev-ffi-ignore-{}-{}",
             std::process::id(),
@@ -1937,7 +1938,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("vendor/pkg")).expect("create");
         std::fs::create_dir_all(root.join("docs")).expect("create");
-        std::fs::write(root.join(".gitignore"), "vendor/\n*.tmp.md\n").expect("write");
+        std::fs::write(root.join(".markdevignore"), "vendor/\n*.tmp.md\n").expect("write");
+        // Git's ignore file is opt-in, and this handle does not opt in.
+        std::fs::write(root.join(".gitignore"), "docs/\n").expect("write");
 
         let root_c = CString::new(root.to_string_lossy().as_ref()).expect("root");
         let handle = unsafe { md_ignore_new(root_c.as_ptr()) };

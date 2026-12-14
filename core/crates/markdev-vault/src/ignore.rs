@@ -1,5 +1,6 @@
-//! Bounded, symlink-safe `.gitignore` / `.git/info/exclude` / `.markdevignore`
-//! rule engine shared by the Rust vault scanner and C FFI callers.
+//! Bounded, symlink-safe `.markdevignore` rule engine shared by the Rust
+//! vault scanner and C FFI callers, which also reads `.gitignore` and
+//! `.git/info/exclude` when [`IgnoreOptions::honor_git_ignore`] opts in.
 //!
 //! No regex engine is used: glob matching runs with bounded iterative / DP
 //! matching so hostile patterns cannot trigger catastrophic backtracking, and
@@ -60,11 +61,25 @@ enum GlobToken {
     },
 }
 
-/// Evaluates `.gitignore`, `.git/info/exclude`, `.markdevignore`, and
-/// [`BASELINE_IGNORED_DIRS`] under a canonical vault root.
+/// Which ignore files an [`IgnoreEngine`] reads.
+///
+/// `.markdevignore` and [`BASELINE_IGNORED_DIRS`] always apply. Git's own
+/// ignore files describe what a *repository* tracks, which is not what a
+/// reader wants to see — a vault kept in Git routinely ignores its private
+/// journal — so `.gitignore` and `.git/info/exclude` apply only when
+/// [`honor_git_ignore`](Self::honor_git_ignore) is set. Off by default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IgnoreOptions {
+    pub honor_git_ignore: bool,
+}
+
+/// Evaluates `.markdevignore` and [`BASELINE_IGNORED_DIRS`] under a
+/// canonical vault root — plus `.gitignore` and `.git/info/exclude` when
+/// [`IgnoreOptions::honor_git_ignore`] opts in.
 #[derive(Debug)]
 pub struct IgnoreEngine {
     root: PathBuf,
+    options: IgnoreOptions,
     /// Baseline rules (lowest precedence, root-scoped, dir-only).
     baseline: Vec<IgnoreRule>,
     /// Loaded rules per vault-relative directory (`""` for root).
@@ -74,10 +89,15 @@ pub struct IgnoreEngine {
 }
 
 impl IgnoreEngine {
-    /// Creates an engine rooted at `canonical_root` and loads root-level
-    /// `.git/info/exclude`, `.gitignore`, and `.markdevignore` without
-    /// following any symlinks.
+    /// Creates an engine rooted at `canonical_root` with the default
+    /// [`IgnoreOptions`]: `.markdevignore` and the baseline folders only.
     pub fn new(canonical_root: impl AsRef<Path>) -> Self {
+        Self::with_options(canonical_root, IgnoreOptions::default())
+    }
+
+    /// Creates an engine rooted at `canonical_root` and loads the root-level
+    /// ignore files `options` selects, without following any symlinks.
+    pub fn with_options(canonical_root: impl AsRef<Path>, options: IgnoreOptions) -> Self {
         let root = canonical_root.as_ref().to_path_buf();
         let baseline = BASELINE_IGNORED_DIRS
             .iter()
@@ -86,6 +106,7 @@ impl IgnoreEngine {
 
         let mut engine = Self {
             root,
+            options,
             baseline,
             dir_rules: HashMap::new(),
             total_rules: 0,
@@ -94,7 +115,7 @@ impl IgnoreEngine {
         engine
     }
 
-    /// Loads `.gitignore` and `.markdevignore` for `rel_dir` (`""` for root,
+    /// Loads `.markdevignore` (and `.gitignore` when opted in) for `rel_dir` (`""` for root,
     /// or `"a/b"` without leading/trailing slashes) if not already loaded.
     pub fn ensure_dir_loaded(&mut self, rel_dir: &str) {
         if self.dir_rules.contains_key(rel_dir) {
@@ -102,24 +123,31 @@ impl IgnoreEngine {
         }
         let mut rules = Vec::new();
 
+        let git = self.options.honor_git_ignore;
         if rel_dir.is_empty() {
             // Lowest of the file-backed rules: `.git/info/exclude`.
-            if let Some(text) = read_ignore_file_safely(&self.root, &[".git", "info", "exclude"]) {
-                self.parse_into("", &text, &mut rules);
-            }
-            if let Some(text) = read_ignore_file_safely(&self.root, &[".gitignore"]) {
-                self.parse_into("", &text, &mut rules);
+            if git {
+                if let Some(text) =
+                    read_ignore_file_safely(&self.root, &[".git", "info", "exclude"])
+                {
+                    self.parse_into("", &text, &mut rules);
+                }
+                if let Some(text) = read_ignore_file_safely(&self.root, &[".gitignore"]) {
+                    self.parse_into("", &text, &mut rules);
+                }
             }
             if let Some(text) = read_ignore_file_safely(&self.root, &[".markdevignore"]) {
                 self.parse_into("", &text, &mut rules);
             }
         } else {
             let mut components: Vec<&str> = rel_dir.split('/').filter(|s| !s.is_empty()).collect();
-            components.push(".gitignore");
-            if let Some(text) = read_ignore_file_safely(&self.root, &components) {
-                self.parse_into(rel_dir, &text, &mut rules);
+            if git {
+                components.push(".gitignore");
+                if let Some(text) = read_ignore_file_safely(&self.root, &components) {
+                    self.parse_into(rel_dir, &text, &mut rules);
+                }
+                components.pop();
             }
-            components.pop();
             components.push(".markdevignore");
             if let Some(text) = read_ignore_file_safely(&self.root, &components) {
                 self.parse_into(rel_dir, &text, &mut rules);
@@ -220,7 +248,7 @@ impl IgnoreEngine {
             }
         }
 
-        // 2. Root rules (`.git/info/exclude`, `.gitignore`, `.markdevignore`).
+        // 2. Root rules (`.markdevignore`, plus Git's files when opted in).
         if let Some(rules) = self.dir_rules.get("") {
             for rule in rules {
                 if rule.matches(rel_path, is_dir) {

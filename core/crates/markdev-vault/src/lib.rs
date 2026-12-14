@@ -8,7 +8,7 @@ pub mod rename;
 pub mod search;
 
 pub use graph::{Graph, GraphEdge, GraphNode, GraphQuery};
-pub use ignore::{IgnoreEngine, BASELINE_IGNORED_DIRS};
+pub use ignore::{IgnoreEngine, IgnoreOptions, BASELINE_IGNORED_DIRS};
 pub use index::{
     Backlink, OutgoingLink, Resolution, SearchHit, SkippedDirectoryStat, TagCount, UnlinkedMention,
     Vault, VaultScanLimits, VaultScanStatus, DEFAULT_MAX_NOTE_BYTES, DEFAULT_MAX_VAULT_BYTES,

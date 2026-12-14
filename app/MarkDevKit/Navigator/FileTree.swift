@@ -12,8 +12,8 @@ import Darwin
     import CMarkDev
 #endif
 
-/// Evaluates `.gitignore`, `.git/info/exclude`, `.markdevignore`, and baseline
-/// artifact ignore rules using the shared Rust core.
+/// Evaluates `.markdevignore` and baseline artifact ignore rules using the
+/// shared Rust core, which reads Git's own ignore files only when opted in.
 public final class VaultIgnoreMatcher: @unchecked Sendable {
     private let rootPathComponents: [String]
     #if canImport(CMarkDev)
