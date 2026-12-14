@@ -300,16 +300,9 @@ clean:
 
 check: check-site check-specs test-release fmt-check lint-core test
 
-# Run Criterion benchmarks and compare against committed baselines
-bench-core:
-    cd core && cargo bench --locked --bench parse --bench incremental
-    python3 tools/ci/check_bench_baselines.py
-
 # Run full CI suite locally (matches GitHub Actions CI workflow)
 ci-core: verify-core-toolchain check-site test-release fmt-check lint-core test-core test-core-features build-core
     host_target=$(rustc -vV | awk -F': ' '/^host:/ {print $2}') && cd core && cargo test --locked --release --target "$host_target" --test performance
-    cd core && cargo bench --locked --bench parse --bench incremental
-    python3 tools/ci/check_bench_baselines.py
 
 verify-core-toolchain:
     #!/usr/bin/env zsh

@@ -393,6 +393,14 @@ impl Utf16Checkpoints {
         delta_bytes: i64,
         delta_u16: i64,
     ) {
+        if edit_start == old_edit_end
+            && new_edit_end == edit_start
+            && delta_bytes == 0
+            && delta_u16 == 0
+        {
+            return;
+        }
+
         if self.checkpoints.is_none() {
             if new_source[edit_start..new_edit_end].is_ascii() {
                 self.len_utf16 = (self.len_utf16 as i64 + delta_u16).max(0) as u32;
@@ -407,7 +415,10 @@ impl Utf16Checkpoints {
         };
 
         let prefix_len = cps.partition_point(|&(b, _)| (b as usize) < edit_start);
-        let tail_start = cps.partition_point(|&(b, _)| (b as usize) < old_edit_end);
+        // Use `<=` so every retained tail checkpoint is strictly after
+        // `old_edit_end`, guaranteeing `bridge_end_byte > bridge_start_byte`
+        // and no duplicate checkpoints at byte 0 or at edit boundaries.
+        let tail_start = cps.partition_point(|&(b, _)| (b as usize) <= old_edit_end);
 
         // Anchor the bridge scan on the last untouched checkpoint before the edit.
         let (bridge_start_byte, bridge_start_u16, keep_prefix) = if prefix_len > 0 {
@@ -586,5 +597,102 @@ mod tests {
             assert!(snapped <= byte.min(source.len()));
             assert!(byte.min(source.len()) - snapped <= 3);
         }
+    }
+
+    fn assert_checkpoints_match_fresh(cps: &Utf16Checkpoints, text: &str) {
+        let fresh = Utf16Mapper::new(text);
+        assert_eq!(cps.len_utf16(), fresh.len_utf16(), "len_utf16 mismatch");
+        if let Some(table) = &cps.checkpoints {
+            assert!(!table.is_empty(), "checkpoint table must never be empty");
+            assert_eq!(table[0], (0, 0), "first checkpoint must be (0, 0)");
+            for pair in table.windows(2) {
+                assert!(
+                    pair[0].0 < pair[1].0 && pair[0].1 < pair[1].1,
+                    "checkpoints must be strictly increasing: {:?} vs {:?}",
+                    pair[0],
+                    pair[1]
+                );
+            }
+            for &(byte, _) in table {
+                assert!(
+                    text.is_char_boundary(byte as usize),
+                    "checkpoint byte {byte} is not a char boundary"
+                );
+            }
+        }
+        for byte in 0..=text.len() + 2 {
+            assert_eq!(
+                cps.to_utf16(text, byte),
+                fresh.to_utf16(byte),
+                "to_utf16({byte}) mismatch"
+            );
+        }
+        for u16_off in 0..=fresh.len_utf16() + 2 {
+            assert_eq!(
+                cps.to_byte(text, u16_off),
+                fresh.to_byte(u16_off),
+                "to_byte({u16_off}) mismatch"
+            );
+        }
+    }
+
+    fn edit_and_check(
+        text: &mut String,
+        cps: &mut Utf16Checkpoints,
+        range: std::ops::Range<usize>,
+        replacement: &str,
+    ) {
+        let removed_u16 = cps.to_utf16(text, range.end) - cps.to_utf16(text, range.start);
+        let added_u16 = replacement.encode_utf16().count() as u32;
+        let delta_bytes = replacement.len() as i64 - (range.end - range.start) as i64;
+        let delta_u16 = added_u16 as i64 - removed_u16 as i64;
+        let new_end = range.start + replacement.len();
+        text.replace_range(range.clone(), replacement);
+        cps.apply_edit(
+            text,
+            range.start,
+            range.end,
+            new_end,
+            delta_bytes,
+            delta_u16,
+        );
+        assert_checkpoints_match_fresh(cps, text);
+    }
+
+    #[test]
+    fn incremental_checkpoint_edits_match_fresh_mapper_across_edge_cases() {
+        // Start pure ASCII, then introduce non-ASCII, then exercise boundary edits.
+        let mut text = "a".repeat(200);
+        let mut cps = Utf16Checkpoints::new(&text);
+        assert_checkpoints_match_fresh(&cps, &text);
+
+        // Pure ASCII edit stays checkpoint-free.
+        edit_and_check(&mut text, &mut cps, 10..20, "bcdef");
+        assert!(cps.checkpoints.is_none());
+
+        // Inserting surrogate pair transitions to checkpointed table.
+        edit_and_check(&mut text, &mut cps, 5..5, "𝄞café🎉");
+        assert!(cps.checkpoints.is_some());
+
+        // No-op edit at byte 0 must not duplicate (0, 0).
+        edit_and_check(&mut text, &mut cps, 0..0, "");
+
+        // Insert at byte 0.
+        edit_and_check(&mut text, &mut cps, 0..0, "日本語");
+
+        // Delete across the first checkpoint boundary from byte 0.
+        let cp1 = cps.checkpoints.as_ref().unwrap()[1].0 as usize;
+        edit_and_check(&mut text, &mut cps, 0..cp1, "");
+
+        // Insert a large multi-checkpoint non-ASCII span in the middle.
+        let mid = text.char_indices().nth(text.chars().count() / 2).unwrap().0;
+        edit_and_check(&mut text, &mut cps, mid..mid, &"𝄞é日".repeat(30));
+
+        // Delete to empty document.
+        let len = text.len();
+        edit_and_check(&mut text, &mut cps, 0..len, "");
+
+        // Re-populate from empty.
+        edit_and_check(&mut text, &mut cps, 0..0, "hello 𝄞 world");
     }
 }

@@ -65,8 +65,6 @@ These are test thresholds, not a promise about every keystroke or Mac. The [perf
 | Measurement | Target Budget | Enforced Gate |
 | --- | --- | --- |
 | **Release Parse (10k lines)** | `< 16.6ms` | `< 16.6ms` (Release) |
-| **Incremental Shift (10k lines)** | `< 1.0ms` | `< 1.0ms` (Release) |
-| **Scoped Incremental Reparse** | `< 16.6ms` | `< 16.6ms` (Release) |
 | **Prose Keystroke (10k lines)** | `< 16.6ms` | `< 50ms` (Debug) |
 | **Caret Navigation** | `< 2.0ms` | `< 16.6ms` (one frame) |
 

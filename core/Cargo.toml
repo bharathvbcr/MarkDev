@@ -77,17 +77,8 @@ serde_json.workspace = true
 cbindgen = { version = "0.29", optional = true }
 
 [dev-dependencies]
-criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
 proptest = "1"
 pulldown-cmark.workspace = true
-
-[[bench]]
-name = "parse"
-harness = false
-
-[[bench]]
-name = "incremental"
-harness = false
 
 # These integration targets exercise optional APIs. Keep the default suite
 # intact while allowing parser-only and highlight-only embedding builds.

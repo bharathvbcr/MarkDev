@@ -630,7 +630,7 @@ pub unsafe extern "C" fn md_document_replace(
     match outcome {
         Reparse::Rejected => 0,
         Reparse::Shifted(_) => 1,
-        Reparse::Scoped(_) | Reparse::Full => 2,
+        Reparse::Full => 2,
     }
 }
 

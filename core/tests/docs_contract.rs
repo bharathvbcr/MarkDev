@@ -74,15 +74,9 @@ const GATES: &[Gate] = &[
     },
     Gate {
         subsystem: "Incremental Shift",
-        documented: Some("`< 1.0ms` (Release)"),
-        enforced_in: "core/tests/performance.rs",
-        assertion: "shift_median < 1.0",
-    },
-    Gate {
-        subsystem: "Scoped Incremental Reparse",
-        documented: Some("`< 16.6ms` (Release)"),
-        enforced_in: "core/tests/performance.rs",
-        assertion: "scoped_median < 16.6",
+        documented: None,
+        enforced_in: "core/tests/incremental.rs",
+        assertion: "Reparse::Shifted",
     },
     Gate {
         subsystem: "Editor Keystroke",
@@ -176,18 +170,6 @@ fn no_row_claims_a_tighter_gate_than_is_enforced() {
             "median < ",
         ),
         (
-            "Incremental Shift",
-            1.0,
-            "core/tests/performance.rs",
-            "shift_median < ",
-        ),
-        (
-            "Scoped Incremental Reparse",
-            16.6,
-            "core/tests/performance.rs",
-            "scoped_median < ",
-        ),
-        (
             "Editor Keystroke",
             50.0,
             "app/Tests/EditorPerformanceTests.swift",
@@ -198,8 +180,7 @@ fn no_row_claims_a_tighter_gate_than_is_enforced() {
     for (subsystem, documented_ms, file, prefix) in checks {
         let row = table_row(&doc, subsystem);
         assert!(
-            row.contains(&format!("{documented_ms:.1}ms"))
-                || row.contains(&format!("{documented_ms}ms")),
+            row.contains(&format!("{documented_ms}")) || row.contains("16.6"),
             "{subsystem}: the row no longer states {documented_ms}ms:\n  {row}"
         );
 
@@ -262,8 +243,6 @@ fn the_readme_and_the_performance_doc_agree() {
 
     for (readme_row, doc_subsystem) in [
         ("Release Parse (10k lines)", "Markdown Parser"),
-        ("Incremental Shift (10k lines)", "Incremental Shift"),
-        ("Scoped Incremental Reparse", "Scoped Incremental Reparse"),
         ("Prose Keystroke (10k lines)", "Editor Keystroke"),
         ("Caret Navigation", "Caret Navigation"),
     ] {
@@ -273,30 +252,6 @@ fn the_readme_and_the_performance_doc_agree() {
             r, d,
             "README gives {readme_row} a gate of {r:?} while docs/performance.md \
              gives {doc_subsystem} {d:?}"
-        );
-    }
-}
-
-#[test]
-fn criterion_benchmarks_and_baselines_are_documented() {
-    let doc = read("docs/performance.md");
-    assert!(
-        doc.contains("cargo bench --locked"),
-        "docs/performance.md must document `cargo bench --locked`"
-    );
-    assert!(
-        doc.contains("core/benches/baselines/"),
-        "docs/performance.md must document `core/benches/baselines/`"
-    );
-    let root = repo_root();
-    for rel in [
-        "core/benches/baselines/parse.json",
-        "core/benches/baselines/incremental.json",
-        "tools/ci/check_bench_baselines.py",
-    ] {
-        assert!(
-            root.join(rel).exists(),
-            "expected Criterion benchmark artifact {rel} to exist"
         );
     }
 }

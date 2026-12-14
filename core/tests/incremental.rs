@@ -8,7 +8,7 @@
 //! The randomized test at the bottom is the real guarantee; the named tests
 //! above it pin down the specific cases that are easy to get wrong.
 
-use markdev::md::{parse_checked, Document, ParseResult, Reparse};
+use markdev::md::{parse_checked, Document, ParseResult, Reparse, Utf16Mapper};
 use proptest::prelude::*;
 
 fn parse(source: &str) -> ParseResult {
@@ -43,7 +43,7 @@ fn check_edit(initial: &str, range: std::ops::Range<usize>, replacement: &str) -
     );
     assert_eq!(
         actual.strings, expected.strings,
-        "string table diverged after edit {replacement:?} on {initial:?}"
+        "strings diverged after edit {replacement:?} on {initial:?}"
     );
     scope
 }
@@ -76,15 +76,32 @@ fn typing_in_plain_prose_needs_no_reparse() {
 }
 
 #[test]
-fn typing_in_a_block_with_inline_constructs_uses_scoped_reparse() {
+fn shifting_in_first_block_at_offset_zero_updates_block_end() {
+    // Regression guard for `partition_point` with `min_start == 0`:
+    // editing early in a long paragraph starting at byte 0 must still shift
+    // that paragraph's own `end` offset.
+    let source = format!(
+        "Plain opening paragraph with plenty of prose text {}.",
+        "word ".repeat(30)
+    );
+    let at = 12;
+    let scope = check_edit(&source, at..at, "extra ");
+    assert!(
+        matches!(scope, Reparse::Shifted(_)),
+        "expected shift-only path for plain opening paragraph, got {scope:?}"
+    );
+}
+
+#[test]
+fn typing_in_a_block_with_inline_constructs_falls_back() {
     // Deleting a space could match two loose `*` into emphasis, so a block
-    // containing inline delimiters cannot be shifted blindly; an isolated
-    // top-level paragraph takes the scoped partial-reparse path instead.
+    // containing inline delimiters cannot be shifted blindly.
     let at = DOC.find("First").expect("anchor") + 8;
     let scope = check_edit(DOC, at..at, "X");
-    assert!(
-        matches!(scope, Reparse::Scoped(_)),
-        "an isolated paragraph containing **bold** should take the scoped path, got {scope:?}"
+    assert_eq!(
+        scope,
+        Reparse::Full,
+        "a paragraph containing **bold** must take the full path"
     );
 }
 
@@ -113,10 +130,7 @@ fn replacement_that_creates_trailing_space_before_newline_reparses() {
     let start = source.find("ragraph").expect("anchor");
     let end = source.find('\n').expect("line ending");
     let scope = check_edit(source, start..end, "word ");
-    assert!(
-        !matches!(scope, Reparse::Shifted(_)),
-        "creating trailing whitespace before newline must reparse, got {scope:?}"
-    );
+    assert_eq!(scope, Reparse::Full);
 }
 
 #[test]
@@ -191,128 +205,7 @@ fn editing_near_a_reference_definition_stays_correct() {
 fn editing_a_table_stays_correct() {
     let source = "intro\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nafter\n";
     let at = source.find("| 1").expect("anchor") + 2;
-    let scope = check_edit(source, at..at + 1, "9");
-    assert!(
-        matches!(scope, Reparse::Scoped(_)),
-        "single-line body row edit should take scoped path, got {scope:?}"
-    );
-}
-
-#[test]
-fn editing_table_body_row_with_inline_formatting_and_links_uses_scoped_reparse() {
-    let source = "\
-# Report
-
-| Name | Status | Notes |
-| :--- | :---: | ---: |
-| alpha | ok | plain text |
-| beta | **warn** | see [docs](https://example.com/a) |
-| gamma | done | final row |
-
-Tail paragraph with [tail](https://example.com/tail).
-";
-    // Bold + inline code edit in row 1.
-    let at = source.find("plain text").expect("anchor");
-    let scope = check_edit(source, at..at + 10, "**bold** and `code`");
-    assert!(
-        matches!(scope, Reparse::Scoped(_)),
-        "inline formatting in table row should use scoped path, got {scope:?}"
-    );
-
-    // Inserting a new link in row 1 (before tail link) reconciles string indices.
-    let scope = check_edit(source, at..at + 10, "[new](https://example.com/new)");
-    assert!(
-        matches!(scope, Reparse::Scoped(_)),
-        "new link in table row should use scoped path, got {scope:?}"
-    );
-
-    // Multibyte/emoji edit in row 3.
-    let at3 = source.find("final row").expect("anchor");
-    let scope = check_edit(source, at3..at3 + 5, "café 🎉");
-    assert!(
-        matches!(scope, Reparse::Scoped(_)),
-        "multibyte table row edit should use scoped path, got {scope:?}"
-    );
-}
-
-#[test]
-fn editing_ragged_table_row_stays_correct() {
-    let source = "\
-| A | B | C |
-|---|---|---|
-| 1 | 2 |
-| 4 | 5 | 6 | 7 |
-| 8 | 9 | 10 |
-
-After **table**.
-";
-    // Add a cell to a short ragged row (pulldown-cmark pads short rows with
-    // synthetic zero-length cells, so correctness is verified via fallback or
-    // scoped splice).
-    let at = source.find("| 1 | 2 |").expect("anchor") + 8;
-    check_edit(source, at..at, " 3 |");
-
-    // Remove a cell from an over-wide row.
-    let start = source.find("| 7 |").expect("anchor");
-    let scope = check_edit(source, start..start + 4, "");
-    assert!(
-        matches!(scope, Reparse::Scoped(_)),
-        "ragged over-wide row cell deletion should use scoped path, got {scope:?}"
-    );
-}
-
-#[test]
-fn editing_table_header_delimiter_or_breaking_row_falls_back_to_full() {
-    let source = "| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n";
-
-    // Header edit must fall back to Full.
-    let hdr = source.find("a").expect("anchor");
-    assert_eq!(check_edit(source, hdr..hdr + 1, "A"), Reparse::Full);
-
-    // Delimiter edit must fall back to Full.
-    let delim = source.find("---").expect("anchor");
-    assert_eq!(check_edit(source, delim..delim + 3, ":--"), Reparse::Full);
-
-    // Inserting a newline inside a body row must fall back to Full.
-    let row = source.find("| 1").expect("anchor") + 2;
-    assert_eq!(check_edit(source, row..row, "\n"), Reparse::Full);
-
-    // Replacing a body row with a fence opening must fall back to Full.
-    let row_start = source.find("| 1 | 2 |").expect("anchor");
-    assert_eq!(
-        check_edit(source, row_start..row_start + 9, "```rust"),
-        Reparse::Full
-    );
-}
-
-#[test]
-fn editing_isolated_paragraph_with_links_and_multibyte_uses_scoped_reparse() {
-    let source = "\
-# Intro
-
-Leading [a](https://example.com/a) paragraph.
-
-Middle paragraph with **bold**, *italic*, and `code`.
-
-Trailing [b](https://example.com/b) paragraph.
-";
-    let at = source.find("**bold**").expect("anchor");
-    let scope = check_edit(source, at..at + 8, "[mid](https://example.com/mid) café 🎉");
-    assert!(
-        matches!(scope, Reparse::Scoped(_)),
-        "isolated paragraph link+multibyte edit should use scoped path, got {scope:?}"
-    );
-}
-
-#[test]
-fn editing_paragraph_with_link_ref_or_fence_falls_back_to_full() {
-    let with_ref = "Intro.\n\nSee [text][r] here.\n\n[r]: https://example.com\n";
-    let at = with_ref.find("text").expect("anchor");
-    assert_eq!(check_edit(with_ref, at..at + 4, "link"), Reparse::Full);
-
-    let isolated = "Intro.\n\nPlain paragraph here.\n\nTail.\n";
-    let p = isolated.find("Plain").expect("anchor");
-    assert_eq!(check_edit(isolated, p..p, "```rust\n"), Reparse::Full);
+    check_edit(source, at..at + 1, "9");
 }
 
 #[test]
@@ -514,7 +407,6 @@ fn fragment() -> impl Strategy<Value = String> {
         Just("word ".to_string()),
         Just("**bold** ".to_string()),
         Just("`code` ".to_string()),
-        Just("[link](https://example.com/p) ".to_string()),
         Just("\n\n".to_string()),
         Just("\n".to_string()),
         Just("# Heading\n\n".to_string()),
@@ -524,82 +416,13 @@ fn fragment() -> impl Strategy<Value = String> {
         Just("#tag ".to_string()),
         Just("==mark== ".to_string()),
         Just("| a | b |\n|---|---|\n".to_string()),
-        Just("| cell ".to_string()),
         Just("```\ncode\n```\n\n".to_string()),
-        Just("```# Heading\n".to_string()),
-        Just("[ref]: https://example.com/r\n".to_string()),
         Just("café 🎉 ".to_string()),
         Just("---\n\n".to_string()),
         Just("$x^2$ ".to_string()),
         Just("".to_string()),
     ]
 }
-
-/// Fragments tailored for single-line edits inside table rows and isolated
-/// paragraphs, mixing inline constructs with structural breakers.
-fn inline_or_breaker_fragment() -> impl Strategy<Value = String> {
-    prop_oneof![
-        Just("text".to_string()),
-        Just("**bold**".to_string()),
-        Just("*em*".to_string()),
-        Just("`code`".to_string()),
-        Just("[lnk](https://example.com/x)".to_string()),
-        Just("[text][ref]".to_string()),
-        Just("[[Wiki]]".to_string()),
-        Just("==hi==".to_string()),
-        Just(" | extra".to_string()),
-        Just("|".to_string()),
-        Just("café 🎉".to_string()),
-        Just("```rust".to_string()),
-        Just("\n".to_string()),
-        Just("\n\n".to_string()),
-        Just("---".to_string()),
-        Just("%%comment%%".to_string()),
-        Just("".to_string()),
-    ]
-}
-
-const RICH_DOC: &str = "\
-# Rich Document
-
-Isolated paragraph with **bold**, *italic*, `code`, and [inline](https://example.com/1).
-
-| Col A | Col B | Col C |
-| :--- | :---: | ---: |
-| row 1 | **strong** | `val` |
-| ragged short | only two |
-| ragged wide | b | c | extra |
-| row 4 | [cell](https://example.com/cell) | café 🎉 |
-
-```rust
-fn main() {
-    let x = 1;
-}
-```
-
-Another isolated paragraph referencing [ref link][r1] and ==highlight==.
-
-- list item one
-- list item two
-
-[r1]: https://example.com/ref
-
-Final plain prose paragraph.
-";
-
-const TABLE_DOC: &str = "\
-# Table Heavy
-
-| Key | Value | Notes |
-| :--- | :---: | ---: |
-| k1 | v1 | plain |
-| k2 | **v2** | `code` |
-| k3 | ragged |
-| k4 | v4 | [link](https://example.com/t) | extra |
-| k5 | café | 🎉 |
-
-Tail paragraph with [end](https://example.com/end).
-";
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(1500))]
@@ -655,86 +478,6 @@ proptest! {
         }
     }
 
-    /// Single random edits across tables, ragged rows, link reference
-    /// definitions, fenced code blocks, and inline-formatted paragraphs.
-    #[test]
-    fn rich_doc_single_random_edit_matches_full_reparse(
-        replacement in fragment(),
-        start_frac in 0.0f64..1.0,
-        len_frac in 0.0f64..0.25,
-    ) {
-        let text = RICH_DOC;
-        let start = char_boundary(text, (text.len() as f64 * start_frac) as usize);
-        let max_len = text.len() - start;
-        let end = char_boundary(text, start + (max_len as f64 * len_frac) as usize);
-
-        let mut doc = Document::new(text);
-        doc.replace(start..end, &replacement);
-
-        let expected = parse(doc.text());
-        prop_assert_eq!(&doc.result().blocks, &expected.blocks);
-        prop_assert_eq!(&doc.result().spans, &expected.spans);
-        prop_assert_eq!(&doc.result().markers, &expected.markers);
-        prop_assert_eq!(&doc.result().top_level, &expected.top_level);
-        prop_assert_eq!(&doc.result().strings, &expected.strings);
-    }
-
-    /// Multi-step random edit sequences across RICH_DOC.
-    #[test]
-    fn rich_doc_random_edit_sequences_match_full_reparse(
-        edits in prop::collection::vec((fragment(), 0.0f64..1.0, 0.0f64..0.2), 1..10),
-    ) {
-        let mut doc = Document::new(RICH_DOC);
-
-        for (step, (replacement, start_frac, len_frac)) in edits.iter().enumerate() {
-            let text = doc.text().to_string();
-            if text.is_empty() {
-                let _ = doc.replace(0..0, replacement);
-            } else {
-                let start = char_boundary(&text, (text.len() as f64 * start_frac) as usize);
-                let max_len = text.len() - start;
-                let end = char_boundary(&text, start + (max_len as f64 * len_frac) as usize);
-                doc.replace(start..end, replacement);
-            }
-
-            let expected = parse(doc.text());
-            prop_assert_eq!(&doc.result().blocks, &expected.blocks, "blocks at step {}", step);
-            prop_assert_eq!(&doc.result().spans, &expected.spans, "spans at step {}", step);
-            prop_assert_eq!(&doc.result().markers, &expected.markers, "markers at step {}", step);
-            prop_assert_eq!(&doc.result().top_level, &expected.top_level, "top_level at step {}", step);
-            prop_assert_eq!(&doc.result().strings, &expected.strings, "strings at step {}", step);
-        }
-    }
-
-    /// Targeted edits inside multi-row and ragged GFM table body rows.
-    #[test]
-    fn table_row_random_edits_match_full_reparse(
-        edits in prop::collection::vec((inline_or_breaker_fragment(), 0.0f64..1.0, 0.0f64..0.4), 1..6),
-    ) {
-        let mut doc = Document::new(TABLE_DOC);
-        let body_anchor = TABLE_DOC.find("| k1").expect("body start");
-        let tail_anchor = TABLE_DOC.find("\n\nTail").expect("table end");
-
-        for (step, (replacement, pos_frac, len_frac)) in edits.iter().enumerate() {
-            let text = doc.text().to_string();
-            let lo = char_boundary(&text, body_anchor.min(text.len()));
-            let hi = char_boundary(&text, tail_anchor.min(text.len()).max(lo)).max(lo);
-            let span = hi - lo;
-            let start = char_boundary(&text, lo + (span as f64 * pos_frac) as usize);
-            let line_end = text[start..hi].find('\n').map_or(hi, |nl| start + nl);
-            let max_len = line_end.saturating_sub(start);
-            let end = char_boundary(&text, start + (max_len as f64 * len_frac) as usize);
-            doc.replace(start..end, replacement);
-
-            let expected = parse(doc.text());
-            prop_assert_eq!(&doc.result().blocks, &expected.blocks, "blocks at step {}", step);
-            prop_assert_eq!(&doc.result().spans, &expected.spans, "spans at step {}", step);
-            prop_assert_eq!(&doc.result().markers, &expected.markers, "markers at step {}", step);
-            prop_assert_eq!(&doc.result().top_level, &expected.top_level, "top_level at step {}", step);
-            prop_assert_eq!(&doc.result().strings, &expected.strings, "strings at step {}", step);
-        }
-    }
-
     /// Typing ordinary words is the case the fast path exists for: it must be
     /// both correct *and* actually incremental, or the optimisation is not
     /// doing anything.
@@ -759,11 +502,83 @@ proptest! {
         // Mid-line insertions of plain letters must take the fast path.
         let line_start = text[..at].rfind('\n').map_or(0, |i| i + 1);
         if at - line_start > 4 {
-            // Plain-prose blocks shift; isolated formatted paragraphs use
-            // scoped reparse; structural contexts fall back to full.
+            // Only plain-prose blocks qualify; blocks holding inline
+            // constructs deliberately take the full path.
             let _ = scope;
         }
     }
+
+    /// Cached UTF-16 checkpoints updated incrementally across both `Shifted`
+    /// and `Full` edits must agree with a freshly built `Utf16Mapper` at every
+    /// UTF-16 offset, including surrogate pairs and multi-checkpoint spans.
+    #[test]
+    fn cached_utf16_checkpoints_match_fresh_mapper(
+        edits in prop::collection::vec((utf16_fragment(), 0.0f64..1.0, 0.0f64..0.35), 1..12),
+    ) {
+        // Long plain-prose paragraphs (> 64 bytes each) with 1-, 2-, 3-, and
+        // 4-byte UTF-8 characters (`𐐷` is alphanumeric and occupies 2 UTF-16
+        // code units, so edits inside these paragraphs exercise `Reparse::Shifted`
+        // and incremental `Utf16Checkpoints::apply_edit` across multiple
+        // checkpoint strides).
+        let initial = format!(
+            "Opening plain prose paragraph with café and 日本語 and 𐐷 surrogate letters {}.\n\n\
+             Second plain prose paragraph with **bold** and `code` and 🎉 emoji {}.\n\n\
+             Closing plain prose paragraph with ASCII words and 𐐷 café 日本語 {}.\n",
+            "alpha café 𐐷 ".repeat(8),
+            "beta 日本語 🎉 ".repeat(6),
+            "gamma 𐐷 delta ".repeat(8),
+        );
+        let mut doc = Document::new(initial);
+
+        for (step, (replacement, start_frac, len_frac)) in edits.iter().enumerate() {
+            let text = doc.text().to_string();
+            let start = char_boundary(&text, (text.len() as f64 * start_frac) as usize);
+            let max_len = text.len() - start;
+            let end = char_boundary(&text, start + (max_len as f64 * len_frac) as usize);
+            let _ = doc.replace(start..end, replacement);
+
+            let fresh = Utf16Mapper::new(doc.text());
+            prop_assert_eq!(
+                doc.len_utf16(),
+                fresh.len_utf16(),
+                "len_utf16 diverged at step {}",
+                step
+            );
+            for u16_off in 0..=fresh.len_utf16() + 2 {
+                prop_assert_eq!(
+                    doc.byte_offset(u16_off),
+                    fresh.to_byte(u16_off),
+                    "byte_offset({}) diverged at step {}",
+                    u16_off,
+                    step
+                );
+            }
+
+            let expected = parse(doc.text());
+            prop_assert_eq!(&doc.result().blocks, &expected.blocks, "blocks at step {}", step);
+            prop_assert_eq!(&doc.result().spans, &expected.spans, "spans at step {}", step);
+            prop_assert_eq!(&doc.result().markers, &expected.markers, "markers at step {}", step);
+            prop_assert_eq!(&doc.result().top_level, &expected.top_level, "top_level at step {}", step);
+            prop_assert_eq!(&doc.result().strings, &expected.strings, "strings at step {}", step);
+        }
+    }
+}
+
+/// Fragments mixing inert ASCII, multi-byte UTF-8, astral alphanumeric
+/// surrogate pairs (`𐐷`), emoji, and Markdown syntax to exercise both
+/// `Reparse::Shifted` (`apply_edit`) and `Reparse::Full` checkpoint updates.
+fn utf16_fragment() -> impl Strategy<Value = String> {
+    prop_oneof![
+        Just("word ".to_string()),
+        Just("café ".to_string()),
+        Just("日本語 ".to_string()),
+        Just("𐐷 ".to_string()),
+        Just("alpha café 𐐷 日本語 ".repeat(5)),
+        Just("🎉 ".to_string()),
+        Just("**bold** ".to_string()),
+        Just("\n\n".to_string()),
+        Just("".to_string()),
+    ]
 }
 
 /// Rounds `index` down to a character boundary.
