@@ -185,7 +185,7 @@ class MarkDevCLITests(unittest.TestCase):
         self.assertIn("Usage: markdev", help_result.stdout)
 
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             app = root / "MarkDev.app"
             resources = app / "Contents/Resources"
             resources.mkdir(parents=True)
