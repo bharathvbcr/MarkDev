@@ -2982,6 +2982,10 @@ extension MarkdownTextView {
     /// text change pipeline.
     @discardableResult
     public func applyFormat(_ action: MarkdownFormatAction) -> Bool {
+        // A menu shortcut reaches the focused pane's editor wherever the
+        // keyboard is — ⌘B typed into the sidebar filter or the palette field
+        // would otherwise rewrite a note the reader is not typing in.
+        guard hasKeyboardFocus else { return false }
         guard isEditable, mode != .reading, let storage = textStorage else { return false }
         let result = MarkdownEditingEngine.apply(
             action, to: storage.string, selection: selectedRange(), parsed: parsed)

@@ -3267,6 +3267,13 @@ struct WorkspaceView: View {
                 }
             }
         case .action(let action):
+            // Choosing a Format command in the palette is aimed at the editor,
+            // and the palette's own field holds the keyboard while it is
+            // chosen. Hand the keyboard back first: the editor only formats
+            // while it is the first responder.
+            if case .format = action {
+                moveKeyboard(to: workspace.focusedPane)
+            }
             run(action)
         }
     }

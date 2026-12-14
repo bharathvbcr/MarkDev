@@ -501,6 +501,8 @@ final class RenderingGapsAndPolishTests: XCTestCase {
         window.contentView = view
         view.setMarkdown("hello world")
         view.setSelectedRange((view.markdown as NSString).range(of: "world"))
+        // Formatting acts only on the editor holding the keyboard.
+        XCTAssertTrue(window.makeFirstResponder(view))
 
         XCTAssertTrue(view.applyFormat(.bold))
         XCTAssertEqual(view.markdown, "hello **world**")
@@ -593,6 +595,35 @@ final class RenderingGapsAndPolishTests: XCTestCase {
         XCTAssertNil(
             MarkdownEditingEngine.handleNewline(
                 in: "- item", selection: NSRange(location: 6, length: 0), parsed: .empty))
+    }
+
+    /// A menu shortcut reaches the focused pane's editor wherever the keyboard
+    /// is; ⌘B typed into a search field must not rewrite the note.
+    func testFormatCommandsActOnlyWhileTheEditorHoldsTheKeyboard() {
+        let view = MarkdownTextView.make(theme: .standard)
+        view.frame = NSRect(x: 0, y: 40, width: 400, height: 260)
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 400, height: 24))
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        container.addSubview(view)
+        container.addSubview(field)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false)
+        window.contentView = container
+        view.setMarkdown("hello world")
+        view.setSelectedRange((view.markdown as NSString).range(of: "world"))
+
+        XCTAssertTrue(window.makeFirstResponder(field))
+        XCTAssertFalse(view.applyFormat(.bold), "the search field holds the keyboard")
+        XCTAssertFalse(view.applyFormat(.codeBlock))
+        XCTAssertEqual(view.markdown, "hello world")
+
+        XCTAssertTrue(window.makeFirstResponder(view))
+        view.setSelectedRange((view.markdown as NSString).range(of: "world"))
+        XCTAssertTrue(view.applyFormat(.bold))
+        XCTAssertEqual(view.markdown, "hello **world**")
     }
 
     // MARK: - Frontmatter panel, checked tasks, images
