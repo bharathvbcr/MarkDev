@@ -102,10 +102,13 @@ impl SyntaxExtensions {
         Self::empty()
     }
 
-    /// Preset for portable GitHub Flavored Markdown: what GitHub itself renders
-    /// in a README — tables, strikethrough, task lists, standard GFM alerts,
-    /// footnotes, YAML/TOML frontmatter and math — with no Obsidian,
-    /// definition-list, or media-embed rewrites.
+    /// Preset for portable GitHub Flavored Markdown: tables, strikethrough,
+    /// task lists, standard GFM alerts, footnotes and YAML/TOML frontmatter,
+    /// with no Obsidian, definition-list, or media-embed rewrites.
+    ///
+    /// Math is off: portable changelogs and shell prose are full of `$`, and
+    /// a README is not where a formula is expected. Opt in with
+    /// `SyntaxExtensions::strict_gfm() | SyntaxExtensions::MATH`.
     #[inline]
     pub const fn strict_gfm() -> Self {
         Self(
@@ -114,8 +117,7 @@ impl SyntaxExtensions {
                 | Self::TASKLISTS.0
                 | Self::GFM_ALERTS.0
                 | Self::FOOTNOTES.0
-                | Self::FRONTMATTER.0
-                | Self::MATH.0,
+                | Self::FRONTMATTER.0,
         )
     }
 
@@ -295,10 +297,10 @@ mod tests {
                 | SyntaxExtensions::GFM_ALERTS
                 | SyntaxExtensions::FOOTNOTES
                 | SyntaxExtensions::FRONTMATTER
-                | SyntaxExtensions::MATH
         );
         assert!(!SyntaxExtensions::strict_gfm().intersects(
-            SyntaxExtensions::DEFINITION_LISTS
+            SyntaxExtensions::MATH
+                | SyntaxExtensions::DEFINITION_LISTS
                 | SyntaxExtensions::MEDIA_EMBEDS
                 | SyntaxExtensions::WIKILINKS
                 | SyntaxExtensions::COMMENTS

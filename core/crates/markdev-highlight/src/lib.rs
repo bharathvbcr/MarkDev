@@ -21,6 +21,9 @@ thread_local! {
     static HIGHLIGHTER: RefCell<Highlighter> = RefCell::new(Highlighter::new());
 }
 
+#[cfg(feature = "fallback-syntect")]
+mod fallback;
+
 /// Maximum UTF-8 bytes admitted to one tree-sitter highlight pass.
 pub const MAX_HIGHLIGHT_CODE_BYTES: usize = 1024 * 1024;
 /// Maximum UTF-8 bytes in a language identifier before trimming/lowercasing.
@@ -134,9 +137,16 @@ const CAPTURES: &[(&str, HighlightKind)] = &[
     ("punctuation.bracket", HighlightKind::Punctuation),
     ("punctuation.delimiter", HighlightKind::Punctuation),
     ("punctuation.special", HighlightKind::Punctuation),
+    ("string.escape", HighlightKind::String),
     ("string.special", HighlightKind::String),
     ("string", HighlightKind::String),
     ("tag", HighlightKind::Type),
+    ("text.emphasis", HighlightKind::String),
+    ("text.literal", HighlightKind::String),
+    ("text.reference", HighlightKind::Type),
+    ("text.strong", HighlightKind::Keyword),
+    ("text.title", HighlightKind::Keyword),
+    ("text.uri", HighlightKind::Attribute),
     ("type.builtin", HighlightKind::Type),
     ("type", HighlightKind::Type),
     ("variable.builtin", HighlightKind::Constant),
@@ -282,9 +292,46 @@ fn configurations() -> &'static HashMap<&'static str, HighlightConfiguration> {
             "",
             "",
         );
+        add(
+            &["toml"],
+            tree_sitter_toml_ng::LANGUAGE.into(),
+            tree_sitter_toml_ng::HIGHLIGHTS_QUERY,
+            "",
+            "",
+        );
+        let md_highlights = format!(
+            "{}\n(html_block) @tag\n((html_block) @comment (#match? @comment \"^<!--\"))\n",
+            tree_sitter_md::HIGHLIGHT_QUERY_BLOCK
+        );
+        add(
+            &["markdown", "md"],
+            tree_sitter_md::LANGUAGE.into(),
+            &md_highlights,
+            tree_sitter_md::INJECTION_QUERY_BLOCK,
+            "",
+        );
 
         map
     })
+}
+
+fn markdown_inline_configuration() -> Option<&'static HighlightConfiguration> {
+    static INLINE: OnceLock<Option<HighlightConfiguration>> = OnceLock::new();
+    INLINE
+        .get_or_init(|| {
+            let names = capture_names();
+            let mut config = HighlightConfiguration::new(
+                tree_sitter_md::INLINE_LANGUAGE.into(),
+                "markdown_inline",
+                tree_sitter_md::HIGHLIGHT_QUERY_INLINE,
+                tree_sitter_md::INJECTION_QUERY_INLINE,
+                "",
+            )
+            .ok()?;
+            config.configure(&names);
+            Some(config)
+        })
+        .as_ref()
 }
 
 /// Whether a language has a grammar available.
@@ -295,7 +342,14 @@ pub fn supports(language: &str) -> bool {
 /// Bounded language lookup used by untrusted-input boundaries.
 pub fn supports_checked(language: &str) -> Result<bool, HighlightError> {
     let key = normalized_language(language)?;
-    Ok(configurations().contains_key(key.as_str()))
+    #[cfg(feature = "fallback-syntect")]
+    {
+        Ok(configurations().contains_key(key.as_str()) || fallback::supports(key.as_str()))
+    }
+    #[cfg(not(feature = "fallback-syntect"))]
+    {
+        Ok(configurations().contains_key(key.as_str()))
+    }
 }
 
 /// Languages MarkDev can highlight, for diagnostics and tests.
@@ -325,6 +379,11 @@ pub fn highlight_bytes_checked(
     }
     let key = normalized_language(language)?;
     let Some(config) = configurations().get(key.as_str()) else {
+        #[cfg(feature = "fallback-syntect")]
+        {
+            return fallback::highlight_bytes(key.as_str(), code);
+        }
+        #[cfg(not(feature = "fallback-syntect"))]
         return Ok(Vec::new());
     };
 
@@ -348,7 +407,13 @@ fn highlight_with(
     code: &str,
 ) -> Result<Vec<ByteSpan>, HighlightError> {
     let events = highlighter
-        .highlight(config, code.as_bytes(), None, |_| None)
+        .highlight(config, code.as_bytes(), None, |injection| {
+            if injection == "markdown_inline" {
+                markdown_inline_configuration()
+            } else {
+                configurations().get(injection)
+            }
+        })
         .map_err(|_| HighlightError::Grammar)?;
 
     let mut spans: Vec<ByteSpan> = Vec::new();

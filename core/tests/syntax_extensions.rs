@@ -352,3 +352,60 @@ fn auto_detect_vault_checks_only_configured_vault_root_without_climbing() {
     .html;
     assert!(no_access.contains("%%comment%%"), "{no_access}");
 }
+
+#[test]
+fn math_flag_gates_inline_display_and_delimited_math() {
+    use markdev::md::options_for;
+    use pulldown_cmark::Options;
+
+    assert!(
+        !options_for(SyntaxExtensions::strict_gfm()).contains(Options::ENABLE_MATH),
+        "strict_gfm() must omit Options::ENABLE_MATH"
+    );
+    assert!(
+        options_for(SyntaxExtensions::obsidian_vault()).contains(Options::ENABLE_MATH),
+        "obsidian_vault() must enable Options::ENABLE_MATH"
+    );
+    assert!(
+        options_for(SyntaxExtensions::MATH).contains(Options::ENABLE_MATH),
+        "SyntaxExtensions::MATH must enable Options::ENABLE_MATH"
+    );
+
+    let source = "Inline $x + 1$ and \\(y + 2\\) and $$z^2$$ and \\[w^2\\].\n";
+    let gfm_html = render_with_extensions(source, SyntaxExtensions::strict_gfm());
+    assert!(!gfm_html.contains("class=\"math"), "{gfm_html}");
+    assert!(gfm_html.contains("$x + 1$"), "{gfm_html}");
+
+    let math_html = render_with_extensions(source, SyntaxExtensions::MATH);
+    assert!(math_html.contains("class=\"math"), "{math_html}");
+}
+
+#[test]
+fn tags_reject_issue_pairs_hex_shas_and_link_labels_in_obsidian_mode() {
+    let source = "\
+- WebGL atlas corruption (xterm.js #5847/#5883, not transparency).
+- Added async support on commit [#a169b67](https://github.com/tauri-apps/tauri/commit/a169b67).
+- Linked tag [#not-a-tag](https://example.com) vs real #valid/tag and #日本語.
+";
+    let html = render_with_extensions(source, SyntaxExtensions::obsidian_vault());
+    assert!(
+        !html.contains("<span class=\"tag\">#5847/</span>"),
+        "{html}"
+    );
+    assert!(
+        !html.contains("<span class=\"tag\">#a169b67</span>"),
+        "{html}"
+    );
+    assert!(
+        !html.contains("<span class=\"tag\">#not-a-tag</span>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<span class=\"tag\">#valid/tag</span>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<span class=\"tag\">#日本語</span>"),
+        "{html}"
+    );
+}

@@ -17,6 +17,9 @@ mermaid = []
 # Syntax-highlights fenced code blocks with tree-sitter grammars. Without it,
 # fenced code blocks render as plain HTML-escaped text.
 highlight = ["dep:markdev-highlight"]
+# Enables the optional pure-Rust syntect fallback inside `markdev-highlight`
+# for languages without a tree-sitter grammar.
+fallback-syntect = ["highlight", "markdev-highlight/fallback-syntect"]
 
 [dependencies]
 markdev-md = { path = "../markdev-md" }

@@ -1,0 +1,19 @@
+[package]
+name = "markdev-corpus"
+version.workspace = true
+edition.workspace = true
+description = "Cross-repository Markdown corpus runner for MarkDev"
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+fallback-syntect = ["markdev-highlight/fallback-syntect", "markdev-html/fallback-syntect"]
+
+[dependencies]
+markdev-highlight = { path = "../markdev-highlight" }
+markdev-html = { path = "../markdev-html" }
+markdev-md = { path = "../markdev-md" }
+pulldown-cmark.workspace = true
+serde.workspace = true
+serde_json.workspace = true

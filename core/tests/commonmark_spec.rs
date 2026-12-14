@@ -442,10 +442,11 @@ fn commonmark_has_zero_extension_leaks() {
         .any(|s| s.kind == SpanKind::InlineMath as u16));
 }
 
-/// `strict_gfm()` is what GitHub renders, and GitHub renders footnotes,
-/// YAML frontmatter and `$` math: a README that opens with frontmatter must not
-/// come back as a rule and a setext heading. Definition lists and media
-/// embeds are not GitHub's, so those stay literal here as in CommonMark.
+/// `strict_gfm()` renders footnotes and YAML frontmatter, as GitHub does: a
+/// README that opens with frontmatter must not come back as a rule and a
+/// setext heading. Math is opt-in there (`| SyntaxExtensions::MATH`), and
+/// definition lists and media embeds are not GitHub's, so all three stay
+/// literal here as in CommonMark.
 #[test]
 fn strict_gfm_renders_what_github_renders() {
     let opts = strict_gfm_options();
@@ -475,6 +476,15 @@ fn strict_gfm_renders_what_github_renders() {
 
     let math = "Energy is $E = mc^2$.\n";
     let parsed = parse_checked_with_extensions(math, SyntaxExtensions::strict_gfm()).unwrap();
+    assert!(!parsed
+        .spans
+        .iter()
+        .any(|s| s.kind == SpanKind::InlineMath as u16));
+    let parsed = parse_checked_with_extensions(
+        math,
+        SyntaxExtensions::strict_gfm() | SyntaxExtensions::MATH,
+    )
+    .unwrap();
     assert!(parsed
         .spans
         .iter()

@@ -724,3 +724,42 @@ fn char_boundary(text: &str, mut index: usize) -> usize {
     }
     index
 }
+
+#[test]
+fn shell_template_and_regex_flag_dollars_are_not_math() {
+    // Regression from GitPulse/src-tauri/framework/tauri/CHANGELOG.md:L4414
+    let changelog = "- Properly ignore the ${distDir}/index.html asset from the asset embedding. Previously every asset with name matching /(.+)index.html$/g were ignored.";
+    assert_eq!(revealed(changelog), changelog.trim_start_matches("- "));
+    assert!(math_spans(changelog).is_empty());
+
+    let two_templates = "Copy ${srcDir}/a to ${dstDir}/b before building.";
+    assert_eq!(revealed(two_templates), two_templates);
+    assert!(math_spans(two_templates).is_empty());
+
+    let regex_flags = "Match $foo against /bar$/gi and /baz$/m.";
+    assert_eq!(revealed(regex_flags), regex_flags);
+    assert!(math_spans(regex_flags).is_empty());
+
+    // Legitimate LaTeX grouped superscripts/subscripts still parse as math.
+    assert_eq!(math_spans("Compute ${x}^2$ now"), vec!["{x}^2"]);
+}
+
+#[test]
+fn strict_gfm_preset_disables_all_math_parsing() {
+    use markdev::md::{parse_checked_with_extensions, SyntaxExtensions};
+
+    let src = "Formula $e = mc^2$ and \\(a + b\\) and $$x^2$$ and \\[y^2\\].\n";
+    let gfm = parse_checked_with_extensions(src, SyntaxExtensions::strict_gfm()).unwrap();
+    assert!(
+        gfm.spans
+            .iter()
+            .all(|s| s.kind != SpanKind::InlineMath as u16),
+        "strict_gfm() must emit zero InlineMath spans"
+    );
+    assert!(
+        gfm.blocks
+            .iter()
+            .all(|b| b.kind != BlockKind::MathBlock as u16),
+        "strict_gfm() must emit zero MathBlock blocks"
+    );
+}

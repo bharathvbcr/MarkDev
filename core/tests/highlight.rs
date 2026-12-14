@@ -51,6 +51,8 @@ fn the_expected_languages_are_available() {
         "css",
         "yaml",
         "bash",
+        "toml",
+        "markdown",
     ] {
         assert!(supports(language), "{language} should have a grammar");
     }
@@ -367,5 +369,59 @@ fn concurrent_threads_produce_identical_utf8_and_utf16_spans() {
 
     for handle in handles {
         handle.join().expect("highlight worker thread panicked");
+    }
+}
+
+#[test]
+fn toml_and_markdown_are_highlighted_with_tree_sitter() {
+    let toml = "[package]\nname = \"markdev\"\nversion = \"0.1.0\"\n# comment\nenabled = true\n";
+    assert_eq!(
+        kind_of("toml", toml, "# comment"),
+        Some(HighlightKind::Comment)
+    );
+    assert_eq!(
+        kind_of("toml", toml, "\"markdev\""),
+        Some(HighlightKind::String)
+    );
+    assert_eq!(kind_of("toml", toml, "true"), Some(HighlightKind::Constant));
+
+    let md = "# Heading\n\nA **bold** and `code` line.\n";
+    assert!(!highlight("markdown", md).is_empty());
+    assert!(!highlight("md", md).is_empty());
+    assert_eq!(
+        kind_of("markdown", "<!-- comment -->\n", "<!-- comment -->"),
+        Some(HighlightKind::Comment)
+    );
+}
+
+#[cfg(feature = "fallback-syntect")]
+#[test]
+fn fallback_syntect_highlights_non_treesitter_corpus_languages() {
+    let samples = [
+        (
+            "powershell",
+            "Get-ChildItem -Path . | Where-Object { $_.Length -gt 0 }\n",
+        ),
+        ("sql", "SELECT id, name FROM notes WHERE archived = 0;\n"),
+        (
+            "kotlin",
+            "fun main() {\n    val x = 42\n    println(x)\n}\n",
+        ),
+        (
+            "nix",
+            "{ pkgs ? import <nixpkgs> {} }: pkgs.mkShell { buildInputs = [ pkgs.rustc ]; }\n",
+        ),
+        ("scheme", "(define (square x) (* x x))\n"),
+    ];
+    for (lang, code) in samples {
+        assert!(
+            supports(lang),
+            "{lang} should be supported with fallback-syntect"
+        );
+        let spans = highlight_bytes_checked(lang, code).expect("valid highlight");
+        assert!(
+            !spans.is_empty(),
+            "{lang} should produce non-empty highlight spans"
+        );
     }
 }
