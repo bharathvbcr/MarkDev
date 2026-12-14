@@ -1118,3 +1118,61 @@ fn ffi_configured_html_render_honors_json_options_and_rejects_malformed_json() {
     };
     assert!(rejected.is_null());
 }
+
+/// The JSON options are the one surface Export Studio uses, so they must be
+/// able to say everything the C option structs can — the dialect included.
+/// Before, an unknown `dialect_policy` key was silently ignored and every
+/// configured render came out in the Obsidian dialect whatever was asked.
+#[test]
+fn ffi_configured_renders_honor_the_dialect_policy_and_refuse_unknown_bits() {
+    use markdev::ffi::md_html_render_configured;
+
+    let render = |config: &str| -> Option<String> {
+        let source = "Keep ==hi== and %%hidden%%.";
+        let handle = unsafe {
+            md_html_render_configured(
+                source.as_ptr(),
+                source.len(),
+                b"t".as_ptr(),
+                1,
+                config.as_ptr(),
+                config.len(),
+            )
+        };
+        if handle.is_null() {
+            return None;
+        }
+        let mut count = 0;
+        let bytes = unsafe { md_html_bytes(handle, &mut count) };
+        let html = std::str::from_utf8(unsafe { std::slice::from_raw_parts(bytes, count) })
+            .unwrap()
+            .to_owned();
+        unsafe { md_html_free(handle) };
+        Some(html)
+    };
+
+    let default = render("{}").expect("default render");
+    assert!(default.contains("<mark>hi</mark>"), "{default}");
+    assert!(!default.contains("%%hidden%%"), "{default}");
+
+    let strict =
+        render(r#"{"dialect_policy":{"mode":"explicit","extensions":0}}"#).expect("strict render");
+    assert!(!strict.contains("<mark>"), "{strict}");
+    assert!(strict.contains("==hi=="), "{strict}");
+    assert!(strict.contains("%%hidden%%"), "{strict}");
+
+    let obsidian = render(&format!(
+        r#"{{"dialect_policy":{{"mode":"explicit","extensions":{SYNTAX_EXT_OBSIDIAN_VAULT}}}}}"#
+    ))
+    .expect("obsidian render");
+    assert!(obsidian.contains("<mark>hi</mark>"), "{obsidian}");
+
+    assert!(
+        render(r#"{"dialect_policy":{"mode":"explicit","extensions":4096}}"#).is_none(),
+        "unknown extension bits must be refused, not truncated"
+    );
+    assert!(
+        render(r#"{"dialect_policy":{"mode":"sometimes"}}"#).is_none(),
+        "an unknown mode must be refused"
+    );
+}

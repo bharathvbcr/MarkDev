@@ -315,3 +315,40 @@ public enum MarkdownDialectPolicy: Sendable, Equatable, Hashable {
         }
     }
 }
+
+/// The JSON form the core's `*_configured` export functions read as
+/// `dialect_policy`: `{"mode": "explicit", "extensions": <bits>}` or
+/// `{"mode": "auto_detect_vault"}` — `DialectPolicy` in
+/// `core/crates/markdev-html/src/lib.rs`, which refuses unknown bits.
+extension MarkdownDialectPolicy: Codable {
+    private enum CodingKeys: String, CodingKey {
+        case mode, extensions
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        switch try container.decode(String.self, forKey: .mode) {
+        case "explicit":
+            self = .explicit(
+                MarkdownSyntaxExtensions(
+                    rawValue: try container.decode(UInt16.self, forKey: .extensions)))
+        case "auto_detect_vault":
+            self = .autoDetectVault
+        case let mode:
+            throw DecodingError.dataCorruptedError(
+                forKey: .mode, in: container,
+                debugDescription: "Unknown dialect mode \(mode).")
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .explicit(let extensions):
+            try container.encode("explicit", forKey: .mode)
+            try container.encode(extensions.rawValue, forKey: .extensions)
+        case .autoDetectVault:
+            try container.encode("auto_detect_vault", forKey: .mode)
+        }
+    }
+}

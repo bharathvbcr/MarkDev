@@ -169,7 +169,13 @@ pub enum PrintMargins {
 }
 
 /// How Markdown syntax extensions are selected for a render.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// In JSON — the `*_configured` FFI functions' `dialect_policy` key — this is
+/// `{"mode": "explicit", "extensions": <SYNTAX_EXT_* bits>}` or
+/// `{"mode": "auto_detect_vault"}`, the same two modes and bits the C option
+/// structs carry. Unknown extension bits are refused rather than truncated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "DialectPolicyJson", into = "DialectPolicyJson")]
 pub enum DialectPolicy {
     /// Always use the given [`SyntaxExtensions`] bitflags.
     Explicit(SyntaxExtensions),
@@ -185,6 +191,45 @@ pub enum DialectPolicy {
 impl Default for DialectPolicy {
     fn default() -> Self {
         Self::Explicit(SyntaxExtensions::obsidian_vault())
+    }
+}
+
+/// The wire form of [`DialectPolicy`].
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+enum DialectPolicyJson {
+    Explicit { extensions: u16 },
+    AutoDetectVault,
+}
+
+impl From<DialectPolicy> for DialectPolicyJson {
+    fn from(policy: DialectPolicy) -> Self {
+        match policy {
+            DialectPolicy::Explicit(extensions) => Self::Explicit {
+                extensions: extensions.bits(),
+            },
+            DialectPolicy::AutoDetectVault => Self::AutoDetectVault,
+        }
+    }
+}
+
+impl TryFrom<DialectPolicyJson> for DialectPolicy {
+    type Error = String;
+
+    fn try_from(json: DialectPolicyJson) -> Result<Self, Self::Error> {
+        match json {
+            DialectPolicyJson::Explicit { extensions } => {
+                if extensions & !SyntaxExtensions::all().bits() != 0 {
+                    return Err(format!(
+                        "unknown syntax extension bits in {extensions:#06x}"
+                    ));
+                }
+                Ok(Self::Explicit(SyntaxExtensions::from_bits_truncate(
+                    extensions,
+                )))
+            }
+            DialectPolicyJson::AutoDetectVault => Ok(Self::AutoDetectVault),
+        }
     }
 }
 

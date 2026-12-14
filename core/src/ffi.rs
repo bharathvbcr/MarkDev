@@ -495,6 +495,7 @@ struct HtmlExportConfig {
     theme: ExportTheme,
     paper_size: Option<PrintPaperSize>,
     margins: Option<PrintMargins>,
+    dialect_policy: DialectPolicy,
 }
 
 fn site_export_error_message(error: crate::site::SiteExportError) -> String {
@@ -514,8 +515,11 @@ fn site_export_error_message(error: crate::site::SiteExportError) -> String {
 /// Renders UTF-8 Markdown into a standalone HTML document using a JSON
 /// configuration object.
 ///
-/// Single-file HTML exports always remain script-free. Returns null on invalid
-/// UTF-8, oversized input, malformed JSON, or paths containing NUL bytes.
+/// Single-file HTML exports always remain script-free. `dialect_policy` takes
+/// the same modes and `SYNTAX_EXT_*` bits as [`HTMLRenderOptions`] (see
+/// [`DialectPolicy`]) and defaults to the Obsidian vault dialect. Returns null
+/// on invalid UTF-8, oversized input, malformed JSON (including unknown
+/// extension bits), or paths containing NUL bytes.
 ///
 /// # Safety
 ///
@@ -573,6 +577,7 @@ pub unsafe extern "C" fn md_html_render_configured(
         theme: config.theme,
         paper_size: config.paper_size,
         margins: config.margins,
+        dialect_policy: config.dialect_policy,
         ..Default::default()
     };
     let Ok(html) = render_document_with_options(source, title, &options) else {
@@ -647,7 +652,8 @@ pub unsafe extern "C" fn md_site_export(
 }
 
 /// Exports every note under `vault` as a static site in `output` using a JSON
-/// [`crate::site::SiteExportOptions`] configuration.
+/// [`crate::site::SiteExportOptions`] configuration — the same options struct
+/// [`md_site_export`] fills, `dialect_policy` included (see [`DialectPolicy`]).
 ///
 /// # Safety
 ///

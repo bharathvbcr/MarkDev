@@ -343,9 +343,7 @@ fn vault_site_export_renders_mermaid_as_inline_svg_with_source_disclosure() {
 
 #[test]
 fn site_export_preserves_index_md_bundles_assets_and_emits_nav_backlinks_search_and_discovery() {
-    use markdev::site::{
-        export_site, render_site_preview_page, SiteExportOptions, SiteHomePage,
-    };
+    use markdev::site::{export_site, render_site_preview_page, SiteExportOptions, SiteHomePage};
 
     let scratch = Scratch::new("full-site");
     let outside = scratch.0.join("outside");
@@ -862,4 +860,76 @@ fn site_export_defaults_to_the_obsidian_dialect_in_a_folder_without_dot_obsidian
         unsafe { md_html_free(handle) };
         check(&read(&out_ffi.join("Home.html")));
     }
+}
+
+/// The configured site export reads its dialect from the same JSON options
+/// object as everything else, so Export Studio can publish a plain folder as
+/// strict GFM — or opt into detection — exactly as `md_site_export` can.
+#[cfg(feature = "ffi")]
+#[test]
+fn ffi_configured_site_export_and_preview_honor_the_dialect_policy() {
+    use markdev::ffi::{
+        md_html_bytes, md_html_free, md_site_export_configured, md_site_preview_configured,
+    };
+
+    let scratch = Scratch::new("configured-dialect");
+    let vault = Scratch(scratch.0.join("vault"));
+    std::fs::create_dir_all(&vault.0).unwrap();
+    vault.write("index.md", b"Keep ==hi== and %%hidden%%.\n");
+    let vault_s = vault.0.to_string_lossy().into_owned();
+
+    let export = |label: &str, config: &str| -> String {
+        let out = scratch.0.join(label);
+        let out_s = out.to_string_lossy().into_owned();
+        let handle = unsafe {
+            md_site_export_configured(
+                vault_s.as_ptr(),
+                vault_s.len(),
+                out_s.as_ptr(),
+                out_s.len(),
+                config.as_ptr(),
+                config.len(),
+            )
+        };
+        assert!(!handle.is_null(), "{label}");
+        unsafe { md_html_free(handle) };
+        read(&out.join("index.html"))
+    };
+    let preview = |config: &str| -> String {
+        let handle = unsafe {
+            md_site_preview_configured(
+                vault_s.as_ptr(),
+                vault_s.len(),
+                std::ptr::null(),
+                0,
+                config.as_ptr(),
+                config.len(),
+            )
+        };
+        assert!(!handle.is_null());
+        let mut len = 0;
+        let ptr = unsafe { md_html_bytes(handle, &mut len) };
+        let html = std::str::from_utf8(unsafe { std::slice::from_raw_parts(ptr, len) })
+            .unwrap()
+            .to_owned();
+        unsafe { md_html_free(handle) };
+        html
+    };
+
+    let obsidian = export("default", "{}");
+    assert!(obsidian.contains("<mark>hi</mark>"), "{obsidian}");
+
+    let strict_config = r#"{"dialect_policy":{"mode":"explicit","extensions":0}}"#;
+    let strict = export("strict", strict_config);
+    assert!(!strict.contains("<mark>"), "{strict}");
+    assert!(strict.contains("%%hidden%%"), "{strict}");
+    let strict_preview = preview(strict_config);
+    assert!(!strict_preview.contains("<mark>"), "{strict_preview}");
+    assert!(strict_preview.contains("%%hidden%%"), "{strict_preview}");
+
+    let detected = export("auto", r#"{"dialect_policy":{"mode":"auto_detect_vault"}}"#);
+    assert!(
+        !detected.contains("<mark>"),
+        "no .obsidian here: {detected}"
+    );
 }

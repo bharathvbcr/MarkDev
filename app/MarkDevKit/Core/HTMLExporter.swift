@@ -101,6 +101,8 @@ public struct HTMLExportConfiguration: Equatable, Sendable {
     public var theme: ExportTheme
     public var paperSize: ExportPaperSize?
     public var margins: ExportMarginPreset?
+    /// Which Markdown dialect the note is rendered in.
+    public var dialectPolicy: MarkdownDialectPolicy
 
     public init(
         baseDirectory: URL? = nil,
@@ -110,7 +112,8 @@ public struct HTMLExportConfiguration: Equatable, Sendable {
         remoteMedia: Bool = false,
         theme: ExportTheme = .auto,
         paperSize: ExportPaperSize? = nil,
-        margins: ExportMarginPreset? = nil
+        margins: ExportMarginPreset? = nil,
+        dialectPolicy: MarkdownDialectPolicy = .obsidianVault
     ) {
         self.baseDirectory = baseDirectory
         self.vaultRoot = vaultRoot
@@ -120,6 +123,7 @@ public struct HTMLExportConfiguration: Equatable, Sendable {
         self.theme = theme
         self.paperSize = paperSize
         self.margins = margins
+        self.dialectPolicy = dialectPolicy
     }
 }
 
@@ -137,6 +141,8 @@ public struct SiteExportConfiguration: Equatable, Codable, Sendable {
     public var robots: Bool
     public var llmsTxt: Bool
     public var rss: Bool
+    /// Which Markdown dialect every page is rendered in.
+    public var dialectPolicy: MarkdownDialectPolicy
 
     public init(
         remoteMedia: Bool = false,
@@ -150,7 +156,8 @@ public struct SiteExportConfiguration: Equatable, Codable, Sendable {
         sitemap: Bool = true,
         robots: Bool = true,
         llmsTxt: Bool = true,
-        rss: Bool = true
+        rss: Bool = true,
+        dialectPolicy: MarkdownDialectPolicy = .obsidianVault
     ) {
         self.remoteMedia = remoteMedia
         self.theme = theme
@@ -164,6 +171,7 @@ public struct SiteExportConfiguration: Equatable, Codable, Sendable {
         self.robots = robots
         self.llmsTxt = llmsTxt
         self.rss = rss
+        self.dialectPolicy = dialectPolicy
     }
 
     enum CodingKeys: String, CodingKey {
@@ -179,6 +187,7 @@ public struct SiteExportConfiguration: Equatable, Codable, Sendable {
         case robots
         case llmsTxt = "llms_txt"
         case rss
+        case dialectPolicy = "dialect_policy"
     }
 }
 
@@ -445,6 +454,7 @@ public enum HTMLExporter {
         let theme: ExportTheme
         let paper_size: ExportPaperSize?
         let margins: ExportMarginPreset?
+        let dialect_policy: MarkdownDialectPolicy
     }
 
     /// Renders `markdown` as a standalone, script-free HTML document using
@@ -477,7 +487,8 @@ public enum HTMLExporter {
             remote_media: configuration.remoteMedia,
             theme: configuration.theme,
             paper_size: configuration.paperSize,
-            margins: configuration.margins)
+            margins: configuration.margins,
+            dialect_policy: configuration.dialectPolicy)
         let configBytes = Array(try JSONEncoder().encode(encodedConfig))
 
         #if canImport(CMarkDev)

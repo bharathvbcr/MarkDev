@@ -86,7 +86,7 @@ pub struct SiteExportOptions {
     /// enables Obsidian extensions only when `vault_root` directly contains
     /// `.obsidian` and falls back to [`SyntaxExtensions::strict_gfm()`]
     /// otherwise, which drops wikilinks from a plain folder of notes.
-    #[serde(skip)]
+    /// The JSON key is `dialect_policy`; see [`DialectPolicy`] for its form.
     pub dialect_policy: DialectPolicy,
 }
 

@@ -181,6 +181,38 @@ final class HTMLExporterTests: XCTestCase {
         XCTAssertFalse(html.contains("script-src"))
     }
 
+    /// The configuration Export Studio passes is the one options surface, so
+    /// it carries the dialect as well — the default being the Obsidian one.
+    func testConfiguredRenderAndSiteExportCarryTheDialectPolicy() throws {
+        let source = "Keep ==hi== and %%hidden%%."
+        let obsidian = try HTMLExporter.render(
+            markdown: source, title: "D", configuration: HTMLExportConfiguration())
+        XCTAssertTrue(obsidian.contains("<mark>hi</mark>"))
+        let strict = try HTMLExporter.render(
+            markdown: source, title: "D",
+            configuration: HTMLExportConfiguration(dialectPolicy: .strictGFM))
+        XCTAssertFalse(strict.contains("<mark>"))
+        XCTAssertTrue(strict.contains("%%hidden%%"))
+
+        let root = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("MarkDevConfiguredDialect-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let vault = root.appendingPathComponent("Vault", isDirectory: true)
+        try FileManager.default.createDirectory(at: vault, withIntermediateDirectories: true)
+        try Data(source.utf8).write(to: vault.appendingPathComponent("index.md"))
+        let report = try HTMLExporter.exportVaultSite(
+            vaultRoot: vault, to: root.appendingPathComponent("Site", isDirectory: true),
+            configuration: SiteExportConfiguration(dialectPolicy: .strictGFM))
+        let page = try String(contentsOf: report.indexURL, encoding: .utf8)
+        XCTAssertFalse(page.contains("<mark>"))
+        XCTAssertTrue(page.contains("%%hidden%%"))
+
+        let roundTripped = try JSONDecoder().decode(
+            SiteExportConfiguration.self,
+            from: JSONEncoder().encode(SiteExportConfiguration(dialectPolicy: .autoDetectVault)))
+        XCTAssertEqual(roundTripped.dialectPolicy, .autoDetectVault)
+    }
+
     func testConfiguredVaultSiteExportPreservesIndexAndEmitsSearchAndDiscoveryFiles() throws {
         let root = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("MarkDevConfiguredSite-\(UUID().uuidString)", isDirectory: true)
