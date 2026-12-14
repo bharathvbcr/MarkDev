@@ -3265,6 +3265,12 @@ public final class Workspace {
     /// maps an open document's current URL to where the rename left it (or
     /// back to itself); every in-vault open document is then re-read from
     /// there and given that read's exact authority.
+    ///
+    /// A document that was clean when it was captured, and still is, takes
+    /// the disk text — the rename rewrote its links, and keeping the old
+    /// buffer would show stale links as an unsaved edit that a save would
+    /// write back. A dirty one keeps its buffer and only its baseline moves
+    /// (`rebased`), so the reader's edit is never replaced.
     private func rebaseFromDiskAsync(
         within root: URL,
         maximumDocuments: Int,
@@ -3352,11 +3358,19 @@ public final class Workspace {
                     documentID: current.id,
                     canonicalURL: read.snapshot.canonicalURL,
                     identity: read.snapshot.version.identity)
+                let wasClean = !read.expectation.hasUnsavedChanges
+                    && !current.hasUnsavedChanges
+                    && current.text == read.expectation.persistedText
                 propagate(
-                    current.rebased(
-                        on: read.snapshot.text,
-                        at: read.snapshot.canonicalURL,
-                        version: read.snapshot.version))
+                    wasClean
+                        ? current.reloaded(
+                            from: read.snapshot.text,
+                            at: read.snapshot.canonicalURL,
+                            version: read.snapshot.version)
+                        : current.rebased(
+                            on: read.snapshot.text,
+                            at: read.snapshot.canonicalURL,
+                            version: read.snapshot.version))
                 appliedCount = Self.saturatingAdd(appliedCount, 1)
             } catch {
                 if failedItemNames.count < WorkspaceIOBounds.maximumFailureItems {
