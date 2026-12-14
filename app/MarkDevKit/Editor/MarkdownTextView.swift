@@ -288,11 +288,17 @@ public final class MarkdownTextView: ScrollingTextView {
     }
 
     /// Effective syntax extensions resolved from ``dialectPolicy`` and ``vaultRoot``.
-    public var resolvedSyntaxExtensions: MarkdownSyntaxExtensions {
-        dialectPolicy.resolve(vaultRoot: vaultRoot)
-    }
+    ///
+    /// Resolved when either of those changes and held, never per parse:
+    /// `.autoDetectVault` resolves by asking the filesystem whether the root
+    /// holds `.obsidian`, and every full reparse runs on the main actor — on a
+    /// network volume or iCloud Drive that is a stat per keystroke that can
+    /// stall the window.
+    public private(set) var resolvedSyntaxExtensions: MarkdownSyntaxExtensions =
+        MarkdownDialectPolicy.obsidianVault.resolve(vaultRoot: nil)
 
     private func refreshDialectIfNeeded() {
+        resolvedSyntaxExtensions = dialectPolicy.resolve(vaultRoot: vaultRoot)
         let target = resolvedSyntaxExtensions
         guard target != document.extensions else { return }
         let current = markdown

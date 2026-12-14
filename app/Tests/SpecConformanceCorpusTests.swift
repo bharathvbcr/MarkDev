@@ -463,4 +463,36 @@ final class SpecConformanceCorpusTests: XCTestCase {
                 "\(path) opts into vault auto-detection by default")
         }
     }
+
+    /// Detection is a filesystem question, and a full reparse happens on the
+    /// main actor for every structural keystroke. The editor resolves the
+    /// policy when the root or the policy changes and keeps the answer, so a
+    /// `.obsidian` folder appearing later is picked up when the root is set
+    /// again — not by the next keystroke stat-ing the vault.
+    @MainActor
+    func testTheEditorResolvesVaultDetectionWhenTheRootChangesNotOnEveryReparse() throws {
+        let root = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("MarkDevDialectCache-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        let editor = MarkdownTextView.make()
+        editor.dialectPolicy = .autoDetectVault
+        editor.vaultRoot = root
+        XCTAssertTrue(editor.setMarkdown("See [[Note]].\n"))
+        XCTAssertFalse(editor.parsed.spans.contains { $0.kind == .wikiLink })
+
+        try FileManager.default.createDirectory(
+            at: root.appendingPathComponent(".obsidian", isDirectory: true),
+            withIntermediateDirectories: true)
+        XCTAssertTrue(editor.setMarkdown("See [[Note]] again.\n"))
+        XCTAssertFalse(
+            editor.parsed.spans.contains { $0.kind == .wikiLink },
+            "a full reparse re-ran vault detection instead of using the resolved dialect")
+
+        editor.vaultRoot = nil
+        editor.vaultRoot = root
+        XCTAssertEqual(editor.resolvedSyntaxExtensions, .obsidianVault)
+        XCTAssertTrue(editor.parsed.spans.contains { $0.kind == .wikiLink })
+    }
 }
