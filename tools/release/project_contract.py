@@ -1024,6 +1024,15 @@ class ProjectVersionTests(unittest.TestCase):
             self.assertIn("APPLE_NOTARY_KEY_P8", body)
             self.assertNotIn("SPARKLE", body)
             self.assertNotIn("appcast", body)
+            # A secret decoded to disk must never exist with the default umask's
+            # group/other read bits, not even until a later chmod runs.
+            steps = re.split(r"(?m)^      - ", body)
+            secret_writers = [step for step in steps if "base64 --decode" in step]
+            self.assertGreater(len(secret_writers), 0)
+            for step in secret_writers:
+                with self.subTest(step=step.splitlines()[0]):
+                    self.assertIn("umask 077", step)
+                    self.assertLess(step.index("umask 077"), step.index("base64 --decode"))
             self.assertIn("if: always()", body)
             self.assertIn("delete-keychain", body)
 

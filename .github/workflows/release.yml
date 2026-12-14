@@ -194,6 +194,7 @@ jobs:
           KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
         run: |
           set -euo pipefail
+          umask 077
           cert_path="$RUNNER_TEMP/developer-id.p12"
           keychain="$RUNNER_TEMP/markdev-signing.keychain-db"
           printf '%s' "$APPLE_DEVELOPER_ID_CERT_P12" | base64 --decode > "$cert_path"
@@ -222,6 +223,7 @@ jobs:
           APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
         run: |
           set -euo pipefail
+          umask 077
           key_path="$RUNNER_TEMP/AuthKey_${APPLE_NOTARY_KEY_ID}.p8"
           printf '%s' "$APPLE_NOTARY_KEY_P8" | base64 --decode > "$key_path"
           chmod 600 "$key_path"
