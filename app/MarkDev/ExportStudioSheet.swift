@@ -411,12 +411,12 @@ struct ExportStudioSheet: View {
     private var sheetFooter: some View {
         HStack(spacing: 10) {
             Button("Copy as Rich Text") {
-                copyAsRichText()
+                Task { await copyAsRichText() }
             }
             .disabled(!hasDocument || isExporting)
 
             Button("Copy as HTML") {
-                copyAsHTML()
+                Task { await copyAsHTML() }
             }
             .disabled(!hasDocument || isExporting)
 
@@ -549,10 +549,10 @@ struct ExportStudioSheet: View {
             margins: selectedTab == .pdfAndPrint ? margins : nil)
     }
 
-    private func copyAsRichText() {
+    private func copyAsRichText() async {
         guard let markdown = context.markdown else { return }
         do {
-            try HTMLExporter.copyAsRichText(
+            try await HTMLExporter.copyAsRichText(
                 markdown: markdown,
                 title: context.documentTitle,
                 configuration: currentHTMLConfiguration(forceLight: true))
@@ -562,10 +562,10 @@ struct ExportStudioSheet: View {
         }
     }
 
-    private func copyAsHTML() {
+    private func copyAsHTML() async {
         guard let markdown = context.markdown else { return }
         do {
-            try HTMLExporter.copyAsHTML(
+            try await HTMLExporter.copyAsHTML(
                 markdown: markdown,
                 title: context.documentTitle,
                 configuration: currentHTMLConfiguration())

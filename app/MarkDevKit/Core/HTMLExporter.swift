@@ -508,14 +508,19 @@ public enum HTMLExporter {
     }
 
     /// Copies rendered standalone HTML to `pasteboard` as both HTML and plain text.
+    ///
+    /// The Rust render runs off the main actor; only the pasteboard write
+    /// comes back to it.
     @MainActor
     public static func copyAsHTML(
         markdown: String,
         title: String,
         configuration: HTMLExportConfiguration = HTMLExportConfiguration(),
         pasteboard: NSPasteboard = .general
-    ) throws {
-        let html = try render(markdown: markdown, title: title, configuration: configuration)
+    ) async throws {
+        let html = try await Task.detached(priority: .userInitiated) {
+            try HTMLExporter.render(markdown: markdown, title: title, configuration: configuration)
+        }.value
         pasteboard.clearContents()
         pasteboard.declareTypes([.html, .string], owner: nil)
         pasteboard.setString(html, forType: .html)
@@ -525,16 +530,23 @@ public enum HTMLExporter {
     /// Converts rendered light-mode HTML into RTF + HTML + plain text and
     /// writes all three representations to `pasteboard` for Mail, Notes, and
     /// other rich-text targets.
+    ///
+    /// The Rust render runs off the main actor. HTML import into
+    /// `NSAttributedString` stays on it: AppKit's HTML reader drives WebKit
+    /// and must not run on a background thread.
     @MainActor
     public static func copyAsRichText(
         markdown: String,
         title: String,
         configuration: HTMLExportConfiguration = HTMLExportConfiguration(theme: .light),
         pasteboard: NSPasteboard = .general
-    ) throws {
-        var richConfig = configuration
-        richConfig.theme = .light
-        let html = try render(markdown: markdown, title: title, configuration: richConfig)
+    ) async throws {
+        var lightConfig = configuration
+        lightConfig.theme = .light
+        let richConfig = lightConfig
+        let html = try await Task.detached(priority: .userInitiated) {
+            try HTMLExporter.render(markdown: markdown, title: title, configuration: richConfig)
+        }.value
         guard let htmlData = html.data(using: .utf8) else {
             throw HTMLExporterError.invalidRendererOutput
         }

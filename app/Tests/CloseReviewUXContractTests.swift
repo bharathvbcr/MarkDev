@@ -141,6 +141,27 @@ final class CloseReviewUXContractTests: XCTestCase {
         }
     }
 
+    /// Copy as HTML and Copy as Rich Text render through the Rust core, which
+    /// is unbounded work for a large note. The render must leave the main
+    /// actor; only the pasteboard write and AppKit's HTML import, which must
+    /// run there, come back to it.
+    func testClipboardExportsRenderOffTheWindowActor() throws {
+        let source = try source("app/MarkDevKit/Core/HTMLExporter.swift")
+        for (start, end) in [
+            ("public static func copyAsHTML(", "public static func copyAsRichText("),
+            ("public static func copyAsRichText(", "/// Renders every note in"),
+        ] {
+            let body = try slice(source, from: start, until: end)
+            let detached = try XCTUnwrap(
+                body.range(of: "Task.detached")?.lowerBound,
+                "\(start) must render off the main actor")
+            let render = try XCTUnwrap(body.range(of: "render(markdown:")?.lowerBound)
+            let pasteboard = try XCTUnwrap(body.range(of: "pasteboard.clearContents()")?.lowerBound)
+            XCTAssertLessThan(detached, render, "\(start) renders before leaving the main actor")
+            XCTAssertLessThan(render, pasteboard)
+        }
+    }
+
     /// Tab, pane, window, and Quit must share the same persistence policy.
     /// Otherwise a durability-only document is protected by one route and
     /// silently discarded by another.

@@ -3374,11 +3374,14 @@ struct WorkspaceView: View {
             baseDirectory: doc.url?.deletingLastPathComponent(),
             vaultRoot: workspace.vaultRoot,
             theme: .light)
-        do {
-            try HTMLExporter.copyAsRichText(
-                markdown: doc.text, title: title, configuration: config)
-        } catch {
-            errorMessage = error.localizedDescription
+        let markdown = doc.text
+        Task { @MainActor in
+            do {
+                try await HTMLExporter.copyAsRichText(
+                    markdown: markdown, title: title, configuration: config)
+            } catch {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 
@@ -3388,11 +3391,14 @@ struct WorkspaceView: View {
         let config = HTMLExportConfiguration(
             baseDirectory: doc.url?.deletingLastPathComponent(),
             vaultRoot: workspace.vaultRoot)
-        do {
-            try HTMLExporter.copyAsHTML(
-                markdown: doc.text, title: title, configuration: config)
-        } catch {
-            errorMessage = error.localizedDescription
+        let markdown = doc.text
+        Task { @MainActor in
+            do {
+                try await HTMLExporter.copyAsHTML(
+                    markdown: markdown, title: title, configuration: config)
+            } catch {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 
