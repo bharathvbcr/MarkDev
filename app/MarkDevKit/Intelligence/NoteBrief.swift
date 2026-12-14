@@ -30,14 +30,32 @@ import Foundation
 /// offer *Set as Heading* and *Insert Tags*, which are the things a reader
 /// actually wanted; and each field carries its own length bound, so brevity is
 /// part of the request rather than a hope.
-@Generable
 public struct NoteBrief: Equatable, Sendable {
+    public var summary: String
+    public var keyPoints: [String]
+    public var title: String
+    public var tags: [String]
+
+    public init(summary: String, keyPoints: [String], title: String, tags: [String]) {
+        self.summary = summary
+        self.keyPoints = keyPoints
+        self.title = title
+        self.tags = tags
+    }
+}
+
+/// FoundationModels wire schema for ``NoteBrief``, isolated behind macOS 26.0
+/// availability so ``NoteBrief`` itself carries no weak-linked conformances on
+/// macOS 15.
+@available(macOS 26.0, *)
+@Generable
+struct GeneratedNoteBrief: Equatable, Sendable {
     @Guide(
         description: """
             What this note is about, in one sentence of at most 25 words. No \
             preamble, no "This note".
             """)
-    public var summary: String
+    var summary: String
 
     @Guide(
         description: """
@@ -45,14 +63,14 @@ public struct NoteBrief: Equatable, Sendable {
             twelve words per line. No leading dash or bullet character.
             """,
         .maximumCount(5))
-    public var keyPoints: [String]
+    var keyPoints: [String]
 
     @Guide(
         description: """
             A title for this note: at most eight words, no leading #, no \
             quotation marks, no trailing full stop.
             """)
-    public var title: String
+    var title: String
 
     @Guide(
         description: """
@@ -60,7 +78,11 @@ public struct NoteBrief: Equatable, Sendable {
             no punctuation.
             """,
         .maximumCount(6))
-    public var tags: [String]
+    var tags: [String]
+
+    var value: NoteBrief {
+        NoteBrief(summary: summary, keyPoints: keyPoints, title: title, tags: tags)
+    }
 }
 
 /// A bounded brief plus whether any generated content was declined.

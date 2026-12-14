@@ -32,13 +32,18 @@ EXPECTED_PRIVACY_MANIFEST = {
 
 RELEASE_ARCHITECTURES = ("arm64", "x86_64")
 RELEASE_DERIVED_DATA = "build/DerivedData/Release"
-RELEASE_MINIMUM_MACOS = "26.0"
+RELEASE_MINIMUM_MACOS = "15.0"
 RELEASE_XCODE_MAJOR = "27"
 RELEASE_SDK_MAJOR = "27"
 AUTOMATED_DISTRIBUTION = MappingProxyType({
     "signature": "ad-hoc",
     "hardened_runtime": False,
     "notarized": False,
+})
+NOTARIZED_DISTRIBUTION = MappingProxyType({
+    "signature": "developer-id",
+    "hardened_runtime": True,
+    "notarized": True,
 })
 RELEASE_TOOLCHAIN = MappingProxyType({
     "xcode_major": RELEASE_XCODE_MAJOR,
@@ -220,7 +225,7 @@ def signed_entitlements(bundle, architecture):
 
 def verify_quicklook_link_surface(executable):
     linked = run("otool", "-L", str(executable)).stdout
-    for forbidden in ("MarkDevKit.framework", "SwiftTerm"):
+    for forbidden in ("MarkDevKit.framework", "SwiftTerm", "FoundationModels"):
         if forbidden in linked:
             raise ReleaseError(
                 f"Quick Look executable links forbidden app authority: {forbidden}")
@@ -440,6 +445,40 @@ def verify_swiftterm_resource_bundle(path):
     return provenance
 
 
+def verify_framework_link_surface(executable):
+    """Ensure macOS 26-only frameworks are weak-linked so macOS 15 can load MarkDevKit."""
+    linked = run("otool", "-L", str(executable)).stdout
+    for line in linked.splitlines():
+        if "FoundationModels" in line and "weak" not in line.lower():
+            raise ReleaseError(
+                f"{executable}: FoundationModels must be weak-linked for macOS 15 compatibility: {line.strip()}"
+            )
+
+
+def verify_notarized_signature(bundle):
+    """Verify Developer ID Application signature with hardened runtime on every slice."""
+    for architecture in RELEASE_ARCHITECTURES:
+        result = run(
+            "codesign", "--display", "--arch", architecture, "--verbose=4", str(bundle)
+        )
+        output = result.stdout + result.stderr
+        authorities = re.findall(r"(?m)^Authority=([^\n]+)$", output)
+        flags = re.findall(r"(?m)^CodeDirectory\b[^\n]*\bflags=([^\s]+)", output)
+        teams = re.findall(r"(?m)^TeamIdentifier=([^\n]+)$", output)
+        if not any(auth.startswith("Developer ID Application:") for auth in authorities):
+            raise ReleaseError(
+                f"notarized release must be signed with Developer ID Application for {architecture}: {bundle}"
+            )
+        if len(flags) != 1 or "runtime" not in flags[0] or "adhoc" in flags[0]:
+            raise ReleaseError(
+                f"notarized release must enable hardened runtime for {architecture} (got {flags}): {bundle}"
+            )
+        if len(teams) != 1 or teams[0] in ("", "not set"):
+            raise ReleaseError(
+                f"notarized release must carry a valid TeamIdentifier for {architecture}: {bundle}"
+            )
+
+
 def verify_automated_signature(bundle):
     for architecture in RELEASE_ARCHITECTURES:
         result = run(
@@ -486,11 +525,15 @@ def verify_bundle(app, expected, signature_verifier=verify_automated_signature):
             "PrivacyInfo.xcprivacy",
             "SwiftMath_SwiftMath.bundle",
             "SwiftTerm_SwiftTerm.bundle",
+            "markdev",
         },
         "MarkDev.app/Contents/Resources",
     )
-    for name in ("AppIcon.icns", "Assets.car", "DocumentIcon.icns", "PrivacyInfo.xcprivacy"):
+    for name in ("AppIcon.icns", "Assets.car", "DocumentIcon.icns", "PrivacyInfo.xcprivacy", "markdev"):
         require_regular_file(contents / "Resources" / name, f"MarkDev resource {name}")
+    cli_launcher = contents / "Resources/markdev"
+    if not (cli_launcher.stat().st_mode & stat.S_IXUSR):
+        raise ReleaseError(f"MarkDev CLI launcher is not executable: {cli_launcher}")
     require_children(
         contents / "_CodeSignature", {"CodeResources"}, "MarkDev.app code signature")
     require_regular_file(
@@ -608,6 +651,8 @@ def verify_bundle(app, expected, signature_verifier=verify_automated_signature):
                 f"{sorted(framework_entitlements)}")
     quicklook_executable = quicklook / "Contents/MacOS/MarkDevQuickLook"
     verify_quicklook_link_surface(quicklook_executable)
+    framework_executable = framework / "Versions/A/MarkDevKit"
+    verify_framework_link_surface(framework_executable)
     bundles = [
         (app / "Contents/Info.plist", app / "Contents/MacOS/MarkDev", "dev.markdev.MarkDev",
          "MarkDev", "APPL", app / "Contents/Resources/PrivacyInfo.xcprivacy"),

@@ -11,9 +11,9 @@ set shell := ["zsh", "-cu"]
 # needing sudo.
 export DEVELOPER_DIR := env_var_or_default("DEVELOPER_DIR", "/Applications/Xcode.app/Contents/Developer")
 # C-backed tree-sitter grammars inherit the host SDK version unless this is
-# explicit, producing objects that cannot actually run on the app's 26.0
+# explicit, producing objects that cannot actually run on the app's 15.0
 # deployment target.
-export MACOSX_DEPLOYMENT_TARGET := "26.0"
+export MACOSX_DEPLOYMENT_TARGET := "15.0"
 
 # Every Xcode entry point consumes the checked-in transitive lock and refuses
 # to rewrite it as a side effect of building, testing, or locating products.
@@ -214,6 +214,12 @@ test-app $TEST_FILTER="": build-core-debug generate
     python3 tools/release/project_contract.py -v
     xcodebuild -project MarkDev.xcodeproj -scheme MarkDev -configuration Debug {{ locked_package_flags }} -skipPackagePluginValidation -derivedDataPath build/DerivedData/Debug test ${TEST_FILTER:+"-only-testing:$TEST_FILTER"}
 
+# Build the test bundle with Xcode 27 so a macOS 15 runner can execute
+# `xcodebuild test-without-building` and verify runtime compatibility on Sequoia.
+build-tests-for-macos15: build-core-debug generate
+    python3 tools/release/project_contract.py -v
+    xcodebuild -project MarkDev.xcodeproj -scheme MarkDev -configuration Debug {{ locked_package_flags }} -skipPackagePluginValidation -derivedDataPath build/DerivedData/Debug build-for-testing
+
 run: build
     open "$(xcodebuild -project MarkDev.xcodeproj -scheme MarkDev -configuration Debug {{ locked_package_flags }} -derivedDataPath build/DerivedData/Debug -showBuildSettings 2>/dev/null | awk -F' = ' '/ BUILT_PRODUCTS_DIR/ {print $2; exit}')/MarkDev.app"
 
@@ -288,6 +294,22 @@ release-verify $TAG:
 # release observed as published; publication must not race this remote workflow.
 release-draft $TAG: verify-github-cli
     python3 tools/release/release.py draft "$TAG"
+
+# Package a Developer ID signed universal DMG, submit to Apple notarization,
+# staple the notarization ticket, and verify Gatekeeper acceptance.
+release-dmg $TAG IDENTITY="Developer ID Application":
+    python3 tools/release/notarize.py package-dmg "$TAG" --identity {{ quote(IDENTITY) }}
+
+release-notarize $TAG:
+    python3 tools/release/notarize.py notarize "$TAG"
+
+# Generate and verify the Homebrew Cask formula for a tagged release.
+release-cask $TAG:
+    python3 tools/release/homebrew_cask.py generate "$TAG"
+
+# Generate and verify the Sparkle 2 appcast.xml feed for a tagged release.
+release-appcast $TAG:
+    python3 tools/release/appcast.py generate "$TAG"
 
 test-release:
     python3 -m unittest discover -s tools/release -p 'test_*.py' -v

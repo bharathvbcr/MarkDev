@@ -192,6 +192,11 @@ public struct PanelSizeRange: Sendable, Equatable {
 }
 
 /// Applies a glass surface with MarkDev's standard shape and padding.
+///
+/// On macOS 26+, renders native Liquid Glass (`Glass.regular`) unless Reduce
+/// Transparency is enabled. On macOS 15, falls back to standard SwiftUI
+/// `.regularMaterial` (or an opaque `.windowBackgroundColor` fill when Reduce
+/// Transparency is enabled) so every chrome surface stays legible.
 public struct GlassPanel: ViewModifier {
     var radius: CGFloat
     var tint: Color?
@@ -200,31 +205,163 @@ public struct GlassPanel: ViewModifier {
 
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
-    public func body(content: Content) -> some View {
-        if reduceTransparency {
-            return AnyView(
-                content
-                    .padding(padding)
-                    .background(
-                        RoundedRectangle(cornerRadius: radius)
-                            .fill(Color(nsColor: .windowBackgroundColor))
-                    )
-            )
-        }
-
+    @available(macOS 26.0, *)
+    private var glassStyle: Glass {
         var glass = Glass.regular
         if let tint { glass = glass.tint(tint) }
         if interactive { glass = glass.interactive() }
+        return glass
+    }
 
-        return AnyView(
+    @ViewBuilder
+    public func body(content: Content) -> some View {
+        if reduceTransparency {
             content
                 .padding(padding)
-                .glassEffect(glass, in: .rect(cornerRadius: radius))
-        )
+                .background(
+                    RoundedRectangle(cornerRadius: radius)
+                        .fill(Color(nsColor: .windowBackgroundColor))
+                )
+        } else if #available(macOS 26.0, *) {
+            content
+                .padding(padding)
+                .glassEffect(glassStyle, in: .rect(cornerRadius: radius))
+        } else {
+            content
+                .padding(padding)
+                .background(
+                    RoundedRectangle(cornerRadius: radius)
+                        .fill(.regularMaterial)
+                )
+                .overlay {
+                    if let tint {
+                        RoundedRectangle(cornerRadius: radius)
+                            .fill(tint)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .overlay(
+                    RoundedRectangle(cornerRadius: radius)
+                        .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                )
+        }
+    }
+}
+
+/// Groups neighboring Liquid Glass chrome controls on macOS 26+, and passes
+/// content through directly on macOS 15.
+public struct GlassChromeContainer<Content: View>: View {
+    private let spacing: CGFloat
+    private let content: Content
+
+    public init(spacing: CGFloat, @ViewBuilder content: () -> Content) {
+        self.spacing = spacing
+        self.content = content()
+    }
+
+    @ViewBuilder
+    public var body: some View {
+        if #available(macOS 26.0, *) {
+            GlassEffectContainer(spacing: spacing) {
+                content
+            }
+        } else {
+            content
+        }
+    }
+}
+
+/// Applies Liquid Glass to an arbitrary chrome shape on macOS 26+, and a
+/// standard SwiftUI material (or opaque fallback under Reduce Transparency)
+/// on macOS 15.
+private struct GlassChromeSurfaceModifier<S: InsettableShape>: ViewModifier {
+    let shape: S
+    let tint: Color?
+    let interactive: Bool
+
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    @available(macOS 26.0, *)
+    private var glassStyle: Glass {
+        var glass = Glass.regular
+        if let tint { glass = glass.tint(tint) }
+        if interactive { glass = glass.interactive() }
+        return glass
+    }
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *) {
+            content.glassEffect(glassStyle, in: shape)
+        } else if reduceTransparency {
+            content
+                .background(
+                    shape.fill(Color(nsColor: .windowBackgroundColor))
+                )
+                .overlay {
+                    if let tint {
+                        shape.fill(tint).allowsHitTesting(false)
+                    }
+                }
+                .overlay(
+                    shape
+                        .strokeBorder(Color.primary.opacity(0.16), lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                )
+        } else {
+            content
+                .background(
+                    shape.fill(.regularMaterial)
+                )
+                .overlay {
+                    if let tint {
+                        shape.fill(tint).allowsHitTesting(false)
+                    }
+                }
+                .overlay(
+                    shape
+                        .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                )
+        }
     }
 }
 
 extension View {
+    /// Applies a Liquid Glass surface on macOS 26+ and a standard SwiftUI
+    /// material fallback on macOS 15 while preserving hit-target geometry.
+    public func glassChromeSurface<S: InsettableShape>(
+        in shape: S,
+        tint: Color? = nil,
+        interactive: Bool = false
+    ) -> some View {
+        modifier(GlassChromeSurfaceModifier(shape: shape, tint: tint, interactive: interactive))
+    }
+
+    /// Associates a chrome control with a Liquid Glass morphing namespace on
+    /// macOS 26+, and is a no-op on macOS 15.
+    @ViewBuilder
+    public func glassChromeID<ID: Hashable & Sendable>(
+        _ id: ID, in namespace: Namespace.ID
+    ) -> some View {
+        if #available(macOS 26.0, *) {
+            self.glassEffectID(id, in: namespace)
+        } else {
+            self
+        }
+    }
+
+    /// Extends content behind floating chrome on macOS 26+, and is a no-op on
+    /// macOS 15.
+    @ViewBuilder
+    public func glassBackgroundExtension() -> some View {
+        if #available(macOS 26.0, *) {
+            self.backgroundExtensionEffect()
+        } else {
+            self
+        }
+    }
     /// Pads a control's content and claims the padded area as its hit target.
     ///
     /// **Apply this inside a `Button`'s (or `Menu`'s) label, never to the

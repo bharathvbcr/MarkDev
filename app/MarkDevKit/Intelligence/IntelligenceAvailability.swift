@@ -22,6 +22,9 @@ import Foundation
 public enum IntelligenceState: Equatable, Sendable, CaseIterable {
     /// The model is loaded and the current language is supported.
     case ready
+    /// This Mac is running a macOS version older than 26.0, where
+    /// FoundationModels is not present.
+    case unsupportedOS
     /// This Mac cannot run Apple Intelligence at all.
     case deviceNotEligible
     /// Eligible, but Apple Intelligence has not been turned on.
@@ -44,6 +47,7 @@ public enum IntelligenceState: Equatable, Sendable, CaseIterable {
     public var headline: String {
         switch self {
         case .ready: "Apple Intelligence"
+        case .unsupportedOS: "Requires macOS 26"
         case .deviceNotEligible: "Not available on this Mac"
         case .notEnabled: "Apple Intelligence is off"
         case .modelNotReady: "Preparing Apple Intelligence"
@@ -57,6 +61,8 @@ public enum IntelligenceState: Equatable, Sendable, CaseIterable {
         switch self {
         case .ready:
             ""
+        case .unsupportedOS:
+            "Apple Intelligence writing tools require macOS 26 or later. Core editing and the optional MANVI engine remain available."
         case .deviceNotEligible:
             "This Mac doesn’t support Apple Intelligence, so the writing tools can’t run on it."
         case .notEnabled:
@@ -73,6 +79,7 @@ public enum IntelligenceState: Equatable, Sendable, CaseIterable {
     public var symbol: String {
         switch self {
         case .ready: "apple.intelligence"
+        case .unsupportedOS: "desktopcomputer"
         case .deviceNotEligible: "exclamationmark.triangle"
         case .notEnabled: "switch.2"
         case .modelNotReady: "arrow.down.circle"
@@ -94,6 +101,7 @@ public enum IntelligenceAvailability {
     ///
     /// Availability is checked *before* the locale. A Mac that cannot run the
     /// model at all should not be told its language is the problem.
+    @available(macOS 26.0, *)
     public static func state(
         of availability: SystemLanguageModel.Availability,
         supportsLocale: Bool
@@ -112,11 +120,22 @@ public enum IntelligenceAvailability {
         }
     }
 
-    /// The state of the default system model for `locale`.
+    /// The state of a specific system model for `locale`.
+    @available(macOS 26.0, *)
     public static func current(
-        model: SystemLanguageModel = .default,
+        model: SystemLanguageModel,
         locale: Locale = .current
     ) -> IntelligenceState {
         state(of: model.availability, supportsLocale: model.supportsLocale(locale))
+    }
+
+    /// The state of the default system model for `locale`, returning
+    /// ``IntelligenceState/unsupportedOS`` on macOS 15 without touching
+    /// weak-linked `FoundationModels` symbols.
+    public static func current(locale: Locale = .current) -> IntelligenceState {
+        if #available(macOS 26.0, *) {
+            return current(model: .default, locale: locale)
+        }
+        return .unsupportedOS
     }
 }

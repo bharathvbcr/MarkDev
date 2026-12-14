@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# MarkDev CLI launcher bundled inside MarkDev.app/Contents/Resources/markdev.
+# Symlinked into PATH by Homebrew Cask or installed manually.
+
+usage() {
+    cat <<'EOF'
+Usage: markdev [options] [path ...]
+
+Open Markdown files or folders in MarkDev.
+
+Options:
+  -n, --new-window   Open a new MarkDev instance
+  -w, --wait         Wait for MarkDev to exit before returning
+  -v, --version      Print the bundled MarkDev version and exit
+  -h, --help         Show this help message and exit
+EOF
+}
+
+resolve_script_path() {
+    local target="$1"
+    while [[ -L "$target" ]]; do
+        local dir
+        dir=$(cd -P -- "$(dirname -- "$target")" && pwd)
+        target=$(readlink "$target")
+        [[ "$target" != /* ]] && target="$dir/$target"
+    done
+    local dir
+    dir=$(cd -P -- "$(dirname -- "$target")" && pwd)
+    printf '%s/%s\n' "$dir" "$(basename -- "$target")"
+}
+
+resolve_app_bundle() {
+    if [[ -n "${MARKDEV_APP:-}" && -d "${MARKDEV_APP}" ]]; then
+        printf '%s\n' "${MARKDEV_APP}"
+        return 0
+    fi
+    local script_path
+    script_path=$(resolve_script_path "$0")
+    local candidate
+    candidate=$(cd -P -- "$(dirname -- "$script_path")/../.." && pwd)
+    if [[ "$(basename -- "$candidate")" == *.app && -f "$candidate/Contents/Info.plist" ]]; then
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+    for fallback in "/Applications/MarkDev.app" "$HOME/Applications/MarkDev.app"; do
+        if [[ -d "$fallback" ]]; then
+            printf '%s\n' "$fallback"
+            return 0
+        fi
+    done
+    echo "markdev: could not locate MarkDev.app (set MARKDEV_APP to override)" >&2
+    return 1
+}
+
+read_plist_value() {
+    local plist="$1"
+    local key="$2"
+    if [[ -x /usr/libexec/PlistBuddy ]]; then
+        /usr/libexec/PlistBuddy -c "Print :${key}" "$plist" 2>/dev/null || true
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 - "$plist" "$key" <<'PY'
+import plistlib, sys
+with open(sys.argv[1], "rb") as stream:
+    info = plistlib.load(stream)
+value = info.get(sys.argv[2], "")
+if value:
+    print(value)
+PY
+    fi
+}
+
+open_flags=()
+targets=()
+parse_options=1
+
+while (($# > 0)); do
+    arg="$1"
+    shift
+    if ((parse_options)); then
+        case "$arg" in
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            -v|--version)
+                app_bundle=$(resolve_app_bundle)
+                plist="$app_bundle/Contents/Info.plist"
+                version=$(read_plist_value "$plist" CFBundleShortVersionString)
+                build=$(read_plist_value "$plist" CFBundleVersion)
+                if [[ -n "$version" && -n "$build" ]]; then
+                    echo "MarkDev ${version} (${build})"
+                elif [[ -n "$version" ]]; then
+                    echo "MarkDev ${version}"
+                else
+                    echo "MarkDev (unknown version)"
+                fi
+                exit 0
+                ;;
+            -n|--new-window)
+                open_flags+=("-n")
+                continue
+                ;;
+            -w|--wait)
+                open_flags+=("-W")
+                continue
+                ;;
+            --)
+                parse_options=0
+                continue
+                ;;
+            -*)
+                echo "markdev: unknown option: $arg" >&2
+                usage >&2
+                exit 2
+                ;;
+        esac
+    fi
+    if [[ "$arg" == /* ]]; then
+        targets+=("$arg")
+    else
+        targets+=("$PWD/$arg")
+    fi
+done
+
+app_bundle=$(resolve_app_bundle)
+cmd=(open)
+if ((${#open_flags[@]} > 0)); then
+    cmd+=("${open_flags[@]}")
+fi
+cmd+=(-a "$app_bundle")
+if ((${#targets[@]} > 0)); then
+    cmd+=("${targets[@]}")
+fi
+
+exec "${cmd[@]}"

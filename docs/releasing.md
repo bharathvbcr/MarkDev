@@ -32,8 +32,15 @@ Push the intended branch and tag only after local validation and staging. The ta
 
 After publication, verify the public artifact list and update the [release index](releases/README.md), README, and website download status. Confirm CPU requirements from the actual archive rather than from current build settings.
 
-## Signing and installation
+## Signing, notarization, and distribution channels
 
-The default Release recipe uses ad-hoc signing. `just build-release-signed` selects an exact identity and enables hardened runtime; neither path alone provides notarization. `just install` and `just install-signed` use the atomic installer and require the exact installed Quick Look extension registration.
+The default Release recipe (`just build-release`) uses ad-hoc signing for local verification. For public distribution on **macOS 15.0+**, the protected `notarize-and-publish-channels` job in `.github/workflows/release.yml` (scoped to the `release-distribution` GitHub Environment) automates:
 
-Keep these outcomes separate in the release report: build/test success, signature validation, archive verification, installation, Gatekeeper acceptance, and physical Finder preview. A check that could not run is unverified.
+1. **Developer ID signing & hardened runtime**: `just build-release-signed "$APPLE_SIGNING_IDENTITY"` using the base64-encoded `.p12` certificate (`APPLE_DEVELOPER_ID_CERT_P12`) imported into an ephemeral keychain that is deleted in an `if: always()` cleanup step.
+2. **Universal DMG packaging & Apple notarization**: `just release-dmg vX.Y.Z "$APPLE_SIGNING_IDENTITY"` and `just release-notarize vX.Y.Z` (submitting via `xcrun notarytool submit --wait` with App Store Connect API credentials `APPLE_NOTARY_KEY_P8` / `APPLE_NOTARY_KEY_ID` / `APPLE_NOTARY_ISSUER_ID`, stapling with `xcrun stapler staple`, and verifying Gatekeeper via `spctl --assess`).
+3. **Homebrew Cask & `markdev` CLI**: `just release-cask vX.Y.Z` renders and validates `markdev.rb` (`depends_on macos: ">= :sequoia"`, universal DMG SHA-256, and `binary "#{appdir}/MarkDev.app/Contents/Resources/markdev"`).
+4. **Sparkle 2 auto-updates**: `just release-appcast vX.Y.Z` generates and validates `appcast.xml` (`sparkle:minimumSystemVersion` `15.0`) signed with the protected `SPARKLE_PRIVATE_ED_KEY` EdDSA key.
+
+`just install` and `just install-signed` use the atomic installer and require the exact installed Quick Look extension registration.
+
+Keep these outcomes separate in the release report: build/test success, signature validation, archive verification, notarization/stapling, installation, Gatekeeper acceptance, and physical Finder preview. A check that could not run is unverified.
