@@ -263,6 +263,29 @@ final class EditorRefusalTests: XCTestCase {
         XCTAssertEqual(view.lastRestyleScope, scope)
     }
 
+    /// With no parse, Return and Tab cannot tell a list from a fence that
+    /// merely contains `- `, so in fallback they are plain keys.
+    func testStructuralKeysAreInertInPlainTextFallback() throws {
+        let (emitter, _) = harness()
+        let view = editor(emitter)
+        let doc = "```\n- item\n```\n\0"
+        XCTAssertTrue(view.setMarkdown(doc))
+        XCTAssertTrue(view.isInPlainTextFallback)
+
+        let item = (view.markdown as NSString).range(of: "- item")
+        view.setSelectedRange(NSRange(location: NSMaxRange(item), length: 0))
+        view.insertNewline(nil)
+        XCTAssertEqual(
+            view.markdown, "```\n- item\n\n```\n\0",
+            "Return inside a fence must not continue a list")
+
+        view.setSelectedRange(NSRange(location: item.location + 2, length: 0))
+        view.insertTab(nil)
+        XCTAssertEqual(
+            view.markdown, "```\n- \titem\n\n```\n\0",
+            "Tab inside a fence must not indent it as a list item")
+    }
+
     /// The refusal alert names its reason. It used to say "exceeds MarkDev's
     /// 16 MiB editing limit" for every refusal, including a three-byte note
     /// refused for a NUL.

@@ -3167,8 +3167,18 @@ extension MarkdownTextView {
         return applyEditingResult(result)
     }
 
+    /// Whether Return and Tab may rewrite the document from its structure.
+    ///
+    /// In plain-text fallback there is no parse: `parsed` is empty, so the
+    /// engine cannot tell a list from a code fence that merely contains
+    /// `- `, and would indent or continue lines inside a fence. Fallback is
+    /// plain text, and the keys behave as plain text.
+    private var acceptsStructuralEditing: Bool {
+        isEditable && mode != .reading && !isInPlainTextFallback
+    }
+
     public override func insertTab(_ sender: Any?) {
-        if isEditable, mode != .reading, let storage = textStorage,
+        if acceptsStructuralEditing, let storage = textStorage,
             let result = MarkdownEditingEngine.handleTab(
                 in: storage.string, selection: selectedRange(), parsed: parsed, forward: true),
             applyEditingResult(result)
@@ -3179,7 +3189,7 @@ extension MarkdownTextView {
     }
 
     public override func insertBacktab(_ sender: Any?) {
-        if isEditable, mode != .reading, let storage = textStorage,
+        if acceptsStructuralEditing, let storage = textStorage,
             let result = MarkdownEditingEngine.handleTab(
                 in: storage.string, selection: selectedRange(), parsed: parsed, forward: false),
             applyEditingResult(result)
@@ -3190,7 +3200,7 @@ extension MarkdownTextView {
     }
 
     public override func insertNewline(_ sender: Any?) {
-        if isEditable, mode != .reading, let storage = textStorage,
+        if acceptsStructuralEditing, let storage = textStorage,
             let result = MarkdownEditingEngine.handleNewline(
                 in: storage.string, selection: selectedRange(), parsed: parsed),
             applyEditingResult(result)
