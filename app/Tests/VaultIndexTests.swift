@@ -397,12 +397,13 @@ final class VaultIndexTests: XCTestCase {
             replacement: "new",
             excludedPaths: ["Beta.md"],
             excludedOffsets: ["Alpha.md": [alphaFirstOffset]])
-        let outcome = await vault.replaceInVaultOffMain(request)
+        let outcome = try await vault.replaceInVaultOffMain(request)
 
         XCTAssertTrue(outcome.complete)
-        XCTAssertEqual(outcome.filesModified, 1)
-        XCTAssertEqual(outcome.replacements, 1)
-        XCTAssertEqual(outcome.modifiedPaths, ["Alpha.md"])
+        XCTAssertEqual(outcome.replacedFiles, 1)
+        XCTAssertEqual(outcome.replacedMatches, 1)
+        XCTAssertTrue(outcome.failedFiles.isEmpty)
+        XCTAssertTrue(outcome.skippedFiles.isEmpty)
         XCTAssertEqual(try String(contentsOf: alphaURL, encoding: .utf8), "old one\nnew two\n")
         XCTAssertEqual(try String(contentsOf: betaURL, encoding: .utf8), "old beta\n")
 
