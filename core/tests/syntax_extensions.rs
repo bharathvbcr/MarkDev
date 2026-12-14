@@ -146,12 +146,12 @@ fn each_individual_flag_toggles_only_its_target_construct() {
     .unwrap();
     assert_eq!(frag_without.headings[0].text, "Title ^hid");
 
-    // INLINE_FOOTNOTES (paired with FOOTNOTES so pulldown-cmark renders footnote markup)
-    let footnotes = render_with_extensions(
-        sample,
-        SyntaxExtensions::FOOTNOTES | SyntaxExtensions::INLINE_FOOTNOTES,
-    );
+    // INLINE_FOOTNOTES
+    let footnotes = render_with_extensions(sample, SyntaxExtensions::INLINE_FOOTNOTES);
     assert!(footnotes.contains("markdev-inline-1"), "{footnotes}");
+    // The rewrite must land as a footnote, not as its own spelling.
+    assert!(!footnotes.contains("[^markdev-inline-"), "{footnotes}");
+    assert!(footnotes.contains("footnote-reference"), "{footnotes}");
     assert!(!footnotes.contains("^[foot]"), "{footnotes}");
     assert!(footnotes.contains("%%hidden%%"), "{footnotes}");
 

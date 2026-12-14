@@ -175,7 +175,11 @@ pub fn options_for(extensions: SyntaxExtensions) -> Options {
     if extensions.contains(SyntaxExtensions::TABLES) {
         opts |= Options::ENABLE_TABLES;
     }
-    if extensions.contains(SyntaxExtensions::FOOTNOTES) {
+    // An inline footnote is rewritten into an ordinary footnote reference and
+    // definition, so it needs footnote parsing whether or not the reader also
+    // asked for `[^label]` footnotes; without it the rewrite is left on the page
+    // as a literal `[^markdev-inline-N]`.
+    if extensions.intersects(SyntaxExtensions::FOOTNOTES | SyntaxExtensions::INLINE_FOOTNOTES) {
         opts |= Options::ENABLE_FOOTNOTES;
     }
     if extensions.contains(SyntaxExtensions::STRIKETHROUGH) {

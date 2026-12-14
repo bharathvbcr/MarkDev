@@ -54,6 +54,9 @@ impl SyntaxExtensions {
     /// `$...$` / `$$...$$`, `\(...\)` / `\[...\]`, and fenced ```` ```math ```` blocks.
     pub const MATH: Self = Self(1 << 13);
     /// Footnote references (`[^label]`) and definitions (`[^label]: ...`).
+    ///
+    /// [`Self::INLINE_FOOTNOTES`] turns footnote parsing on as well, since an
+    /// inline footnote is exported as one.
     pub const FOOTNOTES: Self = Self(1 << 14);
     /// Pandoc/PHP Markdown Extra definition lists (`term\n: definition`).
     pub const DEFINITION_LISTS: Self = Self(1 << 15);
