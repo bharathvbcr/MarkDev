@@ -31,11 +31,16 @@ use markdev_md::parse::{
 };
 pub use markdev_md::SyntaxExtensions;
 
+#[cfg(feature = "gfm")]
+mod gfm;
 #[cfg(feature = "mermaid")]
 pub mod mermaid;
 pub mod site;
 pub mod svg;
 pub mod url_policy;
+
+#[cfg(feature = "gfm")]
+pub use gfm::{render_gfm_spec_raw, render_gfm_spec_with_extensions};
 
 pub use svg::{
     sanitize_svg, sanitize_svg_checked, SanitizedSvg, SvgError, MAX_SVG_ATTRIBUTES, MAX_SVG_BYTES,
@@ -332,12 +337,22 @@ struct Body {
 
 /// Renders `source` into `output`: the one body pipeline both entry points
 /// share.
+///
+/// When the `gfm` feature is enabled and the resolved extensions are
+/// [`SyntaxExtensions::strict_gfm()`], rendering routes through the `comrak` +
+/// `ammonia` GFM 0.29-gfm pipeline ([`gfm::render_gfm_body`]). All other
+/// dialect configurations (`obsidian_vault()` and custom [`SyntaxExtensions`])
+/// use the `pulldown-cmark` pipeline below.
 fn write_body(
     output: &mut BoundedHTMLWriter,
     source: &str,
     export: &ExportOptions<'_>,
 ) -> Result<Body, HTMLExportError> {
     let mut context = ExportContext::new(export);
+    #[cfg(feature = "gfm")]
+    if context.extensions == SyntaxExtensions::strict_gfm() {
+        return gfm::render_gfm_body(output, source, export, &mut context);
+    }
     let prepared = prepare_source(source, context.extensions);
     let mut events = ExportEvents::new(
         prepared.text.as_ref(),

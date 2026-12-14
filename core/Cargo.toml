@@ -33,6 +33,8 @@ license = "MIT OR Apache-2.0"
 rust-version = "1.100"
 
 [workspace.dependencies]
+ammonia = "4.2"
+comrak = { version = "1.4", default-features = false }
 pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html", "simd"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -50,7 +52,7 @@ name = "markdev"
 crate-type = ["staticlib", "lib"]
 
 [features]
-default = ["ffi", "highlight", "mathml", "mermaid"]
+default = ["ffi", "highlight", "mathml", "mermaid", "gfm"]
 # Gates the C ABI and the cbindgen header build. Embedders link the module
 # crates directly and never need either.
 ffi = ["dep:cbindgen"]
@@ -62,6 +64,8 @@ mathml = ["markdev-html/mathml"]
 # Renders `mermaid` fenced code blocks as sanitized inline SVG without script.
 # Forwarded to `markdev-html`.
 mermaid = ["markdev-html/mermaid"]
+# Routes `strict_gfm` HTML rendering through `comrak` and `ammonia`.
+gfm = ["markdev-html/gfm"]
 
 [dependencies]
 # Sibling crates by path, as each member names its own, so a crate copied out
@@ -101,6 +105,10 @@ required-features = ["ffi"]
 [[test]]
 name = "parser_limits"
 required-features = ["ffi"]
+
+[[test]]
+name = "gfm_spec_corpus"
+required-features = ["gfm"]
 
 [profile.release]
 opt-level = 3
