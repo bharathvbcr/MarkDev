@@ -8,7 +8,7 @@
 //! The randomized test at the bottom is the real guarantee; the named tests
 //! above it pin down the specific cases that are easy to get wrong.
 
-use markdev::md::{parse_checked, Document, ParseResult, Reparse};
+use markdev::md::{parse_checked, Document, ParseResult, Reparse, Utf16Mapper};
 use proptest::prelude::*;
 
 fn parse(source: &str) -> ParseResult {
@@ -41,6 +41,10 @@ fn check_edit(initial: &str, range: std::ops::Range<usize>, replacement: &str) -
         actual.top_level, expected.top_level,
         "top-level boundaries diverged after edit {replacement:?} on {initial:?}"
     );
+    assert_eq!(
+        actual.strings, expected.strings,
+        "strings diverged after edit {replacement:?} on {initial:?}"
+    );
     scope
 }
 
@@ -69,6 +73,60 @@ fn typing_in_plain_prose_needs_no_reparse() {
         matches!(scope, Reparse::Shifted(_)),
         "typing a letter in plain prose should need no reparse, got {scope:?}"
     );
+}
+
+#[test]
+fn shifting_in_first_block_at_offset_zero_updates_block_end() {
+    // Regression guard for `partition_point` with `min_start == 0`:
+    // editing early in a long paragraph starting at byte 0 must still shift
+    // that paragraph's own `end` offset.
+    let source = format!(
+        "Plain opening paragraph with plenty of prose text {}.",
+        "word ".repeat(30)
+    );
+    let at = 12;
+    let scope = check_edit(&source, at..at, "extra ");
+    assert!(
+        matches!(scope, Reparse::Shifted(_)),
+        "expected shift-only path for plain opening paragraph, got {scope:?}"
+    );
+}
+
+#[test]
+fn shifting_after_nested_containers_keeps_preorder_blocks_exact() {
+    // `blocks` is a pre-order walk, not sorted by end: a list precedes its
+    // items and ends after them. The shift may skip a prefix of blocks only
+    // by start, bounded by the longest block; these containers are the
+    // longest blocks in the file and sit before the edit.
+    let source = "- outer item\n  - inner one\n  - inner two with caf\u{e9}\n- second outer\n\n\
+                  > quoted \u{10437} line\n> - quoted list\n\n\
+                  Plain closing paragraph with enough words to edit here.\n";
+    let at = source.find("enough").unwrap();
+    assert!(matches!(
+        check_edit(source, at..at, "many "),
+        Reparse::Shifted(_)
+    ));
+    let word = source.find("words ").unwrap();
+    assert!(matches!(
+        check_edit(source, word..word + 6, ""),
+        Reparse::Shifted(_)
+    ));
+}
+
+#[test]
+fn shifting_before_nested_containers_moves_every_nested_block() {
+    let source = "Opening plain paragraph with caf\u{e9} words to edit here.\n\n\
+                  - outer \u{10437}\n  - inner one\n    - deepest\n  - inner two\n- second outer\n\n\
+                  > quoted line\n";
+    let at = source.find("words").unwrap();
+    assert!(matches!(
+        check_edit(source, at..at, "\u{10437}\u{e9} "),
+        Reparse::Shifted(_)
+    ));
+    assert!(matches!(
+        check_edit(source, at..at + 6, ""),
+        Reparse::Shifted(_)
+    ));
 }
 
 #[test]
@@ -426,6 +484,7 @@ proptest! {
         prop_assert_eq!(&doc.result().spans, &expected.spans);
         prop_assert_eq!(&doc.result().markers, &expected.markers);
         prop_assert_eq!(&doc.result().top_level, &expected.top_level);
+        prop_assert_eq!(&doc.result().strings, &expected.strings);
     }
 
     /// Sequences matter more than single edits: state carried between them is
@@ -452,6 +511,7 @@ proptest! {
             prop_assert_eq!(&doc.result().spans, &expected.spans, "spans at step {}", step);
             prop_assert_eq!(&doc.result().markers, &expected.markers, "markers at step {}", step);
             prop_assert_eq!(&doc.result().top_level, &expected.top_level, "top_level at step {}", step);
+            prop_assert_eq!(&doc.result().strings, &expected.strings, "strings at step {}", step);
         }
     }
 
@@ -474,6 +534,7 @@ proptest! {
         prop_assert_eq!(&doc.result().spans, &expected.spans);
         prop_assert_eq!(&doc.result().markers, &expected.markers);
         prop_assert_eq!(&doc.result().top_level, &expected.top_level);
+        prop_assert_eq!(&doc.result().strings, &expected.strings);
 
         // Mid-line insertions of plain letters must take the fast path.
         let line_start = text[..at].rfind('\n').map_or(0, |i| i + 1);
@@ -483,6 +544,78 @@ proptest! {
             let _ = scope;
         }
     }
+
+    /// Cached UTF-16 checkpoints updated incrementally across both `Shifted`
+    /// and `Full` edits must agree with a freshly built `Utf16Mapper` at every
+    /// UTF-16 offset, including surrogate pairs and multi-checkpoint spans.
+    #[test]
+    fn cached_utf16_checkpoints_match_fresh_mapper(
+        edits in prop::collection::vec((utf16_fragment(), 0.0f64..1.0, 0.0f64..0.35), 1..12),
+    ) {
+        // Long plain-prose paragraphs (> 64 bytes each) with 1-, 2-, 3-, and
+        // 4-byte UTF-8 characters (`𐐷` is alphanumeric and occupies 2 UTF-16
+        // code units, so edits inside these paragraphs exercise `Reparse::Shifted`
+        // and incremental `Utf16Checkpoints::apply_edit` across multiple
+        // checkpoint strides).
+        let initial = format!(
+            "Opening plain prose paragraph with café and 日本語 and 𐐷 surrogate letters {}.\n\n\
+             Second plain prose paragraph with **bold** and `code` and 🎉 emoji {}.\n\n\
+             Closing plain prose paragraph with ASCII words and 𐐷 café 日本語 {}.\n",
+            "alpha café 𐐷 ".repeat(8),
+            "beta 日本語 🎉 ".repeat(6),
+            "gamma 𐐷 delta ".repeat(8),
+        );
+        let mut doc = Document::new(initial);
+
+        for (step, (replacement, start_frac, len_frac)) in edits.iter().enumerate() {
+            let text = doc.text().to_string();
+            let start = char_boundary(&text, (text.len() as f64 * start_frac) as usize);
+            let max_len = text.len() - start;
+            let end = char_boundary(&text, start + (max_len as f64 * len_frac) as usize);
+            let _ = doc.replace(start..end, replacement);
+
+            let fresh = Utf16Mapper::new(doc.text());
+            prop_assert_eq!(
+                doc.len_utf16(),
+                fresh.len_utf16(),
+                "len_utf16 diverged at step {}",
+                step
+            );
+            for u16_off in 0..=fresh.len_utf16() + 2 {
+                prop_assert_eq!(
+                    doc.byte_offset(u16_off),
+                    fresh.to_byte(u16_off),
+                    "byte_offset({}) diverged at step {}",
+                    u16_off,
+                    step
+                );
+            }
+
+            let expected = parse(doc.text());
+            prop_assert_eq!(&doc.result().blocks, &expected.blocks, "blocks at step {}", step);
+            prop_assert_eq!(&doc.result().spans, &expected.spans, "spans at step {}", step);
+            prop_assert_eq!(&doc.result().markers, &expected.markers, "markers at step {}", step);
+            prop_assert_eq!(&doc.result().top_level, &expected.top_level, "top_level at step {}", step);
+            prop_assert_eq!(&doc.result().strings, &expected.strings, "strings at step {}", step);
+        }
+    }
+}
+
+/// Fragments mixing inert ASCII, multi-byte UTF-8, astral alphanumeric
+/// surrogate pairs (`𐐷`), emoji, and Markdown syntax to exercise both
+/// `Reparse::Shifted` (`apply_edit`) and `Reparse::Full` checkpoint updates.
+fn utf16_fragment() -> impl Strategy<Value = String> {
+    prop_oneof![
+        Just("word ".to_string()),
+        Just("café ".to_string()),
+        Just("日本語 ".to_string()),
+        Just("𐐷 ".to_string()),
+        Just("alpha café 𐐷 日本語 ".repeat(5)),
+        Just("🎉 ".to_string()),
+        Just("**bold** ".to_string()),
+        Just("\n\n".to_string()),
+        Just("".to_string()),
+    ]
 }
 
 /// Rounds `index` down to a character boundary.

@@ -283,27 +283,23 @@ pub struct ParseResult {
     pub top_level: Vec<std::ops::Range<usize>>,
 }
 
-/// Converts byte offsets into UTF-16 code unit offsets.
+/// Owned sparse UTF-8 ↔ UTF-16 checkpoint table.
 ///
-/// `pulldown-cmark` reports byte offsets into the source `&str`; `NSTextStorage`
-/// indexes by UTF-16 code unit. Getting this wrong only shows up once a
-/// document contains non-ASCII text, which is exactly when it is most
-/// confusing — so the conversion is centralised here and tested directly.
-///
-/// Pure-ASCII documents (the common case) skip the table entirely, since the
-/// two offsets coincide.
-pub struct Utf16Mapper<'a> {
-    source: &'a str,
-    /// `None` when the source is ASCII and offsets map one-to-one.
+/// Pure-ASCII text needs no table at all (`checkpoints: None`), so conversions
+/// are O(1). Non-ASCII text stores one `(byte, utf16)` checkpoint roughly every
+/// [`UTF16_CHECKPOINT_BYTES`], bounding each lookup to a binary search plus a
+/// short scalar scan.
+#[derive(Debug, Clone)]
+pub(crate) struct Utf16Checkpoints {
+    /// `None` when the source is pure ASCII and offsets map one-to-one.
     checkpoints: Option<Vec<(u32, u32)>>,
     len_utf16: u32,
 }
 
-impl<'a> Utf16Mapper<'a> {
-    pub fn new(source: &'a str) -> Self {
+impl Utf16Checkpoints {
+    pub(crate) fn new(source: &str) -> Self {
         if source.is_ascii() {
             return Self {
-                source,
                 checkpoints: None,
                 len_utf16: source.len() as u32,
             };
@@ -329,18 +325,22 @@ impl<'a> Utf16Mapper<'a> {
         }
 
         Self {
-            source,
             checkpoints: Some(checkpoints),
             len_utf16: utf16,
         }
     }
 
-    /// Maps a UTF-16 offset back to a byte offset.
-    ///
-    /// The inverse of [`Utf16Mapper::to_utf16`], for callers that work in
-    /// bytes over spans the parser reports in UTF-16. Offsets past the end
-    /// clamp, so a stale range can only ever name a smaller slice.
-    pub fn to_byte(&self, utf16: u32) -> usize {
+    /// How many checkpoints the table holds; zero for an ASCII document.
+    #[cfg(test)]
+    pub(crate) fn checkpoint_count(&self) -> usize {
+        self.checkpoints.as_ref().map_or(0, Vec::len)
+    }
+
+    pub(crate) fn len_utf16(&self) -> u32 {
+        self.len_utf16
+    }
+
+    pub(crate) fn to_byte(&self, source: &str, utf16: u32) -> usize {
         let Some(checkpoints) = &self.checkpoints else {
             return (utf16 as usize).min(self.len_utf16 as usize);
         };
@@ -351,7 +351,7 @@ impl<'a> Utf16Mapper<'a> {
             Err(index) => index - 1,
         };
         let (start_byte, mut units) = checkpoints[index];
-        for (relative, character) in self.source[start_byte as usize..].char_indices() {
+        for (relative, character) in source[start_byte as usize..].char_indices() {
             let byte = start_byte as usize + relative;
             if units >= target {
                 return byte;
@@ -362,31 +362,21 @@ impl<'a> Utf16Mapper<'a> {
             }
             units = next;
         }
-        self.source.len()
+        source.len()
     }
 
-    /// Total length of the source in UTF-16 code units.
-    pub fn len_utf16(&self) -> u32 {
-        self.len_utf16
-    }
-
-    /// Maps a byte offset to a UTF-16 offset.
-    ///
-    /// Byte offsets that fall inside a multi-byte character resolve to the
-    /// start of that character, and offsets past the end clamp to the end,
-    /// so a bad range can never produce an out-of-bounds text index.
-    pub fn to_utf16(&self, byte: usize) -> u32 {
+    pub(crate) fn to_utf16(&self, source: &str, byte: usize) -> u32 {
         let Some(checkpoints) = &self.checkpoints else {
             return (byte as u32).min(self.len_utf16);
         };
-        let target = byte.min(self.source.len());
+        let target = byte.min(source.len());
         let index = match checkpoints.binary_search_by_key(&(target as u32), |&(b, _)| b) {
             Ok(index) => return checkpoints[index].1,
             Err(0) => 0,
             Err(index) => index - 1,
         };
         let (start_byte, mut utf16) = checkpoints[index];
-        for (relative, character) in self.source[start_byte as usize..].char_indices() {
+        for (relative, character) in source[start_byte as usize..].char_indices() {
             let character_start = start_byte as usize + relative;
             if character_start >= target
                 || character_start.saturating_add(character.len_utf8()) > target
@@ -396,6 +386,154 @@ impl<'a> Utf16Mapper<'a> {
             utf16 += character.len_utf16() as u32;
         }
         utf16.min(self.len_utf16)
+    }
+
+    /// Incrementally updates checkpoints after replacing `edit_start..old_edit_end`
+    /// with the bytes now residing at `edit_start..new_edit_end` in `new_source`.
+    pub(crate) fn apply_edit(
+        &mut self,
+        new_source: &str,
+        edit_start: usize,
+        old_edit_end: usize,
+        new_edit_end: usize,
+        delta_bytes: i64,
+        delta_u16: i64,
+    ) {
+        if edit_start == old_edit_end
+            && new_edit_end == edit_start
+            && delta_bytes == 0
+            && delta_u16 == 0
+        {
+            return;
+        }
+
+        if self.checkpoints.is_none() {
+            if new_source[edit_start..new_edit_end].is_ascii() {
+                self.len_utf16 = (self.len_utf16 as i64 + delta_u16).max(0) as u32;
+                return;
+            }
+            *self = Self::new(new_source);
+            return;
+        }
+
+        let Some(cps) = self.checkpoints.as_mut() else {
+            return;
+        };
+
+        let prefix_len = cps.partition_point(|&(b, _)| (b as usize) < edit_start);
+        // Use `<=` so every retained tail checkpoint is strictly after
+        // `old_edit_end`, guaranteeing `bridge_end_byte > bridge_start_byte`
+        // and no duplicate checkpoints at byte 0 or at edit boundaries.
+        let tail_start = cps.partition_point(|&(b, _)| (b as usize) <= old_edit_end);
+
+        // Anchor the bridge scan on the last untouched checkpoint before the edit.
+        let (bridge_start_byte, bridge_start_u16, keep_prefix) = if prefix_len > 0 {
+            let (b, u) = cps[prefix_len - 1];
+            (b as usize, u, prefix_len)
+        } else {
+            (0usize, 0u32, 0usize)
+        };
+
+        let bridge_end_byte = if tail_start < cps.len() {
+            (cps[tail_start].0 as i64 + delta_bytes).max(0) as usize
+        } else {
+            new_source.len()
+        };
+
+        let mut bridge: Vec<(u32, u32)> = Vec::new();
+        let mut utf16 = bridge_start_u16;
+        let mut last_checkpoint = bridge_start_byte;
+        if keep_prefix == 0 {
+            bridge.push((0, 0));
+            last_checkpoint = 0;
+        }
+        for (relative, ch) in new_source[bridge_start_byte..bridge_end_byte].char_indices() {
+            let byte = bridge_start_byte + relative;
+            if byte > bridge_start_byte
+                && byte.saturating_sub(last_checkpoint) >= UTF16_CHECKPOINT_BYTES
+            {
+                bridge.push((byte as u32, utf16));
+                last_checkpoint = byte;
+            }
+            utf16 += ch.len_utf16() as u32;
+        }
+
+        if tail_start < cps.len() {
+            for entry in &mut cps[tail_start..] {
+                entry.0 = (entry.0 as i64 + delta_bytes).max(0) as u32;
+                entry.1 = (entry.1 as i64 + delta_u16).max(0) as u32;
+            }
+        } else if bridge.last().map(|&(b, _)| b as usize) != Some(new_source.len())
+            && (keep_prefix == 0 || cps[keep_prefix - 1].0 as usize != new_source.len())
+        {
+            bridge.push((new_source.len() as u32, utf16));
+        }
+
+        cps.splice(keep_prefix..tail_start, bridge);
+        let count = cps.len();
+        self.len_utf16 = (self.len_utf16 as i64 + delta_u16).max(0) as u32;
+
+        // Each edit re-derives checkpoints only between its neighbours, and
+        // the last gap it leaves before the retained tail can be short. Those
+        // short gaps accumulate across edits, so the table is rebuilt once it
+        // holds twice what a fresh one would. A rebuild needs roughly a
+        // fresh table's worth of growth since the last one, which keeps its
+        // O(n) cost amortised over at least that many edits.
+        if count > Self::compaction_threshold(new_source.len()) {
+            *self = Self::new(new_source);
+        }
+    }
+
+    /// Checkpoint count above which [`Utf16Checkpoints::apply_edit`] rebuilds:
+    /// twice the most a fresh table of `len` bytes holds.
+    fn compaction_threshold(len: usize) -> usize {
+        2 * (len / UTF16_CHECKPOINT_BYTES) + 4
+    }
+}
+
+/// Converts byte offsets into UTF-16 code unit offsets.
+///
+/// `pulldown-cmark` reports byte offsets into the source `&str`; `NSTextStorage`
+/// indexes by UTF-16 code unit. Getting this wrong only shows up once a
+/// document contains non-ASCII text, which is exactly when it is most
+/// confusing — so the conversion is centralised here and tested directly.
+///
+/// Pure-ASCII documents (the common case) skip the table entirely, since the
+/// two offsets coincide.
+pub struct Utf16Mapper<'a> {
+    source: &'a str,
+    inner: Utf16Checkpoints,
+}
+
+impl<'a> Utf16Mapper<'a> {
+    pub fn new(source: &'a str) -> Self {
+        Self {
+            source,
+            inner: Utf16Checkpoints::new(source),
+        }
+    }
+
+    /// Maps a UTF-16 offset back to a byte offset.
+    ///
+    /// The inverse of [`Utf16Mapper::to_utf16`], for callers that work in
+    /// bytes over spans the parser reports in UTF-16. Offsets past the end
+    /// clamp, so a stale range can only ever name a smaller slice.
+    pub fn to_byte(&self, utf16: u32) -> usize {
+        self.inner.to_byte(self.source, utf16)
+    }
+
+    /// Total length of the source in UTF-16 code units.
+    pub fn len_utf16(&self) -> u32 {
+        self.inner.len_utf16()
+    }
+
+    /// Maps a byte offset to a UTF-16 offset.
+    ///
+    /// Byte offsets that fall inside a multi-byte character resolve to the
+    /// start of that character, and offsets past the end clamp to the end,
+    /// so a bad range can never produce an out-of-bounds text index.
+    pub fn to_utf16(&self, byte: usize) -> u32 {
+        self.inner.to_utf16(self.source, byte)
     }
 }
 
@@ -464,7 +602,7 @@ mod tests {
     fn non_ascii_mapping_uses_sparse_bounded_checkpoints() {
         let source = "𝄞é".repeat(100_000);
         let mapper = Utf16Mapper::new(&source);
-        let checkpoints = mapper.checkpoints.as_ref().expect("non-ASCII table");
+        let checkpoints = mapper.inner.checkpoints.as_ref().expect("non-ASCII table");
         assert!(
             checkpoints.len() <= source.len() / UTF16_CHECKPOINT_BYTES + 2,
             "one checkpoint per scalar would recreate an input-sized allocation"
@@ -481,6 +619,150 @@ mod tests {
             let snapped = mapper.to_byte(units);
             assert!(snapped <= byte.min(source.len()));
             assert!(byte.min(source.len()) - snapped <= 3);
+        }
+    }
+
+    fn assert_checkpoints_match_fresh(cps: &Utf16Checkpoints, text: &str) {
+        let fresh = Utf16Mapper::new(text);
+        assert_eq!(cps.len_utf16(), fresh.len_utf16(), "len_utf16 mismatch");
+        if let Some(table) = &cps.checkpoints {
+            assert!(!table.is_empty(), "checkpoint table must never be empty");
+            assert_eq!(table[0], (0, 0), "first checkpoint must be (0, 0)");
+            for pair in table.windows(2) {
+                assert!(
+                    pair[0].0 < pair[1].0 && pair[0].1 < pair[1].1,
+                    "checkpoints must be strictly increasing: {:?} vs {:?}",
+                    pair[0],
+                    pair[1]
+                );
+            }
+            for &(byte, _) in table {
+                assert!(
+                    text.is_char_boundary(byte as usize),
+                    "checkpoint byte {byte} is not a char boundary"
+                );
+            }
+        }
+        for byte in 0..=text.len() + 2 {
+            assert_eq!(
+                cps.to_utf16(text, byte),
+                fresh.to_utf16(byte),
+                "to_utf16({byte}) mismatch"
+            );
+        }
+        for u16_off in 0..=fresh.len_utf16() + 2 {
+            assert_eq!(
+                cps.to_byte(text, u16_off),
+                fresh.to_byte(u16_off),
+                "to_byte({u16_off}) mismatch"
+            );
+        }
+    }
+
+    fn edit_and_check(
+        text: &mut String,
+        cps: &mut Utf16Checkpoints,
+        range: std::ops::Range<usize>,
+        replacement: &str,
+    ) {
+        let removed_u16 = cps.to_utf16(text, range.end) - cps.to_utf16(text, range.start);
+        let added_u16 = replacement.encode_utf16().count() as u32;
+        let delta_bytes = replacement.len() as i64 - (range.end - range.start) as i64;
+        let delta_u16 = added_u16 as i64 - removed_u16 as i64;
+        let new_end = range.start + replacement.len();
+        text.replace_range(range.clone(), replacement);
+        cps.apply_edit(
+            text,
+            range.start,
+            range.end,
+            new_end,
+            delta_bytes,
+            delta_u16,
+        );
+        assert_checkpoints_match_fresh(cps, text);
+    }
+
+    #[test]
+    fn incremental_checkpoint_edits_match_fresh_mapper_across_edge_cases() {
+        // Start pure ASCII, then introduce non-ASCII, then exercise boundary edits.
+        let mut text = "a".repeat(200);
+        let mut cps = Utf16Checkpoints::new(&text);
+        assert_checkpoints_match_fresh(&cps, &text);
+
+        // Pure ASCII edit stays checkpoint-free.
+        edit_and_check(&mut text, &mut cps, 10..20, "bcdef");
+        assert!(cps.checkpoints.is_none());
+
+        // Inserting surrogate pair transitions to checkpointed table.
+        edit_and_check(&mut text, &mut cps, 5..5, "𝄞café🎉");
+        assert!(cps.checkpoints.is_some());
+
+        // No-op edit at byte 0 must not duplicate (0, 0).
+        edit_and_check(&mut text, &mut cps, 0..0, "");
+
+        // Insert at byte 0.
+        edit_and_check(&mut text, &mut cps, 0..0, "日本語");
+
+        // Delete across the first checkpoint boundary from byte 0.
+        let cp1 = cps.checkpoints.as_ref().unwrap()[1].0 as usize;
+        edit_and_check(&mut text, &mut cps, 0..cp1, "");
+
+        // Insert a large multi-checkpoint non-ASCII span in the middle.
+        let mid = text.char_indices().nth(text.chars().count() / 2).unwrap().0;
+        edit_and_check(&mut text, &mut cps, mid..mid, &"𝄞é日".repeat(30));
+
+        // Delete to empty document.
+        let len = text.len();
+        edit_and_check(&mut text, &mut cps, 0..len, "");
+
+        // Re-populate from empty.
+        edit_and_check(&mut text, &mut cps, 0..0, "hello 𝄞 world");
+    }
+
+    #[test]
+    fn randomized_checkpoint_edits_match_fresh_and_stay_bounded() {
+        // Deterministic LCG, so a failure reproduces without a seed file.
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = |bound: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((state >> 33) as usize) % bound.max(1)
+        };
+        let alphabet = ["a", "é", "日", "𝄞", "🎉", " ", "\n", "z"];
+        let mut text = "é𝄞 mixed start ".repeat(20);
+        let mut cps = Utf16Checkpoints::new(&text);
+        for _ in 0..400 {
+            let snap = |t: &str, b: usize| {
+                (0..=b.min(t.len()))
+                    .rev()
+                    .find(|&i| t.is_char_boundary(i))
+                    .unwrap()
+            };
+            let (start, end) = match next(4) {
+                // At the head of the document.
+                0 => (0, snap(&text, next(80))),
+                // At its end.
+                1 => (text.len(), text.len()),
+                // Anywhere, spanning up to a few checkpoint strides.
+                _ => {
+                    let start = snap(&text, next(text.len() + 1));
+                    (start, snap(&text, start + next(200)))
+                }
+            };
+            let replacement: String = (0..next(90))
+                .map(|_| alphabet[next(alphabet.len())])
+                .collect();
+            edit_and_check(&mut text, &mut cps, start..end, &replacement);
+            if let Some(table) = &cps.checkpoints {
+                assert!(table.len() <= Utf16Checkpoints::compaction_threshold(text.len()));
+                for pair in table.windows(2) {
+                    assert!(
+                        pair[1].0 - pair[0].0 <= (UTF16_CHECKPOINT_BYTES + 3) as u32,
+                        "a lookup would scan more than one stride"
+                    );
+                }
+            }
         }
     }
 }
