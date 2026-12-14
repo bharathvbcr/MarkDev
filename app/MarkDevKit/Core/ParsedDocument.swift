@@ -91,6 +91,13 @@ public struct ParsedDocument: Sendable, Equatable {
     private let quoteDepths: [Int]
     private let quoteParents: [Int]
 
+    /// Every list item, blockquote and callout in document order, with the
+    /// index of the nearest one around each, or -1. Return asks "is this line
+    /// inside a list or a quote" on every keystroke, so it is a binary search
+    /// and a walk up the nesting, never a scan of `blocks`.
+    private let continuableContainers: [BlockDescriptor]
+    private let continuableParents: [Int]
+
     /// An empty result, used for empty documents and as a safe fallback when
     /// the source cannot be parsed.
     public static let empty = ParsedDocument(spans: [], markers: [], blocks: [])
@@ -130,25 +137,72 @@ public struct ParsedDocument: Sendable, Equatable {
         self.markerPrefixMaxEnd = Self.prefixMaximumEnds(markers)
         self.spanPrefixMaxEnd = Self.prefixMaximumEnds(spans)
 
-        // `blocks` is a pre-order walk, so a quote always precedes the quotes
-        // inside it, and the ones still open form a stack.
-        var quotes: [BlockDescriptor] = []
+        let quoteIndex = Self.nestingIndex(of: blocks) { $0 == .blockQuote }
         var depths: [Int] = []
+        depths.reserveCapacity(quoteIndex.parents.count)
+        for parent in quoteIndex.parents {
+            depths.append(parent < 0 ? 1 : depths[parent] + 1)
+        }
+        self.quotes = quoteIndex.entries
+        self.quoteDepths = depths
+        self.quoteParents = quoteIndex.parents
+
+        let continuable = Self.nestingIndex(of: blocks) {
+            $0 == .listItem || $0 == .blockQuote || $0 == .callout
+        }
+        self.continuableContainers = continuable.entries
+        self.continuableParents = continuable.parents
+    }
+
+    /// The blocks of the chosen kinds, in document order, each with the index
+    /// of the nearest chosen block around it (or -1).
+    ///
+    /// `blocks` is a pre-order walk, so a container always precedes the
+    /// containers inside it, and the ones still open form a stack.
+    private static func nestingIndex(
+        of blocks: [BlockDescriptor], including include: (BlockKind) -> Bool
+    ) -> (entries: [BlockDescriptor], parents: [Int]) {
+        var entries: [BlockDescriptor] = []
         var parents: [Int] = []
         var open: [Int] = []
-        for block in blocks where block.kind == .blockQuote {
-            while let top = open.last, !Self.contains(quotes[top].range, block.range) {
+        for block in blocks where include(block.kind) {
+            while let top = open.last, !contains(entries[top].range, block.range) {
                 open.removeLast()
             }
-            let parent = open.last ?? -1
-            quotes.append(block)
-            depths.append(parent < 0 ? 1 : depths[parent] + 1)
-            parents.append(parent)
-            open.append(quotes.count - 1)
+            parents.append(open.last ?? -1)
+            entries.append(block)
+            open.append(entries.count - 1)
         }
-        self.quotes = quotes
-        self.quoteDepths = depths
-        self.quoteParents = parents
+        return (entries, parents)
+    }
+
+    /// The innermost list item, blockquote or callout intersecting `range`.
+    ///
+    /// Containers nest, so every one that reaches `range` is the last
+    /// container starting before `range` ends or one of its ancestors: one
+    /// binary search, then a walk no longer than the nesting itself.
+    public func listOrQuote(intersecting range: NSRange) -> BlockDescriptor? {
+        guard let rangeEnd = Self.checkedEnd(of: range) else { return nil }
+        let probeEnd = max(rangeEnd, range.location + 1)
+        var low = 0
+        var high = continuableContainers.count
+        while low < high {
+            let mid = (low + high) / 2
+            if continuableContainers[mid].range.location < probeEnd {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        var index = low - 1
+        while index >= 0 {
+            let candidate = continuableContainers[index]
+            if let end = Self.checkedEnd(of: candidate.range), end > range.location {
+                return candidate
+            }
+            index = continuableParents[index]
+        }
+        return nil
     }
 
     /// How many blockquotes enclose `range` — `range` itself counted when it

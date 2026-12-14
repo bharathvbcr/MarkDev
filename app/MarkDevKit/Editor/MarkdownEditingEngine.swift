@@ -80,7 +80,11 @@ public enum MarkdownEditingEngine {
             return nil
         }
 
-        // 3. Smart continuation and empty-marker exit for lists, tasks, and blockquotes.
+        // 3. Smart continuation and empty-marker exit for lists, tasks, and
+        //    blockquotes — only where the parse says the line is in one. The
+        //    prefix alone is not evidence: `* * *` and `- - -` read as a
+        //    bullet and are a thematic break.
+        guard parsed.listOrQuote(intersecting: line.contentRange) != nil else { return nil }
         return handleSmartBlockNewline(in: nsText, line: line, caret: selection.location)
     }
 

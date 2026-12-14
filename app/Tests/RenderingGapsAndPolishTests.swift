@@ -554,6 +554,47 @@ final class RenderingGapsAndPolishTests: XCTestCase {
             "no backtick may be left behind as prose")
     }
 
+    /// The prefix is not evidence of a list: `* * *` reads as a bullet and is
+    /// a thematic break. Continuation follows the parse.
+    func testReturnAfterAThematicBreakDoesNotStartAList() {
+        for rule in ["* * *", "- - -", "* * * *", "  * * *"] {
+            let doc = "intro\n\n\(rule)"
+            let parsed = ParsedDocument.parse(doc)
+            XCTAssertTrue(
+                parsed.blocks.contains { $0.kind == .rule },
+                "precondition: \(rule) parses as a rule")
+            XCTAssertFalse(parsed.blocks.contains { $0.kind == .listItem })
+            XCTAssertNil(
+                MarkdownEditingEngine.handleNewline(
+                    in: doc,
+                    selection: NSRange(location: (doc as NSString).length, length: 0),
+                    parsed: parsed),
+                "Return after \(rule) must insert a plain newline")
+        }
+
+        // A nested item still continues, at its own indent, and a rule after
+        // a list is not taken for the list it follows.
+        let nested = "- outer\n  - inner"
+        XCTAssertEqual(
+            MarkdownEditingEngine.handleNewline(
+                in: nested,
+                selection: NSRange(location: (nested as NSString).length, length: 0),
+                parsed: ParsedDocument.parse(nested)
+            )?.applying(to: nested),
+            "- outer\n  - inner\n  - ")
+        let afterList = "- item\n\n* * *"
+        XCTAssertNil(
+            MarkdownEditingEngine.handleNewline(
+                in: afterList,
+                selection: NSRange(location: (afterList as NSString).length, length: 0),
+                parsed: ParsedDocument.parse(afterList)))
+
+        // Text that only looks like a list, with no parse behind it, is not one.
+        XCTAssertNil(
+            MarkdownEditingEngine.handleNewline(
+                in: "- item", selection: NSRange(location: 6, length: 0), parsed: .empty))
+    }
+
     // MARK: - Frontmatter panel, checked tasks, images
 
     func testYamlFrontmatterDrawsKeysAndListItemsNotTheFence() {
