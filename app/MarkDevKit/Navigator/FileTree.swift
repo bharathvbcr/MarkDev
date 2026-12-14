@@ -8,6 +8,96 @@
 import Foundation
 import Darwin
 
+#if canImport(CMarkDev)
+    import CMarkDev
+#endif
+
+/// Evaluates `.markdevignore` and baseline artifact ignore rules using the
+/// shared Rust core, which reads Git's own ignore files only when opted in.
+public final class VaultIgnoreMatcher: @unchecked Sendable {
+    private let rootPathComponents: [String]
+    #if canImport(CMarkDev)
+        private let lock = NSLock()
+        private var handle: OpaquePointer?
+    #endif
+
+    public init(root: URL) {
+        let resolved = root.resolvingSymlinksInPath().standardizedFileURL
+        self.rootPathComponents = resolved.pathComponents
+        #if canImport(CMarkDev)
+            let path = resolved.path
+            if BoundedRegularFileReader.hasLocalFileAuthority(root),
+                !path.isEmpty,
+                !path.utf8.contains(0),
+                path.utf8.count <= 4 * 1_024
+            {
+                self.handle = path.withCString { md_ignore_new($0) }
+            } else {
+                self.handle = nil
+            }
+        #endif
+    }
+
+    deinit {
+        #if canImport(CMarkDev)
+            lock.lock()
+            let retained = handle
+            handle = nil
+            lock.unlock()
+            if let retained { md_ignore_free(retained) }
+        #endif
+    }
+
+    /// Evaluates whether a vault-relative path (e.g. `"vendor/pkg/README.md"` or
+    /// `"dist"`) is ignored.
+    public func isIgnored(relativePath: String, isDirectory: Bool) -> Bool {
+        let trimmed = relativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !trimmed.isEmpty else { return false }
+        let components = trimmed.split(separator: "/")
+        if components.contains(where: { $0.hasPrefix(".") }) {
+            return true
+        }
+        #if canImport(CMarkDev)
+            guard !trimmed.utf8.contains(0), trimmed.utf8.count <= 4 * 1_024 else {
+                return true
+            }
+            return lock.withLock {
+                guard let handle else {
+                    return fallbackIsIgnored(components: components, isDirectory: isDirectory)
+                }
+                return trimmed.withCString { pointer in
+                    md_ignore_is_ignored(handle, pointer, isDirectory)
+                }
+            }
+        #else
+            return fallbackIsIgnored(components: components, isDirectory: isDirectory)
+        #endif
+    }
+
+    /// Evaluates whether a file URL under the matcher's root is ignored.
+    public func isIgnored(url: URL, isDirectory: Bool) -> Bool {
+        let resolved = url.resolvingSymlinksInPath().standardizedFileURL
+        let components = resolved.pathComponents
+        guard components.count > rootPathComponents.count,
+            components.prefix(rootPathComponents.count).elementsEqual(rootPathComponents)
+        else {
+            return isIgnored(relativePath: url.lastPathComponent, isDirectory: isDirectory)
+        }
+        let relativePath = components.dropFirst(rootPathComponents.count).joined(separator: "/")
+        return isIgnored(relativePath: relativePath, isDirectory: isDirectory)
+    }
+
+    private func fallbackIsIgnored(components: [Substring], isDirectory: Bool) -> Bool {
+        for (idx, component) in components.enumerated() {
+            let isDirComponent = isDirectory || idx + 1 < components.count
+            if isDirComponent && FileTree.ignoredDirectories.contains(String(component)) {
+                return true
+            }
+        }
+        return false
+    }
+}
+
 /// One entry in the navigator.
 public struct FileNode: Identifiable, Sendable, Equatable {
     public let url: URL
@@ -149,7 +239,11 @@ public enum FileTree {
     ///
     /// Directories sort before files, then case-insensitively by name — the
     /// ordering Finder uses, so the sidebar does not feel foreign.
-    public static func children(of url: URL, includeAllFiles: Bool = false) -> [FileNode] {
+    public static func children(
+        of url: URL,
+        includeAllFiles: Bool = false,
+        vaultRoot: URL? = nil
+    ) -> [FileNode] {
         guard BoundedRegularFileReader.hasLocalFileAuthority(url) else { return [] }
         let keys: [URLResourceKey] = [.isDirectoryKey, .isHiddenKey, .isSymbolicLinkKey]
         guard
@@ -163,6 +257,9 @@ public enum FileTree {
             return []
         }
 
+        let effectiveRoot = vaultRoot ?? url
+        let ignoreMatcher = VaultIgnoreMatcher(root: effectiveRoot)
+
         var nodes: [FileNode] = []
         for entry in entries {
             guard let values = try? entry.resourceValues(forKeys: Set(keys)) else { continue }
@@ -171,9 +268,9 @@ public enum FileTree {
             // tree, even when they currently happen to point back inside.
             guard values.isSymbolicLink != true else { continue }
             let isDirectory = values.isDirectory ?? false
+            guard !ignoreMatcher.isIgnored(url: entry, isDirectory: isDirectory) else { continue }
 
             if isDirectory {
-                guard !ignoredDirectories.contains(entry.lastPathComponent) else { continue }
                 nodes.append(FileNode(url: entry, isDirectory: true))
             } else {
                 let ext = entry.pathExtension.lowercased()
@@ -232,6 +329,9 @@ public enum FileTree {
             .fileSizeKey, .isDirectoryKey, .isHiddenKey, .isRegularFileKey, .isSymbolicLinkKey,
         ]
 
+        let ignoreMatcher = VaultIgnoreMatcher(root: resolvedRoot)
+        let maxSingleDirReadEntries = 250_000
+
         var files: [URL] = []
         var visitedEntries = 0
         var discoveredFiles = 0
@@ -244,9 +344,12 @@ public enum FileTree {
         var hitDepthLimit = false
         var hitEntryLimit = false
         var hitTotalByteLimit = false
-        var pending: [(url: URL, depth: Int)] = [(resolvedRoot, 0)]
+        var pending: [(url: URL, relativePath: String, depth: Int)] = [(resolvedRoot, "", 0)]
+        var pendingIndex = 0
 
-        directoryWalk: while let directory = pending.popLast() {
+        directoryWalk: while pendingIndex < pending.count {
+            let directory = pending[pendingIndex]
+            pendingIndex += 1
             let directoryValues: URLResourceValues
             do {
                 directoryValues = try directory.url.resourceValues(forKeys: [
@@ -282,18 +385,27 @@ public enum FileTree {
                 continue
             }
 
+            var entries: [URL] = []
             while let entry = enumerator.nextObject() as? URL {
-                guard visitedEntries < limits.maxEntries else {
+                if entries.count >= maxSingleDirReadEntries {
                     hitEntryLimit = true
-                    break directoryWalk
+                    break
                 }
-                visitedEntries = saturatedAdd(visitedEntries, 1)
+                entries.append(entry)
+            }
+            entries.sort { $0.lastPathComponent < $1.lastPathComponent }
 
+            for entry in entries {
                 let name = entry.lastPathComponent
                 let values: URLResourceValues
                 do {
                     values = try entry.resourceValues(forKeys: Set(keys))
                 } catch {
+                    guard visitedEntries < limits.maxEntries else {
+                        hitEntryLimit = true
+                        break directoryWalk
+                    }
+                    visitedEntries = saturatedAdd(visitedEntries, 1)
                     unreadableEntries = saturatedAdd(unreadableEntries, 1)
                     continue
                 }
@@ -303,9 +415,23 @@ public enum FileTree {
                     continue
                 }
 
-                if values.isHidden == true || name.hasPrefix(".") || ignoredDirectories.contains(name) {
+                if values.isHidden == true || name.hasPrefix(".") {
                     continue
                 }
+
+                let isDirectory = values.isDirectory == true
+                let entryRel = directory.relativePath.isEmpty
+                    ? name
+                    : "\(directory.relativePath)/\(name)"
+                if ignoreMatcher.isIgnored(relativePath: entryRel, isDirectory: isDirectory) {
+                    continue
+                }
+
+                guard visitedEntries < limits.maxEntries else {
+                    hitEntryLimit = true
+                    break directoryWalk
+                }
+                visitedEntries = saturatedAdd(visitedEntries, 1)
 
                 let resolvedEntry = entry.resolvingSymlinksInPath().standardizedFileURL
                 let entryPath = resolvedEntry.path
@@ -314,11 +440,11 @@ public enum FileTree {
                     continue
                 }
 
-                if values.isDirectory == true {
+                if isDirectory {
                     if directory.depth >= limits.maxDepth {
                         hitDepthLimit = true
                     } else {
-                        pending.append((entry, directory.depth + 1))
+                        pending.append((entry, entryRel, directory.depth + 1))
                     }
                     continue
                 }

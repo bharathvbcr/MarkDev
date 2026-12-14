@@ -19,9 +19,11 @@
 //! accessor is silently absent from `markdev.h` — the Swift build then fails
 //! on a missing symbol, or worse, links against a stale declaration.
 
-use std::ffi::{c_char, CString};
+use std::collections::HashMap;
+use std::ffi::{c_char, c_void, CString};
 use std::path::Path;
 use std::ptr;
+use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "highlight")]
 use crate::highlight::{
@@ -36,7 +38,11 @@ use crate::md::{
     parse_checked, BlockDescriptor, Document, ParseResult, Reparse, StyleSpan, SyntaxMarker,
     MAX_DOCUMENT_BYTES,
 };
-use crate::vault::{Vault, DEFAULT_MAX_NOTE_BYTES};
+use crate::vault::ignore::{is_valid_ignore_query_path, IgnoreEngine};
+use crate::vault::{
+    UpdateOutcome, Vault, VaultService, VaultSnapshot, DEFAULT_MAX_NOTE_BYTES,
+    DEFAULT_MAX_VAULT_BYTES,
+};
 
 /// Maximum UTF-8 bytes accepted for any vault-relative or root path.
 pub const VAULT_MAX_PATH_BYTES: usize = 4 * 1024;
@@ -50,6 +56,11 @@ pub const VAULT_UPDATE_REJECTED: u8 = 0;
 pub const VAULT_UPDATE_UNCHANGED: u8 = 1;
 /// `md_vault_update` changed the index.
 pub const VAULT_UPDATE_CHANGED: u8 = 2;
+/// `md_vault_enqueue_update` / `md_vault_enqueue_remove` rejected invalid input.
+pub const VAULT_ENQUEUE_REJECTED: u8 = 0;
+/// `md_vault_enqueue_update` / `md_vault_enqueue_remove` accepted input into the
+/// coalescing background queue.
+pub const VAULT_ENQUEUE_ACCEPTED: u8 = 1;
 
 /// Opaque handle owning one document's parse result.
 pub struct ParseHandle {
@@ -939,11 +950,50 @@ pub unsafe extern "C" fn md_document_string_count(handle: *const DocumentHandle)
 // Vault index
 // ---------------------------------------------------------------------------
 
-/// Opaque handle to an indexed vault.
+/// Callback invoked from the background indexer thread whenever a new
+/// immutable [`VaultSnapshot`] is published.
+pub type VaultSnapshotCallback =
+    Option<extern "C" fn(context: *mut c_void, revision: u64, note_count: u32)>;
+
+/// Optional destructor for the `context` pointer passed to
+/// [`md_vault_set_on_snapshot`]. Invoked after the worker has stopped or when
+/// the callback is replaced/cleared.
+pub type VaultContextDrop = Option<extern "C" fn(context: *mut c_void)>;
+
+struct FfiSnapshotContext {
+    context: *mut c_void,
+    drop_context: VaultContextDrop,
+}
+
+// Safety: Ownership of `context` is explicitly transferred by the C/Swift caller
+// for the lifetime of the callback registration; Rust invokes `callback` under
+// the callback mutex and invokes `drop_context` at most once after unregistering
+// or joining the worker thread.
+unsafe impl Send for FfiSnapshotContext {}
+
+impl Drop for FfiSnapshotContext {
+    fn drop(&mut self) {
+        if let Some(drop_fn) = self.drop_context {
+            drop_fn(self.context);
+        }
+    }
+}
+
+/// Opaque handle to a background vault indexing service.
 pub struct VaultHandle {
-    vault: Vault,
-    /// Keeps the last returned JSON alive until the next call, so callers
-    /// borrow rather than free.
+    service: VaultService,
+    /// Answers to legacy `md_vault_*` calls, one per calling thread. A
+    /// returned pointer stays valid until the *same thread's* next legacy call
+    /// on this handle, or until the handle is freed: another thread's query
+    /// can never free it, which a single shared slot did. Bounded by the
+    /// number of threads that have called. Concurrent readers should still
+    /// prefer a [`VaultSnapshotHandle`] from [`md_vault_snapshot`].
+    scratch: Mutex<HashMap<std::thread::ThreadId, CString>>,
+}
+
+/// Opaque handle to an immutable [`VaultSnapshot`] for lock-free concurrent reads.
+pub struct VaultSnapshotHandle {
+    snapshot: Arc<VaultSnapshot>,
     scratch: Option<CString>,
 }
 
@@ -955,6 +1005,29 @@ pub struct VaultHandle {
 /// variable-length data. A bespoke buffer protocol for backlinks and outlines
 /// would be a lot of pointer arithmetic to save microseconds nobody can feel.
 impl VaultHandle {
+    fn new(service: VaultService) -> Self {
+        Self {
+            service,
+            scratch: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Serializes `value` into this thread's slot. The pointer addresses the
+    /// `CString`'s own heap buffer, which does not move when the map does, and
+    /// only this thread replaces this slot.
+    fn serve<T: serde::Serialize>(&self, value: &T) -> *const c_char {
+        let json = serde_json::to_string(value).unwrap_or_else(|_| "[]".to_string());
+        let cstring = CString::new(json).unwrap_or_default();
+        let pointer = cstring.as_ptr();
+        self.scratch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(std::thread::current().id(), cstring);
+        pointer
+    }
+}
+
+impl VaultSnapshotHandle {
     fn serve<T: serde::Serialize>(&mut self, value: &T) -> *const c_char {
         let json = serde_json::to_string(value).unwrap_or_else(|_| "[]".to_string());
         let cstring = CString::new(json).unwrap_or_default();
@@ -963,13 +1036,334 @@ impl VaultHandle {
     }
 }
 
-/// A private copy of the indexed vault, for off-thread computation.
+/// Acquires an immutable snapshot handle for lock-free concurrent queries.
 ///
-/// Graph layout runs for seconds at vault scale; holding the shared index's
-/// lock across it would freeze every keystroke-path query behind the
-/// simulation. The caller takes this clone under the lock — cheap: the notes
-/// plus a re-index, microseconds at personal-vault scale — and computes
-/// against the copy without the lock. Null when `handle` is dead.
+/// Cloning the underlying `Arc<VaultSnapshot>` is O(1) and never blocks on an
+/// in-flight background index mutation. The returned handle is independent of
+/// `handle` and remains valid even if `handle` is later freed; release it with
+/// [`md_vault_snapshot_free`].
+///
+/// # Safety
+///
+/// `handle` must be live (or null, in which case null is returned).
+#[no_mangle]
+pub unsafe extern "C" fn md_vault_snapshot(handle: *const VaultHandle) -> *mut VaultSnapshotHandle {
+    let Some(handle) = handle.as_ref() else {
+        return ptr::null_mut();
+    };
+    Box::into_raw(Box::new(VaultSnapshotHandle {
+        snapshot: handle.service.snapshot(),
+        scratch: None,
+    }))
+}
+
+/// Releases a snapshot handle, dropping its `Arc<VaultSnapshot>` reference.
+///
+/// # Safety
+///
+/// `snapshot` must come from [`md_vault_snapshot`] and must not be used after.
+#[no_mangle]
+pub unsafe extern "C" fn md_vault_snapshot_free(snapshot: *mut VaultSnapshotHandle) {
+    if !snapshot.is_null() {
+        drop(Box::from_raw(snapshot));
+    }
+}
+
+/// Published revision of `snapshot`.
+///
+/// # Safety
+///
+/// `snapshot` must be live (or null, in which case 0 is returned).
+#[no_mangle]
+pub unsafe extern "C" fn md_vault_snapshot_revision(snapshot: *const VaultSnapshotHandle) -> u64 {
+    snapshot.as_ref().map_or(0, |s| s.snapshot.revision())
+}
+
+/// Number of indexed notes in `snapshot`.
+///
+/// # Safety
+///
+/// `snapshot` must be live (or null, in which case 0 is returned).
+#[no_mangle]
+pub unsafe extern "C" fn md_vault_snapshot_note_count(snapshot: *const VaultSnapshotHandle) -> u32 {
+    snapshot
+        .as_ref()
+        .map_or(0, |s| s.snapshot.note_count() as u32)
+}
+
+/// JSON coverage status for the initial filesystem scan that produced `snapshot`.
+///
+/// # Safety
+///
+/// `snapshot` must be live. The returned pointer is borrowed until the next
+/// query on this snapshot handle or until [`md_vault_snapshot_free`].
+#[no_mangle]
+pub unsafe extern "C" fn md_vault_snapshot_scan_status(
+    snapshot: *mut VaultSnapshotHandle,
+) -> *const c_char {
+    let Some(snapshot) = snapshot.as_mut() else {
+        return ptr::null();
+    };
+    let status = snapshot.snapshot.scan_status();
+    snapshot.serve(&status)
+}
+
+/// JSON array of backlinks for `path` against `snapshot`.
+///
+/// # Safety
+///
+/// `snapshot` must be live; `path` must be NUL-terminated UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn md_vault_snapshot_backlinks(
+    snapshot: *mut VaultSnapshotHandle,
+    path: *const c_char,
+) -> *const c_char {
+    let (Some(snapshot), Some(path)) = (
+        snapshot.as_mut(),
+        read_bounded_str(path, VAULT_MAX_PATH_BYTES),
+    ) else {
+        return ptr::null();
+    };
+    let value = snapshot.snapshot.backlinks(path);
+    snapshot.serve(&value)
+}
+
+/// JSON array of outgoing links for `path` against `snapshot`.
+///
+/// # Safety
+///
+/// `snapshot` must be live; `path` must be NUL-terminated UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn md_vault_snapshot_links(
+    snapshot: *mut VaultSnapshotHandle,
+    path: *const c_char,
+) -> *const c_char {
+    let (Some(snapshot), Some(path)) = (
+        snapshot.as_mut(),
+        read_bounded_str(path, VAULT_MAX_PATH_BYTES),
+    ) else {
+        return ptr::null();
+    };
+    let value = snapshot.snapshot.links(path);
+    snapshot.serve(&value)
+}
+
+/// JSON array of unlinked mentions for `path` against `snapshot`.
+///
+/// # Safety
+///
+/// `snapshot` must be live; `path` must be NUL-terminated UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn md_vault_snapshot_unlinked_mentions(
+    snapshot: *mut VaultSnapshotHandle,
+    path: *const c_char,
+) -> *const c_char {
+    let (Some(snapshot), Some(path)) = (
+        snapshot.as_mut(),
+        read_bounded_str(path, VAULT_MAX_PATH_BYTES),
+    ) else {
+        return ptr::null();
+    };
+    let value = snapshot.snapshot.unlinked_mentions(path);
+    snapshot.serve(&value)
+}
+
+/// JSON array of headings for `path` against `snapshot`.
+///
+/// # Safety
+///
+/// `snapshot` must be live; `path` must be NUL-terminated UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn md_vault_snapshot_outline(
+    snapshot: *mut VaultSnapshotHandle,
+    path: *const c_char,
+) -> *const c_char {
+    let (Some(snapshot), Some(path)) = (
+        snapshot.as_mut(),
+        read_bounded_str(path, VAULT_MAX_PATH_BYTES),
+    ) else {
+        return ptr::null();
+    };
+    let value = snapshot
+        .snapshot
+        .note(path)
+        .map(|note| note.headings.clone())
+        .unwrap_or_default();
+    snapshot.serve(&value)
+}
+
+/// JSON array of search hits against `snapshot`.
+///
+/// # Safety
+///
+/// `snapshot` must be live; `query` must be NUL-terminated UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn md_vault_snapshot_search(
+    snapshot: *mut VaultSnapshotHandle,
+    query: *const c_char,
+    limit: u32,
+) -> *const c_char {
+    let (Some(snapshot), Some(query)) = (
+        snapshot.as_mut(),
+        read_bounded_str(query, VAULT_MAX_QUERY_BYTES),
+    ) else {
+        return ptr::null();
+    };
+    let value = snapshot
+        .snapshot
+        .search(query, limit.min(VAULT_MAX_SEARCH_RESULTS) as usize);
+    snapshot.serve(&value)
+}
+
+/// JSON array of tags with counts against `snapshot`.
+///
+/// # Safety
+///
+/// `snapshot` must be live.
+#[no_mangle]
+pub unsafe extern "C" fn md_vault_snapshot_tags(
+    snapshot: *mut VaultSnapshotHandle,
+) -> *const c_char {
+    let Some(snapshot) = snapshot.as_mut() else {
+        return ptr::null();
+    };
+    let value = snapshot.snapshot.tags();
+    snapshot.serve(&value)
+}
+
+/// JSON array of note paths carrying `tag` against `snapshot`.
+///
+/// # Safety
+///
+/// `snapshot` must be live; `tag` must be NUL-terminated UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn md_vault_snapshot_notes_with_tag(
+    snapshot: *mut VaultSnapshotHandle,
+    tag: *const c_char,
+) -> *const c_char {
+    let (Some(snapshot), Some(tag)) = (
+        snapshot.as_mut(),
+        read_bounded_str(tag, VAULT_MAX_QUERY_BYTES),
+    ) else {
+        return ptr::null();
+    };
+    let value = snapshot.snapshot.notes_with_tag(tag);
+    snapshot.serve(&value)
+}
+
+/// JSON object resolving a `[[wikilink]]` against `snapshot`, or `null` when broken.
+///
+/// # Safety
+///
+/// `snapshot` must be live; `target` must be NUL-terminated UTF-8. `anchor` may be null.
+#[no_mangle]
+pub unsafe extern "C" fn md_vault_snapshot_resolve(
+    snapshot: *mut VaultSnapshotHandle,
+    target: *const c_char,
+    anchor: *const c_char,
+) -> *const c_char {
+    let (Some(snapshot), Some(target)) = (
+        snapshot.as_mut(),
+        read_bounded_str(target, VAULT_MAX_QUERY_BYTES),
+    ) else {
+        return ptr::null();
+    };
+    let Ok(anchor) = read_optional_bounded_str(anchor, VAULT_MAX_QUERY_BYTES) else {
+        return ptr::null();
+    };
+    let value = snapshot.snapshot.resolve(target, anchor);
+    snapshot.serve(&value)
+}
+
+/// JSON object resolving a Markdown destination relative to `from_path` against `snapshot`.
+///
+/// # Safety
+///
+/// `snapshot` must be live; `from_path` and `target` must be NUL-terminated UTF-8.
+/// `anchor` may be null.
+#[no_mangle]
+pub unsafe extern "C" fn md_vault_snapshot_resolve_from(
+    snapshot: *mut VaultSnapshotHandle,
+    from_path: *const c_char,
+    target: *const c_char,
+    anchor: *const c_char,
+) -> *const c_char {
+    let (Some(snapshot), Some(from_path), Some(target)) = (
+        snapshot.as_mut(),
+        read_bounded_str(from_path, VAULT_MAX_PATH_BYTES),
+        read_bounded_str(target, VAULT_MAX_QUERY_BYTES),
+    ) else {
+        return ptr::null();
+    };
+    let Ok(anchor) = read_optional_bounded_str(anchor, VAULT_MAX_QUERY_BYTES) else {
+        return ptr::null();
+    };
+    let value = snapshot.snapshot.resolve_from(from_path, target, anchor);
+    snapshot.serve(&value)
+}
+
+/// JSON array of every note path in `snapshot`.
+///
+/// # Safety
+///
+/// `snapshot` must be live.
+#[no_mangle]
+pub unsafe extern "C" fn md_vault_snapshot_note_paths(
+    snapshot: *mut VaultSnapshotHandle,
+) -> *const c_char {
+    let Some(snapshot) = snapshot.as_mut() else {
+        return ptr::null();
+    };
+    let json = {
+        let value = snapshot.snapshot.note_paths();
+        serde_json::to_string(&value).unwrap_or_else(|_| "[]".to_string())
+    };
+    let cstring = CString::new(json).unwrap_or_default();
+    snapshot.scratch = Some(cstring);
+    snapshot
+        .scratch
+        .as_ref()
+        .map_or(ptr::null(), |s| s.as_ptr())
+}
+
+/// JSON graph of `snapshot`'s links, laid out and ready to draw.
+///
+/// # Safety
+///
+/// `snapshot` must be live. `focus`, `tag`, and `folder` may be null, and must
+/// otherwise be NUL-terminated UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn md_vault_snapshot_graph(
+    snapshot: *mut VaultSnapshotHandle,
+    focus: *const c_char,
+    depth: u32,
+    tag: *const c_char,
+    folder: *const c_char,
+) -> *const c_char {
+    let Some(snapshot) = snapshot.as_mut() else {
+        return ptr::null();
+    };
+    let (Ok(focus), Ok(tag), Ok(folder)) = (
+        read_optional_bounded_str(focus, VAULT_MAX_QUERY_BYTES),
+        read_optional_bounded_str(tag, VAULT_MAX_QUERY_BYTES),
+        read_optional_bounded_str(folder, VAULT_MAX_PATH_BYTES),
+    ) else {
+        return ptr::null();
+    };
+    let query = crate::vault::GraphQuery {
+        focus,
+        depth,
+        tag,
+        folder,
+    };
+    let graph = crate::vault::Graph::build_from_snapshot(&snapshot.snapshot, &query);
+    snapshot.serve(&graph)
+}
+
+/// A private copy of the indexed vault, for legacy callers.
+///
+/// New callers should prefer [`md_vault_snapshot`], which shares immutable
+/// snapshot data via `Arc` without cloning notes or spawning a worker thread.
 ///
 /// # Safety
 ///
@@ -980,14 +1374,9 @@ pub unsafe extern "C" fn md_vault_clone(handle: *const VaultHandle) -> *mut Vaul
     let Some(handle) = handle.as_ref() else {
         return ptr::null_mut();
     };
-    let clone = Vault::build(
-        handle.vault.root().to_path_buf(),
-        handle.vault.notes().to_vec(),
-    );
-    Box::into_raw(Box::new(VaultHandle {
-        vault: clone,
-        scratch: None,
-    }))
+    let snapshot = handle.service.snapshot();
+    let clone = Vault::from_snapshot(&snapshot);
+    Box::into_raw(Box::new(VaultHandle::new(VaultService::from_vault(clone))))
 }
 
 /// Reads at most `maximum_bytes + 1` positions from a promised C string.
@@ -1032,7 +1421,8 @@ unsafe fn read_bounded_bytes<'a>(
     std::str::from_utf8(std::slice::from_raw_parts(pointer, length)).ok()
 }
 
-/// Indexes every Markdown file under `path`.
+/// Indexes every Markdown file under `path` and starts the background indexing
+/// service.
 ///
 /// # Safety
 ///
@@ -1045,13 +1435,11 @@ pub unsafe extern "C" fn md_vault_open(path: *const c_char) -> *mut VaultHandle 
     if path.is_empty() || !std::path::Path::new(path).is_absolute() {
         return ptr::null_mut();
     }
-    Box::into_raw(Box::new(VaultHandle {
-        vault: Vault::open(path),
-        scratch: None,
-    }))
+    Box::into_raw(Box::new(VaultHandle::new(VaultService::open(path))))
 }
 
-/// Releases a vault handle.
+/// Releases a vault handle, stopping its background worker cleanly before
+/// dropping any registered callback context.
 ///
 /// # Safety
 ///
@@ -1063,14 +1451,210 @@ pub unsafe extern "C" fn md_vault_free(handle: *mut VaultHandle) {
     }
 }
 
-/// Number of indexed notes.
+/// Latest published snapshot revision of `handle` (lock-free atomic load).
+///
+/// # Safety
+///
+/// `handle` must be live (or null, in which case 0 is returned).
+#[no_mangle]
+pub unsafe extern "C" fn md_vault_revision(handle: *const VaultHandle) -> u64 {
+    handle.as_ref().map_or(0, |h| h.service.revision())
+}
+
+/// Registers or clears a callback invoked whenever the background indexing
+/// service publishes a new immutable snapshot.
+///
+/// Pass `callback = NULL` to unregister. When a previous callback was
+/// registered with a `drop_context` function, it is invoked once the previous
+/// callback is guaranteed never to fire again.
+///
+/// # Safety
+///
+/// `handle` must be live. `context` must remain valid until `drop_context` is
+/// invoked (or until a subsequent unregister / [`md_vault_free`]).
+#[no_mangle]
+pub unsafe extern "C" fn md_vault_set_on_snapshot(
+    handle: *const VaultHandle,
+    callback: VaultSnapshotCallback,
+    context: *mut c_void,
+    drop_context: VaultContextDrop,
+) {
+    let Some(handle) = handle.as_ref() else {
+        if let Some(drop_fn) = drop_context {
+            drop_fn(context);
+        }
+        return;
+    };
+    match callback {
+        Some(func) => {
+            let ctx = FfiSnapshotContext {
+                context,
+                drop_context,
+            };
+            handle
+                .service
+                .set_on_snapshot(Some(Box::new(move |revision, note_count| {
+                    let ctx = &ctx;
+                    func(ctx.context, revision, note_count as u32);
+                })));
+        }
+        None => {
+            handle.service.set_on_snapshot(None);
+            if let Some(drop_fn) = drop_context {
+                drop_fn(context);
+            }
+        }
+    }
+}
+
+/// Enqueues a note update into the background coalescing channel without
+/// blocking on indexing.
+///
+/// Returns [`VAULT_ENQUEUE_ACCEPTED`] or [`VAULT_ENQUEUE_REJECTED`].
+///
+/// # Safety
+///
+/// `handle` must be live. `path` and `text` must each point to their stated
+/// number of readable bytes; a null pointer is valid only for zero bytes.
+#[no_mangle]
+pub unsafe extern "C" fn md_vault_enqueue_update(
+    handle: *const VaultHandle,
+    path: *const u8,
+    path_len: usize,
+    text: *const u8,
+    text_len: usize,
+) -> u8 {
+    let (Some(handle), Some(path), Some(text)) = (
+        handle.as_ref(),
+        read_bounded_bytes(path, path_len, VAULT_MAX_PATH_BYTES),
+        read_bounded_bytes(text, text_len, DEFAULT_MAX_NOTE_BYTES),
+    ) else {
+        return VAULT_ENQUEUE_REJECTED;
+    };
+    if handle
+        .service
+        .enqueue_update(path.to_string(), text.to_string())
+    {
+        VAULT_ENQUEUE_ACCEPTED
+    } else {
+        VAULT_ENQUEUE_REJECTED
+    }
+}
+
+/// Enqueues a note removal into the background coalescing channel without
+/// blocking on indexing.
+///
+/// Returns [`VAULT_ENQUEUE_ACCEPTED`] or [`VAULT_ENQUEUE_REJECTED`].
+///
+/// # Safety
+///
+/// `handle` must be live; `path` must be NUL-terminated UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn md_vault_enqueue_remove(
+    handle: *const VaultHandle,
+    path: *const c_char,
+) -> u8 {
+    let (Some(handle), Some(path)) = (
+        handle.as_ref(),
+        read_bounded_str(path, VAULT_MAX_PATH_BYTES),
+    ) else {
+        return VAULT_ENQUEUE_REJECTED;
+    };
+    if handle.service.enqueue_remove(path.to_string()) {
+        VAULT_ENQUEUE_ACCEPTED
+    } else {
+        VAULT_ENQUEUE_REJECTED
+    }
+}
+
+/// Waits until all mutations enqueued before this call have been indexed and
+/// published, returning the published snapshot revision.
+///
+/// # Safety
+///
+/// `handle` must be live (or null, in which case 0 is returned).
+#[no_mangle]
+pub unsafe extern "C" fn md_vault_flush(handle: *const VaultHandle) -> u64 {
+    handle.as_ref().map_or(0, |h| h.service.flush())
+}
+
+#[derive(serde::Deserialize)]
+struct FfiBatchUpdate {
+    path: String,
+    text: String,
+}
+
+#[derive(serde::Deserialize)]
+struct FfiBatchPayload {
+    #[serde(default)]
+    updates: Vec<FfiBatchUpdate>,
+    #[serde(default)]
+    removals: Vec<String>,
+}
+
+/// Coalesces and applies a JSON batch `{"updates":[{"path","text"}],"removals":["..."]}`
+/// on the background worker in a single incremental snapshot publication.
+///
+/// Writes the number of notes that actually changed to `out_changed` (if
+/// non-null) and returns `true` on success, or `false` on null/malformed/oversized
+/// input.
+///
+/// # Safety
+///
+/// `handle` must be live. `payload` must point to `payload_len` readable UTF-8
+/// bytes (or null when `payload_len == 0`). `out_changed` may be null.
+#[no_mangle]
+pub unsafe extern "C" fn md_vault_apply_batch(
+    handle: *const VaultHandle,
+    payload: *const u8,
+    payload_len: usize,
+    out_changed: *mut u32,
+) -> bool {
+    let (Some(handle), Some(json)) = (
+        handle.as_ref(),
+        read_bounded_bytes(payload, payload_len, DEFAULT_MAX_VAULT_BYTES),
+    ) else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<FfiBatchPayload>(json) else {
+        return false;
+    };
+    let mut updates = Vec::with_capacity(parsed.updates.len());
+    for entry in parsed.updates {
+        if entry.path.len() > VAULT_MAX_PATH_BYTES
+            || entry.text.len() > DEFAULT_MAX_NOTE_BYTES
+            || crate::vault::index::validated_relative_path(&entry.path).is_none()
+        {
+            return false;
+        }
+        updates.push((entry.path, entry.text));
+    }
+    let mut removals = Vec::with_capacity(parsed.removals.len());
+    for path in parsed.removals {
+        if path.len() > VAULT_MAX_PATH_BYTES
+            || crate::vault::index::validated_relative_path(&path).is_none()
+        {
+            return false;
+        }
+        removals.push(path);
+    }
+    let outcome = handle.service.apply_batch_sync(updates, removals);
+    if !out_changed.is_null() {
+        *out_changed = outcome.changed_notes.min(u32::MAX as usize) as u32;
+    }
+    true
+}
+
+/// Number of indexed notes in the latest published snapshot.
 ///
 /// # Safety
 ///
 /// `handle` must be live.
 #[no_mangle]
 pub unsafe extern "C" fn md_vault_note_count(handle: *const VaultHandle) -> u32 {
-    handle.as_ref().map_or(0, |h| h.vault.notes().len() as u32)
+    handle
+        .as_ref()
+        .map_or(0, |h| h.service.snapshot().note_count() as u32)
 }
 
 /// JSON coverage status for the initial filesystem scan.
@@ -1081,14 +1665,14 @@ pub unsafe extern "C" fn md_vault_note_count(handle: *const VaultHandle) -> u32 
 /// query on this handle.
 #[no_mangle]
 pub unsafe extern "C" fn md_vault_scan_status(handle: *mut VaultHandle) -> *const c_char {
-    let Some(handle) = handle.as_mut() else {
+    let Some(handle) = handle.as_ref() else {
         return ptr::null();
     };
-    let status = handle.vault.scan_status();
+    let status = handle.service.snapshot().scan_status();
     handle.serve(&status)
 }
 
-/// Re-indexes one note from text the caller already has in memory.
+/// Re-indexes one note synchronously from text the caller already has in memory.
 ///
 /// # Safety
 ///
@@ -1103,28 +1687,95 @@ pub unsafe extern "C" fn md_vault_update(
     text_len: usize,
 ) -> u8 {
     let (Some(handle), Some(path), Some(text)) = (
-        handle.as_mut(),
+        handle.as_ref(),
         read_bounded_bytes(path, path_len, VAULT_MAX_PATH_BYTES),
         read_bounded_bytes(text, text_len, DEFAULT_MAX_NOTE_BYTES),
     ) else {
         return VAULT_UPDATE_REJECTED;
     };
-    if crate::vault::index::validated_relative_path(path).is_none() {
-        return VAULT_UPDATE_REJECTED;
-    }
-    if handle.vault.update(path, text) {
-        VAULT_UPDATE_CHANGED
-    } else {
-        VAULT_UPDATE_UNCHANGED
+    match handle
+        .service
+        .update_sync(path.to_string(), text.to_string())
+    {
+        UpdateOutcome::Changed => VAULT_UPDATE_CHANGED,
+        UpdateOutcome::Unchanged => VAULT_UPDATE_UNCHANGED,
+        UpdateOutcome::Rejected => VAULT_UPDATE_REJECTED,
     }
 }
 
-/// Drops `path` from the index after its file has left the disk.
+/// Opaque handle to a vault ignore matcher backed by `.markdevignore` and
+/// baseline artifact rules, with the default [`crate::vault::IgnoreOptions`]:
+/// Git's ignore files are not read, matching the vault scan.
+pub struct IgnoreHandle {
+    engine: IgnoreEngine,
+}
+
+/// Opens a symlink-safe ignore matcher rooted at `root`.
 ///
-/// The caller deletes or trashes the file; this forgets the note so backlinks
-/// and search stop describing something that is no longer there. Unknown
-/// paths are accepted silently — removing what was never indexed is a no-op,
-/// which is what a watcher racing a manual delete wants.
+/// Returns null when `root` is null, empty, oversized, relative, or cannot be
+/// canonicalized as an existing directory.
+///
+/// # Safety
+///
+/// `root` must be a NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn md_ignore_new(root: *const c_char) -> *mut IgnoreHandle {
+    let Some(root) = read_bounded_str(root, VAULT_MAX_PATH_BYTES) else {
+        return ptr::null_mut();
+    };
+    if root.is_empty() || !Path::new(root).is_absolute() {
+        return ptr::null_mut();
+    }
+    let Ok(canonical) = std::fs::canonicalize(root) else {
+        return ptr::null_mut();
+    };
+    if !canonical.is_dir() {
+        return ptr::null_mut();
+    }
+    Box::into_raw(Box::new(IgnoreHandle {
+        engine: IgnoreEngine::new(canonical),
+    }))
+}
+
+/// Releases an ignore matcher handle.
+///
+/// # Safety
+///
+/// `handle` must come from [`md_ignore_new`] and must not be used after.
+#[no_mangle]
+pub unsafe extern "C" fn md_ignore_free(handle: *mut IgnoreHandle) {
+    if !handle.is_null() {
+        drop(Box::from_raw(handle));
+    }
+}
+
+/// Evaluates whether `relative_path` (or any of its ancestor directories) is
+/// ignored under `handle`'s vault root.
+///
+/// Invalid, empty, absolute, or traversal paths fail closed (`true`).
+///
+/// # Safety
+///
+/// `handle` must be live; `relative_path` must be NUL-terminated UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn md_ignore_is_ignored(
+    handle: *mut IgnoreHandle,
+    relative_path: *const c_char,
+    is_dir: bool,
+) -> bool {
+    let Some(handle) = handle.as_mut() else {
+        return false;
+    };
+    let Some(path) = read_bounded_str(relative_path, VAULT_MAX_PATH_BYTES) else {
+        return true;
+    };
+    if !is_valid_ignore_query_path(path) {
+        return true;
+    }
+    handle.engine.is_ignored(path, is_dir)
+}
+
+/// Drops `path` synchronously from the index after its file has left the disk.
 ///
 /// # Safety
 ///
@@ -1132,26 +1783,20 @@ pub unsafe extern "C" fn md_vault_update(
 #[no_mangle]
 pub unsafe extern "C" fn md_vault_remove(handle: *mut VaultHandle, path: *const c_char) {
     let (Some(handle), Some(path)) = (
-        handle.as_mut(),
+        handle.as_ref(),
         read_bounded_str(path, VAULT_MAX_PATH_BYTES),
     ) else {
         return;
     };
-    if crate::vault::index::validated_relative_path(path).is_none() {
-        return;
-    }
-    handle.vault.remove(path);
+    handle.service.remove_sync(path.to_string());
 }
 
 /// Moves the note at `from` to `to`, rewriting every link that resolved to
 /// it, and answers JSON `{rewritten_notes, rewritten_links, failed_rewrites,
 /// complete}`.
 ///
-/// The file itself is moved by this call. Null comes back when the move was
-/// refused — unknown source, destination already taken, or a file error — so
-/// the caller can say "no" rather than guessing why. A non-null response with
-/// `complete: false` means the source moved but at least one staged link
-/// rewrite could not be committed; callers must surface that partial result.
+/// Drains any pending coalesced edits on the worker thread before executing
+/// the atomic file move and link rewrites.
 ///
 /// # Safety
 ///
@@ -1163,22 +1808,53 @@ pub unsafe extern "C" fn md_vault_rename(
     to: *const c_char,
 ) -> *const c_char {
     let (Some(handle), Some(from), Some(to)) = (
+        handle.as_ref(),
+        read_bounded_str(from, VAULT_MAX_PATH_BYTES),
+        read_bounded_str(to, VAULT_MAX_PATH_BYTES),
+    ) else {
+        return ptr::null();
+    };
+    match handle.service.rename_sync(from.to_string(), to.to_string()) {
+        Some(outcome) => handle.serve(&outcome),
+        None => ptr::null(),
+    }
+}
+
+/// Moves the directory at `from` to `to`, rewriting every link affected by the
+/// move, and answers JSON `{rewritten_notes, rewritten_links, failed_rewrites,
+/// complete}`.
+///
+/// The directory itself is moved by this call. Null comes back when the move
+/// was refused — unknown source, destination collision, symlink escape, or a
+/// file error. A non-null response with `complete: false` means the directory
+/// moved but at least one staged link rewrite could not be committed.
+///
+/// # Safety
+///
+/// `handle` must be live; `from` and `to` must be NUL-terminated UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn md_vault_rename_directory(
+    handle: *mut VaultHandle,
+    from: *const c_char,
+    to: *const c_char,
+) -> *const c_char {
+    let (Some(handle), Some(from), Some(to)) = (
         handle.as_mut(),
         read_bounded_str(from, VAULT_MAX_PATH_BYTES),
         read_bounded_str(to, VAULT_MAX_PATH_BYTES),
     ) else {
         return ptr::null();
     };
-    match handle.vault.rename_note(from, to) {
+    match handle
+        .service
+        .rename_directory_sync(from.to_string(), to.to_string())
+    {
         Some(outcome) => handle.serve(&outcome),
         None => ptr::null(),
     }
 }
 
 /// JSON array of backlinks for `path`.
-///
-/// The returned pointer is owned by the handle and stays valid until the next
-/// query on it or until the handle is freed.
 ///
 /// # Safety
 ///
@@ -1189,22 +1865,17 @@ pub unsafe extern "C" fn md_vault_backlinks(
     path: *const c_char,
 ) -> *const c_char {
     let (Some(handle), Some(path)) = (
-        handle.as_mut(),
+        handle.as_ref(),
         read_bounded_str(path, VAULT_MAX_PATH_BYTES),
     ) else {
         return ptr::null();
     };
-    let value = handle.vault.backlinks(path);
+    let value = handle.service.snapshot().backlinks(path);
     handle.serve(&value)
 }
 
 /// JSON array of the links `path` points out at, each with the note it
 /// resolves to.
-///
-/// The outbound half of [`md_vault_backlinks`]. It exists so a caller can ask
-/// "what is this note connected to" without re-parsing the note it already
-/// has on screen — which is a second parse of the same text, answering a
-/// question the index answered when it read the file.
 ///
 /// # Safety
 ///
@@ -1215,12 +1886,12 @@ pub unsafe extern "C" fn md_vault_links(
     path: *const c_char,
 ) -> *const c_char {
     let (Some(handle), Some(path)) = (
-        handle.as_mut(),
+        handle.as_ref(),
         read_bounded_str(path, VAULT_MAX_PATH_BYTES),
     ) else {
         return ptr::null();
     };
-    let value = handle.vault.links(path);
+    let value = handle.service.snapshot().links(path);
     handle.serve(&value)
 }
 
@@ -1235,12 +1906,12 @@ pub unsafe extern "C" fn md_vault_unlinked_mentions(
     path: *const c_char,
 ) -> *const c_char {
     let (Some(handle), Some(path)) = (
-        handle.as_mut(),
+        handle.as_ref(),
         read_bounded_str(path, VAULT_MAX_PATH_BYTES),
     ) else {
         return ptr::null();
     };
-    let value = handle.vault.unlinked_mentions(path);
+    let value = handle.service.snapshot().unlinked_mentions(path);
     handle.serve(&value)
 }
 
@@ -1255,13 +1926,13 @@ pub unsafe extern "C" fn md_vault_outline(
     path: *const c_char,
 ) -> *const c_char {
     let (Some(handle), Some(path)) = (
-        handle.as_mut(),
+        handle.as_ref(),
         read_bounded_str(path, VAULT_MAX_PATH_BYTES),
     ) else {
         return ptr::null();
     };
-    let value = handle
-        .vault
+    let snap = handle.service.snapshot();
+    let value = snap
         .note(path)
         .map(|note| note.headings.clone())
         .unwrap_or_default();
@@ -1280,15 +1951,120 @@ pub unsafe extern "C" fn md_vault_search(
     limit: u32,
 ) -> *const c_char {
     let (Some(handle), Some(query)) = (
-        handle.as_mut(),
+        handle.as_ref(),
         read_bounded_str(query, VAULT_MAX_QUERY_BYTES),
     ) else {
         return ptr::null();
     };
     let value = handle
-        .vault
+        .service
+        .snapshot()
         .search(query, limit.min(VAULT_MAX_SEARCH_RESULTS) as usize);
     handle.serve(&value)
+}
+
+/// Maximum UTF-8 bytes accepted for a structured vault search JSON payload.
+pub const VAULT_MAX_STRUCTURED_QUERY_JSON_BYTES: usize = 16 * 1024;
+/// Maximum UTF-8 bytes accepted for a cross-file replace JSON payload.
+pub const VAULT_MAX_REPLACE_JSON_BYTES: usize = 256 * 1024;
+
+/// JSON structured vault search response grouped by file with UTF-16 offsets.
+///
+/// Accepts a UTF-8 JSON [`crate::vault::VaultSearchQuery`] payload and returns
+/// a JSON [`crate::vault::VaultSearchResponse`]. Enforces
+/// [`VAULT_MAX_QUERY_BYTES`], [`VAULT_MAX_PATH_BYTES`], and
+/// [`VAULT_MAX_SEARCH_RESULTS`] across the FFI boundary.
+///
+/// Runs against an immutable snapshot, so it never waits on the indexing
+/// worker and never shares an answer buffer with another caller.
+///
+/// # Safety
+///
+/// `snapshot` must be live; `request_json` must address `request_len`
+/// readable UTF-8 bytes (or be null when `request_len` is zero).
+#[no_mangle]
+pub unsafe extern "C" fn md_vault_snapshot_search_structured(
+    snapshot: *mut VaultSnapshotHandle,
+    request_json: *const u8,
+    request_len: usize,
+) -> *const c_char {
+    let (Some(snapshot), Some(raw)) = (
+        snapshot.as_mut(),
+        read_bounded_bytes(
+            request_json,
+            request_len,
+            VAULT_MAX_STRUCTURED_QUERY_JSON_BYTES,
+        ),
+    ) else {
+        return ptr::null();
+    };
+    let Ok(mut query) = serde_json::from_str::<crate::vault::VaultSearchQuery>(raw) else {
+        return ptr::null();
+    };
+    if query.query.len() > VAULT_MAX_QUERY_BYTES
+        || query
+            .path_prefix
+            .as_ref()
+            .is_some_and(|p| p.len() > VAULT_MAX_PATH_BYTES)
+        || query
+            .tag
+            .as_ref()
+            .is_some_and(|t| t.len() > VAULT_MAX_QUERY_BYTES)
+        || query
+            .replace_with
+            .as_ref()
+            .is_some_and(|r| r.len() > VAULT_MAX_QUERY_BYTES)
+    {
+        return ptr::null();
+    }
+    let clamped = query
+        .limit
+        .unwrap_or(VAULT_MAX_SEARCH_RESULTS)
+        .min(VAULT_MAX_SEARCH_RESULTS);
+    query.limit = Some(clamped);
+    let response = snapshot.snapshot.search_structured(&query);
+    snapshot.serve(&response)
+}
+
+/// Executes a two-phase atomic cross-file replace across the vault and returns
+/// JSON [`crate::vault::VaultReplaceOutcome`].
+///
+/// # Safety
+///
+/// `handle` must be live; `request_json` must address `request_len` readable
+/// UTF-8 bytes (or be null when `request_len` is zero).
+#[no_mangle]
+pub unsafe extern "C" fn md_vault_replace(
+    handle: *mut VaultHandle,
+    request_json: *const u8,
+    request_len: usize,
+) -> *const c_char {
+    let (Some(handle), Some(raw)) = (
+        handle.as_mut(),
+        read_bounded_bytes(request_json, request_len, VAULT_MAX_REPLACE_JSON_BYTES),
+    ) else {
+        return ptr::null();
+    };
+    let Ok(request) = serde_json::from_str::<crate::vault::VaultReplaceRequest>(raw) else {
+        return ptr::null();
+    };
+    if request.query.query.len() > VAULT_MAX_QUERY_BYTES
+        || request.replacement.len() > VAULT_MAX_QUERY_BYTES
+        || request
+            .query
+            .path_prefix
+            .as_ref()
+            .is_some_and(|p| p.len() > VAULT_MAX_PATH_BYTES)
+        || request
+            .query
+            .tag
+            .as_ref()
+            .is_some_and(|t| t.len() > VAULT_MAX_QUERY_BYTES)
+    {
+        return ptr::null();
+    }
+    let outcome = handle.service.replace_sync(request);
+    handle.serve(&outcome)
 }
 
 /// JSON array of tags with counts.
@@ -1298,16 +2074,14 @@ pub unsafe extern "C" fn md_vault_search(
 /// `handle` must be live.
 #[no_mangle]
 pub unsafe extern "C" fn md_vault_tags(handle: *mut VaultHandle) -> *const c_char {
-    let Some(handle) = handle.as_mut() else {
+    let Some(handle) = handle.as_ref() else {
         return ptr::null();
     };
-    let value = handle.vault.tags();
+    let value = handle.service.snapshot().tags();
     handle.serve(&value)
 }
 
 /// JSON array of the paths of every note carrying `tag`.
-///
-/// The tag is given without its leading `#`, matching what the index stores.
 ///
 /// # Safety
 ///
@@ -1318,12 +2092,12 @@ pub unsafe extern "C" fn md_vault_notes_with_tag(
     tag: *const c_char,
 ) -> *const c_char {
     let (Some(handle), Some(tag)) = (
-        handle.as_mut(),
+        handle.as_ref(),
         read_bounded_str(tag, VAULT_MAX_QUERY_BYTES),
     ) else {
         return ptr::null();
     };
-    let value = handle.vault.notes_with_tag(tag);
+    let value = handle.service.snapshot().notes_with_tag(tag);
     handle.serve(&value)
 }
 
@@ -1340,7 +2114,7 @@ pub unsafe extern "C" fn md_vault_resolve(
     anchor: *const c_char,
 ) -> *const c_char {
     let (Some(handle), Some(target)) = (
-        handle.as_mut(),
+        handle.as_ref(),
         read_bounded_str(target, VAULT_MAX_QUERY_BYTES),
     ) else {
         return ptr::null();
@@ -1348,13 +2122,11 @@ pub unsafe extern "C" fn md_vault_resolve(
     let Ok(anchor) = read_optional_bounded_str(anchor, VAULT_MAX_QUERY_BYTES) else {
         return ptr::null();
     };
-    let value = handle.vault.resolve(target, anchor);
+    let value = handle.service.snapshot().resolve(target, anchor);
     handle.serve(&value)
 }
 
 /// JSON object resolving a Markdown destination relative to `from_path`.
-///
-/// Source-relative only — no vault-wide name fallback. `anchor` may be null.
 ///
 /// # Safety
 ///
@@ -1368,7 +2140,7 @@ pub unsafe extern "C" fn md_vault_resolve_from(
     anchor: *const c_char,
 ) -> *const c_char {
     let (Some(handle), Some(from_path), Some(target)) = (
-        handle.as_mut(),
+        handle.as_ref(),
         read_bounded_str(from_path, VAULT_MAX_PATH_BYTES),
         read_bounded_str(target, VAULT_MAX_QUERY_BYTES),
     ) else {
@@ -1377,7 +2149,10 @@ pub unsafe extern "C" fn md_vault_resolve_from(
     let Ok(anchor) = read_optional_bounded_str(anchor, VAULT_MAX_QUERY_BYTES) else {
         return ptr::null();
     };
-    let value = handle.vault.resolve_from(from_path, target, anchor);
+    let value = handle
+        .service
+        .snapshot()
+        .resolve_from(from_path, target, anchor);
     handle.serve(&value)
 }
 
@@ -1388,30 +2163,15 @@ pub unsafe extern "C" fn md_vault_resolve_from(
 /// `handle` must be live.
 #[no_mangle]
 pub unsafe extern "C" fn md_vault_note_paths(handle: *mut VaultHandle) -> *const c_char {
-    let Some(handle) = handle.as_mut() else {
+    let Some(handle) = handle.as_ref() else {
         return ptr::null();
     };
-    let value: Vec<&str> = handle
-        .vault
-        .notes()
-        .iter()
-        .map(|note| note.path.as_str())
-        .collect();
-    let json = serde_json::to_string(&value).unwrap_or_else(|_| "[]".to_string());
-    let cstring = CString::new(json).unwrap_or_default();
-    handle.scratch = Some(cstring);
-    handle.scratch.as_ref().map_or(ptr::null(), |s| s.as_ptr())
+    let snap = handle.service.snapshot();
+    let value = snap.note_paths();
+    handle.serve(&value)
 }
 
 /// JSON graph of the vault's links, laid out and ready to draw.
-///
-/// One call rather than "give me the nodes, now the edges, now the positions":
-/// the layout is a property of the whole graph, so splitting it would let a
-/// caller draw edges against coordinates from a different build.
-///
-/// `focus` limits the graph to notes within `depth` hops of that note; pass
-/// null for the whole vault. `tag` and `folder` filter it further; both may be
-/// null.
 ///
 /// # Safety
 ///
@@ -1425,7 +2185,7 @@ pub unsafe extern "C" fn md_vault_graph(
     tag: *const c_char,
     folder: *const c_char,
 ) -> *const c_char {
-    let Some(handle) = handle.as_mut() else {
+    let Some(handle) = handle.as_ref() else {
         return ptr::null();
     };
     let (Ok(focus), Ok(tag), Ok(folder)) = (
@@ -1441,7 +2201,8 @@ pub unsafe extern "C" fn md_vault_graph(
         tag,
         folder,
     };
-    let graph = crate::vault::Graph::build(&handle.vault, &query);
+    let snap = handle.service.snapshot();
+    let graph = crate::vault::Graph::build_from_snapshot(&snap, &query);
     handle.serve(&graph)
 }
 
@@ -1536,6 +2297,18 @@ pub unsafe extern "C" fn md_highlight_supports(language: *const u8, language_len
     match read_bounded_bytes(language, language_len, MAX_HIGHLIGHT_LANGUAGE_BYTES) {
         Some(value) if supports_checked(value) == Ok(true) => 1,
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+impl VaultHandle {
+    /// Whether `pointer` is a string this handle still owns.
+    fn still_serves(&self, pointer: *const c_char) -> bool {
+        self.scratch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .any(|served| served.as_ptr() == pointer)
     }
 }
 
@@ -1719,6 +2492,40 @@ mod tests {
     }
 
     // --- vault ---
+
+    #[test]
+    fn a_served_string_outlives_another_threads_query_on_the_same_handle() {
+        let root = std::env::temp_dir().join(format!("markdev-ffi-serve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create");
+        std::fs::write(root.join("A.md"), "# A\n\nLinks to [[B]] #tag\n").expect("write");
+        std::fs::write(root.join("B.md"), "# B\n").expect("write");
+        let path = CString::new(root.to_string_lossy().as_ref()).expect("path");
+        let handle = unsafe { md_vault_open(path.as_ptr()) };
+        assert!(!handle.is_null());
+
+        let mine = unsafe { md_vault_tags(handle) };
+        let expected = read(mine).expect("tags");
+        // Another thread's legacy query on the same handle, while this
+        // thread is still holding the pointer it was given.
+        let shared = handle as usize;
+        std::thread::spawn(move || {
+            let other = shared as *mut VaultHandle;
+            let b = CString::new("B.md").unwrap();
+            assert!(read(unsafe { md_vault_backlinks(other, b.as_ptr()) }).is_some());
+        })
+        .join()
+        .expect("other thread");
+
+        assert!(
+            unsafe { &*handle }.still_serves(mine),
+            "the first thread's answer was freed by the second thread's query"
+        );
+        assert_eq!(read(mine).as_deref(), Some(expected.as_str()));
+
+        unsafe { md_vault_free(handle) };
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn vault_queries_round_trip_as_json() {
@@ -2010,7 +2817,136 @@ mod tests {
         assert!(unsafe { md_vault_links(ptr::null_mut(), ptr::null()) }.is_null());
         assert!(unsafe { md_vault_tags(ptr::null_mut()) }.is_null());
         assert!(unsafe { md_vault_notes_with_tag(ptr::null_mut(), ptr::null()) }.is_null());
+        assert!(
+            unsafe { md_vault_snapshot_search_structured(ptr::null_mut(), ptr::null(), 0) }
+                .is_null()
+        );
+        assert!(unsafe { md_vault_replace(ptr::null_mut(), ptr::null(), 0) }.is_null());
         unsafe { md_vault_free(ptr::null_mut()) };
+        assert!(unsafe { md_ignore_new(ptr::null()) }.is_null());
+        assert!(!unsafe { md_ignore_is_ignored(ptr::null_mut(), ptr::null(), false) });
+        unsafe { md_ignore_free(ptr::null_mut()) };
+    }
+
+    #[test]
+    fn ignore_ffi_evaluates_markdevignore_dot_paths_and_rejects_traversal() {
+        let root = std::env::temp_dir().join(format!(
+            "markdev-ffi-ignore-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("vendor/pkg")).expect("create");
+        std::fs::create_dir_all(root.join("docs")).expect("create");
+        std::fs::write(root.join(".markdevignore"), "vendor/\n*.tmp.md\n").expect("write");
+        // Git's ignore file is opt-in, and this handle does not opt in.
+        std::fs::write(root.join(".gitignore"), "docs/\n").expect("write");
+
+        let root_c = CString::new(root.to_string_lossy().as_ref()).expect("root");
+        let handle = unsafe { md_ignore_new(root_c.as_ptr()) };
+        assert!(!handle.is_null());
+
+        let ignored_dir = CString::new("vendor").unwrap();
+        let ignored_nested = CString::new("vendor/pkg/README.md").unwrap();
+        let ignored_file = CString::new("docs/scratch.tmp.md").unwrap();
+        let dot_file = CString::new(".git/COMMIT_EDITMSG.md").unwrap();
+        let baseline = CString::new("node_modules/a/README.md").unwrap();
+        let allowed = CString::new("docs/Guide.md").unwrap();
+        let traversal = CString::new("../secret.md").unwrap();
+
+        assert!(unsafe { md_ignore_is_ignored(handle, ignored_dir.as_ptr(), true) });
+        assert!(unsafe { md_ignore_is_ignored(handle, ignored_nested.as_ptr(), false) });
+        assert!(unsafe { md_ignore_is_ignored(handle, ignored_file.as_ptr(), false) });
+        assert!(unsafe { md_ignore_is_ignored(handle, dot_file.as_ptr(), false) });
+        assert!(unsafe { md_ignore_is_ignored(handle, baseline.as_ptr(), false) });
+        assert!(!unsafe { md_ignore_is_ignored(handle, allowed.as_ptr(), false) });
+        assert!(unsafe { md_ignore_is_ignored(handle, traversal.as_ptr(), false) });
+        assert!(unsafe { md_ignore_is_ignored(handle, ptr::null(), false) });
+
+        unsafe { md_ignore_free(handle) };
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn vault_structured_search_and_replace_round_trip_and_bounds() {
+        let dir =
+            std::env::temp_dir().join(format!("markdev-ffi-search-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        std::fs::write(
+            dir.join("docs/alpha.md"),
+            "# Alpha\n#team\nVaultIndex one\nVaultIndex two\n",
+        )
+        .unwrap();
+
+        let root_cstr = CString::new(dir.to_string_lossy().as_bytes()).unwrap();
+        let handle = unsafe { md_vault_open(root_cstr.as_ptr()) };
+        assert!(!handle.is_null());
+        let snapshot = unsafe { md_vault_snapshot(handle) };
+        assert!(!snapshot.is_null());
+
+        // Oversized query (> VAULT_MAX_QUERY_BYTES) must be rejected.
+        let huge_query = serde_json::json!({
+            "query": "a".repeat(VAULT_MAX_QUERY_BYTES + 1)
+        })
+        .to_string();
+        assert!(unsafe {
+            md_vault_snapshot_search_structured(snapshot, huge_query.as_ptr(), huge_query.len())
+        }
+        .is_null());
+
+        // Valid structured search with replacement preview.
+        let search_json = serde_json::json!({
+            "query": "VaultIndex",
+            "case_sensitive": true,
+            "whole_word": true,
+            "path_prefix": "docs/",
+            "tag": "#team",
+            "replace_with": "WorkspaceIndex",
+            "limit": 5000
+        })
+        .to_string();
+        let raw_response = read(unsafe {
+            md_vault_snapshot_search_structured(snapshot, search_json.as_ptr(), search_json.len())
+        })
+        .expect("structured search json");
+        let parsed: crate::vault::VaultSearchResponse =
+            serde_json::from_str(&raw_response).unwrap();
+        assert_eq!(parsed.total_matches, 2);
+        assert_eq!(parsed.files.len(), 1);
+        assert_eq!(
+            parsed.files[0].matches[0].replacement.as_deref(),
+            Some("WorkspaceIndex")
+        );
+
+        // Execute replace across vault.
+        let replace_json = serde_json::json!({
+            "query": {
+                "query": "VaultIndex",
+                "case_sensitive": true,
+                "whole_word": true,
+                "path_prefix": "docs/"
+            },
+            "replacement": "WorkspaceIndex",
+            "expected_fingerprints": { "docs/alpha.md": parsed.files[0].fingerprint }
+        })
+        .to_string();
+        let raw_outcome =
+            read(unsafe { md_vault_replace(handle, replace_json.as_ptr(), replace_json.len()) })
+                .expect("replace outcome json");
+        let outcome: crate::vault::VaultReplaceOutcome =
+            serde_json::from_str(&raw_outcome).unwrap();
+        assert!(outcome.complete);
+        assert_eq!(outcome.replaced_files, 1);
+        assert_eq!(outcome.replaced_matches, 2);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("docs/alpha.md")).unwrap(),
+            "# Alpha\n#team\nWorkspaceIndex one\nWorkspaceIndex two\n"
+        );
+
+        unsafe { md_vault_snapshot_free(snapshot) };
+        unsafe { md_vault_free(handle) };
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

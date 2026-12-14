@@ -105,4 +105,24 @@ final class ShortcutContractTests: XCTestCase {
             "the Help menu names docs/README.md; it must exist")
         XCTAssertTrue(code.contains("docs/README.md"))
     }
+
+    func testCloseTabOwnsCmdWAndCloseWindowUsesShiftCmdW() throws {
+        let menu = try code("app/MarkDev/WorkspaceCommands.swift")
+        let palette = try source("app/MarkDev/WorkspaceView.swift")
+
+        XCTAssertTrue(
+            menu.contains("CommandGroup(replacing: .saveItem)"),
+            "Close Tab and Close Window must replace the default save/close group")
+        XCTAssertTrue(
+            menu.contains("Button(\"Close Tab\")")
+                && menu.contains(".keyboardShortcut(\"w\", modifiers: .command)"),
+            "Close Tab must own Command-W")
+        XCTAssertTrue(
+            menu.contains("Button(\"Close Window\")")
+                && menu.contains(".keyboardShortcut(\"w\", modifiers: [.command, .shift])"),
+            "Close Window must move to Shift-Command-W")
+        XCTAssertTrue(
+            palette.contains("kind: .action(.closeTab), shortcut: \"⌘W\""),
+            "the command palette must advertise Command-W for Close Tab")
+    }
 }

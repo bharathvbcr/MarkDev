@@ -59,6 +59,16 @@ public enum EditorPreferences {
         }
     }
 
+    /// Reads the default writing mode for new panes through the same
+    /// validation used by the typed UI. Unknown values fall back to
+    /// ``defaultMode``.
+    public static func storedMode(in defaults: UserDefaults = .standard) -> EditorMode {
+        guard let rawValue = defaults.string(forKey: Key.mode) else {
+            return defaultMode
+        }
+        return EditorMode(rawValue: rawValue) ?? defaultMode
+    }
+
     /// Reads the launch value through the same validation used by the typed UI.
     /// Unknown values fail back to the system appearance instead of pinning a
     /// stale or future spelling indefinitely.

@@ -7,13 +7,19 @@
 //! index resolves it to the note being moved, so same-stem notes elsewhere
 //! keep their links.
 
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::index::{validated_relative_path, Vault, DEFAULT_MAX_NOTE_BYTES};
-use super::note::{has_markdown_extension, stem, strip_markdown_extension};
+use super::index::{
+    fold_vault_path, normalize_markdown_target, parent_dir, validated_relative_path, NoteId, Vault,
+    DEFAULT_MAX_NOTE_BYTES,
+};
+use super::note::{
+    has_markdown_extension, has_url_scheme, percent_decode_once, stem, strip_markdown_extension,
+};
 use markdev_md::model::{BlockKind, SpanKind, Utf16Mapper};
 use markdev_md::parse_checked;
 
@@ -111,7 +117,7 @@ pub struct RenameOutcome {
 }
 
 struct StagedRewrite {
-    index: usize,
+    note_path: String,
     path: PathBuf,
     temporary: PathBuf,
     text: String,
@@ -143,16 +149,18 @@ impl Vault {
     {
         let from_relative = validated_relative_path(from)?;
         let to_relative = validated_relative_path(to)?;
-        let source_index = *self.by_path.get(from)?;
+        let source_id = *self.snapshot.by_path.get(from)?;
+        let source_text = self.snapshot.note_by_id(source_id)?.text.clone();
         if from == to
             || self
+                .snapshot
                 .by_path
                 .iter()
-                .any(|(path, &index)| index != source_index && path.eq_ignore_ascii_case(to))
+                .any(|(path, &id)| id != source_id && path.eq_ignore_ascii_case(to))
         {
             return None;
         }
-        let root = std::fs::canonicalize(&self.root).ok()?;
+        let root = std::fs::canonicalize(self.snapshot.root()).ok()?;
         if !std::fs::symlink_metadata(&root)
             .ok()
             .is_some_and(|metadata| metadata.file_type().is_dir())
@@ -195,22 +203,27 @@ impl Vault {
         // readers at whichever note resolution happens to prefer. Such links
         // are rewritten to the destination's full path instead — longer, but
         // unambiguous by construction.
-        let stem_ambushed = self.notes.iter().enumerate().any(|(index, note)| {
-            index != source_index && stem(&note.path).eq_ignore_ascii_case(&new_stem)
-        });
+        let stem_ambushed = self
+            .snapshot
+            .by_path
+            .iter()
+            .any(|(path, &id)| id != source_id && stem(path).eq_ignore_ascii_case(&new_stem));
 
         // Collected first against immutable state, applied after: the
         // rewrite consults `lookup`, which reads this very index, and a
         // mutation mid-scan would be the index answering questions about a
         // half-renamed world.
-        let mut edits: Vec<(usize, PathBuf, String, u32)> = Vec::new();
-        for (index, note) in self.notes.iter().enumerate() {
-            if index == source_index {
+        let mut edits: Vec<(String, PathBuf, String, u32)> = Vec::new();
+        for note in self.snapshot.notes() {
+            let Some(&id) = self.snapshot.by_path.get(note.path.as_str()) else {
+                continue;
+            };
+            if id == source_id {
                 continue;
             }
 
             let mut resolve_wiki = |written: &str| -> Option<String> {
-                if self.lookup(written) != Some(source_index) {
+                if self.lookup(written) != Some(source_id) {
                     return None;
                 }
                 if written.eq_ignore_ascii_case(&old_stem) {
@@ -227,7 +240,7 @@ impl Vault {
                 // Same source-relative rules as the index — never a global
                 // name lookup that would rewrite a sibling path into a
                 // different note's spelling.
-                if self.lookup_from(&source_note_path, written) != Some(source_index) {
+                if self.lookup_from(&source_note_path, written) != Some(source_id) {
                     return None;
                 }
                 Some(new_path.clone())
@@ -255,7 +268,7 @@ impl Vault {
                 // rewrite before moving the source.
                 let relative = validated_relative_path(&note.path)?;
                 let path = existing_regular_file(&root, relative)?;
-                edits.push((index, path, text, links as u32));
+                edits.push((note.path.clone(), path, text, links as u32));
             }
         }
 
@@ -263,7 +276,7 @@ impl Vault {
         // and stale-temp failures therefore leave the rename wholly refused;
         // only a final atomic replacement can produce a truthful partial.
         let mut staged = Vec::with_capacity(edits.len());
-        for (index, path, text, links) in edits {
+        for (note_path, path, text, links) in edits {
             let temporary = match stage_atomic_write(&path, &text) {
                 Ok(temporary) => temporary,
                 Err(error) => {
@@ -276,7 +289,7 @@ impl Vault {
                 }
             };
             staged.push(StagedRewrite {
-                index,
+                note_path,
                 path,
                 temporary,
                 text,
@@ -303,6 +316,7 @@ impl Vault {
             failed_rewrites: 0,
             complete: true,
         };
+        let mut batch_updates: Vec<(String, String)> = Vec::with_capacity(staged.len() + 1);
         for rewrite in staged {
             // Atomic replace, matching what the app's own saves do: a crash
             // mid-write must leave the old note, never a truncated one.
@@ -316,20 +330,480 @@ impl Vault {
                 outcome.complete = false;
                 continue;
             }
-            self.notes[rewrite.index].text = rewrite.text;
+            batch_updates.push((rewrite.note_path, rewrite.text));
             outcome.rewritten_notes = outcome.rewritten_notes.saturating_add(1);
             outcome.rewritten_links = outcome.rewritten_links.saturating_add(rewrite.links);
         }
 
-        self.notes[source_index].path = to.to_string();
-        self.reindex();
+        batch_updates.push((to.to_string(), source_text));
+        self.apply_batch(batch_updates, vec![from.to_string()]);
+
+        Some(outcome)
+    }
+
+    /// Moves the directory at `from` to `to`, rewrites every wiki link and
+    /// Markdown link affected by the move, and re-indexes all descendant notes.
+    ///
+    /// Rejects path traversal, symlinks, self-descendant destinations, and
+    /// collisions on case-insensitive filesystems while allowing case-only
+    /// renames of the same directory (`Projects` → `projects`).
+    pub fn rename_directory(&mut self, from: &str, to: &str) -> Option<RenameOutcome> {
+        self.rename_directory_with_commit(from, to, commit_staged_write)
+    }
+
+    fn rename_directory_with_commit<F>(
+        &mut self,
+        from: &str,
+        to: &str,
+        mut commit: F,
+    ) -> Option<RenameOutcome>
+    where
+        F: FnMut(&Path, &Path) -> io::Result<()>,
+    {
+        let from_relative = validated_relative_path(from)?;
+        let to_relative = validated_relative_path(to)?;
+        if from == to || is_descendant_path_ignore_ascii_case(to, from) {
+            return None;
+        }
+
+        let root = std::fs::canonicalize(self.snapshot.root()).ok()?;
+        if !std::fs::symlink_metadata(&root)
+            .ok()
+            .is_some_and(|metadata| metadata.file_type().is_dir())
+        {
+            return None;
+        }
+        let from_disk = existing_directory(&root, from_relative)?;
+        let to_disk = root.join(to_relative);
+
+        let from_prefix = format!("{from}/");
+        let to_prefix = format!("{to}/");
+
+        let mut moved_ids: HashMap<NoteId, String> = HashMap::new();
+        for (path, &id) in self.snapshot.by_path.iter() {
+            if let Some(rest) = path.strip_prefix(&from_prefix) {
+                moved_ids.insert(id, format!("{to_prefix}{rest}"));
+            }
+        }
+
+        // Refuse if any non-moved indexed note lives at or under `to`
+        // (case-insensitively), or if any moved note's new path collides with
+        // an unrelated indexed note.
+        if self.snapshot.by_path.iter().any(|(path, &id)| {
+            !moved_ids.contains_key(&id)
+                && (path.eq_ignore_ascii_case(to)
+                    || starts_with_prefix_ignore_ascii_case(path, &to_prefix))
+        }) {
+            return None;
+        }
+
+        // Filesystem collision check: refuse any existing file, symlink, or
+        // distinct directory at `to_disk`, while allowing a case-only rename
+        // of the same directory onto itself.
+        let destination_is_source = match std::fs::symlink_metadata(&to_disk) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
+                    return None;
+                }
+                let same_dir = std::fs::canonicalize(&to_disk)
+                    .ok()
+                    .is_some_and(|destination| destination == from_disk);
+                if !same_dir {
+                    return None;
+                }
+                true
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(_) => return None,
+        };
+
+        // Plan link rewrites against the immutable pre-move index.
+        let mut edits: Vec<(NoteId, PathBuf, Option<PathBuf>, String, u32)> = Vec::new();
+        for note in self.snapshot.notes() {
+            let Some(&index) = self.snapshot.by_path.get(note.path.as_str()) else {
+                continue;
+            };
+            let old_source_path = note.path.as_str();
+            let new_source_path = moved_ids
+                .get(&index)
+                .map(String::as_str)
+                .unwrap_or(old_source_path);
+
+            let mut resolve_wiki = |written: &str| -> Option<String> {
+                let Some(target_index) = self.lookup(written) else {
+                    // Not a note: a wikilink to anything else names its file
+                    // by vault path, so one under the folder moves with it.
+                    return moved_attachment_wiki_target(&root, written, from, to);
+                };
+                let new_target_path = moved_ids.get(&target_index)?;
+                let old_target_stem = stem(&self.snapshot.note_by_id(target_index)?.path);
+                let new_target_no_ext = without_extension(new_target_path);
+                if written.eq_ignore_ascii_case(&old_target_stem) {
+                    // Bare stems do not name the folder. Keep them untouched
+                    // unless another note shares the same stem and the folder
+                    // move could change tie-breaking.
+                    let stem_shared = self.snapshot.by_path.iter().any(|(other, &other_id)| {
+                        other_id != target_index
+                            && stem(other).eq_ignore_ascii_case(&old_target_stem)
+                    });
+                    if stem_shared {
+                        Some(new_target_no_ext)
+                    } else {
+                        None
+                    }
+                } else {
+                    Some(new_target_no_ext)
+                }
+            };
+
+            let mut resolve_markdown = |written: &str| -> Option<String> {
+                let Some(target_index) = self.lookup_from(old_source_path, written) else {
+                    return moved_attachment_markdown_target(
+                        &root,
+                        old_source_path,
+                        new_source_path,
+                        written,
+                        from,
+                        to,
+                    );
+                };
+                let source_moved = moved_ids.contains_key(&index);
+                let target_moved = moved_ids.contains_key(&target_index);
+                if !source_moved && !target_moved {
+                    return None;
+                }
+                let new_target_path = match moved_ids.get(&target_index) {
+                    Some(path) => path.as_str(),
+                    None => self.snapshot.note_by_id(target_index)?.path.as_str(),
+                };
+                let expected_key = without_extension(new_target_path).to_lowercase();
+                if normalize_markdown_target(new_source_path, written)
+                    .is_some_and(|key| key == expected_key)
+                {
+                    return None;
+                }
+                if written.starts_with('/') {
+                    Some(format!("/{}", without_extension(new_target_path)))
+                } else {
+                    Some(relative_markdown_target(new_source_path, new_target_path))
+                }
+            };
+
+            let (text, links) = {
+                let protected = ProtectedRanges::for_document(&note.text);
+                rewrite_links_in(
+                    &note.text,
+                    &protected,
+                    &mut resolve_wiki,
+                    &mut resolve_markdown,
+                )
+            };
+            if links > 0 {
+                if text.len() > DEFAULT_MAX_NOTE_BYTES {
+                    return None;
+                }
+                let relative = validated_relative_path(&note.path)?;
+                let pre_move_path = existing_regular_file(&root, relative)?;
+                let post_move_path = moved_ids
+                    .get(&index)
+                    .and_then(|new_rel| validated_relative_path(new_rel))
+                    .map(|new_rel| root.join(new_rel));
+                edits.push((index, pre_move_path, post_move_path, text, links as u32));
+            }
+        }
+
+        // Stage every rewrite before the directory moves. For notes inside the
+        // directory being moved, staging happens under `from_disk`; once
+        // `from_disk` moves to `to_disk`, their staged temporary and target
+        // paths follow into `to_disk`.
+        struct DirectoryStagedRewrite {
+            index: NoteId,
+            pre_move_temporary: PathBuf,
+            post_move_temporary: PathBuf,
+            post_move_path: PathBuf,
+            text: String,
+            links: u32,
+        }
+
+        let mut staged: Vec<DirectoryStagedRewrite> = Vec::with_capacity(edits.len());
+        for (index, pre_move_path, post_move_path, text, links) in edits {
+            let temporary = match stage_atomic_write(&pre_move_path, &text) {
+                Ok(temporary) => temporary,
+                Err(error) => {
+                    eprintln!(
+                        "markdev: could not stage rewrite for {}: {error}",
+                        pre_move_path.display()
+                    );
+                    for entry in &staged {
+                        let _ = std::fs::remove_file(&entry.pre_move_temporary);
+                    }
+                    return None;
+                }
+            };
+            let (post_move_temporary, final_path) = if let Some(dest_path) = post_move_path {
+                let temp_name = temporary.file_name()?.to_os_string();
+                let dest_parent = dest_path.parent()?;
+                (dest_parent.join(temp_name), dest_path)
+            } else {
+                (temporary.clone(), pre_move_path)
+            };
+            staged.push(DirectoryStagedRewrite {
+                index,
+                pre_move_temporary: temporary,
+                post_move_temporary,
+                post_move_path: final_path,
+                text,
+                links,
+            });
+        }
+
+        if let Some(parent) = to_disk.parent() {
+            if parent != root {
+                if let Err(error) = create_contained_directories(&root, parent) {
+                    eprintln!("markdev: could not create {}: {error}", parent.display());
+                    for entry in &staged {
+                        let _ = std::fs::remove_file(&entry.pre_move_temporary);
+                    }
+                    return None;
+                }
+            }
+        }
+
+        if let Err(error) = move_directory(&from_disk, &to_disk, destination_is_source) {
+            eprintln!("markdev: could not move directory {from} -> {to}: {error}");
+            for entry in &staged {
+                let _ = std::fs::remove_file(&entry.pre_move_temporary);
+            }
+            return None;
+        }
+
+        let mut outcome = RenameOutcome {
+            rewritten_notes: 0,
+            rewritten_links: 0,
+            failed_rewrites: 0,
+            complete: true,
+        };
+        // Index changes go through `apply_batch`, never by writing a note's
+        // text or path in place: notes are shared `Arc<Note>`s behind
+        // reverse indexes (by name, by link target, backlinks) that only the
+        // batch path keeps consistent.
+        let mut rewritten_text: HashMap<NoteId, String> = HashMap::new();
+        for rewrite in staged {
+            if let Err(error) = commit(&rewrite.post_move_temporary, &rewrite.post_move_path) {
+                eprintln!(
+                    "markdev: could not rewrite {}: {error}",
+                    rewrite.post_move_path.display()
+                );
+                let _ = std::fs::remove_file(&rewrite.post_move_temporary);
+                outcome.failed_rewrites = outcome.failed_rewrites.saturating_add(1);
+                outcome.complete = false;
+                continue;
+            }
+            rewritten_text.insert(rewrite.index, rewrite.text);
+            outcome.rewritten_notes = outcome.rewritten_notes.saturating_add(1);
+            outcome.rewritten_links = outcome.rewritten_links.saturating_add(rewrite.links);
+        }
+
+        let mut batch_updates: Vec<(String, String)> = Vec::new();
+        let mut batch_removals: Vec<String> = Vec::new();
+        for (path, &id) in self.snapshot.by_path.iter() {
+            let moved_to = moved_ids.get(&id);
+            let new_text = rewritten_text.remove(&id);
+            if moved_to.is_none() && new_text.is_none() {
+                continue;
+            }
+            let Some(note) = self.snapshot.note_by_id(id) else {
+                continue;
+            };
+            let text = new_text.unwrap_or_else(|| note.text.clone());
+            if let Some(new_path) = moved_to {
+                batch_removals.push(path.to_string());
+                batch_updates.push((new_path.clone(), text));
+            } else {
+                batch_updates.push((path.to_string(), text));
+            }
+        }
+        self.apply_batch(batch_updates, batch_removals);
 
         Some(outcome)
     }
 }
 
+/// Resolves an existing real directory (not a symlink) and proves it remains
+/// strictly beneath `root`.
+fn existing_directory(root: &Path, relative: &Path) -> Option<PathBuf> {
+    reject_symlinked_components(root, relative, false).ok()?;
+    let path = root.join(relative);
+    let metadata = std::fs::symlink_metadata(&path).ok()?;
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
+        return None;
+    }
+    let canonical = std::fs::canonicalize(path).ok()?;
+    (canonical.starts_with(root) && canonical != root).then_some(canonical)
+}
+
+fn starts_with_prefix_ignore_ascii_case(value: &str, prefix: &str) -> bool {
+    value
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn is_descendant_path_ignore_ascii_case(candidate: &str, ancestor: &str) -> bool {
+    let prefix = format!("{ancestor}/");
+    starts_with_prefix_ignore_ascii_case(candidate, &prefix)
+}
+
+/// Where a vault path lands when the folder `from` becomes `to`, or `None`
+/// when it is not inside `from`. Compared ASCII-case-insensitively, as the
+/// rest of the directory rename is, because the volume usually is.
+fn moved_vault_path(path: &str, from: &str, to: &str) -> Option<String> {
+    if path.eq_ignore_ascii_case(from) {
+        return Some(to.to_string());
+    }
+    let prefix = format!("{from}/");
+    if !starts_with_prefix_ignore_ascii_case(path, &prefix) {
+        return None;
+    }
+    Some(format!("{to}/{}", &path[prefix.len()..]))
+}
+
+/// Whether `path` names something on disk inside the vault. A link to a file
+/// that is not there is left as written rather than guessed at.
+fn exists_in_vault(root: &Path, path: &str) -> bool {
+    validated_relative_path(path)
+        .is_some_and(|relative| std::fs::symlink_metadata(root.join(relative)).is_ok())
+}
+
+/// The vault path a Markdown destination written in `source_note` names,
+/// spelled as written, and whether it was written from the vault root.
+/// `None` for URLs, fragments, and anything that climbs out of the vault.
+fn markdown_vault_target(source_note: &str, written: &str) -> Option<(String, bool)> {
+    let decoded = percent_decode_once(written);
+    let trimmed = decoded.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('#')
+        || trimmed.starts_with("//")
+        || has_url_scheme(trimmed)
+    {
+        return None;
+    }
+    let (folded, rooted) = match trimmed.strip_prefix('/') {
+        Some(rest) => (fold_vault_path("", rest)?, true),
+        None => (fold_vault_path(parent_dir(source_note), trimmed)?, false),
+    };
+    (!folded.is_empty()).then_some((folded, rooted))
+}
+
+/// The rewrite for a Markdown link that names something other than a note —
+/// a picture, a PDF, the folder itself — when the folder `from` becomes `to`.
+///
+/// Two things can break such a link: its target moving (it is inside the
+/// folder), and its source moving (a relative link from a note inside the
+/// folder to a file outside it, when the move changes the folder's depth).
+fn moved_attachment_markdown_target(
+    root: &Path,
+    old_source: &str,
+    new_source: &str,
+    written: &str,
+    from: &str,
+    to: &str,
+) -> Option<String> {
+    let (old_target, rooted) = markdown_vault_target(old_source, written)?;
+    let moved_target = moved_vault_path(&old_target, from, to);
+    if moved_target.is_none() && old_source == new_source {
+        return None;
+    }
+    if !exists_in_vault(root, &old_target) {
+        return None;
+    }
+    let new_target = moved_target.unwrap_or(old_target);
+    if markdown_vault_target(new_source, written).is_some_and(|(path, _)| path == new_target) {
+        return None;
+    }
+    let replacement = if rooted {
+        format!("/{new_target}")
+    } else {
+        relative_vault_path(new_source, &new_target)
+    };
+    // A bare space ends a Markdown destination; keep the link one link.
+    if replacement.contains(' ') && !written.contains(' ') {
+        Some(replacement.replace(' ', "%20"))
+    } else {
+        Some(replacement)
+    }
+}
+
+/// The rewrite for a wikilink that names something other than a note. Its
+/// path is from the vault root, so only a target inside the folder moves.
+fn moved_attachment_wiki_target(
+    root: &Path,
+    written: &str,
+    from: &str,
+    to: &str,
+) -> Option<String> {
+    let (path, rooted) = match written.strip_prefix('/') {
+        Some(rest) => (rest, true),
+        None => (written, false),
+    };
+    let moved = moved_vault_path(path, from, to)?;
+    if !exists_in_vault(root, path) {
+        return None;
+    }
+    Some(if rooted { format!("/{moved}") } else { moved })
+}
+
+/// Computes a source-relative Markdown path (without `.md`) from `from_note`
+/// to `to_note`.
+fn relative_markdown_target(from_note: &str, to_note: &str) -> String {
+    relative_vault_path(from_note, &without_extension(to_note))
+}
+
+/// Computes the path of `to_path` relative to the folder holding `from_note`,
+/// keeping `to_path`'s spelling (extension included).
+fn relative_vault_path(from_note: &str, to_path: &str) -> String {
+    let from_dir: Vec<&str> = from_note
+        .rsplit_once('/')
+        .map(|(dir, _)| dir.split('/').collect())
+        .unwrap_or_default();
+    let (to_dir, to_name): (Vec<&str>, &str) = match to_path.rsplit_once('/') {
+        Some((dir, name)) => (dir.split('/').collect(), name),
+        None => (Vec::new(), to_path),
+    };
+    let common = from_dir
+        .iter()
+        .zip(to_dir.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut parts: Vec<&str> = Vec::new();
+    parts.extend(std::iter::repeat_n("..", from_dir.len() - common));
+    parts.extend_from_slice(&to_dir[common..]);
+    parts.push(to_name);
+    parts.join("/")
+}
+
+fn move_directory(from: &Path, to: &Path, destination_is_source: bool) -> io::Result<()> {
+    if destination_is_source {
+        return std::fs::rename(from, to);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        rename_without_replacing(from, to)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        match std::fs::symlink_metadata(to) {
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "destination already exists",
+            )),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => std::fs::rename(from, to),
+            Err(error) => Err(error),
+        }
+    }
+}
+
 /// Resolves an existing regular file and proves it remains beneath `root`.
-fn existing_regular_file(root: &Path, relative: &Path) -> Option<PathBuf> {
+pub(crate) fn existing_regular_file(root: &Path, relative: &Path) -> Option<PathBuf> {
     let path = root.join(relative);
     let metadata = std::fs::symlink_metadata(&path).ok()?;
     if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
@@ -415,7 +889,7 @@ const TEMPORARY_ATTEMPTS: usize = 32;
 /// them. A fixed name made one stale crash artifact a permanent denial of
 /// service; process plus monotonic sequence avoids that without deleting an
 /// unknown file another process may still own.
-fn stage_atomic_write(path: &Path, text: &str) -> io::Result<PathBuf> {
+pub(crate) fn stage_atomic_write(path: &Path, text: &str) -> io::Result<PathBuf> {
     if text.len() > DEFAULT_MAX_NOTE_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -456,7 +930,7 @@ fn stage_atomic_write(path: &Path, text: &str) -> io::Result<PathBuf> {
     ))
 }
 
-fn commit_staged_write(temporary: &Path, path: &Path) -> io::Result<()> {
+pub(crate) fn commit_staged_write(temporary: &Path, path: &Path) -> io::Result<()> {
     std::fs::rename(temporary, path)
 }
 
@@ -914,6 +1388,36 @@ mod move_tests {
         );
         assert!(vault.note("Source.md").is_none());
         assert!(vault.note("Moved.md").is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn directory_rename_reports_a_typed_partial_after_a_commit_failure() {
+        let root = std::env::temp_dir().join(format!(
+            "markdev-dir-rename-partial-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Projects")).unwrap();
+        std::fs::write(root.join("Projects/Roadmap.md"), "# Roadmap").unwrap();
+        std::fs::write(root.join("Ref.md"), "See [[Projects/Roadmap]].\n").unwrap();
+        let mut vault = Vault::open(&root);
+
+        let outcome = vault
+            .rename_directory_with_commit("Projects", "Active", |_, _| {
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "injected"))
+            })
+            .expect("the directory move happened");
+
+        assert!(!outcome.complete);
+        assert_eq!(outcome.failed_rewrites, 1);
+        assert_eq!(outcome.rewritten_notes, 0);
+        assert_eq!(outcome.rewritten_links, 0);
+        assert!(!std::fs::exists(root.join("Projects")).unwrap());
+        assert!(std::fs::exists(root.join("Active/Roadmap.md")).unwrap());
+        assert!(vault.note("Projects/Roadmap.md").is_none());
+        assert!(vault.note("Active/Roadmap.md").is_some());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

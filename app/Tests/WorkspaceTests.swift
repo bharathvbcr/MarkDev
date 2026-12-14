@@ -826,6 +826,97 @@ final class WorkspaceTests: XCTestCase {
             workspace.layout.panes.contains(workspace.focusedPane),
             "focus must land somewhere that exists")
     }
+
+    func testPerPaneModesRemainIndependentAcrossSplits() {
+        let workspace = makeWorkspace()
+        let first = workspace.focusedPane
+        let second = workspace.split(first, edge: .trailing)
+
+        workspace.setMode(.source, for: first)
+        workspace.setMode(.reading, for: second)
+
+        XCTAssertEqual(workspace.mode(for: first), .source)
+        XCTAssertEqual(workspace.mode(for: second), .reading)
+
+        workspace.setMode(.livePreview, for: first)
+        XCTAssertEqual(workspace.mode(for: first), .livePreview)
+        XCTAssertEqual(workspace.mode(for: second), .reading)
+    }
+
+    func testCreateDirectoryAsyncEnforcesVaultContainment() async throws {
+        let root = try makeVault()
+        let outside = try makeVault()
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: outside)
+        }
+        let workspace = Workspace(
+            vaultRoot: root,
+            documentIO: LocalDocumentIO(),
+            transactionRegistry: ProcessFileTransactionRegistry())
+
+        let created = try await workspace.createDirectoryAsync(
+            named: "Projects",
+            in: root,
+            within: root)
+        var isDir: ObjCBool = false
+        XCTAssertTrue(FileManager.default.fileExists(atPath: created.path, isDirectory: &isDir))
+        XCTAssertTrue(isDir.boolValue)
+
+        do {
+            _ = try await workspace.createDirectoryAsync(
+                named: "Escape",
+                in: outside,
+                within: root)
+            XCTFail("creating a folder outside the vault must be rejected")
+        } catch let error as WorkspaceError {
+            guard case .unsafeDestination = error else {
+                return XCTFail("expected unsafeDestination, got \(error)")
+            }
+        }
+    }
+
+    func testRebaseDirectoryFromDiskAsyncRetargetsOpenTabsUnderRenamedFolder() async throws {
+        let root = try makeVault()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let oldDir = root.appendingPathComponent("Old", isDirectory: true)
+        let newDir = root.appendingPathComponent("New", isDirectory: true)
+        try FileManager.default.createDirectory(at: oldDir, withIntermediateDirectories: true)
+        let oldNote = oldDir.appendingPathComponent("Guide.md")
+        let bystander = root.appendingPathComponent("Index.md")
+        try write("# Guide", to: oldNote)
+        try write("# Index\n\n[[Old/Guide]]", to: bystander)
+
+        let workspace = Workspace(
+            vaultRoot: root,
+            documentIO: LocalDocumentIO(),
+            transactionRegistry: ProcessFileTransactionRegistry())
+        let pane = workspace.focusedPane
+        try workspace.open(oldNote, in: pane)
+        try workspace.open(bystander, in: pane)
+
+        try FileManager.default.moveItem(at: oldDir, to: newDir)
+        try write("# Index\n\n[[New/Guide]]", to: bystander)
+
+        let report = try await workspace.rebaseDirectoryFromDiskAsync(
+            from: oldDir,
+            to: newDir,
+            within: root)
+
+        let newNote = newDir.appendingPathComponent("Guide.md").standardizedFileURL
+        XCTAssertTrue(report.isComplete)
+        XCTAssertGreaterThanOrEqual(report.appliedCount, 1)
+        XCTAssertTrue(
+            workspace.state(for: pane).documents.contains {
+                $0.url?.standardizedFileURL == newNote
+            },
+            "open tab under renamed directory must be retargeted to its new path")
+        XCTAssertEqual(
+            workspace.state(for: pane).documents.first {
+                $0.url?.standardizedFileURL == bystander.standardizedFileURL
+            }?.text,
+            "# Index\n\n[[New/Guide]]")
+    }
 }
 
 final class FileTreeTests: XCTestCase {

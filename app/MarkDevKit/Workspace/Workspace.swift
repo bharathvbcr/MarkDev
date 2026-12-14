@@ -435,14 +435,20 @@ public enum MarkdownDropPolicy {
     }
 }
 
-/// The documents open in one pane, and which is frontmost.
+/// The documents open in one pane, which is frontmost, and its writing mode.
 public struct PaneState: Sendable, Equatable {
     public var documents: [OpenDocument]
     public var selection: OpenDocument.ID?
+    public var mode: EditorMode
 
-    public init(documents: [OpenDocument] = [], selection: OpenDocument.ID? = nil) {
+    public init(
+        documents: [OpenDocument] = [],
+        selection: OpenDocument.ID? = nil,
+        mode: EditorMode = EditorPreferences.storedMode()
+    ) {
         self.documents = documents
         self.selection = selection
+        self.mode = mode
     }
 
     public var current: OpenDocument? {
@@ -1823,6 +1829,81 @@ public final class Workspace {
             isFullyDurable: created.isFullyDurable)
     }
 
+    /// Creates a new subdirectory inside `parentFolder` off the main actor,
+    /// enforcing local file authority and vault containment.
+    public func createDirectoryAsync(
+        named name: String,
+        in parentFolder: URL,
+        within root: URL,
+        ifCurrent: @escaping @MainActor @Sendable () -> Bool = { true }
+    ) async throws -> URL {
+        guard BoundedRegularFileReader.hasLocalFileAuthority(root),
+            BoundedRegularFileReader.hasLocalFileAuthority(parentFolder)
+        else {
+            throw WorkspaceError.unsupportedLocation(parentFolder)
+        }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+            !trimmed.contains("/"),
+            !trimmed.contains("\\"),
+            !trimmed.unicodeScalars.contains(where: { $0.value == 0 }),
+            trimmed != ".",
+            trimmed != "..",
+            !trimmed.hasPrefix(".")
+        else {
+            throw WorkspaceError.unsafeDestination(parentFolder)
+        }
+        let capturedRoot = root.standardizedFileURL
+        guard let liveRoot = vaultRoot,
+            BoundedRegularFileReader.hasLocalFileAuthority(liveRoot),
+            liveRoot.standardizedFileURL == capturedRoot
+        else {
+            throw WorkspaceError.documentOperationSuperseded(root)
+        }
+        let standardizedParent = parentFolder.standardizedFileURL
+        guard standardizedParent == capturedRoot || isInsideVault(standardizedParent) else {
+            throw WorkspaceError.unsafeDestination(parentFolder)
+        }
+        let destination = standardizedParent.appendingPathComponent(trimmed, isDirectory: true)
+            .standardizedFileURL
+        guard isInsideVault(destination) else {
+            throw WorkspaceError.unsafeDestination(destination)
+        }
+        guard ifCurrent() else { throw CancellationError() }
+
+        let createdURL = try await Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            let canonicalRoot = capturedRoot.resolvingSymlinksInPath()
+            let canonicalParent = standardizedParent.resolvingSymlinksInPath()
+            let rootComponents = canonicalRoot.pathComponents
+            let parentComponents = canonicalParent.pathComponents
+            guard parentComponents.count >= rootComponents.count,
+                Array(parentComponents.prefix(rootComponents.count)) == rootComponents
+            else {
+                throw WorkspaceError.unsafeDestination(standardizedParent)
+            }
+            let target = canonicalParent.appendingPathComponent(trimmed, isDirectory: true)
+                .standardizedFileURL
+            try FileManager.default.createDirectory(
+                at: target,
+                withIntermediateDirectories: false)
+            let canonicalTarget = target.resolvingSymlinksInPath()
+            let targetComponents = canonicalTarget.pathComponents
+            guard targetComponents.count > rootComponents.count,
+                Array(targetComponents.prefix(rootComponents.count)) == rootComponents
+            else {
+                throw WorkspaceError.unsafeDestination(target)
+            }
+            return canonicalTarget
+        }.value
+
+        try Task.checkCancellation()
+        guard ifCurrent(), vaultRoot?.standardizedFileURL == capturedRoot else {
+            throw CancellationError()
+        }
+        return createdURL
+    }
+
     /// Updates the text of the document shown in `pane`.
     ///
     /// The `Bool` folds four outcomes into two, which is enough for a caller
@@ -3003,6 +3084,7 @@ public final class Workspace {
             let omittedCount: Int
         }
         let paths = await Task.detached(priority: .utility) {
+            let ignoreMatcher = VaultIgnoreMatcher(root: capturedRoot)
             var seen: Set<String> = []
             var entries: [(url: URL, relativePath: String)] = []
             var omittedCount = 0
@@ -3016,6 +3098,11 @@ public final class Workspace {
                     FileTree.isMarkdown(url),
                     !url.hasDirectoryPath
                 else { continue }
+                let relativeComponents = components.dropFirst(rootComponents.count)
+                guard !relativeComponents.contains(where: { $0.hasPrefix(".") }) else { continue }
+                let relativePath = relativeComponents.joined(separator: "/")
+                guard !ignoreMatcher.isIgnored(relativePath: relativePath, isDirectory: false)
+                else { continue }
                 if seen.contains(url.path) { continue }
                 guard entries.count < boundedMaximum else {
                     // Once the budget is full, do not retain additional path
@@ -3024,10 +3111,7 @@ public final class Workspace {
                     continue
                 }
                 seen.insert(url.path)
-                entries.append((
-                    url: url,
-                    relativePath: components.dropFirst(rootComponents.count)
-                        .joined(separator: "/")))
+                entries.append((url: url, relativePath: relativePath))
             }
             entries.sort { $0.url.path < $1.url.path }
             return BoundedPaths(entries: entries, omittedCount: omittedCount)
@@ -3167,6 +3251,34 @@ public final class Workspace {
                 throw WorkspaceError.unsupportedLocation(url)
             }
         }
+        let source = sourceURL.standardizedFileURL
+        let destination = destinationURL.standardizedFileURL
+        return try await rebaseFromDiskAsync(
+            within: root,
+            maximumDocuments: maximumDocuments
+        ) { url in
+            url == source ? destination : url
+        }
+    }
+
+    /// The one body behind every rename's open-document phase. `relocate`
+    /// maps an open document's current URL to where the rename left it (or
+    /// back to itself); every in-vault open document is then re-read from
+    /// there and given that read's exact authority.
+    ///
+    /// A document that was clean when it was captured, and still is, takes
+    /// the disk text — the rename rewrote its links, and keeping the old
+    /// buffer would show stale links as an unsaved edit that a save would
+    /// write back. A dirty one keeps its buffer and only its baseline moves
+    /// (`rebased`), so the reader's edit is never replaced.
+    private func rebaseFromDiskAsync(
+        within root: URL,
+        maximumDocuments: Int,
+        relocate: (URL) -> URL
+    ) async throws -> WorkspaceDiskRebaseReport {
+        guard BoundedRegularFileReader.hasLocalFileAuthority(root) else {
+            throw WorkspaceError.unsupportedLocation(root)
+        }
         let capturedRoot = root.standardizedFileURL
         guard let liveRoot = vaultRoot else {
             throw WorkspaceError.documentOperationSuperseded(root)
@@ -3177,8 +3289,6 @@ public final class Workspace {
         guard liveRoot.standardizedFileURL == capturedRoot else {
             throw WorkspaceError.documentOperationSuperseded(root)
         }
-        let source = sourceURL.standardizedFileURL
-        let destination = destinationURL.standardizedFileURL
         let limit = min(max(0, maximumDocuments), SessionStateLimits.maximumDocuments)
         let candidates = allDocuments.compactMap { document -> ExternalDocumentExpectation? in
             guard let url = document.url?.standardizedFileURL,
@@ -3205,7 +3315,7 @@ public final class Workspace {
         var omittedFailureCount = 0
         for expectation in admitted {
             try Task.checkCancellation()
-            let requested = expectation.url == source ? destination : expectation.url
+            let requested = relocate(expectation.url)
             do {
                 let snapshot = try await documentReadAsync(
                     requested,
@@ -3248,11 +3358,19 @@ public final class Workspace {
                     documentID: current.id,
                     canonicalURL: read.snapshot.canonicalURL,
                     identity: read.snapshot.version.identity)
+                let wasClean = !read.expectation.hasUnsavedChanges
+                    && !current.hasUnsavedChanges
+                    && current.text == read.expectation.persistedText
                 propagate(
-                    current.rebased(
-                        on: read.snapshot.text,
-                        at: read.snapshot.canonicalURL,
-                        version: read.snapshot.version))
+                    wasClean
+                        ? current.reloaded(
+                            from: read.snapshot.text,
+                            at: read.snapshot.canonicalURL,
+                            version: read.snapshot.version)
+                        : current.rebased(
+                            on: read.snapshot.text,
+                            at: read.snapshot.canonicalURL,
+                            version: read.snapshot.version))
                 appliedCount = Self.saturatingAdd(appliedCount, 1)
             } catch {
                 if failedItemNames.count < WorkspaceIOBounds.maximumFailureItems {
@@ -3269,6 +3387,32 @@ public final class Workspace {
             failedItemNames: failedItemNames,
             omittedFailureCount: omittedFailureCount,
             omittedDocumentCount: omittedDocumentCount)
+    }
+
+    /// Re-establishes exact descriptor authority for every open document after
+    /// a directory rename: open tabs under `sourceDirectory` are remapped to
+    /// `destinationDirectory`, and open bystander tabs whose links were
+    /// rewritten are rebased from disk.
+    public func rebaseDirectoryFromDiskAsync(
+        from sourceDirectory: URL,
+        to destinationDirectory: URL,
+        within root: URL,
+        maximumDocuments: Int = SessionStateLimits.maximumDocuments
+    ) async throws -> WorkspaceDiskRebaseReport {
+        for url in [root, sourceDirectory, destinationDirectory] {
+            guard BoundedRegularFileReader.hasLocalFileAuthority(url) else {
+                throw WorkspaceError.unsupportedLocation(url)
+            }
+        }
+        let sourceDir = sourceDirectory.standardizedFileURL
+        let destinationDir = destinationDirectory.standardizedFileURL
+        return try await rebaseFromDiskAsync(
+            within: root,
+            maximumDocuments: maximumDocuments
+        ) { url in
+            guard let subpath = Self.relativePath(of: url, inside: sourceDir) else { return url }
+            return destinationDir.appendingPathComponent(subpath).standardizedFileURL
+        }
     }
 
     public func select(_ document: OpenDocument.ID, in pane: PaneID) {
@@ -3645,6 +3789,18 @@ public final class Workspace {
     }
 
     // MARK: - Panes
+
+    /// The writing mode currently active in `pane`.
+    public func mode(for pane: PaneID) -> EditorMode {
+        state(for: pane).mode
+    }
+
+    /// Updates the writing mode for a single pane without affecting any other
+    /// pane or window.
+    public func setMode(_ mode: EditorMode, for pane: PaneID) {
+        guard panes[pane] != nil else { return }
+        panes[pane]?.mode = mode
+    }
 
     /// Splits `pane`, carrying its current document into the new one so the
     /// new pane opens on something rather than blank.
@@ -4064,7 +4220,8 @@ extension Workspace {
                 pane: pane,
                 documents: documents,
                 selection: nil,
-                selectedDocumentURL: selectedURL)
+                selectedDocumentURL: selectedURL,
+                mode: state.mode)
         }
         return WorkspaceSnapshot(
             layout: layout,
@@ -4164,7 +4321,8 @@ extension Workspace {
             }
             restoredPanes[entry.pane] = PaneState(
                 documents: documents,
-                selection: restoredSelection ?? documents.last?.id)
+                selection: restoredSelection ?? documents.last?.id,
+                mode: entry.mode)
         }
         for pane in snapshot.layout.panes where restoredPanes[pane] == nil {
             let pristine = OpenDocument()
@@ -4231,7 +4389,8 @@ extension Workspace {
             }
             panes[entry.pane] = PaneState(
                 documents: documents,
-                selection: restoredSelection ?? documents.last?.id)
+                selection: restoredSelection ?? documents.last?.id,
+                mode: entry.mode)
         }
 
         // Every pane the layout names must answer `state(for:)`, or the first

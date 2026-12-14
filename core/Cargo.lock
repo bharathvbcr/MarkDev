@@ -757,6 +757,7 @@ version = "0.1.0"
 dependencies = [
  "markdev-md",
  "pulldown-cmark",
+ "regex",
  "serde",
 ]
 

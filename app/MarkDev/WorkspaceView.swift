@@ -25,14 +25,16 @@ struct WorkspaceView: View {
     @State private var savedVaults = SavedVaultStore.shared
     @State private var workspaceIOLifecycle = WorkspaceIOLifecycle()
     @State private var workspaceIOTasks = WorkspaceIOTaskBag()
+    @State private var watcherCoalescer = WatchedPathCoalescer()
     @State private var closeReviews = CloseReviewCoordinator()
     @State private var autosaveSuspensions = AutosaveSuspensionGate()
     @State private var transientPresentation = TransientPresentationCoordinator()
     @State private var focusRestorer = WindowFocusRestorer()
     @State private var dropTargetPane: PaneID?
+    @State private var selectedNavigatorURL: URL?
 
     // Shell preferences outlive the window. Resizing the navigator or picking
-    // a writing mode is a decision about how someone works, not about the
+    // a theme is a decision about how someone works, not about the
     // document in front of them, and making them re-make it at every launch
     // is the whole reason chrome settings feel disposable.
     @AppStorage("shell.showSidebar") private var showSidebar = true
@@ -40,11 +42,15 @@ struct WorkspaceView: View {
     @AppStorage("shell.showInspector") private var showInspector = true
     @AppStorage("shell.preferredNarrowPanel") private var preferredNarrowPanel:
         WorkspaceNarrowPanelPreference = .sidebar
-    @AppStorage(EditorPreferences.Key.mode)
-    private var mode: EditorMode = EditorPreferences.defaultMode
     @AppStorage(EditorPreferences.Key.themePreset)
     private var themePreset: EditorPreferences.ThemePreset = EditorPreferences.defaultThemePreset
     @AppStorage("shell.inspectorTab") private var inspectorTab: InspectorTab = .outline
+    @AppStorage("shell.sidebarTab") private var sidebarTab: SidebarTab = .files
+    @State private var vaultSearchQuery = ""
+    @State private var isVaultReplaceExpanded = false
+    @State private var vaultSearchFocusTrigger = 0
+    @State private var vaultReplaceStatus: String?
+    @State private var pendingVaultReplace: VaultReplacePlan?
     @AppStorage("shell.sidebarWidth") private var storedSidebarWidth =
         Double(GlassTheme.sidebar.preferred)
     @AppStorage("shell.inspectorWidth") private var storedInspectorWidth =
@@ -192,6 +198,9 @@ struct WorkspaceView: View {
     /// windows on one folder used to re-walk and hold the whole corpus twice.
     /// Swapped when the open vault changes; every reader below keeps working.
     @State private var vault = VaultIndex()
+    @State private var observedVault: VaultIndex?
+    @State private var snapshotObserverToken: UUID?
+    @State private var inspectorRefreshTask: Task<Void, Never>?
 
     /// Reads ahead along the focused note's links. Owned beside the index it
     /// asks, and for the same reason: one window, one read-ahead.
@@ -236,6 +245,10 @@ struct WorkspaceView: View {
     @State private var watchedRoot: URL?
     /// Bumped on every watched change, into the navigator's re-scan trigger.
     @State private var vaultRevision = 0
+    /// Edits the watcher queued on the indexing worker that no published
+    /// snapshot has carried yet; the snapshot observer bumps `vaultRevision`
+    /// for them once one does.
+    @State private var watcherChangesAwaitingSnapshot = false
     /// Open documents whose file changed underneath them, awaiting the
     /// reader's decision. Keyed by document identity; a split view showing
     /// the same note twice shows the banner once per view but decides once.
@@ -705,7 +718,10 @@ struct WorkspaceView: View {
             updateWindowMinimumGeometry()
         }
         .onChange(of: showSidebar) { _, _ in updateWindowMinimumGeometry() }
-        .onChange(of: showInspector) { _, _ in updateWindowMinimumGeometry() }
+        .onChange(of: showInspector) { _, visible in
+            updateWindowMinimumGeometry()
+            if visible { refreshInspectorPanelsAsync() }
+        }
         .onChange(of: closeReviews.prompt) { oldPrompt, newPrompt in
             closeReviewPromptChanged(from: oldPrompt, to: newPrompt)
         }
@@ -729,6 +745,23 @@ struct WorkspaceView: View {
             GlassTheme.motion(GlassTheme.spring, reduceMotion: reduceMotion),
             value: showTerminal)
         .onDisappear(perform: workspaceDidDisappear)
+        .alert(
+            "Replace in Vault?",
+            isPresented: Binding(
+                get: { pendingVaultReplace != nil },
+                set: { if !$0 { pendingVaultReplace = nil } }),
+            presenting: pendingVaultReplace
+        ) { plan in
+            Button("Replace All", role: .destructive) {
+                pendingVaultReplace = nil
+                executeVaultReplace(plan)
+            }
+            Button("Cancel", role: .cancel) {
+                pendingVaultReplace = nil
+            }
+        } message: { plan in
+            Text(vaultReplaceConfirmationMessage(for: plan))
+        }
     }
 
     private func updateSidebarHeaderBottom(_ bottom: CGFloat) {
@@ -754,6 +787,7 @@ struct WorkspaceView: View {
 
     private func workspaceDidAppear() {
         writingTools.harness.refreshAvailability()
+        attachSnapshotObserver(to: vault)
         restoreSessionOnce()
         if let inboxRegistration { DocumentInbox.shared.unregister(inboxRegistration) }
         inboxRegistration = DocumentInbox.shared.register(
@@ -766,6 +800,7 @@ struct WorkspaceView: View {
     private func workspaceDidDisappear() {
         workspaceIOLifecycle.invalidateAll()
         workspaceIOTasks.cancelAll()
+        watcherCoalescer.reset()
         closeReviews.cancelActivePrompt()
         transientPresentation.invalidateAll()
         focusRestorer.clear()
@@ -773,6 +808,9 @@ struct WorkspaceView: View {
         _ = autosaveSuspensions.invalidateAll()
         autosaveTask?.cancel()
         autosaveTask = nil
+        inspectorRefreshTask?.cancel()
+        inspectorRefreshTask = nil
+        detachSnapshotObserver()
         if let inboxRegistration {
             DocumentInbox.shared.unregister(inboxRegistration)
         }
@@ -1142,8 +1180,24 @@ struct WorkspaceView: View {
         .accessibilityIdentifier("workspace.toolbar.search.compact")
     }
 
+    private var focusedMode: EditorMode {
+        workspace.mode(for: workspace.focusedPane)
+    }
+
+    private var focusedModeBinding: Binding<EditorMode> {
+        Binding(
+            get: { workspace.mode(for: workspace.focusedPane) },
+            set: { setMode($0, for: workspace.focusedPane) })
+    }
+
+    private func setMode(_ editorMode: EditorMode, for pane: PaneID) {
+        retireSessionRestore()
+        workspace.setMode(editorMode, for: pane)
+        persistSession()
+    }
+
     private var modePicker: some View {
-        ModeSwitcher(mode: $mode)
+        ModeSwitcher(mode: focusedModeBinding)
             .padding(.horizontal, GlassTheme.Spacing.tight)
             .padding(.vertical, 3)
             .glassEffect(.regular.interactive(), in: .capsule)
@@ -1151,24 +1205,27 @@ struct WorkspaceView: View {
     }
 
     private var compactModeMenu: some View {
-        Menu {
+        let currentMode = focusedMode
+        return Menu {
             ForEach(EditorMode.allCases, id: \.self) { option in
                 Button {
-                    mode = option
+                    setMode(option, for: workspace.focusedPane)
                 } label: {
-                    Label(option.commandTitle, systemImage: option == mode ? "checkmark" : option.symbol)
+                    Label(
+                        option.commandTitle,
+                        systemImage: option == currentMode ? "checkmark" : option.symbol)
                 }
             }
         } label: {
-            Image(systemName: mode.symbol)
+            Image(systemName: currentMode.symbol)
                 .controlTarget(Circle())
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
         .glassEffect(.regular.interactive(), in: .circle)
-        .help("Writing mode: \(mode.title)")
-        .accessibilityLabel("Writing mode: \(mode.title)")
+        .help("Writing mode: \(currentMode.title)")
+        .accessibilityLabel("Writing mode: \(currentMode.title)")
         .accessibilityIdentifier("workspace.toolbar.mode.compact")
     }
 
@@ -1217,20 +1274,60 @@ struct WorkspaceView: View {
                 .padding(.top, sidebarHeaderInset)
                 .padding(.horizontal, GlassTheme.Spacing.snug)
 
-            NavigatorView(
-                root: workspace.vaultRoot,
-                revision: vaultRevision,
-                onOpen: { scheduleFileOpen($0) },
-                onChooseVault: { openVault() },
-                onPeek: { peek = $0 },
-                onOpenTerminal: { openTerminal(in: $0) },
-                onCreateNote: { createNote(in: $0) },
-                onRename: { renameNote(at: $0) },
-                onDelete: { trashVaultItem(at: $0) },
-                onDropNotes: { urls, folder in dropNotes(urls, into: folder) }
-            )
-            .onChange(of: vaultRevision) { _, _ in
-                refreshVault()
+            Picker("", selection: $sidebarTab) {
+                ForEach(SidebarTab.allCases, id: \.self) { tab in
+                    Label(tab.rawValue, systemImage: tab.symbol)
+                        .tag(tab)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(.horizontal, GlassTheme.Spacing.snug)
+            .padding(.top, GlassTheme.Spacing.tight)
+            .padding(.bottom, GlassTheme.Spacing.hairline)
+
+            switch sidebarTab {
+            case .files:
+                NavigatorView(
+                    root: workspace.vaultRoot,
+                    revision: vaultRevision,
+                    onOpen: { scheduleFileOpen($0) },
+                    onChooseVault: { openVault() },
+                    onPeek: { peek = $0 },
+                    onOpenTerminal: { openTerminal(in: $0) },
+                    onCreateNote: { createNote(in: $0) },
+                    onCreateFolder: { createFolder(in: $0) },
+                    onRename: { renameItem(at: $0) },
+                    onDelete: { trashVaultItem(at: $0) },
+                    onDropNotes: { urls, folder in dropNotes(urls, into: folder) },
+                    onSelectionChange: { selectedNavigatorURL = $0 }
+                )
+                .onChange(of: vaultRevision) { _, _ in
+                    refreshVault()
+                }
+            case .search:
+                VaultSearchView(
+                    vault: vault,
+                    hasVault: workspace.vaultRoot != nil,
+                    isBusy: transientPresentation.isPerformingDestructiveOperation
+                        || workspaceIOTasks.isActive(.vaultReplace),
+                    statusBanner: vaultReplaceStatus,
+                    query: $vaultSearchQuery,
+                    isReplaceExpanded: $isVaultReplaceExpanded,
+                    focusTrigger: vaultSearchFocusTrigger,
+                    onOpenMatch: { path, offset in
+                        guard let url = vault.url(for: path) else { return }
+                        scheduleFileOpen(url) { pane in
+                            reveals[pane] = RevealRequest(offset: Int(offset))
+                        }
+                    },
+                    onReplaceAll: { plan in
+                        guard !commandAvailability.isPerformingDestructiveOperation else { return }
+                        vaultReplaceStatus = nil
+                        pendingVaultReplace = plan
+                    },
+                    onChooseVault: { openVault() }
+                )
             }
 
             Divider()
@@ -1276,7 +1373,8 @@ struct WorkspaceView: View {
                     workspace.split(pane, edge: $0)
                     persistSession()
                 },
-                onClosePane: { closePane(pane) }
+                onClosePane: { closePane(pane) },
+                onSelectMode: { setMode($0, for: pane) }
             )
 
             // Surfaced the moment the watcher sees it, not at save time when
@@ -1298,11 +1396,11 @@ struct WorkspaceView: View {
                         if let refusal = workspace.apply(text: $0, in: pane).readerMessage {
                             errorMessage = refusal
                         }
-                        if pane == workspace.focusedPane { refreshVault() }
+                        if pane == workspace.focusedPane { enqueueEditorUpdate(in: pane) }
                         scheduleAutosave()
                     }
                 ),
-                mode: mode,
+                mode: state.mode,
                 theme: themePreset.theme,
                 prefetchOwner: ContentPrefetcher.Owner(id: pane.id),
                 documentDirectory: workspace.document(in: pane)?.url?
@@ -1726,18 +1824,28 @@ struct WorkspaceView: View {
                 return false
             }
             workspace.vaultRoot = root
+            selectedNavigatorURL = nil
             vault = index
+            attachSnapshotObserver(to: index)
             startWatching(root)
             refreshVault()
             NSDocumentController.shared.noteNewRecentDocumentURL(root)
             persistSession()
-            if presentingOutcome {
-                errorMessage = index.initialScanStatus?.isComplete == false
-                    ? "The vault opened, but some files were skipped. Check Diagnostics for coverage."
-                    : nil
-            }
-            if index.initialScanStatus?.isComplete == false {
-                emitWorkspaceIO(.workspaceIOBatchIncomplete, item: root)
+            if let status = index.initialScanStatus, !status.isComplete {
+                if presentingOutcome {
+                    errorMessage = status.incompleteSummaryMessage
+                }
+                emitWorkspaceIO(
+                    .workspaceIOBatchIncomplete,
+                    item: root,
+                    failedCount: Int(
+                        clamping: status.unreadableFiles
+                            + status.unreadableDirectories
+                            + status.unreadableEntries
+                            + status.oversizedFiles),
+                    droppedCount: Int(clamping: status.skippedFiles))
+            } else if presentingOutcome {
+                errorMessage = nil
             }
             return true
         } catch is CancellationError {
@@ -1759,6 +1867,7 @@ struct WorkspaceView: View {
         guard commandAvailability.allows(.openVault) else { return }
         workspaceIOLifecycle.invalidateAll()
         workspaceIOTasks.cancelAll()
+        watcherCoalescer.reset()
         workspaceIOTasks.launch(in: .vault, priority: .userInitiated) {
             _ = await openVaultRoot(url)
         }
@@ -1783,11 +1892,22 @@ struct WorkspaceView: View {
         }
         watchedRoot = root.standardizedFileURL
 
-        let index = vault
-        let expectedRoot = root.standardizedFileURL
+        scheduleWatchReconciliation(
+            for: vault,
+            expectedRoot: root.standardizedFileURL,
+            delay: .milliseconds(600))
+    }
+
+    private func scheduleWatchReconciliation(
+        for index: VaultIndex,
+        expectedRoot: URL,
+        delay: Duration? = nil
+    ) {
         let token = workspaceIOLifecycle.begin(.watchCatchUp)
         workspaceIOTasks.launch(in: .watchCatchUp, priority: .utility) {
-            try? await Task.sleep(for: .milliseconds(600))
+            if let delay {
+                try? await Task.sleep(for: delay)
+            }
             guard !Task.isCancelled,
                 workspaceIOLifecycle.isCurrent(token),
                 workspace.vaultRoot?.standardizedFileURL == expectedRoot,
@@ -1818,6 +1938,7 @@ struct WorkspaceView: View {
         workspaceIOLifecycle.invalidate(.watchCatchUp)
         workspaceIOTasks.cancel(.watcher)
         workspaceIOTasks.cancel(.watchCatchUp)
+        watcherCoalescer.reset()
         if let watchToken, let watchedRoot {
             VaultWatchCoordinator.shared.unsubscribe(watchToken, root: watchedRoot)
         }
@@ -1909,26 +2030,249 @@ struct WorkspaceView: View {
     /// over which version is real.
     private func renameNote(at url: URL) {
         Task { @MainActor in
-            guard let name = await prompt(
-                "Rename", field: url.deletingPathExtension().lastPathComponent)
-            else { return }
+            await renameNotePrompt(at: url)
+        }
+    }
+
+    /// Prompts for a folder name and creates it inside `parentFolder` off the
+    /// main actor while enforcing vault containment.
+    private func createFolder(in parentFolder: URL) {
+        guard let vaultRoot = workspace.vaultRoot,
+            BoundedRegularFileReader.hasLocalFileAuthority(vaultRoot),
+            BoundedRegularFileReader.hasLocalFileAuthority(parentFolder),
+            parentFolder.standardizedFileURL == vaultRoot.standardizedFileURL
+                || isLexicallyInside(parentFolder, root: vaultRoot)
+        else {
+            errorMessage = WorkspaceIOFailure.presentation(
+                WorkspaceError.unsafeDestination(parentFolder),
+                operation: .createFolder,
+                item: parentFolder)
+            return
+        }
+        let expectedRoot = vaultRoot.standardizedFileURL
+        let scope = WorkspaceIOLifecycle.Scope.createFolder
+        guard !workspaceIOTasks.isActive(scope) else {
+            errorMessage = "A folder is already being created."
+            return
+        }
+        Task { @MainActor in
+            guard let name = await prompt("New Folder", field: "Untitled Folder") else { return }
             let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-            // A name is one path component: separators would invent folders
-            // and `..` would walk out of them. Refused here rather than
-            // "handled" downstream, because a rename that lands somewhere
-            // unexpected reads as the note having vanished.
-            guard !trimmed.isEmpty, !trimmed.contains("/"), trimmed != ".", trimmed != "..",
-                !trimmed.hasPrefix(".")
-            else { return }
+            guard !trimmed.isEmpty, !trimmed.contains("/"), !trimmed.contains("\\"),
+                trimmed != ".", trimmed != "..", !trimmed.hasPrefix(".")
+            else {
+                errorMessage = "Folder names must be a single name without slashes or leading dots."
+                return
+            }
+            guard workspace.vaultRoot?.standardizedFileURL == expectedRoot else { return }
+            let token = workspaceIOLifecycle.begin(scope)
+            workspaceIOTasks.launch(in: scope, priority: .userInitiated) {
+                do {
+                    _ = try await workspace.createDirectoryAsync(
+                        named: trimmed,
+                        in: parentFolder,
+                        within: expectedRoot
+                    ) {
+                        workspaceIOLifecycle.isCurrent(token)
+                            && workspace.vaultRoot?.standardizedFileURL == expectedRoot
+                    }
+                    guard workspaceIOLifecycle.isCurrent(token),
+                        workspace.vaultRoot?.standardizedFileURL == expectedRoot
+                    else { return }
+                    vaultRevision += 1
+                    refreshVault()
+                    errorMessage = nil
+                } catch is CancellationError {
+                    return
+                } catch {
+                    guard workspaceIOLifecycle.isCurrent(token) else { return }
+                    emitWorkspaceIO(.workspaceCreateFailed, item: parentFolder)
+                    errorMessage = WorkspaceIOFailure.presentation(
+                        error,
+                        operation: .createFolder,
+                        item: parentFolder)
+                }
+                workspaceIOLifecycle.finish(token)
+            }
+        }
+    }
 
-            guard workspace.vaultRoot != nil,
-                !workspace.isOutsideVault(url)
-            else { return }
-            let destination = url.deletingLastPathComponent()
-                .appendingPathComponent(trimmed)
-                .appendingPathExtension("md")
+    /// Classifies `url` off the main actor and routes to file or directory
+    /// renaming so both share vault containment and link-safe rewriting.
+    private func renameItem(at url: URL) {
+        guard workspace.vaultRoot != nil,
+            BoundedRegularFileReader.hasLocalFileAuthority(url),
+            workspace.isInsideVault(url)
+        else { return }
+        Task { @MainActor in
+            let kind = (try? await workspace.classifyLocalEntry(at: url)) ?? .unsupported
+            switch kind {
+            case .directory:
+                await renameDirectory(at: url)
+            case .regularFile:
+                await renameNotePrompt(at: url)
+            case .unsupported:
+                errorMessage = WorkspaceIOFailure.presentation(
+                    WorkspaceError.unsupportedLocation(url),
+                    operation: .renameDocument,
+                    item: url)
+            }
+        }
+    }
 
-            applyRename(from: url, to: destination)
+    private func renameNotePrompt(at url: URL) async {
+        guard let name = await prompt(
+            "Rename", field: url.deletingPathExtension().lastPathComponent)
+        else { return }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        // A name is one path component: separators would invent folders
+        // and `..` would walk out of them. Refused here rather than
+        // "handled" downstream, because a rename that lands somewhere
+        // unexpected reads as the note having vanished.
+        guard !trimmed.isEmpty, !trimmed.contains("/"), trimmed != ".", trimmed != "..",
+            !trimmed.hasPrefix(".")
+        else { return }
+
+        guard workspace.vaultRoot != nil,
+            !workspace.isOutsideVault(url)
+        else { return }
+        let destination = url.deletingLastPathComponent()
+            .appendingPathComponent(trimmed)
+            .appendingPathExtension("md")
+
+        applyRename(from: url, to: destination)
+    }
+
+    /// Asks for a new folder name, then moves the folder through Rust FFI,
+    /// rewrites all affected descendant links, and rebases open tabs.
+    private func renameDirectory(at url: URL) async {
+        guard let name = await prompt("Rename Folder", field: url.lastPathComponent) else { return }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("/"), !trimmed.contains("\\"),
+            trimmed != ".", trimmed != "..", !trimmed.hasPrefix(".")
+        else {
+            errorMessage = "Folder names must be a single name without slashes or leading dots."
+            return
+        }
+        guard let vaultRoot = workspace.vaultRoot,
+            BoundedRegularFileReader.hasLocalFileAuthority(vaultRoot),
+            BoundedRegularFileReader.hasLocalFileAuthority(url),
+            workspace.isInsideVault(url)
+        else { return }
+        let destination = url.deletingLastPathComponent()
+            .appendingPathComponent(trimmed, isDirectory: true)
+            .standardizedFileURL
+        guard isLexicallyInside(destination, root: vaultRoot),
+            workspace.isInsideVault(destination)
+        else {
+            errorMessage = WorkspaceIOFailure.presentation(
+                WorkspaceError.unsafeDestination(destination),
+                operation: .renameFolder,
+                item: url)
+            return
+        }
+        applyDirectoryRename(from: url.standardizedFileURL, to: destination)
+    }
+
+    private func applyDirectoryRename(from url: URL, to destination: URL) {
+        guard let vaultRoot = workspace.vaultRoot,
+            BoundedRegularFileReader.hasLocalFileAuthority(vaultRoot),
+            isLexicallyInside(url, root: vaultRoot),
+            isLexicallyInside(destination, root: vaultRoot)
+        else {
+            errorMessage = WorkspaceIOFailure.presentation(
+                WorkspaceError.unsafeDestination(destination),
+                operation: .renameFolder,
+                item: url)
+            return
+        }
+        let root = vaultRoot.standardizedFileURL
+        let scope = WorkspaceIOLifecycle.Scope.rename
+        guard !workspaceIOTasks.isActive(scope) else {
+            errorMessage = "Finish the current rename before starting another."
+            return
+        }
+        let index = vault
+        let token = workspaceIOLifecycle.begin(scope)
+        stopWatching()
+        workspaceIOTasks.launch(in: scope, priority: .userInitiated) {
+            defer {
+                if workspaceIOLifecycle.isCurrent(token),
+                    workspace.vaultRoot?.standardizedFileURL == root,
+                    vault === index
+                {
+                    startWatching(root)
+                }
+                workspaceIOLifecycle.finish(token)
+            }
+            do {
+                let fromRelative = relativePath(of: url, from: root)
+                let toRelative = relativePath(of: destination, from: root)
+                let outcome = try await index.renameDirectoryOffMain(
+                    from: fromRelative,
+                    to: toRelative)
+                guard workspaceIOLifecycle.isCurrent(token),
+                    workspace.vaultRoot?.standardizedFileURL == root,
+                    vault === index
+                else { return }
+
+                var issueMessage: String?
+                do {
+                    let report = try await workspace.rebaseDirectoryFromDiskAsync(
+                        from: url,
+                        to: destination,
+                        within: root)
+                    let rebaseFailures = report.staleDocumentCount
+                        + report.failedItemNames.count
+                        + report.omittedFailureCount
+                        + report.omittedDocumentCount
+                    let linkFailures = max(outcome.failedRewrites, outcome.isComplete ? 0 : 1)
+                    let failureCount = linkFailures + rebaseFailures
+                    if failureCount > 0 {
+                        emitWorkspaceIO(
+                            .workspaceRenameFailed,
+                            item: url,
+                            failedCount: failureCount)
+                        issueMessage = "The folder moved, but \(failureCount) related updates failed."
+                    }
+                } catch is CancellationError {
+                    guard workspaceIOLifecycle.isCurrent(token),
+                        workspace.vaultRoot?.standardizedFileURL == root,
+                        vault === index
+                    else { return }
+                    emitWorkspaceIO(.workspaceRenameFailed, item: url)
+                    issueMessage = "The folder moved, but its open-tab updates were interrupted."
+                } catch {
+                    guard workspaceIOLifecycle.isCurrent(token),
+                        workspace.vaultRoot?.standardizedFileURL == root,
+                        vault === index
+                    else { return }
+                    emitWorkspaceIO(.workspaceRenameFailed, item: url)
+                    issueMessage = "The folder moved, but its open-tab updates could not be completed."
+                }
+
+                guard workspaceIOLifecycle.isCurrent(token),
+                    workspace.vaultRoot?.standardizedFileURL == root,
+                    vault === index
+                else { return }
+
+                if selectedNavigatorURL?.standardizedFileURL == url {
+                    selectedNavigatorURL = destination
+                }
+                vaultRevision += 1
+                refreshVault()
+                persistSession()
+                errorMessage = issueMessage
+            } catch is CancellationError {
+                return
+            } catch {
+                guard workspaceIOLifecycle.isCurrent(token) else { return }
+                emitWorkspaceIO(.workspaceRenameFailed, item: url)
+                errorMessage = WorkspaceIOFailure.presentation(
+                    error,
+                    operation: .renameFolder,
+                    item: url)
+            }
         }
     }
 
@@ -2366,11 +2710,11 @@ struct WorkspaceView: View {
     /// alert plumbing.
     private func prompt(_ title: String, field prefill: String) async -> String? {
         guard let window = windowForFocus else {
-            errorMessage = "The rename sheet needs an open document window."
+            errorMessage = "This dialog needs an open document window."
             return nil
         }
         guard window.attachedSheet == nil else {
-            errorMessage = "Finish the current dialog before renaming a note."
+            errorMessage = "Finish the current dialog before starting another."
             return nil
         }
         guard let lease = beginNativePanel() else { return nil }
@@ -2400,56 +2744,75 @@ struct WorkspaceView: View {
     /// is about to overwrite.
     private func handleWatchedPaths(_ changedPaths: [String]) {
         guard let expectedRoot = workspace.vaultRoot?.standardizedFileURL else { return }
+        watcherCoalescer.append(changedPaths, for: expectedRoot)
+        guard watcherCoalescer.hasPending else { return }
+        guard !watcherCoalescer.isProcessing else { return }
+
         let index = vault
         let scope = WorkspaceIOLifecycle.Scope.watcher
         let token = workspaceIOLifecycle.begin(scope)
         workspaceIOTasks.launch(in: scope, priority: .utility) {
+            defer { watcherCoalescer.isProcessing = false }
             do {
-                // A save from another tool often lands as several events over
-                // a few milliseconds; reacting per event would reindex once
-                // per notification instead of once per settled batch.
-                try await Task.sleep(for: .milliseconds(350))
-                let change = try await workspace.observeExternalChangesAsync(
-                    changedPaths,
-                    maximumPaths: WorkspaceIOBounds.maximumWatchedPaths)
-                guard workspaceIOLifecycle.isCurrent(token),
-                    workspace.vaultRoot?.standardizedFileURL == expectedRoot,
-                    vault === index
-                else { return }
+                while watcherCoalescer.hasPending {
+                    // A save from another tool often lands as several events over
+                    // a few milliseconds; reacting per event would reindex once
+                    // per notification instead of once per settled batch.
+                    try await Task.sleep(for: .milliseconds(350))
+                    guard workspaceIOLifecycle.isCurrent(token),
+                        workspace.vaultRoot?.standardizedFileURL == expectedRoot,
+                        vault === index
+                    else { return }
 
-                vaultRevision += 1
-                for note in change.changedNotes {
-                    _ = index.update(path: note.relativePath, text: note.text)
-                }
-                for path in change.missingNotePaths {
-                    index.removeNote(path)
-                }
-                externalConflicts.formUnion(change.conflictingDocumentIDs)
-                if !change.failedItemNames.isEmpty
-                    || change.omittedFailureCount > 0
-                    || change.omittedPathCount > 0
-                    || change.staleDocumentCount > 0
-                {
-                    emitWorkspaceIO(
-                        .workspaceIOBatchIncomplete,
-                        failedCount: change.failedItemNames.count
-                            + change.omittedFailureCount
-                            + change.staleDocumentCount,
-                        droppedCount: change.omittedPathCount)
-                    errorMessage = WorkspaceIOFailure.presentation(
-                        VaultIndexError.openFailed,
-                        operation: .watchVault,
-                        item: nil)
+                    let drained = watcherCoalescer.drain()
+                    guard !drained.paths.isEmpty || drained.overflowed else { break }
+
+                    watcherCoalescer.isProcessing = true
+                    let change = try await workspace.observeExternalChangesAsync(
+                        drained.paths,
+                        maximumPaths: WorkspaceIOBounds.maximumWatchedPaths)
+                    watcherCoalescer.isProcessing = false
+
+                    guard workspaceIOLifecycle.isCurrent(token),
+                        workspace.vaultRoot?.standardizedFileURL == expectedRoot,
+                        vault === index
+                    else { return }
+
+                    // Queued on Rust's indexing worker, never written here: a
+                    // synchronous write parks MainActor until the worker is
+                    // free. The tree and panels refresh when the worker
+                    // publishes the snapshot holding these edits (see
+                    // attachSnapshotObserver), not before.
+                    for note in change.changedNotes {
+                        index.enqueueUpdate(path: note.relativePath, text: note.text)
+                    }
+                    for path in change.missingNotePaths {
+                        index.enqueueRemove(path)
+                    }
+                    if !change.changedNotes.isEmpty || !change.missingNotePaths.isEmpty {
+                        watcherChangesAwaitingSnapshot = true
+                    }
+                    if !change.conflictingDocumentIDs.isEmpty {
+                        vaultRevision += 1
+                    }
+                    externalConflicts.formUnion(change.conflictingDocumentIDs)
+                    if drained.overflowed
+                        || !change.failedItemNames.isEmpty
+                        || change.omittedFailureCount > 0
+                        || change.omittedPathCount > 0
+                        || change.staleDocumentCount > 0
+                    {
+                        scheduleWatchReconciliation(
+                            for: index,
+                            expectedRoot: expectedRoot)
+                    }
                 }
             } catch is CancellationError {
                 return
             } catch {
                 guard workspaceIOLifecycle.isCurrent(token) else { return }
                 emitWorkspaceIO(.workspaceExternalReadFailed)
-                errorMessage = WorkspaceIOFailure.presentation(
-                    error,
-                    operation: .watchVault,
-                    item: nil)
+                scheduleWatchReconciliation(for: index, expectedRoot: expectedRoot)
             }
             workspaceIOLifecycle.finish(token)
         }
@@ -2713,12 +3076,47 @@ struct WorkspaceView: View {
         }
     }
 
+    private func attachSnapshotObserver(to index: VaultIndex) {
+        detachSnapshotObserver()
+        observedVault = index
+        snapshotObserverToken = index.observeSnapshots { _ in
+            if watcherChangesAwaitingSnapshot {
+                watcherChangesAwaitingSnapshot = false
+                vaultRevision += 1
+            }
+            refreshInspectorPanelsAsync()
+        }
+    }
+
+    private func detachSnapshotObserver() {
+        if let observedVault, let snapshotObserverToken {
+            observedVault.removeSnapshotObserver(snapshotObserverToken)
+        }
+        observedVault = nil
+        snapshotObserverToken = nil
+    }
+
+    /// Enqueues the focused editor's text into Rust's background coalescing
+    /// channel without blocking `@MainActor` on parsing or indexing. Visible
+    /// inspector panels and the read-ahead warmer refresh asynchronously when
+    /// the new immutable snapshot revision is published.
+    private func enqueueEditorUpdate(in pane: PaneID) {
+        guard let document = workspace.document(in: pane),
+            let url = document.url,
+            let path = vault.relativePath(for: url)
+        else { return }
+        vault.enqueueUpdate(path: path, text: document.text)
+    }
+
     /// Recomputes the panels for whatever the focused pane is showing.
     ///
-    /// The index is updated from the editor's text rather than the file on
-    /// disk, so backlinks reflect what is on screen instead of the last save.
+    /// The index is updated from the editor's text via the non-blocking
+    /// background ingestion channel, and inspector queries execute off
+    /// `@MainActor` against the latest immutable snapshot.
     private func refreshVault() {
         guard let document = workspace.document(in: workspace.focusedPane) else {
+            inspectorRefreshTask?.cancel()
+            inspectorRefreshTask = nil
             outline = []
             backlinks = []
             mentions = []
@@ -2740,6 +3138,8 @@ struct WorkspaceView: View {
         writingTools.harness.vaultURL = workspace.vaultRoot
 
         guard let url = document.url, let path = vault.relativePath(for: url) else {
+            inspectorRefreshTask?.cancel()
+            inspectorRefreshTask = nil
             backlinks = []
             mentions = []
             outgoingLinks = []
@@ -2747,16 +3147,45 @@ struct WorkspaceView: View {
             return
         }
 
-        vault.update(path: path, text: document.text)
-        backlinks = vault.backlinks(for: path)
-        mentions = vault.unlinkedMentions(for: path)
-        outgoingLinks = vault.links(for: path)
-        // After the update, so a link typed a moment ago is one this can see.
-        // Debounced inside the warmer: this runs on every keystroke.
-        warmer.warm(
-            from: url,
-            in: vault,
-            owner: ContentPrefetcher.Owner(id: workspace.focusedPane.id))
+        vault.enqueueUpdate(path: path, text: document.text)
+        refreshInspectorPanelsAsync()
+    }
+
+    /// Refreshes visible inspector panels and the connected-note warmer off
+    /// `@MainActor` against the latest immutable vault snapshot.
+    private func refreshInspectorPanelsAsync() {
+        inspectorRefreshTask?.cancel()
+        inspectorRefreshTask = nil
+
+        let currentVault = vault
+        guard let document = workspace.document(in: workspace.focusedPane),
+            let url = document.url,
+            let path = currentVault.relativePath(for: url)
+        else {
+            backlinks = []
+            mentions = []
+            outgoingLinks = []
+            warmer.cancel()
+            return
+        }
+
+        let owner = ContentPrefetcher.Owner(id: workspace.focusedPane.id)
+        warmer.warm(from: url, in: currentVault, owner: owner)
+
+        guard showInspector else { return }
+
+        let targetURL = url.standardizedFileURL
+        inspectorRefreshTask = Task {
+            let snapshot = await currentVault.inspectorSnapshotOffMain(for: path)
+            guard !Task.isCancelled,
+                vault === currentVault,
+                workspace.document(in: workspace.focusedPane)?.url?.standardizedFileURL
+                    == targetURL
+            else { return }
+            backlinks = snapshot.backlinks
+            mentions = snapshot.unlinkedMentions
+            outgoingLinks = snapshot.outgoingLinks
+        }
     }
 
     /// Publishes cheap parse-derived state immediately and schedules the
@@ -2986,7 +3415,33 @@ struct WorkspaceView: View {
                 transientPresentation.isPerformingDestructiveOperation,
             canSaveVault: workspace.vaultRoot.map { !savedVaults.contains($0) } == true
                 && savedVaults.loadError == nil,
-            hasVault: workspace.vaultRoot != nil)
+            hasVault: workspace.vaultRoot != nil,
+            canRenameSelectedItem: renameTargetURL != nil)
+    }
+
+    private var renameTargetURL: URL? {
+        if let selected = selectedNavigatorURL, workspace.isInsideVault(selected) {
+            return selected
+        }
+        if let docURL = workspace.document(in: workspace.focusedPane)?.url,
+            workspace.isInsideVault(docURL)
+        {
+            return docURL
+        }
+        return nil
+    }
+
+    private func createFolderFromSelection() {
+        guard let root = workspace.vaultRoot else { return }
+        guard let selected = selectedNavigatorURL, workspace.isInsideVault(selected) else {
+            createFolder(in: root)
+            return
+        }
+        Task { @MainActor in
+            let kind = (try? await workspace.classifyLocalEntry(at: selected)) ?? .unsupported
+            let parent = kind == .directory ? selected : selected.deletingLastPathComponent()
+            createFolder(in: parent)
+        }
     }
 
     private var commands: [Command] {
@@ -2995,8 +3450,17 @@ struct WorkspaceView: View {
                 title: "New Document", symbol: "doc.badge.plus",
                 kind: .action(.newDocument), shortcut: "⌘N"),
             Command(
+                title: "New Folder…", symbol: "folder.badge.plus",
+                kind: .action(.newFolder)),
+            Command(
+                title: "Rename…", symbol: "pencil",
+                kind: .action(.renameSelectedItem)),
+            Command(
                 title: "New Window", symbol: "macwindow.on.rectangle",
                 kind: .action(.newWindow)),
+            Command(
+                title: "Close Tab", symbol: "xmark",
+                kind: .action(.closeTab), shortcut: "⌘W"),
             Command(
                 title: "Open File…", symbol: "doc",
                 kind: .action(.openFile), shortcut: "⌘O"),
@@ -3089,6 +3553,18 @@ struct WorkspaceView: View {
                 subtitle: "Every note as a linked HTML page, with an index",
                 symbol: "globe",
                 kind: .action(.exportVaultSite)),
+            Command(
+                title: "Find in Vault…",
+                subtitle: "Full-text search across every note in the vault",
+                symbol: "text.magnifyingglass",
+                kind: .action(.findInVault),
+                shortcut: "⇧⌘F"),
+            Command(
+                title: "Replace in Vault…",
+                subtitle: "Preview and replace text across vault notes",
+                symbol: "arrow.2.squarepath",
+                kind: .action(.replaceInVault),
+                shortcut: "⌥⇧⌘F"),
             Command(
                 title: "Print…", symbol: "printer",
                 kind: .action(.printDocument), shortcut: "⌘P"),
@@ -3185,6 +3661,8 @@ struct WorkspaceView: View {
                         offset: Command.offset(ofLine: line, in: text))
                 }
             }
+        case .searchInVault(let query):
+            openVaultSearch(query: query, expandReplace: false)
         case .action(let action):
             run(action)
         }
@@ -3197,6 +3675,12 @@ struct WorkspaceView: View {
             retireSessionRestore()
             workspace.newDocument(in: workspace.focusedPane)
             refreshVault()
+        case .newFolder:
+            createFolderFromSelection()
+        case .renameSelectedItem:
+            if let target = renameTargetURL {
+                renameItem(at: target)
+            }
         case .newWindow:
             openWindow(id: MarkDevApp.workspaceWindowID)
         case .toggleCommandPalette: showPalette.toggle()
@@ -3234,10 +3718,11 @@ struct WorkspaceView: View {
             retireSessionRestore()
             workspace.split(workspace.focusedPane, edge: .bottom)
             persistSession()
+        case .closeTab: closeActiveTab()
         case .closePane: closePane(workspace.focusedPane)
         case .focusNextPane: workspace.focusPane(offset: 1)
         case .focusPreviousPane: workspace.focusPane(offset: -1)
-        case .setMode(let editorMode): mode = editorMode
+        case .setMode(let editorMode): setMode(editorMode, for: workspace.focusedPane)
         case .writingTools: writingTools.inline.open()
         case .proofreadDocument: runProofreading()
         case .clearProofreading: writingTools.document.clearIssues()
@@ -3257,8 +3742,174 @@ struct WorkspaceView: View {
             previewInBrowser()
         case .exportVaultSite:
             exportVaultSite()
+        case .findInVault:
+            openVaultSearch(query: nil, expandReplace: false)
+        case .replaceInVault:
+            openVaultSearch(query: nil, expandReplace: true)
         case .printDocument:
             printDocument()
+        }
+    }
+
+    private func openVaultSearch(query: String?, expandReplace: Bool) {
+        showSidebar = true
+        preferredNarrowPanel = .sidebar
+        sidebarTab = .search
+        isVaultReplaceExpanded = expandReplace
+        if let query {
+            vaultSearchQuery = query
+        }
+        vaultReplaceStatus = nil
+        vaultSearchFocusTrigger += 1
+    }
+
+    private func dirtyOpenTabs(for affectedPaths: [String]) -> [OpenDocument] {
+        let affectedURLs = Set(affectedPaths.compactMap { vault.url(for: $0)?.standardizedFileURL })
+        var seenIDs: Set<OpenDocument.ID> = []
+        var dirty: [OpenDocument] = []
+        for pane in workspace.layout.panes {
+            for document in workspace.state(for: pane).documents {
+                guard document.hasUnsavedChanges,
+                    let url = document.url?.standardizedFileURL,
+                    affectedURLs.contains(url),
+                    seenIDs.insert(document.id).inserted
+                else { continue }
+                dirty.append(document)
+            }
+        }
+        return dirty
+    }
+
+    private func vaultReplaceConfirmationMessage(for plan: VaultReplacePlan) -> String {
+        let matchWord = plan.matchCount == 1 ? "match" : "matches"
+        let noteWord = plan.affectedPaths.count == 1 ? "note" : "notes"
+        var message =
+            "Replace \(plan.matchCount) \(matchWord) across \(plan.affectedPaths.count) \(noteWord)?"
+        let unsaved = unsavedVaultPaths(for: plan)
+        if !unsaved.isEmpty {
+            let noteWord = unsaved.count == 1 ? "note has" : "notes have"
+            message +=
+                "\n\n\(unsaved.count) open \(noteWord) unsaved edits and will be skipped. Save first to include them."
+        }
+        return message
+    }
+
+    /// Vault paths in `plan` whose open tab holds unsaved edits. Replace
+    /// skips them: writing under a dirty buffer would either be lost at the
+    /// next save or replace text the reader has not saved.
+    private func unsavedVaultPaths(for plan: VaultReplacePlan) -> Set<String> {
+        Set(
+            dirtyOpenTabs(for: plan.affectedPaths).compactMap { document in
+                document.url.flatMap { vault.relativePath(for: $0) }
+            })
+    }
+
+    private func executeVaultReplace(_ plan: VaultReplacePlan) {
+        guard !commandAvailability.isPerformingDestructiveOperation else { return }
+        guard let vaultRoot = workspace.vaultRoot,
+            BoundedRegularFileReader.hasLocalFileAuthority(vaultRoot)
+        else { return }
+        let root = vaultRoot.standardizedFileURL
+        let scope = WorkspaceIOLifecycle.Scope.vaultReplace
+        guard !workspaceIOTasks.isActive(scope) else {
+            errorMessage = "Finish the current vault replacement before starting another."
+            return
+        }
+
+        let unsaved = unsavedVaultPaths(for: plan)
+        let runnable = plan.skipping(unsaved)
+        guard !runnable.matchCounts.isEmpty else {
+            vaultReplaceStatus =
+                "Nothing replaced: every affected note has unsaved edits. Save them and search again."
+            return
+        }
+
+        let index = vault
+        let token = workspaceIOLifecycle.begin(scope)
+        stopWatching()
+        workspaceIOTasks.launch(in: scope, priority: .userInitiated) {
+            defer {
+                if workspaceIOLifecycle.isCurrent(token),
+                    workspace.vaultRoot?.standardizedFileURL == root,
+                    vault === index
+                {
+                    startWatching(root)
+                }
+                workspaceIOLifecycle.finish(token)
+            }
+            do {
+                let outcome = try await index.replaceInVaultOffMain(runnable.request)
+                guard workspaceIOLifecycle.isCurrent(token),
+                    workspace.vaultRoot?.standardizedFileURL == root,
+                    vault === index
+                else { return }
+
+                if let error = outcome.error, outcome.replacedFiles == 0 {
+                    errorMessage = error
+                    return
+                }
+
+                var rebaseIssues = 0
+                if outcome.replacedFiles > 0 {
+                    do {
+                        let report = try await workspace.rebaseFromDiskAsync(
+                            from: root,
+                            to: root,
+                            within: root)
+                        rebaseIssues = report.staleDocumentCount
+                            + report.failedItemNames.count
+                            + report.omittedFailureCount
+                            + report.omittedDocumentCount
+                    } catch is CancellationError {
+                        return
+                    } catch {
+                        rebaseIssues = 1
+                    }
+                }
+
+                guard workspaceIOLifecycle.isCurrent(token),
+                    workspace.vaultRoot?.standardizedFileURL == root,
+                    vault === index
+                else { return }
+
+                vaultRevision += 1
+                refreshVault()
+
+                let matchWord = outcome.replacedMatches == 1 ? "match" : "matches"
+                let fileWord = outcome.replacedFiles == 1 ? "note" : "notes"
+                vaultReplaceStatus =
+                    "Replaced \(outcome.replacedMatches) \(matchWord) in \(outcome.replacedFiles) \(fileWord)."
+
+                let skippedUnsaved = plan.matchCounts.count - runnable.matchCounts.count
+                if !outcome.complete || !outcome.failedFiles.isEmpty
+                    || !outcome.skippedFiles.isEmpty || rebaseIssues > 0 || skippedUnsaved > 0
+                {
+                    var parts: [String] = []
+                    if !outcome.failedFiles.isEmpty {
+                        parts.append("\(outcome.failedFiles.count) file(s) failed to write")
+                    }
+                    if !outcome.skippedFiles.isEmpty {
+                        parts.append("\(outcome.skippedFiles.count) file(s) skipped")
+                    }
+                    if !outcome.staleFiles.isEmpty {
+                        parts.append(
+                            "\(outcome.staleFiles.count) file(s) changed since the preview and were left alone")
+                    }
+                    if skippedUnsaved > 0 {
+                        parts.append("\(skippedUnsaved) note(s) with unsaved edits skipped")
+                    }
+                    if rebaseIssues > 0 {
+                        parts.append("\(rebaseIssues) open tab update(s) could not be rebased")
+                    }
+                    errorMessage =
+                        "Vault replace completed with issues: \(parts.joined(separator: ", "))."
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard workspaceIOLifecycle.isCurrent(token) else { return }
+                errorMessage = error.localizedDescription
+            }
         }
     }
 
@@ -3552,6 +4203,18 @@ struct WorkspaceView: View {
         } catch {
             errorMessage = error.localizedDescription
             return false
+        }
+    }
+
+    private func closeActiveTab() {
+        let pane = workspace.focusedPane
+        let state = workspace.state(for: pane)
+        if state.documents.count > 1, let current = state.current {
+            closeDocument(current.id, in: pane)
+        } else if workspace.layout.paneCount > 1 {
+            closePane(pane)
+        } else {
+            windowForFocus?.performClose(nil)
         }
     }
 
