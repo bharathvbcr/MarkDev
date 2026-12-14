@@ -14,7 +14,9 @@
 pub mod class_diagram;
 pub mod er;
 pub mod flowchart;
+pub mod frontend;
 pub mod gantt;
+pub mod ir;
 pub mod sanitizer;
 pub mod sequence;
 pub mod state;
@@ -137,12 +139,10 @@ pub fn render_mermaid_svg(source: &str) -> Result<(DiagramKind, String), Mermaid
         });
     }
 
-    reject_disallowed_directives(source)?;
-
-    let first_line = source
-        .lines()
-        .map(|l| l.split("%%").next().unwrap_or(l).trim())
-        .find(|l| !l.is_empty())
+    let pre = frontend::preprocess(source)?;
+    let first_line = pre
+        .lines
+        .first()
         .ok_or_else(|| MermaidError::Parse("empty Mermaid diagram".into()))?;
 
     let first_word = first_line
@@ -154,21 +154,21 @@ pub fn render_mermaid_svg(source: &str) -> Result<(DiagramKind, String), Mermaid
     let (kind, raw_svg) = if first_word.eq_ignore_ascii_case("flowchart")
         || first_word.eq_ignore_ascii_case("graph")
     {
-        (DiagramKind::Flowchart, flowchart::render(source)?)
+        (DiagramKind::Flowchart, flowchart::render_lines(&pre.lines)?)
     } else if first_word.eq_ignore_ascii_case("sequenceDiagram") {
-        (DiagramKind::Sequence, sequence::render(source)?)
+        (DiagramKind::Sequence, sequence::render_lines(&pre.lines)?)
     } else if first_word.eq_ignore_ascii_case("classDiagram")
         || first_word.eq_ignore_ascii_case("classDiagram-v2")
     {
-        (DiagramKind::Class, class_diagram::render(source)?)
+        (DiagramKind::Class, class_diagram::render_lines(&pre.lines)?)
     } else if first_word.eq_ignore_ascii_case("stateDiagram")
         || first_word.eq_ignore_ascii_case("stateDiagram-v2")
     {
-        (DiagramKind::State, state::render(source)?)
+        (DiagramKind::State, state::render_lines(&pre.lines)?)
     } else if first_word.eq_ignore_ascii_case("erDiagram") {
-        (DiagramKind::Er, er::render(source)?)
+        (DiagramKind::Er, er::render_lines(&pre.lines)?)
     } else if first_word.eq_ignore_ascii_case("gantt") {
-        (DiagramKind::Gantt, gantt::render(source)?)
+        (DiagramKind::Gantt, gantt::render_lines(&pre.lines)?)
     } else {
         return Err(MermaidError::UnsupportedDiagram(format!(
             "`{first_word}` (supported: flowchart, sequenceDiagram, classDiagram, stateDiagram, erDiagram, gantt)"
@@ -180,34 +180,21 @@ pub fn render_mermaid_svg(source: &str) -> Result<(DiagramKind, String), Mermaid
     Ok((kind, sanitized))
 }
 
-/// Rejects out-of-scope Mermaid directives that load remote themes, external
-/// icons, or bind JavaScript `click` callbacks.
-fn reject_disallowed_directives(source: &str) -> Result<(), MermaidError> {
-    for raw_line in source.lines() {
-        let trimmed = raw_line.trim();
-        let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("%%{")
-            && (lower.contains("http://")
-                || lower.contains("https://")
-                || lower.contains("url(")
-                || lower.contains("themeurl")
-                || lower.contains("javascript:")
-                || lower.contains("icon"))
-        {
-            return Err(MermaidError::UnsupportedDirective(
-                "remote themes, external icons, and active init directives are not permitted"
-                    .into(),
-            ));
-        }
-        let code = trimmed.split("%%").next().unwrap_or(trimmed).trim();
-        let code_lower = code.to_ascii_lowercase();
-        if code_lower.starts_with("click ") {
-            return Err(MermaidError::UnsupportedDirective(
-                "`click` callbacks and links are not permitted in static SVG export".into(),
-            ));
-        }
-    }
-    Ok(())
+/// Renders a Mermaid diagram to a standalone themed SVG suitable for hosts
+/// without external HTML/CSS stylesheets (such as native macOS `NSImage`
+/// rasterisation via the C FFI).
+///
+/// The themed SVG is re-validated through [`sanitizer::sanitize_svg`] before
+/// returning so the allowlist security gate is never bypassed.
+pub fn render_mermaid_standalone_svg(
+    source: &str,
+    dark: bool,
+) -> Result<(DiagramKind, String), MermaidError> {
+    let (kind, svg) = render_mermaid_svg(source)?;
+    let themed = svg::apply_standalone_theme(&svg, dark);
+    let sanitized = sanitizer::sanitize_svg(&themed, MAX_SVG_BYTES)
+        .ok_or(MermaidError::SanitizationRejected)?;
+    Ok((kind, sanitized))
 }
 
 #[cfg(test)]
@@ -326,6 +313,112 @@ mod tests {
         let html = render_mermaid_block("pie\n  \"<b>A</b>\" : 50");
         assert!(html.contains("&lt;b&gt;"), "{html}");
         assert!(!html.contains("<b>"), "{html}");
+    }
+
+    #[test]
+    fn sequence_control_blocks_render_to_sanitized_svg() {
+        for kw in ["loop", "alt", "opt", "par", "critical", "break", "rect"] {
+            let src = format!(
+                "sequenceDiagram\n  Alice->>Bob: Start\n  {kw} Check <script>alert(1)</script>\n    Bob-->>Alice: OK\n  end"
+            );
+            let (kind, svg) =
+                render_mermaid_svg(&src).unwrap_or_else(|e| panic!("block `{kw}` failed: {e}"));
+            assert_eq!(kind, DiagramKind::Sequence);
+            assert!(
+                svg.contains("class=\"md-subgraph\""),
+                "block `{kw}` missing frame rect: {svg}"
+            );
+            assert!(
+                svg.contains(&format!(
+                    "{kw} [Check &lt;script&gt;alert(1)&lt;/script&gt;]"
+                )),
+                "block `{kw}` missing escaped badge: {svg}"
+            );
+            assert!(!svg.to_ascii_lowercase().contains("<script"));
+        }
+
+        let branching = r#"sequenceDiagram
+  Client->>Server: Request
+  alt Cache hit
+    Server-->>Client: 200 Cached
+  else Cache miss
+    par Fetch DB
+      Server->>DB: SELECT
+    and Warm metrics
+      Server->>Metrics: Increment
+    end
+    opt Retry
+      Server-->>Client: 200 Fresh
+    end
+  end"#;
+        let (kind, svg) =
+            render_mermaid_svg(branching).expect("alt/else and par/and should render");
+        assert_eq!(kind, DiagramKind::Sequence);
+        assert!(svg.contains("alt [Cache hit]"));
+        assert!(svg.contains("[Cache miss]"));
+        assert!(svg.contains("par [Fetch DB]"));
+        assert!(svg.contains("[Warm metrics]"));
+        assert!(svg.contains("opt [Retry]"));
+    }
+
+    #[test]
+    fn sequence_deeply_nested_blocks_clamp_frame_width_and_enforce_budget() {
+        let mut deeply_nested = String::from("sequenceDiagram\n  A->>B: Start\n");
+        for i in 0..25 {
+            deeply_nested.push_str(&format!("  loop Level {i}\n"));
+        }
+        deeply_nested.push_str("  B-->>A: Inner\n");
+        for _ in 0..25 {
+            deeply_nested.push_str("  end\n");
+        }
+        let (kind, svg) =
+            render_mermaid_svg(&deeply_nested).expect("deeply nested blocks should render");
+        assert_eq!(kind, DiagramKind::Sequence);
+        assert!(!svg.contains("width=\"-"), "negative rect width in {svg}");
+        assert!(!svg.contains("width=\"0\""), "zero rect width in {svg}");
+
+        let mut too_many_blocks = String::from("sequenceDiagram\n  A->>B: Start\n");
+        for _ in 0..=(MAX_EDGES / 2) {
+            too_many_blocks.push_str("  loop Tick\n  end\n");
+        }
+        assert!(matches!(
+            render_mermaid_svg(&too_many_blocks),
+            Err(MermaidError::BudgetExceeded(_))
+        ));
+    }
+
+    #[test]
+    fn sequence_unclosed_block_returns_parse_error() {
+        let src = "sequenceDiagram\n  loop Forever\n    Alice->>Bob: ping";
+        assert!(matches!(
+            render_mermaid_svg(src),
+            Err(MermaidError::Parse(_))
+        ));
+        let html = render_mermaid_block(src);
+        assert!(html.contains("class=\"mermaid-fallback\""));
+    }
+
+    #[test]
+    fn gantt_titles_with_special_punctuation_and_schemes_render_safely() {
+        let titles = [
+            "Release @team `v2.0` \\ core",
+            "Sync data: pipeline via https://example.test",
+            "<script>alert(1)</script> Q4 Roadmap",
+        ];
+        for title in titles {
+            let src = format!(
+                "gantt\n  title {title}\n  dateFormat YYYY-MM-DD\n  section Core\n  Build :done, b1, 2026-01-01, 2d"
+            );
+            let (kind, svg) =
+                render_mermaid_svg(&src).unwrap_or_else(|e| panic!("title `{title}` failed: {e}"));
+            assert_eq!(kind, DiagramKind::Gantt);
+            assert!(
+                svg.contains("aria-label=\"Gantt chart with 1 tasks\""),
+                "expected static aria-label for `{title}`: {svg}"
+            );
+            assert!(!svg.to_ascii_lowercase().contains("<script"));
+            assert!(svg.contains(&svg::escape_xml(title)));
+        }
     }
 
     #[test]

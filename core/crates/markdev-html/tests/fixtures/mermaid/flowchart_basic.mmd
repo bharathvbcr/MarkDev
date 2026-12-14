@@ -1,0 +1,5 @@
+flowchart TD
+    A[Start] --> B{Valid?}
+    B -->|Yes| C([Export])
+    B -->|No| D[(Archive)]
+    C --> E((Done))

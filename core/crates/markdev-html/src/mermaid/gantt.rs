@@ -1,36 +1,26 @@
-//! Pure-Rust Mermaid Gantt Chart (`gantt`) parser and timeline SVG renderer.
+//! Pure-Rust Mermaid Gantt Chart (`gantt`) IR parser and timeline SVG renderer.
+//!
+//! Supports ISO and non-ISO `dateFormat` patterns (`YYYY-MM-DD`, `DD-MM-YYYY`,
+//! `DD/MM/YYYY`, `MM/DD/YYYY`, `YYYY/MM/DD`, `DD.MM.YYYY`, `YYYYMMDD`, …),
+//! `excludes` directives (`weekends`, weekday names, and specific excluded dates),
+//! `after` dependencies (including multi-dependency lists), milestones, and
+//! `done`/`active`/`crit` statuses.
 
 use std::collections::HashMap;
 
+use super::frontend::{preprocess, strip_prefix_ci};
+use super::ir::{GanttExcludes, GanttIr, GanttTask, GanttTaskStatus};
 use super::svg::{clean_label, estimate_text_width, SvgBuilder};
 use super::{MermaidError, MAX_NODES};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TaskStatus {
-    Normal,
-    Done,
-    Active,
-    Crit,
-    Milestone,
+pub fn parse(source: &str) -> Result<GanttIr, MermaidError> {
+    let pre = preprocess(source)?;
+    parse_lines(&pre.lines)
 }
 
-#[derive(Clone, Debug)]
-struct Task {
-    name: String,
-    section: String,
-    status: TaskStatus,
-    start_day: i64,
-    duration_days: i64,
-}
-
-pub fn render(source: &str) -> Result<String, MermaidError> {
-    let mut lines = source
-        .lines()
-        .map(strip_comment)
-        .map(str::trim)
-        .filter(|l| !l.is_empty());
-
-    let header = lines
+pub(crate) fn parse_lines(lines: &[String]) -> Result<GanttIr, MermaidError> {
+    let mut iter = lines.iter().map(String::as_str);
+    let header = iter
         .next()
         .ok_or_else(|| MermaidError::Parse("empty gantt chart".into()))?;
     if !header.eq_ignore_ascii_case("gantt") {
@@ -40,20 +30,31 @@ pub fn render(source: &str) -> Result<String, MermaidError> {
     }
 
     let mut title = String::new();
+    let mut date_format = String::from("YYYY-MM-DD");
+    let mut excludes = GanttExcludes::default();
     let mut current_section = String::new();
-    let mut tasks: Vec<Task> = Vec::new();
+    let mut tasks: Vec<GanttTask> = Vec::new();
     let mut task_ends: HashMap<String, i64> = HashMap::new();
     let mut last_end: Option<i64> = None;
 
-    for line in lines {
+    for line in iter {
         let lower = line.to_ascii_lowercase();
         if let Some(rest) = strip_prefix_ci(line, "title ") {
             title = clean_label(rest);
             continue;
         }
-        if lower.starts_with("dateformat ")
-            || lower.starts_with("axisformat ")
-            || lower.starts_with("excludes ")
+        if let Some(rest) = strip_prefix_ci(line, "dateformat ") {
+            let fmt = rest.trim();
+            if !fmt.is_empty() {
+                date_format = fmt.to_owned();
+            }
+            continue;
+        }
+        if let Some(rest) = strip_prefix_ci(line, "excludes ") {
+            parse_excludes(rest, &date_format, &mut excludes);
+            continue;
+        }
+        if lower.starts_with("axisformat ")
             || lower.starts_with("includes ")
             || lower.starts_with("tickinterval ")
             || lower.starts_with("weekday ")
@@ -95,60 +96,66 @@ pub fn render(source: &str) -> Result<String, MermaidError> {
             )));
         }
 
-        let mut status = TaskStatus::Normal;
+        let mut status = GanttTaskStatus::Normal;
         let mut id: Option<String> = None;
         let mut start_day: Option<i64> = None;
-        let mut duration_days: Option<i64> = None;
+        let mut end_day_explicit: Option<i64> = None;
+        let mut working_duration: Option<i64> = None;
 
         for tok in tokens {
             let t_lower = tok.to_ascii_lowercase();
             match t_lower.as_str() {
                 "done" => {
-                    if status == TaskStatus::Normal {
-                        status = TaskStatus::Done;
+                    if status == GanttTaskStatus::Normal {
+                        status = GanttTaskStatus::Done;
                     }
                     continue;
                 }
                 "active" => {
-                    if status != TaskStatus::Crit {
-                        status = TaskStatus::Active;
+                    if status != GanttTaskStatus::Crit {
+                        status = GanttTaskStatus::Active;
                     }
                     continue;
                 }
                 "crit" => {
-                    status = TaskStatus::Crit;
+                    status = GanttTaskStatus::Crit;
                     continue;
                 }
                 "milestone" => {
-                    status = TaskStatus::Milestone;
+                    status = GanttTaskStatus::Milestone;
                     continue;
                 }
                 _ => {}
             }
 
             if let Some(dep_raw) = strip_prefix_ci(tok, "after ") {
-                let dep_id = dep_raw.split_whitespace().next().unwrap_or("");
-                if let Some(&dep_end) = task_ends.get(dep_id) {
-                    start_day = Some(dep_end);
-                } else {
-                    return Err(MermaidError::Parse(format!(
-                        "gantt task `{name}` references unknown task `{dep_id}`"
-                    )));
+                let mut latest_dep: Option<i64> = None;
+                for dep_id in dep_raw.split_whitespace() {
+                    if let Some(&dep_end) = task_ends.get(dep_id) {
+                        latest_dep = Some(latest_dep.map_or(dep_end, |cur| cur.max(dep_end)));
+                    } else {
+                        return Err(MermaidError::Parse(format!(
+                            "gantt task `{name}` references unknown task `{dep_id}`"
+                        )));
+                    }
+                }
+                if let Some(dep_start) = latest_dep {
+                    start_day = Some(dep_start);
                 }
                 continue;
             }
 
-            if let Some(day) = parse_iso_date(tok) {
+            if let Some(day) = parse_date_with_format(tok, &date_format) {
                 if start_day.is_none() {
                     start_day = Some(day);
-                } else if let Some(s) = start_day {
-                    duration_days = Some((day - s).max(1));
+                } else {
+                    end_day_explicit = Some(day);
                 }
                 continue;
             }
 
             if let Some(dur) = parse_duration_days(tok) {
-                duration_days = Some(dur);
+                working_duration = Some(dur);
                 continue;
             }
 
@@ -158,24 +165,38 @@ pub fn render(source: &str) -> Result<String, MermaidError> {
             }
         }
 
-        let start = start_day.or(last_end).unwrap_or(0);
-        let dur = if status == TaskStatus::Milestone {
-            0
-        } else {
-            duration_days.unwrap_or(3).max(1)
-        };
-        let end = start + dur.max(1);
-        if let Some(task_id) = id {
-            task_ends.insert(task_id, start + dur);
+        let mut start = start_day.or(last_end).unwrap_or(0);
+        if excludes.has_any() && status != GanttTaskStatus::Milestone {
+            start = next_non_excluded_day(start, &excludes);
         }
-        last_end = Some(end);
 
-        tasks.push(Task {
+        let calendar_dur = if status == GanttTaskStatus::Milestone {
+            0
+        } else if let Some(explicit_end) = end_day_explicit {
+            (explicit_end - start).max(1)
+        } else {
+            let work_days = working_duration.unwrap_or(3).max(1);
+            if excludes.has_any() {
+                let end = advance_working_days(start, work_days, &excludes);
+                (end - start).max(1)
+            } else {
+                work_days
+            }
+        };
+
+        let end = start + calendar_dur;
+        if let Some(ref task_id) = id {
+            task_ends.insert(task_id.clone(), end);
+        }
+        last_end = Some(if calendar_dur == 0 { start + 1 } else { end });
+
+        tasks.push(GanttTask {
+            id,
             name,
             section: current_section.clone(),
             status,
             start_day: start,
-            duration_days: dur,
+            duration_days: calendar_dur,
         });
     }
 
@@ -183,22 +204,152 @@ pub fn render(source: &str) -> Result<String, MermaidError> {
         return Err(MermaidError::Parse("gantt chart contains no tasks".into()));
     }
 
-    Ok(draw_gantt(&title, &tasks))
+    Ok(GanttIr {
+        title,
+        date_format,
+        excludes,
+        tasks,
+    })
 }
 
-fn strip_comment(line: &str) -> &str {
-    match line.find("%%") {
-        Some(pos) => &line[..pos],
-        None => line,
+pub fn render(source: &str) -> Result<String, MermaidError> {
+    let ir = parse(source)?;
+    Ok(layout(&ir))
+}
+
+pub(crate) fn render_lines(lines: &[String]) -> Result<String, MermaidError> {
+    let ir = parse_lines(lines)?;
+    Ok(layout(&ir))
+}
+
+fn parse_excludes(rest: &str, date_format: &str, excludes: &mut GanttExcludes) {
+    for part in rest
+        .split([',', ' '])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match part.to_ascii_lowercase().as_str() {
+            "weekends" => {
+                excludes.weekdays[0] = true; // Sunday
+                excludes.weekdays[6] = true; // Saturday
+            }
+            "sunday" | "sun" => excludes.weekdays[0] = true,
+            "monday" | "mon" => excludes.weekdays[1] = true,
+            "tuesday" | "tue" => excludes.weekdays[2] = true,
+            "wednesday" | "wed" => excludes.weekdays[3] = true,
+            "thursday" | "thu" => excludes.weekdays[4] = true,
+            "friday" | "fri" => excludes.weekdays[5] = true,
+            "saturday" | "sat" => excludes.weekdays[6] = true,
+            _ => {
+                if let Some(day) = parse_date_with_format(part, date_format) {
+                    if !excludes.dates.contains(&day) {
+                        excludes.dates.push(day);
+                    }
+                }
+            }
+        }
     }
 }
 
-fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&s[prefix.len()..])
+fn next_non_excluded_day(mut day: i64, excludes: &GanttExcludes) -> i64 {
+    // Cap at 366 steps so a degenerate "exclude all 7 weekdays" cannot loop forever.
+    for _ in 0..366 {
+        if !excludes.is_excluded(day) {
+            return day;
+        }
+        day += 1;
+    }
+    day
+}
+
+fn advance_working_days(start: i64, working_days: i64, excludes: &GanttExcludes) -> i64 {
+    let mut counted = 0i64;
+    let max_steps = (working_days * 8).max(366);
+    for day in start..start + max_steps {
+        if !excludes.is_excluded(day) {
+            counted += 1;
+            if counted >= working_days {
+                return day + 1;
+            }
+        }
+    }
+    start + working_days
+}
+
+/// Parses a date token according to the chart's `dateFormat`, with fallback to
+/// standard ISO `YYYY-MM-DD`.
+fn parse_date_with_format(tok: &str, date_format: &str) -> Option<i64> {
+    // Strip optional time portion (e.g. `2026-01-05 09:00` or `2026-01-05T09:00`).
+    let date_part = tok.split([' ', 'T']).next().unwrap_or(tok).trim();
+    let fmt_date = date_format
+        .split([' ', 'T'])
+        .next()
+        .unwrap_or(date_format)
+        .trim();
+
+    if let Some(day) = parse_by_pattern(date_part, fmt_date) {
+        return Some(day);
+    }
+    parse_iso_date(date_part)
+}
+
+fn parse_by_pattern(date_str: &str, fmt: &str) -> Option<i64> {
+    let upper = fmt.to_ascii_uppercase();
+    // Compact YYYYMMDD
+    if upper == "YYYYMMDD" && date_str.len() == 8 && date_str.bytes().all(|b| b.is_ascii_digit()) {
+        let y: i64 = date_str[0..4].parse().ok()?;
+        let m: i64 = date_str[4..6].parse().ok()?;
+        let d: i64 = date_str[6..8].parse().ok()?;
+        return validate_and_convert(y, m, d);
+    }
+
+    // Determine separator in format (`-`, `/`, `.`)
+    let sep = if upper.contains('/') {
+        '/'
+    } else if upper.contains('.') {
+        '.'
+    } else if upper.contains('-') {
+        '-'
     } else {
-        None
+        return None;
+    };
+
+    let fmt_parts: Vec<&str> = upper.split(sep).collect();
+    let val_parts: Vec<&str> = date_str.split(sep).collect();
+    if fmt_parts.len() != 3 || val_parts.len() != 3 {
+        return None;
     }
+
+    let mut year: Option<i64> = None;
+    let mut month: Option<i64> = None;
+    let mut day: Option<i64> = None;
+
+    for (fp, vp) in fmt_parts.iter().zip(val_parts.iter()) {
+        let num: i64 = vp.parse().ok()?;
+        if fp.starts_with('Y') {
+            let y = if fp.len() == 2 && num < 100 {
+                2000 + num
+            } else {
+                num
+            };
+            year = Some(y);
+        } else if fp.starts_with('M') {
+            month = Some(num);
+        } else if fp.starts_with('D') {
+            day = Some(num);
+        } else {
+            return None;
+        }
+    }
+
+    validate_and_convert(year?, month?, day?)
+}
+
+fn validate_and_convert(y: i64, m: i64, d: i64) -> Option<i64> {
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || !(1..=9999).contains(&y) {
+        return None;
+    }
+    Some(days_from_civil(y, m, d))
 }
 
 /// Parses `YYYY-MM-DD` into a monotonic civil day number (Howard Hinnant algorithm).
@@ -207,13 +358,13 @@ fn parse_iso_date(s: &str) -> Option<i64> {
     let y: i64 = parts.next()?.parse().ok()?;
     let m: i64 = parts.next()?.parse().ok()?;
     let d: i64 = parts.next()?.parse().ok()?;
-    if parts.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    if parts.next().is_some() {
         return None;
     }
-    Some(days_from_civil(y, m, d))
+    validate_and_convert(y, m, d)
 }
 
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+pub(crate) fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let y = year - i64::from(month <= 2);
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400;
@@ -257,7 +408,9 @@ fn parse_duration_days(s: &str) -> Option<i64> {
     None
 }
 
-fn draw_gantt(title: &str, tasks: &[Task]) -> String {
+pub fn layout(ir: &GanttIr) -> String {
+    let title = &ir.title;
+    let tasks = &ir.tasks;
     let min_day = tasks.iter().map(|t| t.start_day).min().unwrap_or(0);
     let max_day = tasks
         .iter()
@@ -281,10 +434,9 @@ fn draw_gantt(title: &str, tasks: &[Task]) -> String {
     let chart_w = 460.0_f64;
     let total_w = pad_x + label_col_w + chart_w + pad_x;
 
-    // Count visual rows including section headers.
     enum VisualRow<'a> {
         Section(&'a str),
-        Task(&'a Task),
+        Task(&'a GanttTask),
     }
     let mut rows: Vec<VisualRow<'_>> = Vec::new();
     let mut prev_section = "";
@@ -309,11 +461,7 @@ fn draw_gantt(title: &str, tasks: &[Task]) -> String {
     let mut svg = SvgBuilder::new(
         total_w,
         total_h,
-        if title.is_empty() {
-            format!("Gantt chart with {} tasks", tasks.len())
-        } else {
-            format!("Gantt chart: {title}")
-        },
+        format!("Gantt chart with {} tasks", tasks.len()),
     );
 
     if !title.is_empty() {
@@ -326,7 +474,6 @@ fn draw_gantt(title: &str, tasks: &[Task]) -> String {
         );
     }
 
-    // Chart background & vertical grid lines
     let chart_x = pad_x + label_col_w;
     svg.rect(chart_x, chart_top, chart_w, body_h, 4.0, "md-gantt-bg");
 
@@ -340,7 +487,6 @@ fn draw_gantt(title: &str, tasks: &[Task]) -> String {
         svg.text(x, chart_top - 12.0, &lbl, "middle", "md-edge-label");
     }
 
-    // Rows
     let mut y = chart_top;
     for row in rows {
         match row {
@@ -369,7 +515,7 @@ fn draw_gantt(title: &str, tasks: &[Task]) -> String {
                 let start_frac = ((task.start_day - min_day) as f64) / (span_days as f64);
                 let bx = chart_x + start_frac * chart_w;
 
-                if task.status == TaskStatus::Milestone {
+                if task.status == GanttTaskStatus::Milestone {
                     let s = 8.0;
                     svg.polygon(
                         &[(bx, cy - s), (bx + s, cy), (bx, cy + s), (bx - s, cy)],
@@ -379,10 +525,10 @@ fn draw_gantt(title: &str, tasks: &[Task]) -> String {
                     let dur_frac = (task.duration_days as f64) / (span_days as f64);
                     let bw = (dur_frac * chart_w).max(12.0);
                     let bar_class = match task.status {
-                        TaskStatus::Done => "md-gantt-done",
-                        TaskStatus::Active => "md-gantt-active",
-                        TaskStatus::Crit => "md-gantt-crit",
-                        TaskStatus::Normal | TaskStatus::Milestone => "md-gantt-bar",
+                        GanttTaskStatus::Done => "md-gantt-done",
+                        GanttTaskStatus::Active => "md-gantt-active",
+                        GanttTaskStatus::Crit => "md-gantt-crit",
+                        GanttTaskStatus::Normal | GanttTaskStatus::Milestone => "md-gantt-bar",
                     };
                     svg.rect(bx, y + 7.0, bw, row_h - 14.0, 4.0, bar_class);
                 }
@@ -392,4 +538,48 @@ fn draw_gantt(title: &str, tasks: &[Task]) -> String {
     }
 
     svg.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_non_iso_date_format_and_excludes_weekends() {
+        // 2026-01-02 is Friday. A 3-working-day task excluding weekends spans
+        // Fri (Jan 2), Mon (Jan 5), Tue (Jan 6) => calendar duration = 5 days (Jan 2..Jan 7).
+        let src = "\
+gantt
+    title Sprint Plan
+    dateFormat DD-MM-YYYY
+    excludes weekends
+    section Core
+    Design :done, d1, 02-01-2026, 3d
+    Build  :active, b1, after d1, 2d
+";
+        let ir = parse(src).expect("non-ISO dateFormat and excludes should parse");
+        assert_eq!(ir.date_format, "DD-MM-YYYY");
+        assert!(ir.excludes.weekdays[0] && ir.excludes.weekdays[6]);
+        let jan2 = days_from_civil(2026, 1, 2);
+        let jan7 = days_from_civil(2026, 1, 7);
+        assert_eq!(ir.tasks[0].start_day, jan2);
+        assert_eq!(ir.tasks[0].duration_days, 5);
+        assert_eq!(ir.tasks[1].start_day, jan7);
+        assert_eq!(ir.tasks[1].duration_days, 2);
+    }
+
+    #[test]
+    fn parses_slash_date_format_and_specific_excluded_date() {
+        let src = "\
+gantt
+    dateFormat YYYY/MM/DD
+    excludes 2026/03/03
+    Task A :a1, 2026/03/02, 2d
+";
+        let ir = parse(src).expect("slash dateFormat should parse");
+        let mar2 = days_from_civil(2026, 3, 2);
+        assert_eq!(ir.tasks[0].start_day, mar2);
+        // Mar 2 (work day 1), Mar 3 (excluded), Mar 4 (work day 2) => 3 calendar days
+        assert_eq!(ir.tasks[0].duration_days, 3);
+    }
 }

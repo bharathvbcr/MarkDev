@@ -74,13 +74,13 @@ final class RenderedContentOrientationTests: XCTestCase {
               Wide[WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW] --> Narrow[i]
             """
 
-        // Ground truth is the library's own layout, not an assumption about
-        // Mermaid: `y` grows downward, so the node at the smaller `y` is the
-        // one the reader has to see on top.
-        let graph = try MermaidRenderer.layout(source)
-        guard case .flowchart(let nodes, _, _) = graph.content, nodes.count == 2 else {
-            return XCTFail("expected a two-node flowchart")
-        }
+        // Ground truth is the layout of the engine that drew it, not an
+        // assumption about Mermaid: `y` grows downward in its SVG, so the node
+        // at the smaller `y` is the one the reader has to see on top.
+        let layout = try XCTUnwrap(
+            try DrawnMermaidLayout.drawn(source), "the Rust engine draws flowcharts")
+        let nodes = layout.nodes
+        XCTAssertEqual(nodes.count, 2, "expected a two-node flowchart")
         let wide = try XCTUnwrap(nodes.max { $0.width < $1.width })
         let narrow = try XCTUnwrap(nodes.min { $0.width < $1.width })
         XCTAssertLessThan(wide.y, narrow.y, "layout should place the wide node above the narrow one")
@@ -104,10 +104,10 @@ final class RenderedContentOrientationTests: XCTestCase {
               Wide[WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW] --> Narrow[i]
             """
 
-        let graph = try MermaidRenderer.layout(source)
-        guard case .flowchart(let nodes, _, _) = graph.content, nodes.count == 2 else {
-            return XCTFail("expected a two-node flowchart")
-        }
+        let layout = try XCTUnwrap(
+            try DrawnMermaidLayout.drawn(source), "the Rust engine draws flowcharts")
+        let nodes = layout.nodes
+        XCTAssertEqual(nodes.count, 2, "expected a two-node flowchart")
         let wide = try XCTUnwrap(nodes.max { $0.width < $1.width })
         let narrow = try XCTUnwrap(nodes.min { $0.width < $1.width })
         XCTAssertGreaterThan(wide.y, narrow.y, "BT should place the wide node below")
@@ -124,29 +124,46 @@ final class RenderedContentOrientationTests: XCTestCase {
     func testASequenceDiagramDrawsItsParticipantsAtTheTop() throws {
         // The reported symptom: a sequence diagram whose participant boxes sat
         // along the bottom edge with the messages running upward.
+        //
+        // The Rust engine that draws sequence diagrams repeats every
+        // participant box along the bottom, as Mermaid does, so the boxes alone
+        // are symmetric and their densest row sits at the middle whichever way
+        // up the picture is. A note wider than both participants, directly
+        // under them, is the feature that tells top from bottom.
         let source = """
             sequenceDiagram
               participant Frontend
               participant Gateway
+              Note over Frontend,Gateway: a note wider than both participant boxes put together
               Frontend->>Gateway: request
               Gateway-->>Frontend: response
+              Frontend->>Gateway: retry
+              Gateway-->>Frontend: done
             """
 
-        let graph = try MermaidRenderer.layout(source)
-        guard case .sequenceDiagram(let actors, _, _, let lifelines, _, _) = graph.content,
-            let actor = actors.first, let lifeline = lifelines.first
-        else { return XCTFail("expected a sequence diagram with actors and lifelines") }
+        let layout = try XCTUnwrap(
+            try DrawnMermaidLayout.drawn(source), "the Rust engine draws sequence diagrams")
+        let top = layout.nodes.filter { !$0.classes.contains("md-node-muted") }
+        let bottom = layout.nodes.filter { $0.classes.contains("md-node-muted") }
+        let note = try XCTUnwrap(layout.shapes.first { $0.classes.contains("md-note-box") })
+        XCTAssertEqual(top.count, 2, "expected two participant boxes along the top")
+        XCTAssertEqual(bottom.count, 2, "expected the participants repeated along the bottom")
         XCTAssertLessThan(
-            actor.y, lifeline.bottomY,
-            "layout should hang lifelines below the participant boxes")
+            try XCTUnwrap(top.map(\.y).max()), try XCTUnwrap(bottom.map(\.y).min()),
+            "layout should put the participants' own boxes above their muted repeats")
+        XCTAssertGreaterThan(
+            note.width, top.map(\.width).reduce(0, +),
+            "the note must out-cover a row of participant boxes to be the densest row")
+        XCTAssertLessThan(
+            note.midY / layout.height, 0.5, "layout should put the note in the top half")
 
-        // Participant boxes are filled rectangles; everything below them is
-        // hairlines and message labels. The densest row of the picture is
-        // therefore inside the row of boxes, and it belongs at the top.
+        // Every box is a filled rectangle, and the note is wider than a row of
+        // them, so the densest row of the picture crosses the note — which
+        // belongs at the top.
         let profile = try renderDiagram(source, maxWidth: 600)
         XCTAssertLessThan(
             profile.densestRow, 0.5,
-            "participant boxes must be at the top "
+            "the note under the participants must be at the top "
                 + "(densest row at \(profile.densestRow) of the way down)")
     }
 

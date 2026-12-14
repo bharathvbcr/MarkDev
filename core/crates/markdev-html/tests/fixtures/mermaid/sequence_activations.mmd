@@ -1,0 +1,8 @@
+sequenceDiagram
+    participant A as Browser
+    participant B as API
+    participant C as Worker
+    A->>+B: POST /jobs
+    B->>+C: Enqueue
+    C-->>-B: Job ID
+    B-->>-A: 202 Accepted

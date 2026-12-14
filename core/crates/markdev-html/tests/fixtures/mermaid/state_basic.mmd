@@ -1,0 +1,7 @@
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> Parsing : input
+    Parsing --> Rendered : ok
+    Parsing --> Failed : error
+    Rendered --> [*]
+    Failed --> Idle : retry

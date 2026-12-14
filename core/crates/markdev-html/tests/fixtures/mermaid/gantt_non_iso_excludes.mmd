@@ -1,0 +1,9 @@
+gantt
+    title Sprint Schedule
+    dateFormat DD-MM-YYYY
+    excludes weekends, 08-01-2026
+    section Build
+    Design :done, d1, 02-01-2026, 3d
+    Backend :active, b1, after d1, 4d
+    Frontend :f1, after d1, 3d
+    Launch :crit, l1, after b1 f1, 2d

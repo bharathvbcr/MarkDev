@@ -1,0 +1,13 @@
+classDiagram
+    class Renderer {
+        +render(src) String
+        -sanitize(svg) Option
+    }
+    class MermaidEngine {
+        +parse(src) Ir
+    }
+    class SvgBuilder {
+        +finish() String
+    }
+    Renderer <|-- MermaidEngine : implements
+    MermaidEngine *-- SvgBuilder : uses

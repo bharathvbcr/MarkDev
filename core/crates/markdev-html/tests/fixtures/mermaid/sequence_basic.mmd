@@ -1,0 +1,9 @@
+sequenceDiagram
+    actor User
+    participant App
+    participant DB
+    User->>App: Open document
+    Note right of App: Parse markdown
+    App->>DB: Load metadata
+    DB-->>App: Record
+    App-->>User: Render view

@@ -579,6 +579,28 @@ final class RichContentRendererTests: XCTestCase {
         }
     }
 
+    func testAFlowchartTheRustEngineRefusesStillRendersThroughTheFallback() {
+        // The Rust frontend refuses any flowchart carrying a `click` line, and
+        // that refusal used to reach the reader as an error banner — on a note
+        // that rendered before the Rust engine existed. Its failure must fall
+        // back to BeautifulMermaid, exactly as an unsupported type does.
+        let source = """
+            flowchart TD
+              A[Start] --> B[End]
+              click A callback
+            """
+        guard case .failure = RustMermaidRenderer.render(source, dark: true) else {
+            return XCTFail("the Rust engine is expected to refuse a click line; this test needs a source it refuses")
+        }
+        switch makeRenderer().diagram(source, maxWidth: 400, dark: true) {
+        case .success(let content):
+            XCTAssertGreaterThan(content.size.width, 0)
+            XCTAssertGreaterThan(content.size.height, 0)
+        case .failure(let failure):
+            XCTFail("a flowchart with a click line should render: \(failure.reason)")
+        }
+    }
+
     func testWideDiagramsAreScaledToFitRatherThanClipped() {
         // A diagram cut off at the column edge is worse than a smaller
         // readable one.
@@ -653,18 +675,26 @@ final class RichContentRendererTests: XCTestCase {
             "an attacker-sized diagram must not be retained as a failure-cache key")
     }
 
-    func testAnUnsupportedDiagramTypeExplainsItself() {
-        // Gantt is outside the library's supported set. It must say so rather
-        // than render blank — the reader cannot otherwise tell the difference
-        // between unsupported and broken.
+    func testGanttRendersNativelyAndUnsupportedDiagramTypeExplainsItself() {
         let renderer = makeRenderer()
-        let source = "gantt\n  title A Gantt Diagram\n  section S\n  Task :a1, 2024-01-01, 30d"
 
-        if case .failure(let failure) = renderer.diagram(source, maxWidth: 400, dark: true) {
+        // Gantt is rendered natively via the shared pure-Rust Mermaid engine.
+        let ganttSource = "gantt\n  title A Gantt Diagram\n  section S\n  Task :a1, 2024-01-01, 30d"
+        switch renderer.diagram(ganttSource, maxWidth: 400, dark: true) {
+        case .success(let rendered):
+            XCTAssertGreaterThan(rendered.size.width, 0)
+            XCTAssertGreaterThan(rendered.size.height, 0)
+            XCTAssertLessThanOrEqual(rendered.size.width, 400)
+        case .failure(let failure):
+            XCTFail("Gantt should render natively via the Rust Mermaid engine: \(failure.reason)")
+        }
+
+        // Unsupported diagram types outside both engines must still explain why
+        // rather than render blank.
+        let unsupportedSource = "pie\n  \"A\" : 60\n  \"B\" : 40"
+        if case .failure(let failure) = renderer.diagram(unsupportedSource, maxWidth: 400, dark: true) {
             XCTAssertFalse(failure.reason.isEmpty, "an unsupported type must say why")
         }
-        // A future library version may add gantt; either outcome is correct
-        // so long as it is not a silent blank, which the size check covers.
     }
 
     func testGibberishDiagramsFailCleanly() {

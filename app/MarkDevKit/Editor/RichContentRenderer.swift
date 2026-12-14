@@ -1287,12 +1287,17 @@ public final class RichContentRenderer {
 
     /// Layout, raster, and crop. No cache access: safe on ``RasterLane``.
     ///
-    /// The zinc presets are the neutral pair; a themed diagram should sit in
-    /// the document, not shout a palette of its own. README mermaid writes
-    /// HTML inside labels; the native renderer paints those tags as text.
-    /// Sanitize before layout so the picture shows the words GitHub would
-    /// have formatted. Packing runs after layout: ELK stacks disconnected LR
-    /// subgraphs into a column, which is not what `flowchart LR` asked for.
+    /// Renders Mermaid diagrams through MarkDev's shared pure-Rust IR and
+    /// allowlist-sanitized standalone SVG engine (covering flowchart, sequence,
+    /// class, state, ER, and Gantt charts) with `BeautifulMermaid` retained as
+    /// a fallback for diagram types outside the six canonical Rust kinds (such
+    /// as `xychart-beta`).
+    ///
+    /// A Rust *failure* also falls back. The Rust frontend refuses sources the
+    /// older engine draws — any `click` line, an `%%{init}%%` naming an icon
+    /// or URL — and a note that rendered before must not become an error
+    /// banner. Rust's reason is shown only when `BeautifulMermaid` fails too,
+    /// because it is the more specific of the two.
     fileprivate nonisolated static func produceDiagram(
         _ source: String,
         maxWidth: CGFloat,
@@ -1302,22 +1307,126 @@ public final class RichContentRenderer {
         let clock = ContinuousClock()
         let started = clock.now
         let result: Result<RenderedContent, RenderFailure>
+
+        switch RustMermaidRenderer.render(source, dark: dark) {
+        case .svg(let svgData):
+            if let rendered = rasteriseMermaidSVG(svgData, maxWidth: maxWidth, scale: scale) {
+                result = .success(rendered)
+            } else {
+                result = .failure(RenderFailure(reason: "Could not rasterise diagram"))
+            }
+        case .failure(let reason):
+            switch produceBeautifulMermaid(source, maxWidth: maxWidth, dark: dark, scale: scale) {
+            case .success(let rendered):
+                result = .success(rendered)
+            case .failure:
+                result = .failure(RenderFailure(reason: reason))
+            }
+        case .unsupported, .unavailable:
+            result = produceBeautifulMermaid(source, maxWidth: maxWidth, dark: dark, scale: scale)
+        }
+        return TimedRaster(result: result, draw: clock.now - started)
+    }
+
+    /// Lays out and rasterises a diagram through `BeautifulMermaid`. No cache
+    /// access: safe on ``RasterLane``.
+    ///
+    /// The zinc presets are the neutral pair; a themed diagram should sit in
+    /// the document, not shout a palette of its own. README mermaid writes
+    /// HTML inside labels; the native renderer paints those tags as text.
+    /// Sanitize before layout so the picture shows the words GitHub would
+    /// have formatted. Packing runs after layout: ELK stacks disconnected LR
+    /// subgraphs into a column, which is not what `flowchart LR` asked for.
+    private nonisolated static func produceBeautifulMermaid(
+        _ source: String,
+        maxWidth: CGFloat,
+        dark: Bool,
+        scale: CGFloat
+    ) -> Result<RenderedContent, RenderFailure> {
         do {
             let theme: DiagramTheme = dark ? .zincDark : .zincLight
             let mermaid = MermaidHTML.sanitized(source)
             let positioned = MermaidSubgraphPack.applied(
                 to: try MermaidRenderer.layout(mermaid))
-            if let rendered = rasterise(
+            guard let rendered = rasterise(
                 positioned, theme: theme, maxWidth: maxWidth, scale: scale)
-            {
-                result = .success(rendered)
-            } else {
-                result = .failure(RenderFailure(reason: "Could not rasterise diagram"))
-            }
+            else { return .failure(RenderFailure(reason: "Could not rasterise diagram")) }
+            return .success(rendered)
         } catch {
-            result = .failure(RenderFailure(reason: describe(error)))
+            return .failure(RenderFailure(reason: describe(error)))
         }
-        return TimedRaster(result: result, draw: clock.now - started)
+    }
+
+    /// Rasterises a sanitized standalone SVG produced by `RustMermaidRenderer`
+    /// into a bounded bitmap fitted to `maxWidth` at the caller's display scale.
+    private nonisolated static func rasteriseMermaidSVG(
+        _ svgData: Data,
+        maxWidth: CGFloat,
+        scale: CGFloat
+    ) -> RenderedContent? {
+        guard isDrawable(maxWidth), let image = NSImage(data: svgData) else { return nil }
+        let natural = image.size
+        guard isDrawable(natural.width), isDrawable(natural.height) else { return nil }
+
+        let widthFit = min(1, maxWidth / natural.width)
+        let lengthFit = min(1, maxDrawnLength / max(natural.width, natural.height))
+        let ratio = min(widthFit, lengthFit)
+        let drawnSize = CGSize(
+            width: max(1, (natural.width * ratio).rounded()),
+            height: max(1, (natural.height * ratio).rounded())
+        )
+        guard isDrawable(drawnSize.width), isDrawable(drawnSize.height),
+            let pixels = fittedPixelDimensions(for: drawnSize, scale: scale)
+        else { return nil }
+
+        guard let context = CGContext(
+            data: nil, width: pixels.width, height: pixels.height,
+            bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                | CGBitmapInfo.byteOrder32Big.rawValue)
+        else { return nil }
+
+        let graphics = NSGraphicsContext(cgContext: context, flipped: false)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = graphics
+        image.draw(
+            in: CGRect(x: 0, y: 0, width: CGFloat(pixels.width), height: CGFloat(pixels.height)),
+            from: .zero, operation: .sourceOver, fraction: 1)
+        NSGraphicsContext.restoreGraphicsState()
+
+        guard let cgImage = context.makeImage() else { return nil }
+        // The standalone SVG paints its canvas edge to edge, so its first pixel
+        // is the background colour, whichever palette the engine chose. Crop to
+        // the ink exactly as the BeautifulMermaid path does: the SVG's padding
+        // is canvas, and kept here it becomes a blank band in the document.
+        guard let canvas = canvasColour(of: context) else { return nil }
+        return cropDiagramCanvas(
+            cgImage, context: context, background: canvas,
+            originalSize: drawnSize, originalFit: ratio, maxWidth: maxWidth)
+    }
+
+    /// The colour of a premultiplied RGBA bitmap's first pixel, unpremultiplied
+    /// and expressed in the bitmap's own colour space. `cropDiagramCanvas`
+    /// converts the background it is given into that space before comparing,
+    /// so a colour built in sRGB from these bytes comes back shifted — enough,
+    /// on a dark canvas, that every pixel of padding reads as ink and nothing
+    /// is cropped.
+    private nonisolated static func canvasColour(of context: CGContext) -> CGColor? {
+        guard let data = context.data, context.width > 0, context.height > 0,
+            let space = context.colorSpace
+        else { return nil }
+        let pixel = data.assumingMemoryBound(to: UInt8.self)
+        let alpha = CGFloat(pixel[3]) / 255
+        let unpremultiply = alpha > 0 ? alpha : 1
+        return CGColor(
+            colorSpace: space,
+            components: [
+                CGFloat(pixel[0]) / 255 / unpremultiply,
+                CGFloat(pixel[1]) / 255 / unpremultiply,
+                CGFloat(pixel[2]) / 255 / unpremultiply,
+                alpha,
+            ])
     }
 
     private func scheduleDiagram(_ request: RenderRequest) -> ScheduledRaster {

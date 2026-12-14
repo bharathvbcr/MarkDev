@@ -57,8 +57,8 @@ final class RichContentHardeningTests: XCTestCase {
     func testEverySupportedDiagramTypeIsDrawnTheRightWayUp() throws {
         // Orientation is a property of the rasteriser, not of one diagram type,
         // so it is checked for all of them against the same ground truth: the
-        // library's layout is top-left, so the ink the *layout* puts in its top
-        // half must land in the top half of the picture.
+        // drawing engine's layout is top-left, so the ink the *layout* puts in
+        // its top half must land in the top half of the picture.
         let sources: [DiagramType: String] = [
             .flowchart: "flowchart TD\n  A[AAAAAAAAAAAAAAAAAAAAAAAA] --> B[b]",
             .stateDiagram: "stateDiagram-v2\n  [*] --> LongRunningStateName\n  LongRunningStateName --> b",
@@ -390,14 +390,15 @@ final class RichContentHardeningTests: XCTestCase {
                 .map { "  \(labels[$0]) --> \(labels[$0 + 1])" }
                 .joined(separator: "\n")
 
-            let graph = try MermaidRenderer.layout(source)
-            guard case .flowchart(let nodes, _, _) = graph.content, graph.height > 0,
-                let wide = nodes.max(by: { $0.width < $1.width })
+            // Ground truth is the layout the Rust engine drew, which is the
+            // engine that draws flowcharts.
+            guard let layout = try DrawnMermaidLayout.drawn(source), layout.height > 0,
+                let wide = layout.nodes.max(by: { $0.width < $1.width })
             else {
                 failures.append("seed \(seed): no layout")
                 continue
             }
-            let expected = (wide.y + wide.height / 2) / graph.height
+            let expected = wide.midY / layout.height
             let drawn = try widestRowPosition(of: source)
 
             if abs(drawn - expected) > 0.15 {
@@ -573,7 +574,22 @@ final class RichContentHardeningTests: XCTestCase {
 
     /// Where the *layout* puts its weight vertically, as a fraction from the
     /// top — the ground truth the picture has to agree with.
+    ///
+    /// The layout is the one the drawing engine made: the Rust engine's SVG
+    /// for the kinds it draws, BeautifulMermaid's for the ones it falls back
+    /// to (`xychart-beta`).
     private func layoutCentroid(of source: String) throws -> Double {
+        if let drawn = try DrawnMermaidLayout.drawn(source) {
+            let nodes = drawn.nodes
+            let total = nodes.reduce(0.0) { $0 + max($1.width, 1) * max($1.height, 1) }
+            guard total > 0, drawn.height > 0 else {
+                throw RenderFailure(reason: "nothing laid out")
+            }
+            let weighted = nodes.reduce(0.0) {
+                $0 + $1.midY * max($1.width, 1) * max($1.height, 1)
+            }
+            return weighted / total / drawn.height
+        }
         let graph = try MermaidRenderer.layout(source)
         guard graph.height > 0 else { throw RenderFailure(reason: "empty layout") }
 
