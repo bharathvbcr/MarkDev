@@ -202,6 +202,317 @@ final class RenderingGapsAndPolishTests: XCTestCase {
         XCTAssertTrue(view.markdown.contains("|  |  |"), "Newline inside table should insert new empty table row")
     }
 
+    func testNewlineTerminatedTableAppendsRowWithoutBlankLine() {
+        let view = MarkdownTextView.make(theme: .standard)
+        let md = "| Header 1 | Header 2 |\n|---|---|\n| Cell 1 | Cell 2 |\n"
+        view.setMarkdown(md)
+
+        let nsText = (view.textStorage?.string ?? "") as NSString
+        let rowRange = nsText.range(of: "| Cell 1 | Cell 2 |")
+        view.setSelectedRange(NSRange(location: rowRange.location + rowRange.length, length: 0))
+
+        view.insertNewline(nil)
+        XCTAssertEqual(
+            view.markdown,
+            "| Header 1 | Header 2 |\n|---|---|\n| Cell 1 | Cell 2 |\n|  |  |\n",
+            "Appending a row to a newline-terminated table must not insert a blank line"
+        )
+        XCTAssertEqual(
+            ParsedDocument.parse(view.markdown).tables.count, 1,
+            "Table must remain a single GFM table block after Return"
+        )
+    }
+
+    func testTableEmptyBodyRowClearsOnReturnAndPlainPipesStayUntouched() {
+        let view = MarkdownTextView.make(theme: .standard)
+        let md = "| A | B |\n|---|---|\n|  |  |\n"
+        view.setMarkdown(md)
+
+        let nsText = (view.textStorage?.string ?? "") as NSString
+        let emptyRow = nsText.range(of: "|  |  |")
+        view.setSelectedRange(NSRange(location: emptyRow.location + 2, length: 0))
+
+        view.insertNewline(nil)
+        XCTAssertEqual(
+            view.markdown,
+            "| A | B |\n|---|---|\n\n",
+            "Return on an empty body row inside a parsed table should clear the row and exit"
+        )
+
+        let plainPipes = "|  |  |\n"
+        let plainParsed = ParsedDocument.parse(plainPipes)
+        XCTAssertNil(
+            MarkdownEditingEngine.handleNewline(
+                in: plainPipes, selection: NSRange(location: 2, length: 0), parsed: plainParsed),
+            "Pipe-only lines outside a parsed table must not be treated as table rows"
+        )
+    }
+
+    func testCodeBlockPipesDoNotTriggerTableEditingOnReturnOrTab() {
+        let swiftFence = "```swift\nif a || b {\n```\n"
+        let swiftParsed = ParsedDocument.parse(swiftFence)
+        let swiftCaret = (swiftFence as NSString).range(of: "if a || b {")
+        let swiftEnd = NSRange(location: swiftCaret.location + swiftCaret.length, length: 0)
+        XCTAssertNil(
+            MarkdownEditingEngine.handleNewline(
+                in: swiftFence, selection: swiftEnd, parsed: swiftParsed))
+        XCTAssertNil(
+            MarkdownEditingEngine.handleTab(
+                in: swiftFence, selection: swiftEnd, parsed: swiftParsed, forward: true))
+        XCTAssertNil(
+            MarkdownEditingEngine.handleTab(
+                in: swiftFence, selection: swiftEnd, parsed: swiftParsed, forward: false))
+
+        let shellFence = "```sh\ncat a | grep b | wc -l\n```\n"
+        let shellParsed = ParsedDocument.parse(shellFence)
+        let shellCaret = (shellFence as NSString).range(of: "cat a | grep b | wc -l")
+        let shellEnd = NSRange(location: shellCaret.location + shellCaret.length, length: 0)
+        XCTAssertNil(
+            MarkdownEditingEngine.handleNewline(
+                in: shellFence, selection: shellEnd, parsed: shellParsed))
+        XCTAssertNil(
+            MarkdownEditingEngine.handleTab(
+                in: shellFence, selection: shellEnd, parsed: shellParsed, forward: true))
+
+        let view = MarkdownTextView.make(theme: .standard)
+        view.setMarkdown(shellFence)
+        view.setSelectedRange(shellEnd)
+        view.insertNewline(nil)
+        XCTAssertFalse(
+            view.markdown.contains("|  |"),
+            "Return inside a fenced code block containing pipes must never inject table rows"
+        )
+    }
+
+    func testTableTabAndShiftTabHandleMultiByteEmojiUTF16Offsets() {
+        let view = MarkdownTextView.make(theme: .standard)
+        let md = "| A | B |\n|---|---|\n| 🎉 | B |\n"
+        view.setMarkdown(md)
+
+        let nsText = (view.textStorage?.string ?? "") as NSString
+        let emojiRange = nsText.range(of: "🎉")
+        XCTAssertEqual(emojiRange.length, 2, "Emoji must occupy 2 UTF-16 code units")
+        let cellBRange = nsText.range(of: "B", options: .backwards)
+
+        view.setSelectedRange(NSRange(location: emojiRange.location, length: 0))
+        view.insertTab(nil)
+        XCTAssertEqual(
+            view.selectedRange(),
+            NSRange(location: cellBRange.location, length: 0),
+            "Tab across an emoji cell must land at the exact UTF-16 start of the next cell"
+        )
+
+        view.insertBacktab(nil)
+        XCTAssertEqual(
+            view.selectedRange(),
+            NSRange(location: emojiRange.location, length: 0),
+            "Shift-Tab back into an emoji cell must land at the exact UTF-16 start of the emoji"
+        )
+    }
+
+    // MARK: - 5b. Smart Lists, Blockquotes, and Formatting Engine
+
+    func testSmartListAndBlockquoteReturnContinuationAndExit() {
+        // Unordered list continuation and exit
+        let unordered = "- first"
+        let uEdit = MarkdownEditingEngine.handleNewline(
+            in: unordered,
+            selection: NSRange(location: (unordered as NSString).length, length: 0),
+            parsed: ParsedDocument.parse(unordered))
+        XCTAssertEqual(uEdit?.applying(to: unordered), "- first\n- ")
+
+        let emptyUnordered = "- first\n- "
+        let uExit = MarkdownEditingEngine.handleNewline(
+            in: emptyUnordered,
+            selection: NSRange(location: (emptyUnordered as NSString).length, length: 0),
+            parsed: ParsedDocument.parse(emptyUnordered))
+        XCTAssertEqual(uExit?.applying(to: emptyUnordered), "- first\n")
+
+        // Ordered list auto-increment and exit
+        let ordered = "1. alpha"
+        let oEdit = MarkdownEditingEngine.handleNewline(
+            in: ordered,
+            selection: NSRange(location: (ordered as NSString).length, length: 0),
+            parsed: ParsedDocument.parse(ordered))
+        XCTAssertEqual(oEdit?.applying(to: ordered), "1. alpha\n2. ")
+
+        let emptyOrdered = "1. alpha\n2. "
+        let oExit = MarkdownEditingEngine.handleNewline(
+            in: emptyOrdered,
+            selection: NSRange(location: (emptyOrdered as NSString).length, length: 0),
+            parsed: ParsedDocument.parse(emptyOrdered))
+        XCTAssertEqual(oExit?.applying(to: emptyOrdered), "1. alpha\n")
+
+        // Task list continuation and exit
+        let task = "- [x] done"
+        let tEdit = MarkdownEditingEngine.handleNewline(
+            in: task,
+            selection: NSRange(location: (task as NSString).length, length: 0),
+            parsed: ParsedDocument.parse(task))
+        XCTAssertEqual(tEdit?.applying(to: task), "- [x] done\n- [ ] ")
+
+        let emptyTask = "- [x] done\n- [ ] "
+        let tExit = MarkdownEditingEngine.handleNewline(
+            in: emptyTask,
+            selection: NSRange(location: (emptyTask as NSString).length, length: 0),
+            parsed: ParsedDocument.parse(emptyTask))
+        XCTAssertEqual(tExit?.applying(to: emptyTask), "- [x] done\n")
+
+        // Blockquote continuation and exit
+        let quote = "> quoted"
+        let qEdit = MarkdownEditingEngine.handleNewline(
+            in: quote,
+            selection: NSRange(location: (quote as NSString).length, length: 0),
+            parsed: ParsedDocument.parse(quote))
+        XCTAssertEqual(qEdit?.applying(to: quote), "> quoted\n> ")
+
+        let emptyQuote = "> quoted\n> "
+        let qExit = MarkdownEditingEngine.handleNewline(
+            in: emptyQuote,
+            selection: NSRange(location: (emptyQuote as NSString).length, length: 0),
+            parsed: ParsedDocument.parse(emptyQuote))
+        XCTAssertEqual(qExit?.applying(to: emptyQuote), "> quoted\n")
+    }
+
+    func testListTabAndShiftTabIndentOutdentWithoutCorruptingNonListLines() {
+        let single = "- item"
+        let singleParsed = ParsedDocument.parse(single)
+        let indented = MarkdownEditingEngine.handleTab(
+            in: single,
+            selection: NSRange(location: 4, length: 0),
+            parsed: singleParsed,
+            forward: true)
+        XCTAssertEqual(indented?.applying(to: single), "  - item")
+        XCTAssertEqual(indented?.selectedRange, NSRange(location: 6, length: 0))
+
+        let outdented = MarkdownEditingEngine.handleTab(
+            in: "  - item",
+            selection: NSRange(location: 6, length: 0),
+            parsed: ParsedDocument.parse("  - item"),
+            forward: false)
+        XCTAssertEqual(outdented?.applying(to: "  - item"), "- item")
+        XCTAssertEqual(outdented?.selectedRange, NSRange(location: 4, length: 0))
+
+        // Multi-line selection with mixed list and plain lines
+        let mixed = "- one\nplain\n- two"
+        let mixedSel = NSRange(location: 0, length: (mixed as NSString).length)
+        let mixedIndent = MarkdownEditingEngine.handleTab(
+            in: mixed, selection: mixedSel, parsed: ParsedDocument.parse(mixed), forward: true)
+        XCTAssertEqual(mixedIndent?.applying(to: mixed), "  - one\nplain\n  - two")
+
+        let indentedMixed = "  - one\nplain\n  - two"
+        let mixedOutdent = MarkdownEditingEngine.handleTab(
+            in: indentedMixed,
+            selection: NSRange(location: 0, length: (indentedMixed as NSString).length),
+            parsed: ParsedDocument.parse(indentedMixed),
+            forward: false)
+        XCTAssertEqual(mixedOutdent?.applying(to: indentedMixed), "- one\nplain\n- two")
+
+        // Plain non-list line returns nil so normal Tab applies
+        XCTAssertNil(
+            MarkdownEditingEngine.handleTab(
+                in: "plain text",
+                selection: NSRange(location: 5, length: 0),
+                parsed: ParsedDocument.parse("plain text"),
+                forward: true))
+    }
+
+    func testFormattingTransformsToggleCleanlyAndSupportSingleStepUndo() {
+        let doc = "hello world"
+        let worldRange = (doc as NSString).range(of: "world")
+        let emptyParsed = ParsedDocument.parse(doc)
+
+        // Bold wrap + unwrap
+        let boldOn = MarkdownEditingEngine.apply(.bold, to: doc, selection: worldRange, parsed: emptyParsed)
+        XCTAssertEqual(boldOn.applying(to: doc), "hello **world**")
+        let boldText = boldOn.applying(to: doc)
+        let boldOff = MarkdownEditingEngine.apply(
+            .bold, to: boldText, selection: boldOn.selectedRange, parsed: ParsedDocument.parse(boldText))
+        XCTAssertEqual(boldOff.applying(to: boldText), "hello world")
+
+        // Italic, Strikethrough, Inline Code, Link
+        XCTAssertEqual(
+            MarkdownEditingEngine.apply(.italic, to: doc, selection: worldRange, parsed: emptyParsed)
+                .applying(to: doc),
+            "hello *world*")
+        XCTAssertEqual(
+            MarkdownEditingEngine.apply(.strikethrough, to: doc, selection: worldRange, parsed: emptyParsed)
+                .applying(to: doc),
+            "hello ~~world~~")
+        XCTAssertEqual(
+            MarkdownEditingEngine.apply(.inlineCode, to: doc, selection: worldRange, parsed: emptyParsed)
+                .applying(to: doc),
+            "hello `world`")
+        let linkEdit = MarkdownEditingEngine.apply(.link, to: doc, selection: worldRange, parsed: emptyParsed)
+        XCTAssertEqual(linkEdit.applying(to: doc), "hello [world](url)")
+        XCTAssertEqual(
+            (linkEdit.applying(to: doc) as NSString).substring(with: linkEdit.selectedRange),
+            "url")
+
+        // Headings 1..6 + toggle off
+        let h2 = MarkdownEditingEngine.apply(
+            .heading2, to: "Title", selection: NSRange(location: 5, length: 0),
+            parsed: ParsedDocument.parse("Title"))
+        XCTAssertEqual(h2.applying(to: "Title"), "## Title")
+        let h2Text = h2.applying(to: "Title")
+        let h2Off = MarkdownEditingEngine.apply(
+            .heading2, to: h2Text, selection: h2.selectedRange, parsed: ParsedDocument.parse(h2Text))
+        XCTAssertEqual(h2Off.applying(to: h2Text), "Title")
+
+        // Block transforms: bullet, numbered, task, blockquote, code block
+        XCTAssertEqual(
+            MarkdownEditingEngine.apply(
+                .bulletList, to: "alpha", selection: NSRange(location: 5, length: 0),
+                parsed: ParsedDocument.parse("alpha")
+            ).applying(to: "alpha"),
+            "- alpha")
+        XCTAssertEqual(
+            MarkdownEditingEngine.apply(
+                .numberedList, to: "alpha\nbeta", selection: NSRange(location: 0, length: 10),
+                parsed: ParsedDocument.parse("alpha\nbeta")
+            ).applying(to: "alpha\nbeta"),
+            "1. alpha\n2. beta")
+        XCTAssertEqual(
+            MarkdownEditingEngine.apply(
+                .taskList, to: "alpha", selection: NSRange(location: 5, length: 0),
+                parsed: ParsedDocument.parse("alpha")
+            ).applying(to: "alpha"),
+            "- [ ] alpha")
+        XCTAssertEqual(
+            MarkdownEditingEngine.apply(
+                .blockquote, to: "alpha", selection: NSRange(location: 5, length: 0),
+                parsed: ParsedDocument.parse("alpha")
+            ).applying(to: "alpha"),
+            "> alpha")
+        XCTAssertEqual(
+            MarkdownEditingEngine.apply(
+                .codeBlock, to: "let x = 1", selection: NSRange(location: 0, length: 9),
+                parsed: ParsedDocument.parse("let x = 1")
+            ).applying(to: "let x = 1"),
+            "```\nlet x = 1\n```")
+
+        // AppKit view integration: single-step Undo + Reading mode read-only guard
+        let view = MarkdownTextView.make(theme: .standard)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false)
+        window.contentView = view
+        view.setMarkdown("hello world")
+        view.setSelectedRange((view.markdown as NSString).range(of: "world"))
+
+        XCTAssertTrue(view.applyFormat(.bold))
+        XCTAssertEqual(view.markdown, "hello **world**")
+        XCTAssertTrue(view.undoManager?.canUndo == true)
+        view.undoManager?.undo()
+        XCTAssertEqual(view.markdown, "hello world")
+
+        view.mode = .reading
+        XCTAssertFalse(view.applyFormat(.bold), "Reading mode must reject formatting mutations")
+        XCTAssertEqual(view.markdown, "hello world")
+    }
+
     // MARK: - Frontmatter panel, checked tasks, images
 
     func testYamlFrontmatterDrawsKeysAndListItemsNotTheFence() {

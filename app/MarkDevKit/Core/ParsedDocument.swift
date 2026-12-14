@@ -50,6 +50,12 @@ public struct ParsedDocument: Sendable, Equatable {
     /// one looking like body rows.
     private let tableHeads: [BlockDescriptor]
 
+    /// The parse's non-prose leaf blocks (code, mermaid, math, frontmatter),
+    /// sorted by start offset and disjoint. Used by the editing engine so
+    /// key handlers never mistake literal code syntax for Markdown lists or
+    /// blockquotes.
+    private let codeBlocks: [BlockDescriptor]
+
     /// The parse's task markers (`- [x]`), sorted and disjoint.
     ///
     /// The fragment delegate asks "does an item start on this line" once per
@@ -102,12 +108,22 @@ public struct ParsedDocument: Sendable, Equatable {
 
         var tables: [BlockDescriptor] = []
         var heads: [BlockDescriptor] = []
+        var codeBlocks: [BlockDescriptor] = []
         for block in blocks {
-            if block.kind == .table { tables.append(block) }
-            else if block.kind == .tableHead { heads.append(block) }
+            switch block.kind {
+            case .table:
+                tables.append(block)
+            case .tableHead:
+                heads.append(block)
+            case .codeBlock, .mermaidBlock, .mathBlock, .frontmatter:
+                codeBlocks.append(block)
+            default:
+                break
+            }
         }
         self.tables = tables
         self.tableHeads = heads
+        self.codeBlocks = codeBlocks
         self.taskMarkerSpans = spans.filter { $0.kind == .taskMarker }
         self.inlineMathSpans = spans.filter { $0.kind == .inlineMath }
 
@@ -169,6 +185,12 @@ public struct ParsedDocument: Sendable, Equatable {
     /// is the only one that can intersect it.
     public func table(containing range: NSRange) -> BlockDescriptor? {
         Self.firstIntersecting(tables, range)
+    }
+
+    /// The code, mermaid, math, or frontmatter block containing `range`,
+    /// found by binary search.
+    public func codeBlock(containing range: NSRange) -> BlockDescriptor? {
+        Self.firstIntersecting(codeBlocks, range)
     }
 
     /// The header row belonging to `table`.

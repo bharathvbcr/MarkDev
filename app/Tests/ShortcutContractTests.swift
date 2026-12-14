@@ -5,6 +5,7 @@
 //  Visible shortcut documentation must match the native menu assignment.
 //
 
+import MarkDevKit
 import XCTest
 
 final class ShortcutContractTests: XCTestCase {
@@ -104,5 +105,91 @@ final class ShortcutContractTests: XCTestCase {
                 atPath: repositoryRoot.appendingPathComponent("docs/README.md").path),
             "the Help menu names docs/README.md; it must exist")
         XCTAssertTrue(code.contains("docs/README.md"))
+    }
+
+    /// Format menu must expose every `MarkdownFormatAction`, dispatch through
+    /// the command palette as well, and introduce zero keyboard shortcut
+    /// collisions across `WorkspaceCommands.swift`.
+    func testFormatMenuCoversAllActionsAndHasZeroShortcutCollisions() throws {
+        let menu = try code("app/MarkDev/WorkspaceCommands.swift")
+        let workspace = try code("app/MarkDev/WorkspaceView.swift")
+
+        XCTAssertTrue(
+            menu.contains("CommandMenu(\"Format\")"),
+            "Formatting commands must live in a dedicated Format menu"
+        )
+        for action in MarkdownFormatAction.allCases {
+            XCTAssertTrue(
+                menu.contains(".format(.\(action.rawValue))"),
+                "Format menu is missing \(action.rawValue)"
+            )
+        }
+        XCTAssertTrue(
+            workspace.contains("MarkdownFormatAction.allCases"),
+            "Command palette must include all MarkdownFormatAction entries"
+        )
+        XCTAssertTrue(
+            workspace.contains("isEditorEditable: mode != .reading"),
+            "CommandAvailability must disable formatting in Reading mode"
+        )
+
+        // Collect all static shortcuts declared in WorkspaceCommands.swift plus
+        // the dynamic tab (⌘1..⌘9) and editor-mode (⌃1..⌃3) chords.
+        var seen: [String: String] = [:]
+        for digit in 1...9 {
+            seen["command+\(digit)"] = "Tab \(digit)"
+        }
+        for digit in 1...3 {
+            seen["control+\(digit)"] = "EditorMode \(digit)"
+        }
+
+        let normalized = menu.replacingOccurrences(of: "\n", with: " ")
+        let actionButtonRegex = try NSRegularExpression(
+            pattern: #"actionButton\(\s*"([^"]+)",\s*action:\s*[^,]+,\s*key:\s*("(?:\\.|[^"])*"|\.[A-Za-z]+)(?:,\s*modifiers:\s*(\[[^\]]+\]|\.[A-Za-z]+))?"#
+        )
+        let keyboardShortcutRegex = try NSRegularExpression(
+            pattern: #"Button\("([^"]+)"\)[^{]*\{[^}]*\}\s*\.keyboardShortcut\(\s*("(?:\\.|[^"])*"|\.[A-Za-z]+)(?:,\s*modifiers:\s*(\[[^\]]+\]|\.[A-Za-z]+))?"#
+        )
+
+        func normalizedModifiers(_ raw: String?) -> String {
+            guard let raw, !raw.isEmpty else { return "command" }
+            let tokens = raw
+                .replacingOccurrences(of: "[", with: "")
+                .replacingOccurrences(of: "]", with: "")
+                .split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: ".")) }
+                .filter { !$0.isEmpty }
+                .sorted()
+            return tokens.joined(separator: "+")
+        }
+
+        func recordMatches(_ regex: NSRegularExpression) {
+            let ns = normalized as NSString
+            let matches = regex.matches(
+                in: normalized, range: NSRange(location: 0, length: ns.length))
+            for match in matches {
+                let title = ns.substring(with: match.range(at: 1))
+                let rawKey = ns.substring(with: match.range(at: 2))
+                let key = rawKey.trimmingCharacters(in: CharacterSet(charactersIn: "\"")).lowercased()
+                let mods: String? =
+                    match.range(at: 3).location != NSNotFound
+                    ? ns.substring(with: match.range(at: 3))
+                    : nil
+                let chord = "\(normalizedModifiers(mods))+\(key)"
+                if let existing = seen[chord] {
+                    XCTFail("Duplicate shortcut chord \(chord) shared by '\(existing)' and '\(title)'")
+                } else {
+                    seen[chord] = title
+                }
+            }
+        }
+
+        recordMatches(actionButtonRegex)
+        recordMatches(keyboardShortcutRegex)
+
+        XCTAssertGreaterThanOrEqual(
+            seen.count, 40,
+            "Shortcut audit must parse all menu commands in WorkspaceCommands.swift"
+        )
     }
 }
