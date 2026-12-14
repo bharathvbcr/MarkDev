@@ -1307,6 +1307,8 @@ struct WorkspaceView: View {
                 prefetchOwner: ContentPrefetcher.Owner(id: pane.id),
                 documentDirectory: workspace.document(in: pane)?.url?
                     .deletingLastPathComponent(),
+                vaultRoot: workspace.vaultRoot,
+                dialectPolicy: .autoDetectVault,
                 reveal: reveals[pane],
                 onParse: { parsed in
                     guard let current = workspace.document(in: pane) else { return }
@@ -3292,7 +3294,7 @@ struct WorkspaceView: View {
             try await Task.detached(priority: .userInitiated) {
                 try HTMLExporter.write(
                     markdown: doc.text, title: title, baseDirectory: baseDirectory,
-                    vaultRoot: vaultRoot, to: url)
+                    vaultRoot: vaultRoot, dialectPolicy: .autoDetectVault, to: url)
             }.value
         } catch {
             errorMessage = error.localizedDescription
@@ -3312,7 +3314,7 @@ struct WorkspaceView: View {
                 let url = try await Task.detached(priority: .userInitiated) {
                     try HTMLExporter.writeBrowserPreview(
                         markdown: markdown, title: title, baseDirectory: baseDirectory,
-                        vaultRoot: vaultRoot)
+                        vaultRoot: vaultRoot, dialectPolicy: .autoDetectVault)
                 }.value
                 if !NSWorkspace.shared.open(url) {
                     errorMessage = "MarkDev could not open a browser for the preview."
@@ -3354,7 +3356,8 @@ struct WorkspaceView: View {
 
         do {
             let report = try await Task.detached(priority: .userInitiated) {
-                try HTMLExporter.exportVaultSite(vaultRoot: vaultRoot, to: output)
+                try HTMLExporter.exportVaultSite(
+                    vaultRoot: vaultRoot, to: output, dialectPolicy: .autoDetectVault)
             }.value
             if !report.skipped.isEmpty || report.truncated {
                 errorMessage =

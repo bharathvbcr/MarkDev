@@ -1,0 +1,263 @@
+[
+  {
+    "id": "obs_wikilinks_and_aliases",
+    "category": "obsidian_conflict",
+    "markdown": "See [[Roadmap]] and [[Roadmap|Alias]].\n",
+    "incremental_edits": [
+      {
+        "utf16_start": 4,
+        "utf16_length": 0,
+        "replacement": "the "
+      }
+    ],
+    "strict_gfm": {
+      "span_kind_counts": {},
+      "block_kind_counts": {
+        "paragraph": 1
+      },
+      "html_contains": [
+        "[[Roadmap]]",
+        "[[Roadmap|Alias]]"
+      ],
+      "html_excludes": [
+        "href=\"Roadmap.md\""
+      ]
+    },
+    "obsidian_vault": {
+      "span_kind_counts": {
+        "wikiLink": 2
+      },
+      "block_kind_counts": {
+        "paragraph": 1
+      },
+      "html_contains": [
+        "href=\"Roadmap.md\"",
+        ">Alias</a>"
+      ],
+      "html_excludes": [
+        "[[Roadmap]]"
+      ]
+    }
+  },
+  {
+    "id": "obs_comments_and_block_ids",
+    "category": "obsidian_conflict",
+    "markdown": "Keep %%secret%% visible ^blk-id\n",
+    "incremental_edits": [
+      {
+        "utf16_start": 0,
+        "utf16_length": 4,
+        "replacement": "Hold"
+      }
+    ],
+    "strict_gfm": {
+      "span_kind_counts": {},
+      "block_kind_counts": {
+        "paragraph": 1
+      },
+      "html_contains": [
+        "%%secret%%",
+        "^blk-id"
+      ],
+      "html_excludes": [
+        "id=\"^blk-id\""
+      ]
+    },
+    "obsidian_vault": {
+      "span_kind_counts": {
+        "comment": 1
+      },
+      "block_kind_counts": {
+        "paragraph": 1
+      },
+      "html_contains": [
+        "id=\"^blk-id\""
+      ],
+      "html_excludes": [
+        "%%secret%%",
+        "secret"
+      ]
+    }
+  },
+  {
+    "id": "obs_inline_footnotes_tags_highlights",
+    "category": "obsidian_conflict",
+    "markdown": "Note^[inline] with #project/alpha and ==marked==.\n",
+    "incremental_edits": [
+      {
+        "utf16_start": 0,
+        "utf16_length": 4,
+        "replacement": "Memo"
+      }
+    ],
+    "strict_gfm": {
+      "span_kind_counts": {},
+      "block_kind_counts": {
+        "paragraph": 1
+      },
+      "html_contains": [
+        "^[inline]",
+        "#project/alpha",
+        "==marked=="
+      ],
+      "html_excludes": [
+        "markdev-inline-1",
+        "class=\"tag\"",
+        "<mark>"
+      ]
+    },
+    "obsidian_vault": {
+      "span_kind_counts": {
+        "inlineFootnote": 1,
+        "tag": 1,
+        "highlight": 1
+      },
+      "block_kind_counts": {
+        "paragraph": 1
+      },
+      "html_contains": [
+        "markdev-inline-1",
+        "<span class=\"tag\">#project/alpha</span>",
+        "<mark>marked</mark>"
+      ],
+      "html_excludes": [
+        "^[inline]",
+        "==marked=="
+      ]
+    }
+  },
+  {
+    "id": "obs_custom_tasks_and_image_size",
+    "category": "obsidian_conflict",
+    "markdown": "- [/] wip\n\n![caption|300](img.png)\n",
+    "incremental_edits": [
+      {
+        "utf16_start": 9,
+        "utf16_length": 0,
+        "replacement": "!"
+      }
+    ],
+    "strict_gfm": {
+      "span_kind_counts": {
+        "image": 1
+      },
+      "block_kind_counts": {
+        "list": 1,
+        "listItem": 1,
+        "paragraph": 1
+      },
+      "html_contains": [
+        "[/] wip",
+        "alt=\"caption|300\""
+      ],
+      "html_excludes": [
+        "data-task=\"/\"",
+        "width=\"300\""
+      ]
+    },
+    "obsidian_vault": {
+      "span_kind_counts": {
+        "taskMarker": 1,
+        "image": 1
+      },
+      "block_kind_counts": {
+        "list": 1,
+        "listItem": 1,
+        "paragraph": 1
+      },
+      "html_contains": [
+        "data-task=\"/\"",
+        "alt=\"caption\"",
+        "width=\"300\""
+      ],
+      "html_excludes": [
+        "alt=\"caption|300\""
+      ]
+    }
+  },
+  {
+    "id": "obs_foldable_callouts",
+    "category": "obsidian_conflict",
+    "markdown": "> [!FAQ]- Folded?\n> Obsidian callout body.\n",
+    "incremental_edits": [
+      {
+        "utf16_start": 41,
+        "utf16_length": 0,
+        "replacement": "!"
+      }
+    ],
+    "strict_gfm": {
+      "span_kind_counts": {},
+      "block_kind_counts": {
+        "blockQuote": 1,
+        "paragraph": 1
+      },
+      "html_contains": [
+        "<blockquote>",
+        "[!FAQ]- Folded?"
+      ],
+      "html_excludes": [
+        "data-callout=\"question\"",
+        "<details"
+      ]
+    },
+    "obsidian_vault": {
+      "span_kind_counts": {},
+      "block_kind_counts": {
+        "callout": 1,
+        "paragraph": 1
+      },
+      "html_contains": [
+        "<details class=\"callout\" data-callout=\"question\"",
+        "Folded?"
+      ],
+      "html_excludes": [
+        "<blockquote>"
+      ]
+    }
+  },
+  {
+    "id": "obs_code_span_protection",
+    "category": "obsidian_conflict",
+    "markdown": "Literal `%%raw%% ==raw== #raw [[raw]] ^[raw]`.\n",
+    "incremental_edits": [
+      {
+        "utf16_start": 0,
+        "utf16_length": 7,
+        "replacement": "Verbatim"
+      }
+    ],
+    "strict_gfm": {
+      "span_kind_counts": {
+        "inlineCode": 1
+      },
+      "block_kind_counts": {
+        "paragraph": 1
+      },
+      "html_contains": [
+        "<code>%%raw%% ==raw== #raw [[raw]] ^[raw]</code>"
+      ],
+      "html_excludes": [
+        "<mark>",
+        "class=\"tag\"",
+        "href=\"raw.md\""
+      ]
+    },
+    "obsidian_vault": {
+      "span_kind_counts": {
+        "inlineCode": 1
+      },
+      "block_kind_counts": {
+        "paragraph": 1
+      },
+      "html_contains": [
+        "<code>%%raw%% ==raw== #raw [[raw]] ^[raw]</code>"
+      ],
+      "html_excludes": [
+        "<mark>",
+        "class=\"tag\"",
+        "href=\"raw.md\""
+      ]
+    }
+  }
+]

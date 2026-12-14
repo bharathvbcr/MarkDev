@@ -270,6 +270,43 @@ public final class MarkdownTextView: ScrollingTextView {
         }
     }
 
+    /// Root folder of the workspace or vault, used for bounded `.obsidian`
+    /// dialect detection when ``dialectPolicy`` is `.autoDetectVault`.
+    public var vaultRoot: URL? {
+        didSet {
+            guard vaultRoot != oldValue else { return }
+            refreshDialectIfNeeded()
+        }
+    }
+
+    /// Dialect policy controlling which non-GFM Markdown extensions are active.
+    public var dialectPolicy: MarkdownDialectPolicy = .obsidianVault {
+        didSet {
+            guard dialectPolicy != oldValue else { return }
+            refreshDialectIfNeeded()
+        }
+    }
+
+    /// Effective syntax extensions resolved from ``dialectPolicy`` and ``vaultRoot``.
+    public var resolvedSyntaxExtensions: MarkdownSyntaxExtensions {
+        dialectPolicy.resolve(vaultRoot: vaultRoot)
+    }
+
+    private func refreshDialectIfNeeded() {
+        let target = resolvedSyntaxExtensions
+        guard target != document.extensions else { return }
+        let current = markdown
+        guard document.rebuild(from: current, extensions: target) else { return }
+        parsed = document.parsed
+        if !current.isEmpty {
+            toggledFailedBlocks.removeAll()
+            refreshRevealedBlocks()
+            restyle()
+            prefetchRenderedContent()
+            onParse?(parsed)
+        }
+    }
+
     #if !MARKDEV_QUICKLOOK
     /// Called when this view takes the keyboard.
     ///
@@ -902,7 +939,7 @@ public final class MarkdownTextView: ScrollingTextView {
     public func setMarkdown(_ markdown: String) -> Bool {
         guard let byteCount = MarkdownReadLimits.acceptedDocumentByteCount(markdown),
             let storage = textStorage,
-            document.rebuild(from: markdown)
+            document.rebuild(from: markdown, extensions: resolvedSyntaxExtensions)
         else {
             #if !MARKDEV_QUICKLOOK
             // A refusal leaves the view holding whatever it had — for a fresh
@@ -999,7 +1036,7 @@ public final class MarkdownTextView: ScrollingTextView {
             onlyOffsetsMoved = document.apply(
                 range: edit.replacedRange, replacement: edit.replacement, fullText: text)
         } else {
-            document.rebuild(from: text)
+            document.rebuild(from: text, extensions: resolvedSyntaxExtensions)
         }
         parsed = document.parsed
         if let editedRange, delta != 0, !toggledFailedBlocks.isEmpty {

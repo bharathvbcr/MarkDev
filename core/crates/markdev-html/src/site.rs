@@ -14,9 +14,9 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::{
-    encode_path_component, render_document, render_document_with_options, render_svg_wrapper_page,
-    svg, svg_wrapper_output_path, ExportOptions, FileAccess, LinkBase, SiteLayout,
-    MAX_SOURCE_BYTES,
+    encode_path_component, render_document_with_options, render_svg_wrapper_page, svg,
+    svg_wrapper_output_path, DialectPolicy, ExportOptions, FileAccess, LinkBase, SiteLayout,
+    SyntaxExtensions, MAX_SOURCE_BYTES,
 };
 
 /// Most notes one site export renders.
@@ -47,11 +47,34 @@ pub enum SiteExportError {
     OutputUnwritable(String),
 }
 
+/// Options controlling whole-vault static site export.
+/// cbindgen:ignore
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SiteExportOptions {
+    /// How Markdown syntax extensions are selected for exported notes.
+    /// Defaults to [`DialectPolicy::AutoDetectVault`], enabling Obsidian
+    /// extensions only when `vault_root` directly contains `.obsidian` and
+    /// falling back to [`SyntaxExtensions::strict_gfm()`] otherwise.
+    pub dialect_policy: DialectPolicy,
+}
+
+impl Default for SiteExportOptions {
+    fn default() -> Self {
+        Self {
+            dialect_policy: DialectPolicy::AutoDetectVault,
+        }
+    }
+}
+
 /// Renders every note under `vault_root` into `output_root`.
 ///
 /// `output_root` is created if needed. It may sit inside the vault (its own
 /// pages are then skipped when collecting notes) but must not be the vault.
-pub fn export_site(vault_root: &Path, output_root: &Path) -> Result<SiteReport, SiteExportError> {
+pub fn export_site(
+    vault_root: &Path,
+    output_root: &Path,
+    site_options: &SiteExportOptions,
+) -> Result<SiteReport, SiteExportError> {
     let vault = fs::canonicalize(vault_root).map_err(|_| SiteExportError::VaultUnreadable)?;
     if !vault.is_dir() {
         return Err(SiteExportError::VaultUnreadable);
@@ -134,7 +157,7 @@ pub fn export_site(vault_root: &Path, output_root: &Path) -> Result<SiteReport, 
             file_access: FileAccess::Vault,
             remote_media: false,
             max_embedded_bytes: None,
-            ..Default::default()
+            dialect_policy: site_options.dialect_policy,
         };
         let html = match render_document_with_options(&source, &title, &options) {
             Ok(html) => html,
@@ -156,8 +179,17 @@ pub fn export_site(vault_root: &Path, output_root: &Path) -> Result<SiteReport, 
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "Vault".to_owned());
     let index = output.join("index.html");
-    let html = render_document(&index_markdown(&site_title, &written), &site_title)
-        .map_err(|e| SiteExportError::OutputUnwritable(format!("{e:?}")))?;
+    let index_options = ExportOptions {
+        dialect_policy: DialectPolicy::Explicit(SyntaxExtensions::strict_gfm()),
+        file_access: FileAccess::None,
+        ..Default::default()
+    };
+    let html = render_document_with_options(
+        &index_markdown(&site_title, &written),
+        &site_title,
+        &index_options,
+    )
+    .map_err(|e| SiteExportError::OutputUnwritable(format!("{e:?}")))?;
     write_atomically(&index, html.as_bytes())
         .map_err(|e| SiteExportError::OutputUnwritable(e.to_string()))?;
     report.index = index;

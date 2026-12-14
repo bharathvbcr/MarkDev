@@ -887,6 +887,47 @@ struct ExportContext {
     extensions: SyntaxExtensions,
 }
 
+/// Checks whether `vault_root` directly contains a `.obsidian` directory,
+/// honoring [`FileAccess`] confinement and never walking parent directories
+/// above `vault_root`.
+///
+/// Under [`FileAccess::None`] this always returns `false`. Under
+/// [`FileAccess::Vault`] both `vault_root` and `vault_root/.obsidian` are
+/// canonicalized and the `.obsidian` directory must remain inside the
+/// canonical `vault_root`.
+pub fn detect_obsidian_vault_root(vault_root: &Path, access: FileAccess) -> bool {
+    match access {
+        FileAccess::None => false,
+        FileAccess::Vault => {
+            let Ok(canon_root) = fs::canonicalize(vault_root) else {
+                return false;
+            };
+            detect_obsidian_vault(Some(vault_root), access, Some(&canon_root))
+        }
+        FileAccess::Unrestricted => detect_obsidian_vault(Some(vault_root), access, None),
+    }
+}
+
+/// Resolves a [`DialectPolicy`] into concrete [`SyntaxExtensions`] using the
+/// bounded `.obsidian` vault detection rules without walking above
+/// `vault_root`.
+pub fn resolve_dialect_policy(
+    policy: DialectPolicy,
+    vault_root: Option<&Path>,
+    access: FileAccess,
+) -> SyntaxExtensions {
+    match policy {
+        DialectPolicy::Explicit(ext) => ext,
+        DialectPolicy::AutoDetectVault => {
+            if vault_root.is_some_and(|root| detect_obsidian_vault_root(root, access)) {
+                SyntaxExtensions::obsidian_vault()
+            } else {
+                SyntaxExtensions::strict_gfm()
+            }
+        }
+    }
+}
+
 /// Checks whether the explicitly configured `vault_root` directly contains a
 /// `.obsidian` directory without climbing parent directories.
 fn detect_obsidian_vault(

@@ -29,12 +29,13 @@ use crate::highlight::{
     MAX_HIGHLIGHT_LANGUAGE_BYTES,
 };
 use crate::html::{
-    classify_url, render_document, render_document_with_options, sanitize_svg_checked,
-    ExportOptions, FileAccess, LinkBase, UrlPolicyClass, MAX_SVG_BYTES, MAX_URL_BYTES,
+    classify_url, detect_obsidian_vault_root, render_document_with_options, sanitize_svg_checked,
+    DialectPolicy, ExportOptions, FileAccess, LinkBase, UrlPolicyClass, MAX_SVG_BYTES,
+    MAX_URL_BYTES,
 };
 use crate::md::{
-    parse_checked, BlockDescriptor, Document, ParseResult, Reparse, StyleSpan, SyntaxMarker,
-    MAX_DOCUMENT_BYTES,
+    parse_checked_with_extensions, BlockDescriptor, Document, ParseResult, Reparse, StyleSpan,
+    SyntaxExtensions, SyntaxMarker, MAX_DOCUMENT_BYTES,
 };
 use crate::vault::{Vault, DEFAULT_MAX_NOTE_BYTES};
 
@@ -51,6 +52,180 @@ pub const VAULT_UPDATE_UNCHANGED: u8 = 1;
 /// `md_vault_update` changed the index.
 pub const VAULT_UPDATE_CHANGED: u8 = 2;
 
+/// `dialect_mode`: always use the explicit `extensions` bitflags.
+pub const DIALECT_MODE_EXPLICIT: u8 = 0;
+/// `dialect_mode`: enable Obsidian extensions only when `vault` directly
+/// contains a `.obsidian` directory (bounded, never walking above `vault`);
+/// otherwise fall back to strict GFM.
+pub const DIALECT_MODE_AUTO_DETECT_VAULT: u8 = 1;
+
+/// `file_access`: read any local file the note names.
+pub const FILE_ACCESS_UNRESTRICTED: u8 = 0;
+/// `file_access`: read only regular files inside canonical `vault`.
+pub const FILE_ACCESS_VAULT: u8 = 1;
+/// `file_access`: never read local files.
+pub const FILE_ACCESS_NONE: u8 = 2;
+
+/// `extensions` preset: portable CommonMark + GFM with zero Obsidian rewrites.
+pub const SYNTAX_EXT_STRICT_GFM: u16 = 0;
+/// `extensions` flag: `[[wikilink]]`, `[[note|alias]]`, and `![[embed]]`.
+pub const SYNTAX_EXT_WIKILINKS: u16 = 1 << 0;
+/// `extensions` flag: Obsidian `%%comment%%` spans.
+pub const SYNTAX_EXT_COMMENTS: u16 = 1 << 1;
+/// `extensions` flag: trailing `^block-id` anchors.
+pub const SYNTAX_EXT_BLOCK_IDS: u16 = 1 << 2;
+/// `extensions` flag: inline `^[footnote]` spans.
+pub const SYNTAX_EXT_INLINE_FOOTNOTES: u16 = 1 << 3;
+/// `extensions` flag: inline `#tag` pills.
+pub const SYNTAX_EXT_TAGS: u16 = 1 << 4;
+/// `extensions` flag: `==highlight==` spans.
+pub const SYNTAX_EXT_HIGHLIGHTS: u16 = 1 << 5;
+/// `extensions` flag: non-standard task statuses such as `- [/]`.
+pub const SYNTAX_EXT_CUSTOM_TASKS: u16 = 1 << 6;
+/// `extensions` flag: Obsidian image display size suffixes (`|300`).
+pub const SYNTAX_EXT_IMAGE_SIZE_SYNTAX: u16 = 1 << 7;
+/// `extensions` flag: extended Obsidian callout types, titles, and folding.
+pub const SYNTAX_EXT_OBSIDIAN_CALLOUTS: u16 = 1 << 8;
+/// `extensions` preset: all Obsidian vault syntax extensions enabled.
+pub const SYNTAX_EXT_OBSIDIAN_VAULT: u16 = 0x01FF;
+
+const _: () = {
+    assert!(SYNTAX_EXT_STRICT_GFM == SyntaxExtensions::strict_gfm().bits());
+    assert!(SYNTAX_EXT_WIKILINKS == SyntaxExtensions::WIKILINKS.bits());
+    assert!(SYNTAX_EXT_COMMENTS == SyntaxExtensions::COMMENTS.bits());
+    assert!(SYNTAX_EXT_BLOCK_IDS == SyntaxExtensions::BLOCK_IDS.bits());
+    assert!(SYNTAX_EXT_INLINE_FOOTNOTES == SyntaxExtensions::INLINE_FOOTNOTES.bits());
+    assert!(SYNTAX_EXT_TAGS == SyntaxExtensions::TAGS.bits());
+    assert!(SYNTAX_EXT_HIGHLIGHTS == SyntaxExtensions::HIGHLIGHTS.bits());
+    assert!(SYNTAX_EXT_CUSTOM_TASKS == SyntaxExtensions::CUSTOM_TASKS.bits());
+    assert!(SYNTAX_EXT_IMAGE_SIZE_SYNTAX == SyntaxExtensions::IMAGE_SIZE_SYNTAX.bits());
+    assert!(SYNTAX_EXT_OBSIDIAN_CALLOUTS == SyntaxExtensions::OBSIDIAN_CALLOUTS.bits());
+    assert!(SYNTAX_EXT_OBSIDIAN_VAULT == SyntaxExtensions::obsidian_vault().bits());
+};
+
+/// Options for [`md_parse`] and [`md_document_new`].
+///
+/// Passing a null pointer selects canonical defaults
+/// (`extensions = SYNTAX_EXT_OBSIDIAN_VAULT`, `_reserved = 0`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParseOptions {
+    /// Bitmask of `SYNTAX_EXT_*` flags. Unknown high bits are rejected.
+    pub extensions: u16,
+    /// Reserved padding; must be 0.
+    pub _reserved: u16,
+}
+
+/// Options for [`md_html_render`].
+///
+/// Passing a null pointer selects canonical defaults: no `base`/`vault`/`output`,
+/// `extensions = SYNTAX_EXT_OBSIDIAN_VAULT`, `dialect_mode = DIALECT_MODE_EXPLICIT`,
+/// `file_access = FILE_ACCESS_UNRESTRICTED`, `file_urls = false`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct HTMLRenderOptions {
+    /// UTF-8 path of the note's folder (optional; null + 0 means none).
+    pub base: *const u8,
+    pub base_len: usize,
+    /// UTF-8 path of the vault root (optional; null + 0 means none).
+    pub vault: *const u8,
+    pub vault_len: usize,
+    /// UTF-8 path of the output folder for relative links (optional; null + 0 means none).
+    pub output: *const u8,
+    pub output_len: usize,
+    /// Bitmask of `SYNTAX_EXT_*` flags (used when `dialect_mode == DIALECT_MODE_EXPLICIT`).
+    /// Unknown high bits are rejected.
+    pub extensions: u16,
+    /// `DIALECT_MODE_EXPLICIT` (0) or `DIALECT_MODE_AUTO_DETECT_VAULT` (1).
+    pub dialect_mode: u8,
+    /// `FILE_ACCESS_UNRESTRICTED` (0), `FILE_ACCESS_VAULT` (1), or `FILE_ACCESS_NONE` (2).
+    pub file_access: u8,
+    /// Emit `file://` URLs for unembedded local links.
+    pub file_urls: bool,
+    /// Reserved padding; must be all zeros.
+    pub _reserved: [u8; 3],
+}
+
+/// Options for [`md_site_export`].
+///
+/// Passing a null pointer selects canonical defaults
+/// (`dialect_mode = DIALECT_MODE_AUTO_DETECT_VAULT`, `extensions = 0`, `_reserved = 0`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SiteExportOptions {
+    /// Bitmask of `SYNTAX_EXT_*` flags (used when `dialect_mode == DIALECT_MODE_EXPLICIT`).
+    /// Unknown high bits are rejected.
+    pub extensions: u16,
+    /// `DIALECT_MODE_EXPLICIT` (0) or `DIALECT_MODE_AUTO_DETECT_VAULT` (1).
+    pub dialect_mode: u8,
+    /// Reserved padding; must be 0.
+    pub _reserved: u8,
+}
+
+fn decode_extensions(bits: u16) -> Option<SyntaxExtensions> {
+    if (bits & !SYNTAX_EXT_OBSIDIAN_VAULT) != 0 {
+        return None;
+    }
+    Some(SyntaxExtensions::from_bits_truncate(bits))
+}
+
+fn decode_dialect_policy(dialect_mode: u8, extensions: u16) -> Option<DialectPolicy> {
+    let ext = decode_extensions(extensions)?;
+    match dialect_mode {
+        DIALECT_MODE_EXPLICIT => Some(DialectPolicy::Explicit(ext)),
+        DIALECT_MODE_AUTO_DETECT_VAULT => Some(DialectPolicy::AutoDetectVault),
+        _ => None,
+    }
+}
+
+fn decode_file_access(file_access: u8) -> Option<FileAccess> {
+    match file_access {
+        FILE_ACCESS_UNRESTRICTED => Some(FileAccess::Unrestricted),
+        FILE_ACCESS_VAULT => Some(FileAccess::Vault),
+        FILE_ACCESS_NONE => Some(FileAccess::None),
+        _ => None,
+    }
+}
+
+unsafe fn decode_parse_options(options: *const ParseOptions) -> Option<SyntaxExtensions> {
+    let Some(opts) = options.as_ref() else {
+        return Some(SyntaxExtensions::obsidian_vault());
+    };
+    if opts._reserved != 0 {
+        return None;
+    }
+    decode_extensions(opts.extensions)
+}
+
+/// Checks whether `vault` directly contains a `.obsidian` directory under the
+/// given `FILE_ACCESS_*` mode, without ever walking parent directories above
+/// `vault`.
+///
+/// Returns `false` for null/empty/invalid UTF-8 paths, embedded NUL bytes, or
+/// unknown `file_access` values.
+///
+/// # Safety
+///
+/// A non-null `vault` must point to at least `vault_len` readable bytes. Null
+/// is accepted only when `vault_len` is zero.
+#[no_mangle]
+pub unsafe extern "C" fn md_detect_obsidian_vault(
+    vault: *const u8,
+    vault_len: usize,
+    file_access: u8,
+) -> bool {
+    let Some(access) = decode_file_access(file_access) else {
+        return false;
+    };
+    let Some(vault) = read_utf8(vault, vault_len) else {
+        return false;
+    };
+    if vault.is_empty() || vault.contains('\0') {
+        return false;
+    }
+    detect_obsidian_vault_root(Path::new(vault), access)
+}
+
 /// Opaque handle owning one document's parse result.
 pub struct ParseHandle {
     result: ParseResult,
@@ -58,7 +233,9 @@ pub struct ParseHandle {
 
 /// Parses UTF-8 Markdown into a handle.
 ///
-/// Returns null for invalid UTF-8, an oversized/refused parse, or a null
+/// `options` may be null for canonical defaults (`SYNTAX_EXT_OBSIDIAN_VAULT`).
+/// Returns null for invalid UTF-8, an oversized/refused parse, malformed
+/// options (non-zero reserved padding or unknown extension bits), or a null
 /// pointer paired with a nonzero length. Null plus zero is the canonical empty
 /// document. The caller keeps ownership of `bytes`; it is not retained past
 /// this call.
@@ -66,13 +243,21 @@ pub struct ParseHandle {
 /// # Safety
 ///
 /// A non-null `bytes` must point to at least `len` readable bytes. Null is
-/// accepted only when `len` is zero.
+/// accepted only when `len` is zero. A non-null `options` must point to a
+/// valid [`ParseOptions`].
 #[no_mangle]
-pub unsafe extern "C" fn md_parse(bytes: *const u8, len: usize) -> *mut ParseHandle {
+pub unsafe extern "C" fn md_parse(
+    bytes: *const u8,
+    len: usize,
+    options: *const ParseOptions,
+) -> *mut ParseHandle {
+    let Some(extensions) = decode_parse_options(options) else {
+        return ptr::null_mut();
+    };
     let Some(source) = read_bounded_bytes(bytes, len, MAX_DOCUMENT_BYTES) else {
         return ptr::null_mut();
     };
-    let Ok(result) = parse_checked(source) else {
+    let Ok(result) = parse_checked_with_extensions(source, extensions) else {
         return ptr::null_mut();
     };
     Box::into_raw(Box::new(ParseHandle { result }))
@@ -202,7 +387,7 @@ pub unsafe extern "C" fn md_string_count(handle: *const ParseHandle) -> usize {
 /// launch instead of silently misreading struct layouts.
 #[no_mangle]
 pub extern "C" fn md_abi_version() -> u32 {
-    3
+    4
 }
 
 // ---------------------------------------------------------------------------
@@ -217,18 +402,26 @@ pub struct HTMLHandle {
 
 /// Renders Markdown and a title into a complete, inert HTML document.
 ///
-/// Returns null for invalid UTF-8, an invalid pointer/length pair, or a source
-/// that exceeds the renderer's bounds.
+/// `options` may be null for canonical defaults (no `base`/`vault`/`output`,
+/// `file_urls = false`, `DIALECT_MODE_EXPLICIT` with
+/// `SYNTAX_EXT_OBSIDIAN_VAULT`, `FILE_ACCESS_UNRESTRICTED`).
+///
+/// Returns null for invalid UTF-8, an invalid pointer/length pair, embedded NUL
+/// bytes in path options, malformed options (non-zero reserved bytes, unknown
+/// `dialect_mode`, unknown `file_access`, or unknown `extensions` bits), or a
+/// source that exceeds the renderer's bounds.
 ///
 /// # Safety
 ///
-/// Non-null pointers must each address at least their corresponding length.
+/// Non-null pointers must each address at least their corresponding length. A
+/// non-null `options` must point to a valid [`HTMLRenderOptions`].
 #[no_mangle]
 pub unsafe extern "C" fn md_html_render(
     source: *const u8,
     source_len: usize,
     title: *const u8,
     title_len: usize,
+    options: *const HTMLRenderOptions,
 ) -> *mut HTMLHandle {
     let Some(source) = read_utf8(source, source_len) else {
         return ptr::null_mut();
@@ -236,84 +429,51 @@ pub unsafe extern "C" fn md_html_render(
     let Some(title) = read_utf8(title, title_len) else {
         return ptr::null_mut();
     };
-    let Ok(html) = render_document(source, title) else {
-        return ptr::null_mut();
-    };
-    Box::into_raw(Box::new(HTMLHandle {
-        bytes: html.into_bytes().into_boxed_slice(),
-    }))
-}
 
-/// Renders like `md_html_render`, with the note's folder and vault known.
-///
-/// `base` is the UTF-8 path of the folder the note lives in: relative image
-/// destinations resolve against it, local pictures are copied into the
-/// document as `data:` URIs, and `![[note]]` embeds are transcluded.
-/// `vault` is the UTF-8 path of the vault root, which bounds the by-name
-/// search Obsidian-style `![[picture.png]]` and `![[Note]]` rely on. Either
-/// may be empty: an empty `base` renders exactly like `md_html_render`, and
-/// an empty `vault` falls back to the nearest `.obsidian`/`.git` folder.
-///
-/// Local files the page links to without embedding (other notes, audio,
-/// video, PDFs) are addressed from `output`, the folder the page will be
-/// written to, or from the note's folder when `output` is empty. When
-/// `file_urls` is true they are absolute `file://` URLs instead, for a page
-/// in a temporary location.
-///
-/// # Safety
-///
-/// Non-null pointers must each address at least their corresponding length.
-#[no_mangle]
-pub unsafe extern "C" fn md_html_render_with_base(
-    source: *const u8,
-    source_len: usize,
-    title: *const u8,
-    title_len: usize,
-    base: *const u8,
-    base_len: usize,
-    vault: *const u8,
-    vault_len: usize,
-    output: *const u8,
-    output_len: usize,
-    file_urls: bool,
-) -> *mut HTMLHandle {
-    let Some(source) = read_utf8(source, source_len) else {
-        return ptr::null_mut();
-    };
-    let Some(title) = read_utf8(title, title_len) else {
-        return ptr::null_mut();
-    };
-    let Some(base) = read_utf8(base, base_len) else {
-        return ptr::null_mut();
-    };
-    let Some(vault) = read_utf8(vault, vault_len) else {
-        return ptr::null_mut();
-    };
-    let Some(output) = read_utf8(output, output_len) else {
-        return ptr::null_mut();
-    };
-    if base.contains('\0') || vault.contains('\0') || output.contains('\0') {
-        return ptr::null_mut();
-    }
-    let link_base = if file_urls {
-        LinkBase::FileUrl
-    } else if output.is_empty() {
-        LinkBase::NoteFolder
+    let export_options = if let Some(opts) = options.as_ref() {
+        if opts._reserved != [0, 0, 0] {
+            return ptr::null_mut();
+        }
+        let Some(dialect_policy) = decode_dialect_policy(opts.dialect_mode, opts.extensions) else {
+            return ptr::null_mut();
+        };
+        let Some(file_access) = decode_file_access(opts.file_access) else {
+            return ptr::null_mut();
+        };
+        let Some(base) = read_utf8(opts.base, opts.base_len) else {
+            return ptr::null_mut();
+        };
+        let Some(vault) = read_utf8(opts.vault, opts.vault_len) else {
+            return ptr::null_mut();
+        };
+        let Some(output) = read_utf8(opts.output, opts.output_len) else {
+            return ptr::null_mut();
+        };
+        if base.contains('\0') || vault.contains('\0') || output.contains('\0') {
+            return ptr::null_mut();
+        }
+        let link_base = if opts.file_urls {
+            LinkBase::FileUrl
+        } else if output.is_empty() {
+            LinkBase::NoteFolder
+        } else {
+            LinkBase::Directory(Path::new(output))
+        };
+        ExportOptions {
+            asset_base: (!base.is_empty()).then(|| Path::new(base)),
+            vault_root: (!vault.is_empty()).then(|| Path::new(vault)),
+            link_base,
+            site: None,
+            file_access,
+            remote_media: false,
+            max_embedded_bytes: None,
+            dialect_policy,
+        }
     } else {
-        LinkBase::Directory(Path::new(output))
+        ExportOptions::default()
     };
-    let options = ExportOptions {
-        asset_base: (!base.is_empty()).then(|| Path::new(base)),
-        vault_root: (!vault.is_empty() && !base.is_empty()).then(|| Path::new(vault)),
-        link_base,
-        site: None,
-        // The user's own vault, exported by the user: today's behaviour.
-        file_access: FileAccess::Unrestricted,
-        remote_media: false,
-        max_embedded_bytes: None,
-        ..Default::default()
-    };
-    let Ok(html) = render_document_with_options(source, title, &options) else {
+
+    let Ok(html) = render_document_with_options(source, title, &export_options) else {
         return ptr::null_mut();
     };
     Box::into_raw(Box::new(HTMLHandle {
@@ -323,20 +483,40 @@ pub unsafe extern "C" fn md_html_render_with_base(
 
 /// Exports every note under `vault` as a linked static site in `output`.
 ///
+/// `options` may be null for canonical defaults
+/// (`DIALECT_MODE_AUTO_DETECT_VAULT`, which enables Obsidian extensions only
+/// when `vault` directly contains `.obsidian` and falls back to strict GFM
+/// otherwise).
+///
 /// Returns UTF-8 JSON, read with `md_html_bytes` and released with
 /// `md_html_free`: on success `{"pages", "skipped", "index", "truncated"}`,
-/// on failure `{"error": "…"}`. Returns null only for invalid arguments.
+/// on failure `{"error": "…"}`. Returns null only for invalid arguments or
+/// malformed options.
 ///
 /// # Safety
 ///
-/// Non-null pointers must each address at least their corresponding length.
+/// Non-null pointers must each address at least their corresponding length. A
+/// non-null `options` must point to a valid [`SiteExportOptions`].
 #[no_mangle]
 pub unsafe extern "C" fn md_site_export(
     vault: *const u8,
     vault_len: usize,
     output: *const u8,
     output_len: usize,
+    options: *const SiteExportOptions,
 ) -> *mut HTMLHandle {
+    let site_options = if let Some(opts) = options.as_ref() {
+        if opts._reserved != 0 {
+            return ptr::null_mut();
+        }
+        let Some(dialect_policy) = decode_dialect_policy(opts.dialect_mode, opts.extensions) else {
+            return ptr::null_mut();
+        };
+        crate::site::SiteExportOptions { dialect_policy }
+    } else {
+        crate::site::SiteExportOptions::default()
+    };
+
     let Some(vault) = read_utf8(vault, vault_len) else {
         return ptr::null_mut();
     };
@@ -346,7 +526,7 @@ pub unsafe extern "C" fn md_site_export(
     if vault.is_empty() || output.is_empty() || vault.contains('\0') || output.contains('\0') {
         return ptr::null_mut();
     }
-    let json = match crate::site::export_site(Path::new(vault), Path::new(output)) {
+    let json = match crate::site::export_site(Path::new(vault), Path::new(output), &site_options) {
         Ok(report) => serde_json::to_string(&report),
         Err(error) => {
             let message = match error {
@@ -393,7 +573,7 @@ pub unsafe extern "C" fn md_html_bytes(handle: *const HTMLHandle, count: *mut us
 ///
 /// # Safety
 ///
-/// `handle` must come from `md_html_render` or `md_html_render_with_base`
+/// `handle` must come from `md_html_render` or `md_site_export`
 /// and must not be freed twice.
 #[no_mangle]
 pub unsafe extern "C" fn md_html_free(handle: *mut HTMLHandle) {
@@ -565,20 +745,31 @@ pub struct DocumentHandle {
     document: Document,
 }
 
-/// Creates a document from UTF-8 bytes. Returns null for invalid UTF-8, a
-/// refused/oversized parse, or a null pointer paired with a nonzero length.
-/// Null plus zero creates an empty document.
+/// Creates a document from UTF-8 bytes.
+///
+/// `options` may be null for canonical defaults (`SYNTAX_EXT_OBSIDIAN_VAULT`).
+/// Returns null for invalid UTF-8, a refused/oversized parse, malformed options
+/// (non-zero reserved padding or unknown extension bits), or a null pointer
+/// paired with a nonzero length. Null plus zero creates an empty document.
 ///
 /// # Safety
 ///
 /// A non-null `bytes` must point to at least `len` readable bytes. Null is
-/// accepted only when `len` is zero.
+/// accepted only when `len` is zero. A non-null `options` must point to a
+/// valid [`ParseOptions`].
 #[no_mangle]
-pub unsafe extern "C" fn md_document_new(bytes: *const u8, len: usize) -> *mut DocumentHandle {
+pub unsafe extern "C" fn md_document_new(
+    bytes: *const u8,
+    len: usize,
+    options: *const ParseOptions,
+) -> *mut DocumentHandle {
+    let Some(extensions) = decode_parse_options(options) else {
+        return ptr::null_mut();
+    };
     let Some(text) = read_bounded_bytes(bytes, len, MAX_DOCUMENT_BYTES) else {
         return ptr::null_mut();
     };
-    let Ok(document) = Document::try_from_str(text) else {
+    let Ok(document) = Document::try_from_str_with_extensions(text, extensions) else {
         return ptr::null_mut();
     };
     Box::into_raw(Box::new(DocumentHandle { document }))
@@ -1377,7 +1568,7 @@ mod tests {
     #[test]
     fn parse_and_free_round_trips() {
         let src = "# Title\n\n**bold** and `code`";
-        let handle = unsafe { md_parse(src.as_ptr(), src.len()) };
+        let handle = unsafe { md_parse(src.as_ptr(), src.len(), ptr::null()) };
         assert!(!handle.is_null());
 
         let mut count = 0usize;
@@ -1399,7 +1590,7 @@ mod tests {
     #[test]
     fn interned_strings_are_readable() {
         let src = "```swift\nlet x = 1\n```";
-        let handle = unsafe { md_parse(src.as_ptr(), src.len()) };
+        let handle = unsafe { md_parse(src.as_ptr(), src.len(), ptr::null()) };
         assert_eq!(unsafe { md_string_count(handle) }, 1);
         let mut length = 0usize;
         assert_eq!(
@@ -1414,16 +1605,16 @@ mod tests {
     #[test]
     fn invalid_utf8_returns_null_rather_than_panicking() {
         let bad = [0xffu8, 0xfe, 0xfd];
-        let handle = unsafe { md_parse(bad.as_ptr(), bad.len()) };
+        let handle = unsafe { md_parse(bad.as_ptr(), bad.len(), ptr::null()) };
         assert!(handle.is_null());
     }
 
     #[test]
     fn null_inputs_are_handled() {
-        let empty = unsafe { md_parse(ptr::null(), 0) };
+        let empty = unsafe { md_parse(ptr::null(), 0, ptr::null()) };
         assert!(!empty.is_null());
         unsafe { md_free(empty) };
-        assert!(unsafe { md_parse(ptr::null(), 1) }.is_null());
+        assert!(unsafe { md_parse(ptr::null(), 1, ptr::null()) }.is_null());
         let mut count = 7usize;
         assert!(unsafe { md_spans(ptr::null(), &mut count) }.is_null());
         assert_eq!(count, 0, "count must be zeroed when the handle is null");
@@ -1437,7 +1628,7 @@ mod tests {
 
     #[test]
     fn empty_document_is_valid() {
-        let handle = unsafe { md_parse("".as_ptr(), 0) };
+        let handle = unsafe { md_parse("".as_ptr(), 0, ptr::null()) };
         assert!(!handle.is_null());
         let mut count = 9usize;
         unsafe { md_spans(handle, &mut count) };
@@ -1447,15 +1638,22 @@ mod tests {
 
     #[test]
     fn abi_version_is_stable() {
-        assert_eq!(md_abi_version(), 3);
+        assert_eq!(md_abi_version(), 4);
     }
 
     #[test]
     fn html_bytes_require_a_writable_count_and_zero_it_for_a_null_handle() {
         let source = b"body";
         let title = b"title";
-        let handle =
-            unsafe { md_html_render(source.as_ptr(), source.len(), title.as_ptr(), title.len()) };
+        let handle = unsafe {
+            md_html_render(
+                source.as_ptr(),
+                source.len(),
+                title.as_ptr(),
+                title.len(),
+                ptr::null(),
+            )
+        };
         assert!(!handle.is_null());
         assert!(unsafe { md_html_bytes(handle, ptr::null_mut()) }.is_null());
 
@@ -1465,12 +1663,178 @@ mod tests {
         unsafe { md_html_free(handle) };
     }
 
+    #[test]
+    fn options_structs_validate_reserved_padding_modes_and_extension_bits() {
+        let probe = "%%comment%% ==hi== #tag [[Link]]";
+
+        // Strict GFM parse options suppress Obsidian spans.
+        let strict_parse = ParseOptions {
+            extensions: SYNTAX_EXT_STRICT_GFM,
+            _reserved: 0,
+        };
+        let handle = unsafe { md_parse(probe.as_ptr(), probe.len(), &strict_parse) };
+        assert!(!handle.is_null());
+        let mut span_count = 0usize;
+        unsafe { md_spans(handle, &mut span_count) };
+        assert_eq!(span_count, 0, "strict GFM should emit zero Obsidian spans");
+        unsafe { md_free(handle) };
+
+        // Malformed ParseOptions: non-zero reserved padding or unknown extension bits.
+        let bad_reserved = ParseOptions {
+            extensions: SYNTAX_EXT_STRICT_GFM,
+            _reserved: 1,
+        };
+        assert!(unsafe { md_parse(probe.as_ptr(), probe.len(), &bad_reserved) }.is_null());
+        assert!(unsafe { md_document_new(probe.as_ptr(), probe.len(), &bad_reserved) }.is_null());
+
+        let bad_bits = ParseOptions {
+            extensions: 1 << 15,
+            _reserved: 0,
+        };
+        assert!(unsafe { md_parse(probe.as_ptr(), probe.len(), &bad_bits) }.is_null());
+        assert!(unsafe { md_document_new(probe.as_ptr(), probe.len(), &bad_bits) }.is_null());
+
+        // Malformed HTMLRenderOptions: reserved padding, dialect_mode, file_access, extension bits.
+        let valid_html_opts = HTMLRenderOptions {
+            base: ptr::null(),
+            base_len: 0,
+            vault: ptr::null(),
+            vault_len: 0,
+            output: ptr::null(),
+            output_len: 0,
+            extensions: SYNTAX_EXT_STRICT_GFM,
+            dialect_mode: DIALECT_MODE_EXPLICIT,
+            file_access: FILE_ACCESS_NONE,
+            file_urls: false,
+            _reserved: [0, 0, 0],
+        };
+        let ok = unsafe {
+            md_html_render(
+                probe.as_ptr(),
+                probe.len(),
+                b"t".as_ptr(),
+                1,
+                &valid_html_opts,
+            )
+        };
+        assert!(!ok.is_null());
+        unsafe { md_html_free(ok) };
+
+        let bad_html_reserved = HTMLRenderOptions {
+            _reserved: [0, 1, 0],
+            ..valid_html_opts
+        };
+        assert!(unsafe {
+            md_html_render(
+                probe.as_ptr(),
+                probe.len(),
+                b"t".as_ptr(),
+                1,
+                &bad_html_reserved,
+            )
+        }
+        .is_null());
+
+        let bad_html_dialect = HTMLRenderOptions {
+            dialect_mode: 99,
+            ..valid_html_opts
+        };
+        assert!(unsafe {
+            md_html_render(
+                probe.as_ptr(),
+                probe.len(),
+                b"t".as_ptr(),
+                1,
+                &bad_html_dialect,
+            )
+        }
+        .is_null());
+
+        let bad_html_access = HTMLRenderOptions {
+            file_access: 99,
+            ..valid_html_opts
+        };
+        assert!(unsafe {
+            md_html_render(
+                probe.as_ptr(),
+                probe.len(),
+                b"t".as_ptr(),
+                1,
+                &bad_html_access,
+            )
+        }
+        .is_null());
+
+        let bad_html_bits = HTMLRenderOptions {
+            extensions: 1 << 12,
+            ..valid_html_opts
+        };
+        assert!(unsafe {
+            md_html_render(
+                probe.as_ptr(),
+                probe.len(),
+                b"t".as_ptr(),
+                1,
+                &bad_html_bits,
+            )
+        }
+        .is_null());
+
+        // Malformed SiteExportOptions.
+        let bad_site_reserved = SiteExportOptions {
+            extensions: 0,
+            dialect_mode: DIALECT_MODE_AUTO_DETECT_VAULT,
+            _reserved: 1,
+        };
+        assert!(unsafe {
+            md_site_export(
+                b"/tmp/v".as_ptr(),
+                6,
+                b"/tmp/o".as_ptr(),
+                6,
+                &bad_site_reserved,
+            )
+        }
+        .is_null());
+
+        let bad_site_dialect = SiteExportOptions {
+            extensions: 0,
+            dialect_mode: 42,
+            _reserved: 0,
+        };
+        assert!(unsafe {
+            md_site_export(
+                b"/tmp/v".as_ptr(),
+                6,
+                b"/tmp/o".as_ptr(),
+                6,
+                &bad_site_dialect,
+            )
+        }
+        .is_null());
+
+        let bad_site_bits = SiteExportOptions {
+            extensions: 1 << 10,
+            dialect_mode: DIALECT_MODE_EXPLICIT,
+            _reserved: 0,
+        };
+        assert!(unsafe {
+            md_site_export(b"/tmp/v".as_ptr(), 6, b"/tmp/o".as_ptr(), 6, &bad_site_bits)
+        }
+        .is_null());
+
+        // md_detect_obsidian_vault rejects bad arguments safely.
+        assert!(!unsafe { md_detect_obsidian_vault(ptr::null(), 0, FILE_ACCESS_UNRESTRICTED) });
+        assert!(!unsafe { md_detect_obsidian_vault(ptr::null(), 4, FILE_ACCESS_UNRESTRICTED) });
+        assert!(!unsafe { md_detect_obsidian_vault(b"/tmp".as_ptr(), 4, 99) });
+    }
+
     // --- incremental document ---
 
     #[test]
     fn document_round_trips_and_reports_length() {
         let src = "para one here\n\nplain prose paragraph\n";
-        let handle = unsafe { md_document_new(src.as_ptr(), src.len()) };
+        let handle = unsafe { md_document_new(src.as_ptr(), src.len(), ptr::null()) };
         assert!(!handle.is_null());
         assert_eq!(
             unsafe { md_document_len_utf16(handle) },
@@ -1487,7 +1851,7 @@ mod tests {
     #[test]
     fn document_edit_updates_length_and_reports_its_path() {
         let src = "para one here\n\nplain prose paragraph\n";
-        let handle = unsafe { md_document_new(src.as_ptr(), src.len()) };
+        let handle = unsafe { md_document_new(src.as_ptr(), src.len(), ptr::null()) };
 
         // Mid-word in plain prose: the shift-only path.
         let at = src.find("prose").expect("anchor") as u32 + 2;
@@ -1505,7 +1869,7 @@ mod tests {
     #[test]
     fn document_structural_edit_takes_the_full_path() {
         let src = "para one here\n\nplain prose paragraph\n";
-        let handle = unsafe { md_document_new(src.as_ptr(), src.len()) };
+        let handle = unsafe { md_document_new(src.as_ptr(), src.len(), ptr::null()) };
         let fence = "```\n";
         let at = src.find("plain").expect("anchor") as u32;
         let shifted = unsafe { md_document_replace(handle, at, at, fence.as_ptr(), fence.len()) };
@@ -1517,7 +1881,7 @@ mod tests {
     fn document_handles_null_and_invalid_input() {
         // A null pointer with zero length is an empty document, not an
         // error: an empty file is a perfectly good Markdown document.
-        let empty = unsafe { md_document_new(ptr::null(), 0) };
+        let empty = unsafe { md_document_new(ptr::null(), 0, ptr::null()) };
         assert!(!empty.is_null());
         assert_eq!(unsafe { md_document_len_utf16(empty) }, 0);
         unsafe { md_document_free(empty) };
@@ -1831,7 +2195,7 @@ mod tests {
     fn document_utf16_offsets_land_on_the_right_bytes() {
         // The conversion Swift depends on: an emoji must not shift the edit.
         let src = "intro line here\n\nplain prose paragraph\n";
-        let handle = unsafe { md_document_new(src.as_ptr(), src.len()) };
+        let handle = unsafe { md_document_new(src.as_ptr(), src.len(), ptr::null()) };
         let at = src.find("prose").expect("anchor") as u32;
         let word = "Z";
         unsafe { md_document_replace(handle, at, at + 5, word.as_ptr(), word.len()) };
