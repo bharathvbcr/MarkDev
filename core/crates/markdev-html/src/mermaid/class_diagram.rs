@@ -1,48 +1,25 @@
-//! Pure-Rust Mermaid Class Diagram (`classDiagram`) parser and layered SVG layout.
+//! Pure-Rust Mermaid Class Diagram (`classDiagram`) IR parser and layered SVG layout.
+//!
+//! Supports UML relationships (inheritance, realization, composition,
+//! aggregation, association, dependency, links), generic type parameters
+//! (`List~String~`, `Map~K, V~`), quoted endpoint cardinalities (`"1"`, `"0..*"`),
+//! stereotypes (`<<interface>>`), and `direction` directives.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use super::frontend::{preprocess, strip_prefix_ci};
+use super::ir::{ClassDef, ClassDiagramIr, ClassDirection, ClassRelKind, ClassRelation};
 use super::svg::{clean_label, estimate_text_width, fmt_num, SvgBuilder};
 use super::{MermaidError, MAX_EDGES, MAX_NODES};
 
-#[derive(Clone, Debug)]
-struct ClassBox {
-    name: String,
-    annotation: Option<String>,
-    fields: Vec<String>,
-    methods: Vec<String>,
+pub fn parse(source: &str) -> Result<ClassDiagramIr, MermaidError> {
+    let pre = preprocess(source)?;
+    parse_lines(&pre.lines)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RelKind {
-    Inheritance,
-    Realization,
-    Composition,
-    Aggregation,
-    Association,
-    Dependency,
-    Link,
-}
-
-#[derive(Clone, Debug)]
-struct ClassRel {
-    from: usize,
-    to: usize,
-    kind: RelKind,
-    dashed: bool,
-    marker_on_from: bool,
-    marker_on_to: bool,
-    label: String,
-}
-
-pub fn render(source: &str) -> Result<String, MermaidError> {
-    let mut lines = source
-        .lines()
-        .map(strip_comment)
-        .map(str::trim)
-        .filter(|l| !l.is_empty());
-
-    let header = lines
+pub(crate) fn parse_lines(lines: &[String]) -> Result<ClassDiagramIr, MermaidError> {
+    let mut iter = lines.iter().map(String::as_str);
+    let header = iter
         .next()
         .ok_or_else(|| MermaidError::Parse("empty class diagram".into()))?;
     if !header.eq_ignore_ascii_case("classDiagram")
@@ -53,12 +30,13 @@ pub fn render(source: &str) -> Result<String, MermaidError> {
         )));
     }
 
-    let mut classes: Vec<ClassBox> = Vec::new();
+    let mut direction = ClassDirection::Td;
+    let mut classes: Vec<ClassDef> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
-    let mut rels: Vec<ClassRel> = Vec::new();
+    let mut relations: Vec<ClassRelation> = Vec::new();
     let mut current_class: Option<usize> = None;
 
-    for line in lines {
+    for line in iter {
         if let Some(cls_idx) = current_class {
             if line == "}" {
                 current_class = None;
@@ -73,37 +51,57 @@ pub fn render(source: &str) -> Result<String, MermaidError> {
         }
 
         let lower = line.to_ascii_lowercase();
-        if lower.starts_with("direction ") || lower.starts_with("namespace ") || line == "}" {
+        if let Some(dir_rest) = strip_prefix_ci(line, "direction ") {
+            direction = match dir_rest
+                .trim()
+                .trim_end_matches(';')
+                .to_ascii_uppercase()
+                .as_str()
+            {
+                "TD" | "TB" => ClassDirection::Td,
+                "BT" => ClassDirection::Bt,
+                "LR" => ClassDirection::Lr,
+                "RL" => ClassDirection::Rl,
+                _ => ClassDirection::Td,
+            };
+            continue;
+        }
+        if lower.starts_with("namespace ")
+            || lower.starts_with("note ")
+            || lower.starts_with("style ")
+            || lower.starts_with("classdef ")
+            || line == "}"
+        {
             continue;
         }
 
         if let Some(rest) = strip_prefix_ci(line, "class ") {
             let trimmed = rest.trim();
             if let Some(before_brace) = trimmed.strip_suffix('{') {
-                let name = parse_class_name(before_brace)?;
-                let idx = ensure_class(&name, &mut classes, &mut index)?;
+                let (id, name, generics) = parse_class_ident(before_brace)?;
+                let idx = ensure_class(&id, &name, generics, &mut classes, &mut index)?;
                 current_class = Some(idx);
             } else {
-                let name = parse_class_name(trimmed)?;
-                ensure_class(&name, &mut classes, &mut index)?;
+                let (id, name, generics) = parse_class_ident(trimmed)?;
+                ensure_class(&id, &name, generics, &mut classes, &mut index)?;
             }
             continue;
         }
 
         if let Some(rel) = try_parse_relation(line, &mut classes, &mut index)? {
-            if rels.len() >= MAX_EDGES {
+            if relations.len() >= MAX_EDGES {
                 return Err(MermaidError::BudgetExceeded(format!(
                     "class diagram exceeds maximum of {MAX_EDGES} relationships"
                 )));
             }
-            rels.push(rel);
+            relations.push(rel);
             continue;
         }
 
         // `ClassName : +member` syntax
         if let Some((lhs, rhs)) = line.split_once(':') {
-            let name = parse_class_name(lhs)?;
-            let idx = ensure_class(&name, &mut classes, &mut index)?;
+            let (id, name, generics) = parse_class_ident(lhs)?;
+            let idx = ensure_class(&id, &name, generics, &mut classes, &mut index)?;
             let member = rhs.trim();
             if member.starts_with("<<") && member.ends_with(">>") {
                 classes[idx].annotation = Some(clean_label(member));
@@ -127,41 +125,75 @@ pub fn render(source: &str) -> Result<String, MermaidError> {
         ));
     }
 
-    Ok(draw_class_diagram(&classes, &rels))
+    Ok(ClassDiagramIr {
+        direction,
+        classes,
+        relations,
+    })
 }
 
-fn strip_comment(line: &str) -> &str {
-    match line.find("%%") {
-        Some(pos) => &line[..pos],
-        None => line,
-    }
+pub fn render(source: &str) -> Result<String, MermaidError> {
+    let ir = parse(source)?;
+    Ok(layout(&ir))
 }
 
-fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&s[prefix.len()..])
-    } else {
-        None
-    }
+pub(crate) fn render_lines(lines: &[String]) -> Result<String, MermaidError> {
+    let ir = parse_lines(lines)?;
+    Ok(layout(&ir))
 }
 
-fn parse_class_name(raw: &str) -> Result<String, MermaidError> {
+/// Parses `Name`, `Name~T~`, `Name~K, V~`, or `Name["Display"]` into
+/// `(lookup_id, display_base_name, Option<generics>)`.
+fn parse_class_ident(raw: &str) -> Result<(String, String, Option<String>), MermaidError> {
     let trimmed = raw.trim();
-    // Strip optional `["Display"]` or `~T~` generic decorations cleanly
-    let base = trimmed.split_whitespace().next().unwrap_or("");
+    // Strip optional `["Display"]` alias
+    let (core, alias) = if let (Some(l), Some(r)) = (trimmed.find('['), trimmed.rfind(']')) {
+        if r > l {
+            (trimmed[..l].trim(), Some(clean_label(&trimmed[l + 1..r])))
+        } else {
+            (trimmed, None)
+        }
+    } else {
+        (trimmed, None)
+    };
+
+    // Extract generic type parameters `Base~T~` or `Base~K, V~`
+    if let (Some(t1), Some(t2)) = (core.find('~'), core.rfind('~')) {
+        if t2 > t1 {
+            let base = clean_label(core[..t1].trim());
+            let gen = clean_label(core[t1 + 1..t2].trim());
+            if !base.is_empty() {
+                let display = alias
+                    .filter(|a| !a.is_empty())
+                    .unwrap_or_else(|| base.clone());
+                let gen_opt = if gen.is_empty() { None } else { Some(gen) };
+                return Ok((base, display, gen_opt));
+            }
+        }
+    }
+
+    let base = core.split_whitespace().next().unwrap_or("");
     let cleaned = clean_label(base);
     if cleaned.is_empty() {
         return Err(MermaidError::Parse(format!("invalid class name `{raw}`")));
     }
-    Ok(cleaned)
+    let display = alias
+        .filter(|a| !a.is_empty())
+        .unwrap_or_else(|| cleaned.clone());
+    Ok((cleaned, display, None))
 }
 
 fn ensure_class(
+    id: &str,
     name: &str,
-    classes: &mut Vec<ClassBox>,
+    generics: Option<String>,
+    classes: &mut Vec<ClassDef>,
     index: &mut HashMap<String, usize>,
 ) -> Result<usize, MermaidError> {
-    if let Some(&idx) = index.get(name) {
+    if let Some(&idx) = index.get(id) {
+        if classes[idx].generics.is_none() && generics.is_some() {
+            classes[idx].generics = generics;
+        }
         return Ok(idx);
     }
     if classes.len() >= MAX_NODES {
@@ -170,72 +202,95 @@ fn ensure_class(
         )));
     }
     let idx = classes.len();
-    classes.push(ClassBox {
+    classes.push(ClassDef {
+        id: id.to_owned(),
         name: name.to_owned(),
+        generics,
         annotation: None,
         fields: Vec::new(),
         methods: Vec::new(),
     });
-    index.insert(name.to_owned(), idx);
+    index.insert(id.to_owned(), idx);
     Ok(idx)
 }
 
-fn add_member(cls: &mut ClassBox, raw: &str) {
-    let cleaned = clean_label(raw);
-    if cleaned.is_empty() {
+fn add_member(cls: &mut ClassDef, raw: &str) {
+    let cleaned = clean_label(raw).replace('~', "<>");
+    // Convert `List~T~` in member signatures to `List<T>` cleanly.
+    let formatted = format_member_generics(&clean_label(raw));
+    let _ = cleaned;
+    if formatted.is_empty() {
         return;
     }
-    if cleaned.contains('(') {
-        cls.methods.push(cleaned);
+    if formatted.contains('(') {
+        cls.methods.push(formatted);
     } else {
-        cls.fields.push(cleaned);
+        cls.fields.push(formatted);
     }
+}
+
+fn format_member_generics(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut open = false;
+    for ch in s.chars() {
+        if ch == '~' {
+            out.push(if open { '>' } else { '<' });
+            open = !open;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn try_parse_relation(
     line: &str,
-    classes: &mut Vec<ClassBox>,
+    classes: &mut Vec<ClassDef>,
     index: &mut HashMap<String, usize>,
-) -> Result<Option<ClassRel>, MermaidError> {
+) -> Result<Option<ClassRelation>, MermaidError> {
     let (lhs, label) = match line.split_once(':') {
         Some((a, b)) => (a.trim(), clean_label(b)),
         None => (line.trim(), String::new()),
     };
 
-    // Order longest operators first.
-    let ops: &[(&str, RelKind, bool, bool, bool)] = &[
-        ("<|--", RelKind::Inheritance, false, true, false),
-        ("--|>", RelKind::Inheritance, false, false, true),
-        ("<|..", RelKind::Realization, true, true, false),
-        ("..|>", RelKind::Realization, true, false, true),
-        ("*--", RelKind::Composition, false, true, false),
-        ("--*", RelKind::Composition, false, false, true),
-        ("o--", RelKind::Aggregation, false, true, false),
-        ("--o", RelKind::Aggregation, false, false, true),
-        ("-->", RelKind::Association, false, false, true),
-        ("<--", RelKind::Association, false, true, false),
-        ("..>", RelKind::Dependency, true, false, true),
-        ("<..", RelKind::Dependency, true, true, false),
-        ("--", RelKind::Link, false, false, false),
-        ("..", RelKind::Link, true, false, false),
+    let ops: &[(&str, ClassRelKind, bool, bool, bool)] = &[
+        ("<|--", ClassRelKind::Inheritance, false, true, false),
+        ("--|>", ClassRelKind::Inheritance, false, false, true),
+        ("<|..", ClassRelKind::Realization, true, true, false),
+        ("..|>", ClassRelKind::Realization, true, false, true),
+        ("*--", ClassRelKind::Composition, false, true, false),
+        ("--*", ClassRelKind::Composition, false, false, true),
+        ("o--", ClassRelKind::Aggregation, false, true, false),
+        ("--o", ClassRelKind::Aggregation, false, false, true),
+        ("-->", ClassRelKind::Association, false, false, true),
+        ("<--", ClassRelKind::Association, false, true, false),
+        ("..>", ClassRelKind::Dependency, true, false, true),
+        ("<..", ClassRelKind::Dependency, true, true, false),
+        ("--", ClassRelKind::Link, false, false, false),
+        ("..", ClassRelKind::Link, true, false, false),
     ];
 
     for &(tok, kind, dashed, marker_on_from, marker_on_to) in ops {
         if let Some(pos) = lhs.find(tok) {
-            let left_raw = strip_cardinality(lhs[..pos].trim());
-            let right_raw = strip_cardinality(lhs[pos + tok.len()..].trim());
+            let (left_raw, from_cardinality) = extract_trailing_cardinality(lhs[..pos].trim());
+            let (to_cardinality, right_raw) =
+                extract_leading_cardinality(lhs[pos + tok.len()..].trim());
             if left_raw.is_empty() || right_raw.is_empty() {
                 continue;
             }
-            let from = ensure_class(&parse_class_name(left_raw)?, classes, index)?;
-            let to = ensure_class(&parse_class_name(right_raw)?, classes, index)?;
-            return Ok(Some(ClassRel {
+            let (from_id, from_name, from_gen) = parse_class_ident(left_raw)?;
+            let (to_id, to_name, to_gen) = parse_class_ident(right_raw)?;
+            let from = ensure_class(&from_id, &from_name, from_gen, classes, index)?;
+            let to = ensure_class(&to_id, &to_name, to_gen, classes, index)?;
+            return Ok(Some(ClassRelation {
                 from,
                 to,
                 kind,
                 dashed,
                 marker_on_from,
                 marker_on_to,
+                from_cardinality,
+                to_cardinality,
                 label,
             }));
         }
@@ -243,32 +298,47 @@ fn try_parse_relation(
     Ok(None)
 }
 
-fn strip_cardinality(s: &str) -> &str {
-    // Strip optional quoted cardinality like `"1"` or `"0..*"` at either end.
-    let mut t = s.trim();
-    if let Some(rest) = t.strip_prefix('"') {
-        if let Some(end) = rest.find('"') {
-            t = rest[end + 1..].trim();
-        }
-    }
-    if let Some(pos) = t.rfind('"') {
-        if t.ends_with('"') {
-            if let Some(start) = t[..pos].rfind('"') {
-                t = t[..start].trim();
+/// Extracts optional trailing quoted cardinality from the left side of an
+/// operator, e.g. `Customer "1"` -> `("Customer", Some("1"))`.
+fn extract_trailing_cardinality(s: &str) -> (&str, Option<String>) {
+    let t = s.trim();
+    if let Some(without_end) = t.strip_suffix('"') {
+        if let Some(open) = without_end.rfind('"') {
+            let class_part = without_end[..open].trim();
+            let card = clean_label(&without_end[open + 1..]);
+            if !class_part.is_empty() {
+                return (class_part, if card.is_empty() { None } else { Some(card) });
             }
         }
     }
-    t
+    (t, None)
 }
 
-fn draw_class_diagram(classes: &[ClassBox], rels: &[ClassRel]) -> String {
+/// Extracts optional leading quoted cardinality from the right side of an
+/// operator, e.g. `"0..*" Order` -> `(Some("0..*"), "Order")`.
+fn extract_leading_cardinality(s: &str) -> (Option<String>, &str) {
+    let t = s.trim();
+    if let Some(after_open) = t.strip_prefix('"') {
+        if let Some(close) = after_open.find('"') {
+            let card = clean_label(&after_open[..close]);
+            let class_part = after_open[close + 1..].trim();
+            if !class_part.is_empty() {
+                return (if card.is_empty() { None } else { Some(card) }, class_part);
+            }
+        }
+    }
+    (None, t)
+}
+
+pub fn layout(ir: &ClassDiagramIr) -> String {
+    let classes = &ir.classes;
+    let rels = &ir.relations;
     let n = classes.len();
     let row_h = 20.0;
     let pad = 32.0;
     let gap_x = 56.0;
     let gap_y = 68.0;
 
-    // Layer assignment (parent / supertype above subtype).
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut indeg = vec![0usize; n];
     for r in rels {
@@ -308,11 +378,14 @@ fn draw_class_diagram(classes: &[ClassBox], rels: &[ClassRel]) -> String {
     for (i, &r) in rank.iter().enumerate() {
         layers[r].push(i);
     }
+    if matches!(ir.direction, ClassDirection::Bt | ClassDirection::Rl) {
+        layers.reverse();
+    }
 
-    // Compute box dimensions.
-    let mut dims: Vec<(f64, f64, f64)> = Vec::with_capacity(n); // (w, h, header_h)
-    for cls in classes {
-        let mut w = estimate_text_width(&cls.name, 13.5) + 36.0;
+    let display_names: Vec<String> = classes.iter().map(ClassDef::display_name).collect();
+    let mut dims: Vec<(f64, f64, f64)> = Vec::with_capacity(n);
+    for (idx, cls) in classes.iter().enumerate() {
+        let mut w = estimate_text_width(&display_names[idx], 13.5) + 36.0;
         if let Some(ann) = &cls.annotation {
             w = w.max(estimate_text_width(ann, 11.0) + 36.0);
         }
@@ -342,29 +415,54 @@ fn draw_class_diagram(classes: &[ClassBox], rels: &[ClassRel]) -> String {
         dims.push((w, h, header_h));
     }
 
-    let layer_widths: Vec<f64> = layers
-        .iter()
-        .map(|layer| {
-            let sum: f64 = layer.iter().map(|&i| dims[i].0).sum();
-            sum + gap_x * (layer.len().saturating_sub(1) as f64)
-        })
-        .collect();
-    let max_w = layer_widths.iter().copied().fold(0.0_f64, f64::max);
-    let total_w = (max_w + pad * 2.0).max(320.0);
-
+    let horizontal = matches!(ir.direction, ClassDirection::Lr | ClassDirection::Rl);
     let mut rects = vec![(0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64); n];
-    let mut y = pad;
-    for (li, layer) in layers.iter().enumerate() {
-        let lh = layer.iter().map(|&i| dims[i].1).fold(40.0_f64, f64::max);
-        let mut x = (total_w - layer_widths[li]) / 2.0;
-        for &i in layer {
-            let (w, h, _) = dims[i];
-            rects[i] = (x, y + (lh - h) / 2.0, w, h);
-            x += w + gap_x;
+
+    let (total_w, total_h) = if !horizontal {
+        let layer_widths: Vec<f64> = layers
+            .iter()
+            .map(|layer| {
+                let sum: f64 = layer.iter().map(|&i| dims[i].0).sum();
+                sum + gap_x * (layer.len().saturating_sub(1) as f64)
+            })
+            .collect();
+        let max_w = layer_widths.iter().copied().fold(0.0_f64, f64::max);
+        let tw = (max_w + pad * 2.0).max(320.0);
+        let mut y = pad;
+        for (li, layer) in layers.iter().enumerate() {
+            let lh = layer.iter().map(|&i| dims[i].1).fold(40.0_f64, f64::max);
+            let mut x = (tw - layer_widths[li]) / 2.0;
+            for &i in layer {
+                let (w, h, _) = dims[i];
+                rects[i] = (x, y + (lh - h) / 2.0, w, h);
+                x += w + gap_x;
+            }
+            y += lh + gap_y;
         }
-        y += lh + gap_y;
-    }
-    let total_h = (y - gap_y + pad).max(120.0);
+        (tw, (y - gap_y + pad).max(120.0))
+    } else {
+        let layer_heights: Vec<f64> = layers
+            .iter()
+            .map(|layer| {
+                let sum: f64 = layer.iter().map(|&i| dims[i].1).sum();
+                sum + gap_y * (layer.len().saturating_sub(1) as f64)
+            })
+            .collect();
+        let max_h = layer_heights.iter().copied().fold(0.0_f64, f64::max);
+        let th = (max_h + pad * 2.0).max(160.0);
+        let mut x = pad;
+        for (li, layer) in layers.iter().enumerate() {
+            let lw = layer.iter().map(|&i| dims[i].0).fold(156.0_f64, f64::max);
+            let mut y = (th - layer_heights[li]) / 2.0;
+            for &i in layer {
+                let (w, h, _) = dims[i];
+                rects[i] = (x + (lw - w) / 2.0, y, w, h);
+                y += h + gap_y;
+            }
+            x += lw + gap_x + 24.0;
+        }
+        ((x - gap_x - 24.0 + pad).max(320.0), th)
+    };
 
     let mut svg = SvgBuilder::new(
         total_w,
@@ -429,6 +527,14 @@ fn draw_class_diagram(classes: &[ClassBox], rels: &[ClassRel]) -> String {
             let (tx, ty) = if same_row { (x1, y1) } else { (x2, mid_y) };
             draw_uml_marker(&mut svg, tx, ty, x2, y2, rel.kind);
         }
+        if let Some(card) = &rel.from_cardinality {
+            let (cx, cy) = endpoint_cardinality_pos(x1, y1, x2, y2, same_row);
+            svg.text(cx, cy, card, "middle", "md-edge-label");
+        }
+        if let Some(card) = &rel.to_cardinality {
+            let (cx, cy) = endpoint_cardinality_pos(x2, y2, x1, y1, same_row);
+            svg.text(cx, cy, card, "middle", "md-edge-label");
+        }
         if !rel.label.is_empty() {
             svg.edge_label((x1 + x2) / 2.0, mid_y, &rel.label);
         }
@@ -444,7 +550,7 @@ fn draw_class_diagram(classes: &[ClassBox], rels: &[ClassRel]) -> String {
             svg.text(
                 x + w / 2.0,
                 y + 33.0,
-                &cls.name,
+                &display_names[i],
                 "middle",
                 "md-label md-label-bold",
             );
@@ -452,7 +558,7 @@ fn draw_class_diagram(classes: &[ClassBox], rels: &[ClassRel]) -> String {
             svg.text(
                 x + w / 2.0,
                 y + header_h / 2.0,
-                &cls.name,
+                &display_names[i],
                 "middle",
                 "md-label md-label-bold",
             );
@@ -481,20 +587,62 @@ fn draw_class_diagram(classes: &[ClassBox], rels: &[ClassRel]) -> String {
     svg.finish()
 }
 
-fn draw_uml_marker(svg: &mut SvgBuilder, x1: f64, y1: f64, x2: f64, y2: f64, kind: RelKind) {
+fn endpoint_cardinality_pos(x: f64, y: f64, ox: f64, oy: f64, same_row: bool) -> (f64, f64) {
+    if same_row {
+        let dir = if ox >= x { 1.0 } else { -1.0 };
+        (x + dir * 18.0, y - 12.0)
+    } else {
+        let dir = if oy >= y { 1.0 } else { -1.0 };
+        (x + 16.0, y + dir * 16.0)
+    }
+}
+
+fn draw_uml_marker(svg: &mut SvgBuilder, x1: f64, y1: f64, x2: f64, y2: f64, kind: ClassRelKind) {
     match kind {
-        RelKind::Inheritance | RelKind::Realization => {
+        ClassRelKind::Inheritance | ClassRelKind::Realization => {
             svg.hollow_triangle(x1, y1, x2, y2, 11.0, "md-uml-hollow");
         }
-        RelKind::Composition => {
+        ClassRelKind::Composition => {
             svg.diamond_marker(x1, y1, x2, y2, 10.0, "md-arrow");
         }
-        RelKind::Aggregation => {
+        ClassRelKind::Aggregation => {
             svg.diamond_marker(x1, y1, x2, y2, 10.0, "md-uml-hollow");
         }
-        RelKind::Association | RelKind::Dependency => {
+        ClassRelKind::Association | ClassRelKind::Dependency => {
             svg.arrowhead(x1, y1, x2, y2, 8.5, "md-arrow");
         }
-        RelKind::Link => {}
+        ClassRelKind::Link => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_generics_and_relationship_cardinality() {
+        let src = "\
+classDiagram
+    class Repository~T~ {
+        +List~T~ items
+        +find(id) T
+    }
+    class Customer
+    Repository~T~ \"1\" --> \"0..*\" Customer : tracks
+";
+        let ir = parse(src).expect("class generics and cardinality must parse");
+        assert_eq!(ir.classes.len(), 2);
+        assert_eq!(ir.classes[0].id, "Repository");
+        assert_eq!(ir.classes[0].generics.as_deref(), Some("T"));
+        assert_eq!(ir.classes[0].display_name(), "Repository<T>");
+        assert_eq!(ir.classes[0].fields[0], "+List<T> items");
+        assert_eq!(ir.relations.len(), 1);
+        assert_eq!(ir.relations[0].from_cardinality.as_deref(), Some("1"));
+        assert_eq!(ir.relations[0].to_cardinality.as_deref(), Some("0..*"));
+
+        let svg = layout(&ir);
+        assert!(svg.contains("Repository&lt;T&gt;"));
+        assert!(svg.contains(">1</text>"));
+        assert!(svg.contains(">0..*</text>"));
     }
 }

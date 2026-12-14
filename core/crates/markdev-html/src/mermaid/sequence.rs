@@ -1,59 +1,27 @@
-//! Pure-Rust Mermaid Sequence Diagram (`sequenceDiagram`) parser and SVG layout.
+//! Pure-Rust Mermaid Sequence Diagram (`sequenceDiagram`) IR parser and SVG layout.
 //!
 //! Renders top and bottom participant boxes, dashed vertical lifelines, crisp
-//! horizontal message arrows (solid, dashed, cross, self-calls), notes, and
-//! control blocks (`loop`, `alt`/`else`, `opt`, `par`).
+//! horizontal message arrows (solid, dashed, cross, self-calls), notes,
+//! activation shorthands (`->>+`, `-->>-`), and nested control blocks
+//! (`loop`, `alt`/`else`, `opt`, `par`/`and`, `critical`/`option`, `break`, `rect`).
 
 use std::collections::HashMap;
 
-use super::svg::{clean_label, estimate_text_width, fmt_num, SvgBuilder};
+use super::frontend::{preprocess, strip_prefix_ci};
+use super::ir::{SequenceArrowKind, SequenceIr, SequenceParticipant, SequenceStep};
+use super::svg::{
+    clean_label, estimate_multiline_text_size, estimate_text_width, fmt_num, SvgBuilder,
+};
 use super::{MermaidError, MAX_EDGES, MAX_NODES};
 
-#[derive(Clone, Debug)]
-struct Participant {
-    label: String,
-    is_actor: bool,
+pub fn parse(source: &str) -> Result<SequenceIr, MermaidError> {
+    let pre = preprocess(source)?;
+    parse_lines(&pre.lines)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ArrowKind {
-    Solid,
-    Dashed,
-    SolidCross,
-    DashedCross,
-}
-
-#[derive(Clone, Debug)]
-enum Step {
-    Message {
-        from: usize,
-        to: usize,
-        label: String,
-        kind: ArrowKind,
-    },
-    Note {
-        from: usize,
-        to: usize,
-        text: String,
-    },
-    BlockStart {
-        kind: String,
-        label: String,
-    },
-    BlockDivider {
-        label: String,
-    },
-    BlockEnd,
-}
-
-pub fn render(source: &str) -> Result<String, MermaidError> {
-    let mut lines = source
-        .lines()
-        .map(strip_comment)
-        .map(str::trim)
-        .filter(|l| !l.is_empty());
-
-    let header = lines
+pub(crate) fn parse_lines(lines: &[String]) -> Result<SequenceIr, MermaidError> {
+    let mut iter = lines.iter().map(String::as_str);
+    let header = iter
         .next()
         .ok_or_else(|| MermaidError::Parse("empty sequence diagram".into()))?;
     if !header.eq_ignore_ascii_case("sequenceDiagram") {
@@ -62,22 +30,31 @@ pub fn render(source: &str) -> Result<String, MermaidError> {
         )));
     }
 
-    let mut participants: Vec<Participant> = Vec::new();
+    let mut participants: Vec<SequenceParticipant> = Vec::new();
     let mut p_index: HashMap<String, usize> = HashMap::new();
-    let mut steps: Vec<Step> = Vec::new();
+    let mut steps: Vec<SequenceStep> = Vec::new();
     let mut block_depth = 0usize;
 
-    'lines: for line in lines {
+    'lines: for line in iter {
         let lower = line.to_ascii_lowercase();
         if lower == "autonumber"
             || lower.starts_with("activate ")
             || lower.starts_with("deactivate ")
+            || lower.starts_with("destroy ")
             || lower.starts_with("title ")
             || lower.starts_with("title:")
         {
             continue;
         }
 
+        if let Some(rest) = strip_prefix_ci(line, "create participant ") {
+            add_participant(rest, false, &mut participants, &mut p_index)?;
+            continue;
+        }
+        if let Some(rest) = strip_prefix_ci(line, "create actor ") {
+            add_participant(rest, true, &mut participants, &mut p_index)?;
+            continue;
+        }
         if let Some(rest) = strip_prefix_ci(line, "participant ") {
             add_participant(rest, false, &mut participants, &mut p_index)?;
             continue;
@@ -91,12 +68,15 @@ pub fn render(source: &str) -> Result<String, MermaidError> {
             push_step(&mut steps, step)?;
             continue;
         }
-        for kw in ["loop", "alt", "opt", "par", "critical", "break", "rect"] {
+
+        for kw in [
+            "loop", "alt", "opt", "par", "critical", "break", "rect", "box",
+        ] {
             if lower == kw || lower.starts_with(&format!("{kw} ")) {
                 let label = clean_label(line[kw.len()..].trim());
                 push_step(
                     &mut steps,
-                    Step::BlockStart {
+                    SequenceStep::BlockStart {
                         kind: kw.to_owned(),
                         label,
                     },
@@ -105,25 +85,24 @@ pub fn render(source: &str) -> Result<String, MermaidError> {
                 continue 'lines;
             }
         }
-        if lower == "else"
-            || lower.starts_with("else ")
-            || lower == "and"
-            || lower.starts_with("and ")
-        {
-            if block_depth == 0 {
-                return Err(MermaidError::Parse(format!(
-                    "unexpected `{line}` outside a sequence block"
-                )));
+
+        for div_kw in ["else", "and", "option"] {
+            if lower == div_kw || lower.starts_with(&format!("{div_kw} ")) {
+                if block_depth == 0 {
+                    return Err(MermaidError::Parse(format!(
+                        "unexpected `{line}` outside a sequence block"
+                    )));
+                }
+                push_step(
+                    &mut steps,
+                    SequenceStep::BlockDivider {
+                        label: clean_label(line[div_kw.len()..].trim()),
+                    },
+                )?;
+                continue 'lines;
             }
-            let kw_len = if lower.starts_with("else") { 4 } else { 3 };
-            push_step(
-                &mut steps,
-                Step::BlockDivider {
-                    label: clean_label(line[kw_len..].trim()),
-                },
-            )?;
-            continue;
         }
+
         if lower == "end" {
             if block_depth == 0 {
                 return Err(MermaidError::Parse(
@@ -131,11 +110,10 @@ pub fn render(source: &str) -> Result<String, MermaidError> {
                 ));
             }
             block_depth -= 1;
-            push_step(&mut steps, Step::BlockEnd)?;
+            push_step(&mut steps, SequenceStep::BlockEnd)?;
             continue;
         }
 
-        // Message line: `From->>To: Label`
         let msg = parse_message(line, &mut participants, &mut p_index)?;
         push_step(&mut steps, msg)?;
     }
@@ -151,10 +129,23 @@ pub fn render(source: &str) -> Result<String, MermaidError> {
         ));
     }
 
-    Ok(draw_sequence(&participants, &steps))
+    Ok(SequenceIr {
+        participants,
+        steps,
+    })
 }
 
-fn push_step(steps: &mut Vec<Step>, step: Step) -> Result<(), MermaidError> {
+pub fn render(source: &str) -> Result<String, MermaidError> {
+    let ir = parse(source)?;
+    Ok(layout(&ir))
+}
+
+pub(crate) fn render_lines(lines: &[String]) -> Result<String, MermaidError> {
+    let ir = parse_lines(lines)?;
+    Ok(layout(&ir))
+}
+
+fn push_step(steps: &mut Vec<SequenceStep>, step: SequenceStep) -> Result<(), MermaidError> {
     if steps.len() >= MAX_EDGES {
         return Err(MermaidError::BudgetExceeded(format!(
             "sequence diagram exceeds maximum of {MAX_EDGES} steps"
@@ -164,31 +155,16 @@ fn push_step(steps: &mut Vec<Step>, step: Step) -> Result<(), MermaidError> {
     Ok(())
 }
 
-fn strip_comment(line: &str) -> &str {
-    match line.find("%%") {
-        Some(pos) => &line[..pos],
-        None => line,
-    }
-}
-
-fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&s[prefix.len()..])
-    } else {
-        None
-    }
-}
-
 fn add_participant(
     rest: &str,
     is_actor: bool,
-    participants: &mut Vec<Participant>,
+    participants: &mut Vec<SequenceParticipant>,
     p_index: &mut HashMap<String, usize>,
 ) -> Result<usize, MermaidError> {
     let trimmed = rest.trim();
-    let (id, label) = if let Some(pos) = trimmed.find(" as ") {
+    let (id, label) = if let Some(pos) = find_as_separator(trimmed) {
         (
-            trimmed[..pos].trim().to_owned(),
+            clean_label(trimmed[..pos].trim()),
             clean_label(trimmed[pos + 4..].trim()),
         )
     } else {
@@ -209,17 +185,31 @@ fn add_participant(
         )));
     }
     let idx = participants.len();
-    participants.push(Participant { label, is_actor });
+    participants.push(SequenceParticipant {
+        id: id.clone(),
+        label,
+        is_actor,
+    });
     p_index.insert(id, idx);
     Ok(idx)
 }
 
+fn find_as_separator(s: &str) -> Option<usize> {
+    let lower = s.to_ascii_lowercase();
+    lower.find(" as ")
+}
+
 fn ensure_participant(
     raw: &str,
-    participants: &mut Vec<Participant>,
+    participants: &mut Vec<SequenceParticipant>,
     p_index: &mut HashMap<String, usize>,
 ) -> Result<usize, MermaidError> {
-    let id = raw.trim().trim_end_matches(['+', '-']).trim().to_owned();
+    let id = raw
+        .trim()
+        .trim_start_matches(['+', '-'])
+        .trim_end_matches(['+', '-'])
+        .trim()
+        .to_owned();
     if id.is_empty() {
         return Err(MermaidError::Parse("missing participant in message".into()));
     }
@@ -232,7 +222,8 @@ fn ensure_participant(
         )));
     }
     let idx = participants.len();
-    participants.push(Participant {
+    participants.push(SequenceParticipant {
+        id: id.clone(),
         label: clean_label(&id),
         is_actor: false,
     });
@@ -242,9 +233,9 @@ fn ensure_participant(
 
 fn parse_note(
     rest: &str,
-    participants: &mut Vec<Participant>,
+    participants: &mut Vec<SequenceParticipant>,
     p_index: &mut HashMap<String, usize>,
-) -> Result<Step, MermaidError> {
+) -> Result<SequenceStep, MermaidError> {
     let Some((target, text)) = rest.split_once(':') else {
         return Err(MermaidError::Parse(format!(
             "sequence note missing `:` in `Note {rest}`"
@@ -272,7 +263,7 @@ fn parse_note(
         let p = ensure_participant(names, participants, p_index)?;
         (p, p)
     };
-    Ok(Step::Note {
+    Ok(SequenceStep::Note {
         from: a.min(b),
         to: a.max(b),
         text: clean_label(text),
@@ -281,36 +272,42 @@ fn parse_note(
 
 fn parse_message(
     line: &str,
-    participants: &mut Vec<Participant>,
+    participants: &mut Vec<SequenceParticipant>,
     p_index: &mut HashMap<String, usize>,
-) -> Result<Step, MermaidError> {
+) -> Result<SequenceStep, MermaidError> {
     let (lhs, label) = match line.split_once(':') {
         Some((a, b)) => (a.trim(), clean_label(b)),
         None => (line.trim(), String::new()),
     };
 
-    let operators: &[(&str, ArrowKind)] = &[
-        ("-->>", ArrowKind::Dashed),
-        ("->>", ArrowKind::Solid),
-        ("--x", ArrowKind::DashedCross),
-        ("-x", ArrowKind::SolidCross),
-        ("--)", ArrowKind::Dashed),
-        ("-)", ArrowKind::Solid),
-        ("-->", ArrowKind::Dashed),
-        ("->", ArrowKind::Solid),
+    let operators: &[(&str, SequenceArrowKind)] = &[
+        ("-->>", SequenceArrowKind::Dashed),
+        ("->>", SequenceArrowKind::Solid),
+        ("<<-->>", SequenceArrowKind::Dashed),
+        ("<<->>", SequenceArrowKind::Solid),
+        ("--x", SequenceArrowKind::DashedCross),
+        ("-x", SequenceArrowKind::SolidCross),
+        ("--)", SequenceArrowKind::Dashed),
+        ("-)", SequenceArrowKind::Solid),
+        ("-->", SequenceArrowKind::Dashed),
+        ("->", SequenceArrowKind::Solid),
     ];
 
     for &(op, kind) in operators {
         if let Some(pos) = lhs.find(op) {
             let from_raw = lhs[..pos].trim();
             let to_raw = lhs[pos + op.len()..].trim();
+            let activate_target = to_raw.starts_with('+') || to_raw.ends_with('+');
+            let deactivate_source = to_raw.starts_with('-') || from_raw.ends_with('-');
             let from = ensure_participant(from_raw, participants, p_index)?;
             let to = ensure_participant(to_raw, participants, p_index)?;
-            return Ok(Step::Message {
+            return Ok(SequenceStep::Message {
                 from,
                 to,
                 label,
                 kind,
+                activate_target,
+                deactivate_source,
             });
         }
     }
@@ -320,24 +317,27 @@ fn parse_message(
     )))
 }
 
-fn draw_sequence(participants: &[Participant], steps: &[Step]) -> String {
+pub fn layout(ir: &SequenceIr) -> String {
+    let participants = &ir.participants;
+    let steps = &ir.steps;
     let n = participants.len();
     let pad_x = 36.0;
     let top_y = 20.0;
-    let box_h = 40.0;
-    let bottom_box_h = 34.0;
+
+    let box_sizes: Vec<(f64, f64)> = participants
+        .iter()
+        .map(|p| {
+            let (tw, th) = estimate_multiline_text_size(&p.label, 13.0, 17.0);
+            ((tw + 34.0).max(116.0), (th + 18.0).max(40.0))
+        })
+        .collect();
+    let box_h = box_sizes.iter().map(|s| s.1).fold(40.0_f64, f64::max);
+    let bottom_box_h = (box_h - 4.0).max(34.0);
     let step_h = 52.0;
 
-    // Width per participant box.
-    let box_widths: Vec<f64> = participants
-        .iter()
-        .map(|p| (estimate_text_width(&p.label, 13.0) + 34.0).max(116.0))
-        .collect();
-
-    // Compute horizontal center for each participant, widening gaps for long message labels.
     let mut gaps = vec![68.0_f64; n.saturating_sub(1)];
     for step in steps {
-        if let Step::Message {
+        if let SequenceStep::Message {
             from, to, label, ..
         } = step
         {
@@ -358,28 +358,39 @@ fn draw_sequence(participants: &[Participant], steps: &[Step]) -> String {
     let mut centers = vec![0.0_f64; n];
     let mut cursor = pad_x;
     for i in 0..n {
-        let w = box_widths[i];
+        let w = box_sizes[i].0;
         centers[i] = cursor + w / 2.0;
         cursor += w;
         if i + 1 < n {
-            let min_gap = (gaps[i] - (box_widths[i] + box_widths[i + 1]) / 2.0).max(40.0);
+            let min_gap = (gaps[i] - (box_sizes[i].0 + box_sizes[i + 1].0) / 2.0).max(40.0);
             cursor += min_gap;
         }
     }
     let total_w = (cursor + pad_x).max(320.0);
 
-    // Count vertical rows.
     let mut y = top_y + box_h + 26.0;
     let mut row_ys: Vec<f64> = Vec::with_capacity(steps.len());
     for step in steps {
         row_ys.push(y);
         y += match step {
-            Step::Message { from, to, .. } if from == to => step_h + 10.0,
-            Step::Message { .. } => step_h,
-            Step::Note { .. } => 44.0,
-            Step::BlockStart { .. } => 28.0,
-            Step::BlockDivider { .. } => 24.0,
-            Step::BlockEnd => 14.0,
+            SequenceStep::Message {
+                from, to, label, ..
+            } => {
+                let (_, lh) = estimate_multiline_text_size(label, 11.5, 15.0);
+                let extra = (lh - 15.0).max(0.0);
+                if from == to {
+                    step_h + 10.0 + extra
+                } else {
+                    step_h + extra
+                }
+            }
+            SequenceStep::Note { text, .. } => {
+                let (_, lh) = estimate_multiline_text_size(text, 11.5, 15.0);
+                (lh + 28.0).max(44.0)
+            }
+            SequenceStep::BlockStart { .. } => 28.0,
+            SequenceStep::BlockDivider { .. } => 24.0,
+            SequenceStep::BlockEnd => 14.0,
         };
     }
 
@@ -396,7 +407,7 @@ fn draw_sequence(participants: &[Participant], steps: &[Step]) -> String {
     let mut open_blocks: Vec<(usize, f64, String, String)> = Vec::new();
     for (idx, step) in steps.iter().enumerate() {
         match step {
-            Step::BlockStart { kind, label } => {
+            SequenceStep::BlockStart { kind, label } => {
                 open_blocks.push((
                     open_blocks.len(),
                     row_ys[idx] - 12.0,
@@ -404,7 +415,7 @@ fn draw_sequence(participants: &[Participant], steps: &[Step]) -> String {
                     label.clone(),
                 ));
             }
-            Step::BlockEnd => {
+            SequenceStep::BlockEnd => {
                 if let Some((depth, start_y, kind, label)) = open_blocks.pop() {
                     let min_frame_w = 24.0_f64;
                     let max_inset = ((total_w - min_frame_w) / 2.0).max(0.0);
@@ -438,9 +449,9 @@ fn draw_sequence(participants: &[Participant], steps: &[Step]) -> String {
 
     // 3. Top & Bottom Participant boxes
     for (i, p) in participants.iter().enumerate() {
-        let w = box_widths[i];
+        let w = box_sizes[i].0;
         let x = centers[i] - w / 2.0;
-        let top_class = if p.is_actor || i + 1 == n && n >= 3 {
+        let top_class = if p.is_actor || (i + 1 == n && n >= 3) {
             "md-node md-node-accent"
         } else {
             "md-node"
@@ -468,16 +479,23 @@ fn draw_sequence(participants: &[Participant], steps: &[Step]) -> String {
     for (idx, step) in steps.iter().enumerate() {
         let ry = row_ys[idx];
         match step {
-            Step::Message {
+            SequenceStep::Message {
                 from,
                 to,
                 label,
                 kind,
+                ..
             } => {
                 let x1 = centers[*from];
                 let x2 = centers[*to];
-                let dashed = matches!(kind, ArrowKind::Dashed | ArrowKind::DashedCross);
-                let cross = matches!(kind, ArrowKind::SolidCross | ArrowKind::DashedCross);
+                let dashed = matches!(
+                    kind,
+                    SequenceArrowKind::Dashed | SequenceArrowKind::DashedCross
+                );
+                let cross = matches!(
+                    kind,
+                    SequenceArrowKind::SolidCross | SequenceArrowKind::DashedCross
+                );
                 let edge_class = if dashed {
                     "md-edge md-edge-dashed"
                 } else {
@@ -533,15 +551,17 @@ fn draw_sequence(participants: &[Participant], steps: &[Step]) -> String {
                     }
                 }
             }
-            Step::Note { from, to, text } => {
+            SequenceStep::Note { from, to, text } => {
                 let left = centers[*from] - 54.0;
                 let right = centers[*to] + 54.0;
-                let w = (right - left).max(estimate_text_width(text, 11.5) + 24.0);
+                let (tw, th) = estimate_multiline_text_size(text, 11.5, 15.0);
+                let w = (right - left).max(tw + 24.0);
+                let h = (th + 14.0).max(28.0);
                 let cx = (centers[*from] + centers[*to]) / 2.0;
-                svg.rect(cx - w / 2.0, ry - 14.0, w, 28.0, 4.0, "md-note-box");
+                svg.rect(cx - w / 2.0, ry - h / 2.0, w, h, 4.0, "md-note-box");
                 svg.text(cx, ry, text, "middle", "md-edge-label");
             }
-            Step::BlockDivider { label } => {
+            SequenceStep::BlockDivider { label } => {
                 svg.line(22.0, ry, total_w - 22.0, ry, "md-lifeline");
                 if !label.is_empty() {
                     svg.text(
@@ -553,9 +573,88 @@ fn draw_sequence(participants: &[Participant], steps: &[Step]) -> String {
                     );
                 }
             }
-            Step::BlockStart { .. } | Step::BlockEnd => {}
+            SequenceStep::BlockStart { .. } | SequenceStep::BlockEnd => {}
         }
     }
 
     svg.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_control_blocks_and_nested_alt() {
+        let src = "\
+sequenceDiagram
+    participant UI
+    participant Core
+    participant CLI
+    UI->>Core: query
+    alt fresh
+        Core-->>UI: cached
+    else stale
+        alt daemon busy
+            Core-->>UI: pending
+        else idle
+            Core->>CLI: build
+            CLI-->>Core: done
+        end
+    end
+    loop Heartbeat
+        UI->>Core: ping
+    end
+";
+        let ir = parse(src).expect("nested alt and loop blocks must parse");
+        assert_eq!(ir.participants.len(), 3);
+        let starts: Vec<&str> = ir
+            .steps
+            .iter()
+            .filter_map(|s| match s {
+                SequenceStep::BlockStart { kind, .. } => Some(kind.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(starts, vec!["alt", "alt", "loop"]);
+        let svg = layout(&ir);
+        assert!(svg.contains("alt [fresh]"));
+        assert!(svg.contains("loop [Heartbeat]"));
+    }
+
+    #[test]
+    fn parses_leading_and_trailing_activation_shorthands() {
+        let src = "\
+sequenceDiagram
+    Alice->>+Bob: Hello
+    Bob-->>-Alice: World
+";
+        let ir = parse(src).expect("activation shorthands must parse");
+        let ids: Vec<&str> = ir.participants.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["Alice", "Bob"]);
+        assert!(matches!(
+            ir.steps[0],
+            SequenceStep::Message {
+                from: 0,
+                to: 1,
+                activate_target: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            ir.steps[1],
+            SequenceStep::Message {
+                from: 1,
+                to: 0,
+                deactivate_source: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn rejects_unclosed_control_block() {
+        let src = "sequenceDiagram\n  loop Forever\n    Alice->>Bob: hi";
+        assert!(matches!(parse(src), Err(MermaidError::Parse(_))));
+    }
 }

@@ -14,7 +14,9 @@
 pub mod class_diagram;
 pub mod er;
 pub mod flowchart;
+pub mod frontend;
 pub mod gantt;
+pub mod ir;
 pub mod sanitizer;
 pub mod sequence;
 pub mod state;
@@ -137,12 +139,10 @@ pub fn render_mermaid_svg(source: &str) -> Result<(DiagramKind, String), Mermaid
         });
     }
 
-    reject_disallowed_directives(source)?;
-
-    let first_line = source
-        .lines()
-        .map(|l| l.split("%%").next().unwrap_or(l).trim())
-        .find(|l| !l.is_empty())
+    let pre = frontend::preprocess(source)?;
+    let first_line = pre
+        .lines
+        .first()
         .ok_or_else(|| MermaidError::Parse("empty Mermaid diagram".into()))?;
 
     let first_word = first_line
@@ -154,21 +154,21 @@ pub fn render_mermaid_svg(source: &str) -> Result<(DiagramKind, String), Mermaid
     let (kind, raw_svg) = if first_word.eq_ignore_ascii_case("flowchart")
         || first_word.eq_ignore_ascii_case("graph")
     {
-        (DiagramKind::Flowchart, flowchart::render(source)?)
+        (DiagramKind::Flowchart, flowchart::render_lines(&pre.lines)?)
     } else if first_word.eq_ignore_ascii_case("sequenceDiagram") {
-        (DiagramKind::Sequence, sequence::render(source)?)
+        (DiagramKind::Sequence, sequence::render_lines(&pre.lines)?)
     } else if first_word.eq_ignore_ascii_case("classDiagram")
         || first_word.eq_ignore_ascii_case("classDiagram-v2")
     {
-        (DiagramKind::Class, class_diagram::render(source)?)
+        (DiagramKind::Class, class_diagram::render_lines(&pre.lines)?)
     } else if first_word.eq_ignore_ascii_case("stateDiagram")
         || first_word.eq_ignore_ascii_case("stateDiagram-v2")
     {
-        (DiagramKind::State, state::render(source)?)
+        (DiagramKind::State, state::render_lines(&pre.lines)?)
     } else if first_word.eq_ignore_ascii_case("erDiagram") {
-        (DiagramKind::Er, er::render(source)?)
+        (DiagramKind::Er, er::render_lines(&pre.lines)?)
     } else if first_word.eq_ignore_ascii_case("gantt") {
-        (DiagramKind::Gantt, gantt::render(source)?)
+        (DiagramKind::Gantt, gantt::render_lines(&pre.lines)?)
     } else {
         return Err(MermaidError::UnsupportedDiagram(format!(
             "`{first_word}` (supported: flowchart, sequenceDiagram, classDiagram, stateDiagram, erDiagram, gantt)"
@@ -180,34 +180,21 @@ pub fn render_mermaid_svg(source: &str) -> Result<(DiagramKind, String), Mermaid
     Ok((kind, sanitized))
 }
 
-/// Rejects out-of-scope Mermaid directives that load remote themes, external
-/// icons, or bind JavaScript `click` callbacks.
-fn reject_disallowed_directives(source: &str) -> Result<(), MermaidError> {
-    for raw_line in source.lines() {
-        let trimmed = raw_line.trim();
-        let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("%%{")
-            && (lower.contains("http://")
-                || lower.contains("https://")
-                || lower.contains("url(")
-                || lower.contains("themeurl")
-                || lower.contains("javascript:")
-                || lower.contains("icon"))
-        {
-            return Err(MermaidError::UnsupportedDirective(
-                "remote themes, external icons, and active init directives are not permitted"
-                    .into(),
-            ));
-        }
-        let code = trimmed.split("%%").next().unwrap_or(trimmed).trim();
-        let code_lower = code.to_ascii_lowercase();
-        if code_lower.starts_with("click ") {
-            return Err(MermaidError::UnsupportedDirective(
-                "`click` callbacks and links are not permitted in static SVG export".into(),
-            ));
-        }
-    }
-    Ok(())
+/// Renders a Mermaid diagram to a standalone themed SVG suitable for hosts
+/// without external HTML/CSS stylesheets (such as native macOS `NSImage`
+/// rasterisation via the C FFI).
+///
+/// The themed SVG is re-validated through [`sanitizer::sanitize_svg`] before
+/// returning so the allowlist security gate is never bypassed.
+pub fn render_mermaid_standalone_svg(
+    source: &str,
+    dark: bool,
+) -> Result<(DiagramKind, String), MermaidError> {
+    let (kind, svg) = render_mermaid_svg(source)?;
+    let themed = svg::apply_standalone_theme(&svg, dark);
+    let sanitized = sanitizer::sanitize_svg(&themed, MAX_SVG_BYTES)
+        .ok_or(MermaidError::SanitizationRejected)?;
+    Ok((kind, sanitized))
 }
 
 #[cfg(test)]

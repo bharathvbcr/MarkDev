@@ -1,0 +1,11 @@
+erDiagram
+    DOCUMENT ||--o{ DIAGRAM : contains
+    DOCUMENT {
+        string id PK
+        string title
+    }
+    DIAGRAM {
+        string id PK
+        string doc_id FK
+        string kind
+    }

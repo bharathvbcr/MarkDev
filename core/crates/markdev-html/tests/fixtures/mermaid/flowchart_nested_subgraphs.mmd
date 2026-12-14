@@ -1,0 +1,13 @@
+flowchart TB
+    subgraph Client [Client Layer]
+        UI[Web App]
+    end
+    subgraph Backend [Backend Services]
+        API[API Server]
+        subgraph Storage [Persistence]
+            DB[(Postgres)]
+            Cache[(Redis)]
+        end
+        API --> Storage
+    end
+    Client --> Backend
