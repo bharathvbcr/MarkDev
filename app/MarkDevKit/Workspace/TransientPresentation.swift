@@ -17,6 +17,7 @@ public enum WorkspaceTransientPresentation: Equatable, Sendable {
     case commandPalette
     case peek(URL)
     case graph
+    case welcome
     case nativePanel(UUID)
     case closeReview(UUID)
     case destructivePrompt(UUID)
@@ -25,7 +26,7 @@ public enum WorkspaceTransientPresentation: Equatable, Sendable {
 
     public var isOverlay: Bool {
         switch self {
-        case .commandPalette, .peek, .graph: true
+        case .commandPalette, .peek, .graph, .welcome: true
         case .nativePanel, .closeReview, .destructivePrompt, .destructiveOperation, .error: false
         }
     }
@@ -44,7 +45,7 @@ public enum WorkspaceTransientPresentation: Equatable, Sendable {
     /// is visible.
     public var dismissesOnEscape: Bool {
         switch self {
-        case .commandPalette, .peek, .graph: true
+        case .commandPalette, .peek, .graph, .welcome: true
         case .nativePanel, .closeReview, .destructivePrompt, .destructiveOperation, .error:
             false
         }
@@ -53,13 +54,13 @@ public enum WorkspaceTransientPresentation: Equatable, Sendable {
     /// Whether this presentation is the only content VoiceOver should expose
     /// in its window.
     ///
-    /// The palette has a modal scrim and keyboard capture; the destructive
-    /// progress surface blocks every workspace action. Graph and Peek remain
-    /// deliberately modeless, while platform sheets and alerts supply their
-    /// own accessibility modality.
+    /// The palette and welcome sheet have a modal scrim and keyboard capture;
+    /// the destructive progress surface blocks every workspace action. Graph
+    /// and Peek remain deliberately modeless, while platform sheets and alerts
+    /// supply their own accessibility modality.
     public var hidesWorkspaceAccessibility: Bool {
         switch self {
-        case .commandPalette, .destructiveOperation: true
+        case .commandPalette, .welcome, .destructiveOperation: true
         case .peek, .graph, .nativePanel, .closeReview, .destructivePrompt, .error: false
         }
     }
@@ -67,7 +68,8 @@ public enum WorkspaceTransientPresentation: Equatable, Sendable {
     public var closeReviewID: UUID? {
         switch self {
         case .closeReview(let id), .destructivePrompt(let id): id
-        case .commandPalette, .peek, .graph, .nativePanel, .destructiveOperation, .error: nil
+        case .commandPalette, .peek, .graph, .welcome, .nativePanel, .destructiveOperation, .error:
+            nil
         }
     }
 }
@@ -152,7 +154,8 @@ public struct TransientPresentationCoordinator: Sendable {
             // These states have narrower transition APIs below. Refusing them
             // here makes bypassing consent or error priority unrepresentable.
             return .refused
-        case .commandPalette, .peek, .graph, .nativePanel, .closeReview, .destructivePrompt:
+        case .commandPalette, .peek, .graph, .welcome, .nativePanel, .closeReview,
+            .destructivePrompt:
             break
         }
         pendingFocusRestoration = nil

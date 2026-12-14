@@ -127,6 +127,17 @@ struct WorkspaceView: View {
         }
     }
 
+    private var showWelcome: Bool {
+        get { transientPresentation.active?.presentation == .welcome }
+        nonmutating set {
+            if newValue {
+                presentTransient(.welcome)
+            } else {
+                dismissTransient { $0 == .welcome }
+            }
+        }
+    }
+
     /// Surfaced rather than swallowed: opening and saving can fail for
     /// reasons the user can act on. Errors use the same arbiter as sheets and
     /// overlays, so a failure cannot appear underneath a destructive choice.
@@ -665,6 +676,49 @@ struct WorkspaceView: View {
             GlassTheme.motion(GlassTheme.quickSpring, reduceMotion: reduceMotion),
             value: showGraph)
         .overlay {
+            if showWelcome {
+                ZStack {
+                    Rectangle()
+                        .fill(.black.opacity(0.15))
+                        .ignoresSafeArea()
+                        .onTapGesture { showWelcome = false }
+                        .transition(.opacity)
+                        .accessibilityHidden(true)
+
+                    WelcomeSheetView(
+                        onOpenVault: {
+                            showWelcome = false
+                            openVault()
+                        },
+                        onCreateStarterVault: {
+                            showWelcome = false
+                            createStarterVault()
+                        },
+                        onExploreSampleNote: {
+                            showWelcome = false
+                            exploreSampleNote()
+                        },
+                        onStartBlankNote: {
+                            showWelcome = false
+                            startBlankNoteFromWelcome()
+                        },
+                        onDismiss: {
+                            showWelcome = false
+                        }
+                    )
+                    .padding(GlassTheme.Spacing.loose)
+                    .transition(
+                        reduceMotion
+                            ? .opacity
+                            : .scale(scale: 0.96).combined(with: .opacity))
+                }
+                .accessibilityAddTraits(.isModal)
+            }
+        }
+        .animation(
+            GlassTheme.motion(GlassTheme.quickSpring, reduceMotion: reduceMotion),
+            value: showWelcome)
+        .overlay {
             if case .destructiveOperation(_, let title) =
                 transientPresentation.active?.presentation
             {
@@ -754,11 +808,18 @@ struct WorkspaceView: View {
 
     private func workspaceDidAppear() {
         writingTools.harness.refreshAvailability()
-        restoreSessionOnce()
+        let restoredSession = restoreSessionOnce()
+        let hasPendingInboxDocuments = !DocumentInbox.shared.pending.isEmpty
         if let inboxRegistration { DocumentInbox.shared.unregister(inboxRegistration) }
         inboxRegistration = DocumentInbox.shared.register(
             readiness: { surface.readiness },
             deliver: { takeFromInbox($0) })
+        if WelcomeOnboardingStore.evaluateFirstLaunch(
+            restoredSession: restoredSession,
+            hasPendingInboxDocuments: hasPendingInboxDocuments
+        ) {
+            presentTransient(.welcome)
+        }
         updateWindowMinimumGeometry()
         resumeAutosaveIfNeeded()
     }
@@ -1535,6 +1596,8 @@ struct WorkspaceView: View {
     private func takeFromInbox(_ request: DocumentOpenRequest) -> Bool {
         guard !request.isEmpty else { return false }
         guard surface.canShowDocument else { return false }
+        WelcomeOnboardingStore.markSeen()
+        dismissTransient { $0 == .welcome }
         surface.bringToFront()
         Task { @MainActor in
             // Asked once more on the far side of the deferral: a turn is short,
@@ -2626,12 +2689,13 @@ struct WorkspaceView: View {
     /// vault that has since been renamed or removed restores its tabs anyway —
     /// they are absolute paths — and simply leaves the navigator empty, which
     /// is the honest picture of a missing folder.
-    private func restoreSessionOnce() {
-        guard !sessionRestored else { return }
+    @discardableResult
+    private func restoreSessionOnce() -> Bool {
+        guard !sessionRestored else { return false }
         sessionRestored = true
         // Claimed, not merely loaded: a second window must start empty rather
         // than open the first window's tabs over its own.
-        guard let snapshot = SessionStore.claimRestore() else { return }
+        guard let snapshot = SessionStore.claimRestore() else { return false }
         let scope = WorkspaceIOLifecycle.Scope.sessionRestore
         let token = workspaceIOLifecycle.begin(scope)
         workspaceIOTasks.launch(in: scope, priority: .userInitiated) {
@@ -2674,6 +2738,7 @@ struct WorkspaceView: View {
             }
             workspaceIOLifecycle.finish(token)
         }
+        return true
     }
 
     /// Records the window's shape, coalesced.
@@ -3092,6 +3157,11 @@ struct WorkspaceView: View {
             Command(
                 title: "Print…", symbol: "printer",
                 kind: .action(.printDocument), shortcut: "⌘P"),
+            Command(
+                title: "Welcome to MarkDev",
+                subtitle: "Open a vault, create the starter vault, or explore a sample note",
+                symbol: "hand.wave",
+                kind: .action(.showWelcome)),
         ]
 
         if workspace.layout.paneCount > 1 {
@@ -3259,6 +3329,8 @@ struct WorkspaceView: View {
             exportVaultSite()
         case .printDocument:
             printDocument()
+        case .showWelcome:
+            showWelcome = true
         }
     }
 
@@ -3434,6 +3506,95 @@ struct WorkspaceView: View {
         scheduleVaultOpen(url)
     }
 
+    private func createStarterVault() {
+        Task { @MainActor in await chooseStarterVaultDestination() }
+    }
+
+    private func chooseStarterVaultDestination() async {
+        guard let window = windowForFocus else {
+            errorMessage = "The Starter Vault sheet needs an open document window."
+            return
+        }
+        guard window.attachedSheet == nil else {
+            errorMessage = "Finish the current dialog before creating the starter vault."
+            return
+        }
+        guard let sourceDirectory = StarterVaultInstaller.bundledSourceDirectory() else {
+            errorMessage = WorkspaceIOFailure.presentation(
+                WorkspaceError.documentUnavailable(
+                    URL(fileURLWithPath: StarterVaultInstaller.bundledResourceName)),
+                operation: .createStarterVault,
+                item: nil)
+            return
+        }
+        guard let lease = beginNativePanel() else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Create Starter Vault"
+        panel.message =
+            "Choose a folder where MarkDev will create “\(StarterVaultInstaller.folderName)”."
+        let response = await panel.beginSheetModal(for: window)
+        guard nativePanelIsCurrent(lease) else { return }
+        finishNativePanel(lease)
+        guard response == .OK, let parentDirectory = panel.url else { return }
+
+        do {
+            let installed = try await Task.detached(priority: .userInitiated) {
+                try StarterVaultInstaller.install(from: sourceDirectory, into: parentDirectory)
+            }.value
+            workspaceIOLifecycle.invalidateAll()
+            workspaceIOTasks.cancelAll()
+            let openedVault = await openVaultRoot(installed.vaultRoot)
+            guard openedVault else { return }
+            showSidebar = true
+            preferredNarrowPanel = .sidebar
+            _ = await openFile(installed.welcomeURL, in: workspace.focusedPane)
+        } catch is CancellationError {
+            return
+        } catch {
+            emitWorkspaceIO(.workspaceCreateFailed, item: parentDirectory)
+            errorMessage = WorkspaceIOFailure.presentation(
+                error,
+                operation: .createStarterVault,
+                item: parentDirectory)
+        }
+    }
+
+    private func exploreSampleNote() {
+        guard let sourceDirectory = StarterVaultInstaller.bundledSourceDirectory() else {
+            errorMessage = WorkspaceIOFailure.presentation(
+                WorkspaceError.documentUnavailable(
+                    URL(fileURLWithPath: StarterVaultInstaller.welcomeFilename)),
+                operation: .openDocument,
+                item: nil)
+            return
+        }
+        do {
+            let text = try StarterVaultInstaller.loadSampleNote(from: sourceDirectory)
+            retireSessionRestore()
+            workspace.openUntitledDocument(
+                title: StarterVaultInstaller.welcomeFilename,
+                text: text,
+                in: workspace.focusedPane)
+            refreshVault()
+        } catch {
+            errorMessage = WorkspaceIOFailure.presentation(
+                error,
+                operation: .openDocument,
+                item: sourceDirectory.appendingPathComponent(
+                    StarterVaultInstaller.welcomeFilename))
+        }
+    }
+
+    private func startBlankNoteFromWelcome() {
+        retireSessionRestore()
+        workspace.newDocument(in: workspace.focusedPane)
+        refreshVault()
+    }
+
     // MARK: - Document lifecycle
 
     private func openFilePanel() {
@@ -3530,7 +3691,8 @@ struct WorkspaceView: View {
 
         let panel = NSSavePanel()
         panel.canCreateDirectories = true
-        panel.nameFieldStringValue = document.url?.lastPathComponent ?? "Untitled.md"
+        panel.nameFieldStringValue =
+            document.url?.lastPathComponent ?? document.untitledTitle ?? "Untitled.md"
         panel.prompt = "Save"
         let response = await panel.beginSheetModal(for: window)
         guard nativePanelIsCurrent(lease), response == .OK, let url = panel.url else {

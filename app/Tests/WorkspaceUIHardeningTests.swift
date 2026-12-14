@@ -223,6 +223,7 @@ final class WorkspacePresentationAccessibilityTests: XCTestCase {
         XCTAssertTrue(WorkspaceTransientPresentation.commandPalette.dismissesOnEscape)
         XCTAssertTrue(WorkspaceTransientPresentation.peek(local).dismissesOnEscape)
         XCTAssertTrue(WorkspaceTransientPresentation.graph.dismissesOnEscape)
+        XCTAssertTrue(WorkspaceTransientPresentation.welcome.dismissesOnEscape)
         XCTAssertFalse(WorkspaceTransientPresentation.nativePanel(UUID()).dismissesOnEscape)
         XCTAssertFalse(WorkspaceTransientPresentation.closeReview(UUID()).dismissesOnEscape)
         XCTAssertFalse(WorkspaceTransientPresentation.destructivePrompt(UUID()).dismissesOnEscape)
@@ -236,6 +237,7 @@ final class WorkspacePresentationAccessibilityTests: XCTestCase {
     func testOnlyAttentionModalOverlaysHideTheWorkspaceAccessibilityTree() {
         let local = URL(fileURLWithPath: "/vault/Note.md")
         XCTAssertTrue(WorkspaceTransientPresentation.commandPalette.hidesWorkspaceAccessibility)
+        XCTAssertTrue(WorkspaceTransientPresentation.welcome.hidesWorkspaceAccessibility)
         XCTAssertTrue(
             WorkspaceTransientPresentation.destructiveOperation(
                 id: UUID(), title: "Moving"
