@@ -359,7 +359,7 @@ public final class ContentPrefetcher {
     /// warmer uses ``stepYielding()``, which awaits the same cache entry
     /// without holding the main actor across a vector or diagram raster.
     @discardableResult
-    func step() -> Bool {
+    public func step() -> Bool {
         switch nextConsumption() {
         case .done(let more):
             return more

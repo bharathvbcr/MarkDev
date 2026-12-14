@@ -4,6 +4,7 @@
 
 MarkDev preserves Markdown source and renders it with native text and drawing APIs. Its CommonMark parser enables selected extensions, and reads Obsidian's formatting syntax so an Obsidian vault opens as it was written (see [Obsidian syntax](#obsidian-syntax)). It does not promise complete Obsidian plugin, HTML, LaTeX, Mermaid, or MDX compatibility.
 
+<!-- BEGIN GENERATED: markdown-support-table -->
 | Content | What to expect |
 | --- | --- |
 | Headings, emphasis, lists, quotes, rules, links | Native styling with source preserved |
@@ -12,13 +13,14 @@ MarkDev preserves Markdown source and renders it with native text and drawing AP
 | Footnotes | Superscript references and navigation |
 | Wikilinks | Note targets, heading and `^block` anchors, and display aliases |
 | Math | Inline/display math and supported LaTeX forms, rendered through SwiftMath |
-| Mermaid | Supported flowchart, sequence, class, state, ER, and Gantt diagrams rendered natively and as zero-JavaScript sanitized inline SVG in HTML export; unsupported or malformed input stays visible as a fallback notice with preserved source |
+| Mermaid | Supported flowchart, sequence, class, state, ER, and XY charts rendered natively; flowchart, sequence, class, state, ER, and Gantt diagrams rendered as zero-JavaScript sanitized inline SVG in HTML export; unsupported or malformed input stays visible as a fallback notice with preserved source |
 | Code fences | Native highlighting for supported Rust, Swift, JavaScript, TypeScript, TSX, Python, Go, JSON, HTML, CSS, YAML, and Bash grammars |
 | Frontmatter | Structured YAML/TOML display; note indexing extracts supported metadata |
 | Callouts | GitHub alerts and every Obsidian callout type, custom titles, and `+`/`-` folding |
 | Definition lists, highlights, tags | Selected Markdown extensions with source-preserving styling |
 | Local images | Supported raster, SVG, and PDF inputs under validation and size limits, including Obsidian `![[picture.png]]` embeds and `\|300` sizes |
 | HTML | A native subset including tables, headings, formatted runs, and local image layouts; not an embedded browser |
+<!-- END GENERATED: markdown-support-table -->
 
 ## Compatibility boundaries
 

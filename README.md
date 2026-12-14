@@ -62,11 +62,13 @@ Do not edit the generated Xcode project or plists. The tracked SwiftPM `Package.
 
 These are test thresholds, not a promise about every keystroke or Mac. The [performance guide](docs/performance.md) explains sampling, historical measurements, and remaining verification limits.
 
+<!-- BEGIN GENERATED: readme-performance-table -->
 | Measurement | Target Budget | Enforced Gate |
 | --- | --- | --- |
 | **Release Parse (10k lines)** | `< 16.6ms` | `< 16.6ms` (Release) |
 | **Prose Keystroke (10k lines)** | `< 16.6ms` | `< 50ms` (Debug) |
 | **Caret Navigation** | `< 2.0ms` | `< 16.6ms` (one frame) |
+<!-- END GENERATED: readme-performance-table -->
 
 ## Keyboard Shortcuts
 

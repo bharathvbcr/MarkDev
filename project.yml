@@ -353,6 +353,40 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: dev.markdev.MarkDevKitTests
         GENERATE_INFOPLIST_FILE: true
 
+  # ---------------------------------------------------------------------
+  # Standalone Release benchmark runner.
+  #
+  # Deliberately NOT embedded in MarkDev.app or MarkDevQuickLook.appex:
+  # links shipping Release MarkDevKit and universal libmarkdev.a via the
+  # public API (no @testable import, no XCTest debug coupling).
+  # ---------------------------------------------------------------------
+  MarkDevBench:
+    type: tool
+    platform: macOS
+    sources:
+      - path: app/MarkDevBench
+    dependencies:
+      - target: MarkDevKit
+        embed: false
+      - package: SwiftMath
+        product: SwiftMath
+      - package: BeautifulMermaid
+        product: BeautifulMermaid
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.markdev.MarkDevBench
+        OTHER_LDFLAGS: -lmarkdev
+        LD_RUNPATH_SEARCH_PATHS:
+          - $(inherited)
+          - "@executable_path"
+          - "@loader_path"
+        SKIP_INSTALL: true
+      configs:
+        debug:
+          LIBRARY_SEARCH_PATHS: $(SRCROOT)/core/target/debug
+        release:
+          LIBRARY_SEARCH_PATHS: $(SRCROOT)/core/target/release
+
 schemes:
   MarkDev:
     build:
@@ -364,3 +398,9 @@ schemes:
       config: Debug
       targets:
         - MarkDevKitTests
+  MarkDevBench:
+    build:
+      targets:
+        MarkDevBench: all
+    run:
+      config: Release

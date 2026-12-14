@@ -1,0 +1,151 @@
+"""Unit tests for tools/perf/trend_store.py."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import trend_store
+
+
+def _make_rust_snapshot(
+    commit: str,
+    timestamp: str,
+    stage3_mean_ms: float,
+    stage3_std_ms: float = 0.08,
+    runner: str = "macos-26",
+) -> dict:
+    return {
+        "schema_version": 1,
+        "suite": "rust_core",
+        "runner": runner,
+        "commit": commit,
+        "timestamp": timestamp,
+        "metrics": {
+            "stage1_parse": {
+                "mean_ms": 2.55,
+                "median_ms": 2.54,
+                "std_dev_ms": 0.05,
+                "p95_ms": 2.65,
+                "min_ms": 2.48,
+                "max_ms": 2.70,
+                "sample_count": 30,
+            },
+            "stage3_html": {
+                "mean_ms": stage3_mean_ms,
+                "median_ms": stage3_mean_ms,
+                "std_dev_ms": stage3_std_ms,
+                "p95_ms": stage3_mean_ms + 0.15,
+                "min_ms": stage3_mean_ms - 0.10,
+                "max_ms": stage3_mean_ms + 0.20,
+                "sample_count": 30,
+            },
+        },
+        "conformance": {
+            "commonmark_gfm_obsidian": {"total": 18, "pass": 14, "xfail": 4, "by_suite": {}},
+            "mermaid": {
+                "total_diagrams": 10,
+                "native_supported": 6,
+                "html_supported": 6,
+                "divergences": 2,
+                "security_cases": 2,
+            },
+        },
+    }
+
+
+class TrendStoreTests(unittest.TestCase):
+    def test_simulated_15_percent_cumulative_regression_triggers_alert(self) -> None:
+        # Simulate 5 commits each creeping +3% latency on stage3_html (below single-step 10% threshold)
+        # followed by the candidate commit at +15.9% cumulative over the rolling window start.
+        base = 4.00
+        history = [
+            _make_rust_snapshot(f"commit000{i}", f"2026-12-0{i+1}T00:00:00Z", base * (1.03 ** i))
+            for i in range(5)
+        ]
+        candidate = _make_rust_snapshot(
+            "commit0005", "2026-12-06T00:00:00Z", base * (1.03 ** 5)
+        )
+
+        report = trend_store.compare_snapshot(candidate, history)
+        self.assertTrue(
+            report["has_regression"],
+            "15% cumulative latency creep across commits must trigger a statistical regression alert",
+        )
+        regressed_names = [r["metric"] for r in report["regressions"]]
+        self.assertEqual(regressed_names, ["stage3_html"])
+        stage3 = next(c for c in report["comparisons"] if c["metric"] == "stage3_html")
+        self.assertGreaterEqual(stage3["cumulative_drift_pct"], 15.0)
+        self.assertGreaterEqual(stage3["z_score"], 1.96)
+
+        md = trend_store.format_comparison_markdown(report)
+        self.assertIn("REGRESSION DETECTED", md)
+        self.assertIn("stage3_html", md)
+
+    def test_stable_rolling_window_passes_without_false_positive(self) -> None:
+        history = [
+            _make_rust_snapshot(f"c{i:04d}", f"2026-12-{i+1:02d}T00:00:00Z", 4.00 + (i % 2) * 0.04)
+            for i in range(10)
+        ]
+        candidate = _make_rust_snapshot("c0010", "2026-12-11T00:00:00Z", 4.05)
+
+        report = trend_store.compare_snapshot(candidate, history)
+        self.assertFalse(report["has_regression"])
+        self.assertEqual(report["window_size"], 10)
+        self.assertEqual(report["baseline_source"], "rolling_window")
+
+    def test_append_and_rolling_window_and_dashboard_generation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            perf_dir = Path(tmp) / "perf-data"
+            for i in range(12):
+                snap = _make_rust_snapshot(f"sha{i:09d}", f"2026-12-{i+1:02d}T00:00:00Z", 4.00)
+                trend_store.append_snapshot(perf_dir, snap)
+
+            window = trend_store.load_rolling_window(perf_dir, "macos-26", "rust_core", window=10)
+            self.assertEqual(len(window), 10)
+            self.assertEqual(window[0]["commit"], "sha000000002")
+            self.assertEqual(window[-1]["commit"], "sha000000011")
+
+            dashboard = perf_dir / "dashboard" / "index.html"
+            self.assertTrue(dashboard.is_file())
+            html_body = dashboard.read_text(encoding="utf-8")
+            self.assertIn("MarkDev Performance &amp; Conformance Trend Dashboard", html_body)
+            self.assertIn("sha000000011"[:10], html_body)
+
+    def test_collect_swift_snapshot_normalizes_scenarios(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            raw_path = Path(tmp) / "swift-bench.json"
+            raw_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "configuration": "Release",
+                        "abi_version": 3,
+                        "scenarios": {
+                            "keystroke_10k_lines": {
+                                "name": "keystroke_10k_lines",
+                                "samples_ms": [4.1, 4.3, 4.2, 4.4, 4.2],
+                                "min_ms": 4.1,
+                                "median_ms": 4.2,
+                                "mean_ms": 4.24,
+                                "p95_ms": 4.4,
+                                "max_ms": 4.4,
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            snap = trend_store.collect_swift_snapshot(raw_path, "xcode-27", "abc123def456")
+            self.assertEqual(snap["suite"], "swift_release")
+            self.assertEqual(snap["runner"], "xcode-27")
+            self.assertIn("keystroke_10k_lines", snap["metrics"])
+            self.assertGreater(snap["metrics"]["keystroke_10k_lines"]["std_dev_ms"], 0.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,138 @@
+{
+  "schema_version": 1,
+  "description": "Pinned reference performance baseline manifest for offline local runs and generated documentation tables.",
+  "updated_at": "2026-12-13T00:00:00Z",
+  "fixture": {
+    "name": "large_document(10_000)",
+    "lines": 10000,
+    "constructs": [
+      "ATX headings",
+      "inline bold, italic, code, and wikilinks",
+      "Obsidian tags and highlights",
+      "GFM task list items and bullet links",
+      "Swift fenced code blocks",
+      "Obsidian note callouts"
+    ],
+    "excluded_constructs": [
+      "tables",
+      "nested lists"
+    ]
+  },
+  "gates": [
+    {
+      "id": "markdown_parser",
+      "subsystem": "Markdown Parser",
+      "readme_label": "Release Parse (10k lines)",
+      "target_budget": "`< 16.6ms`",
+      "measurement_target": "10,000 lines CommonMark",
+      "enforced_gate": "`< 16.6ms` (Release)",
+      "enforced_in": "`core/tests/performance.rs`",
+      "historical_sample": "**2.55ms**"
+    },
+    {
+      "id": "incremental_shift",
+      "subsystem": "Incremental Shift",
+      "readme_label": null,
+      "target_budget": "`< 0.5ms`",
+      "measurement_target": "10,000 lines single-word edit",
+      "enforced_gate": "*correctness only — no timing gate*",
+      "enforced_in": "`core/tests/incremental.rs`",
+      "historical_sample": "**0.01ms**"
+    },
+    {
+      "id": "editor_keystroke",
+      "subsystem": "Editor Keystroke",
+      "readme_label": "Prose Keystroke (10k lines)",
+      "target_budget": "`< 16.6ms`",
+      "measurement_target": "10,000 lines prose edit (Swift)",
+      "enforced_gate": "`< 50ms` (Debug)",
+      "enforced_in": "`app/Tests/EditorPerformanceTests.swift`",
+      "historical_sample": "**14.0ms**"
+    },
+    {
+      "id": "caret_navigation",
+      "subsystem": "Caret Navigation",
+      "readme_label": "Caret Navigation",
+      "target_budget": "`< 2.0ms`",
+      "measurement_target": "Movement across collapsed runs",
+      "enforced_gate": "`< 16.6ms` (one frame)",
+      "enforced_in": "`app/Tests/EditorPerformanceTests.swift`",
+      "historical_sample": "**0.6ms**"
+    }
+  ],
+  "rust_stages": {
+    "stage1_parse": {
+      "description": "Full release parse of 10,000-line mixed Markdown document",
+      "median_ms": 2.55,
+      "mean_ms": 2.60,
+      "std_dev_ms": 0.12,
+      "budget_ms": 16.6
+    },
+    "stage2_incremental": {
+      "description": "Inert single-word prose edit via Document::replace (Reparse::Shifted)",
+      "median_ms": 0.015,
+      "mean_ms": 0.016,
+      "std_dev_ms": 0.003,
+      "budget_ms": 1.0
+    },
+    "stage3_html": {
+      "description": "Standalone sanitized HTML document export (multi-section fixture)",
+      "median_ms": 4.20,
+      "mean_ms": 4.30,
+      "std_dev_ms": 0.25,
+      "budget_ms": 30.0
+    },
+    "stage4_highlight": {
+      "description": "Tree-sitter syntax highlighting across Swift, Rust, TypeScript, and Python blocks",
+      "median_ms": 1.80,
+      "mean_ms": 1.85,
+      "std_dev_ms": 0.10,
+      "budget_ms": 16.6
+    },
+    "stage5_mermaid": {
+      "description": "Pure-Rust Mermaid SVG layout and sanitization across all 6 HTML-supported diagram types",
+      "median_ms": 1.10,
+      "mean_ms": 1.15,
+      "std_dev_ms": 0.08,
+      "budget_ms": 16.6
+    }
+  },
+  "swift_release_scenarios": {
+    "parse_10k_lines": {
+      "median_ms": 3.50,
+      "mean_ms": 3.60,
+      "std_dev_ms": 0.25,
+      "budget_ms": 16.6
+    },
+    "warm_decision_400_formulas": {
+      "median_ms": 0.10,
+      "mean_ms": 0.11,
+      "std_dev_ms": 0.02,
+      "budget_ms": 0.83
+    },
+    "keystroke_10k_lines": {
+      "median_ms": 4.50,
+      "mean_ms": 4.65,
+      "std_dev_ms": 0.35,
+      "budget_ms": 16.6
+    },
+    "first_keystroke_10k_lines": {
+      "median_ms": 5.50,
+      "mean_ms": 5.70,
+      "std_dev_ms": 0.45,
+      "budget_ms": 16.6
+    },
+    "prose_keystroke_10k_lines": {
+      "median_ms": 3.00,
+      "mean_ms": 3.10,
+      "std_dev_ms": 0.25,
+      "budget_ms": 16.6
+    },
+    "caret_movement_10k_lines": {
+      "median_ms": 0.40,
+      "mean_ms": 0.42,
+      "std_dev_ms": 0.05,
+      "budget_ms": 16.6
+    }
+  }
+}

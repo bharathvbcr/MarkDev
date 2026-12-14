@@ -17,12 +17,14 @@ Conflating them is how a budget nobody enforces comes to read as one that is.
 `core/tests/docs_contract.rs` re-derives this table from those assertions, so
 the gate column cannot drift from what the suite really does.
 
+<!-- BEGIN GENERATED: performance-budgets-table -->
 | Subsystem | Measurement Target | Enforced Gate | Enforced In | Historical Local Sample |
 |---|---|---|---|---|
 | **Markdown Parser** | 10,000 lines CommonMark | `< 16.6ms` (Release) | `core/tests/performance.rs` | **2.55ms** |
 | **Incremental Shift** | 10,000 lines single-word edit | *correctness only — no timing gate* | `core/tests/incremental.rs` | **0.01ms** |
 | **Editor Keystroke** | 10,000 lines prose edit (Swift) | `< 50ms` (Debug) | `app/Tests/EditorPerformanceTests.swift` | **14.0ms** |
 | **Caret Navigation** | Movement across collapsed runs | `< 16.6ms` (one frame) | `app/Tests/EditorPerformanceTests.swift` | **0.6ms** |
+<!-- END GENERATED: performance-budgets-table -->
 
 The sample column records earlier observations on one development machine. It
 is useful for spotting large shifts, but it is not a portable guarantee and is
@@ -51,7 +53,9 @@ property; nothing asserts the duration directly.
 
 ## 1. Parser Performance Gate (`cargo test --locked`)
 
-The Rust parser benchmark parses a synthetic 10,000-line Markdown document containing deep heading hierarchies, nested lists, code blocks, tables, and mixed inline formatting.
+<!-- BEGIN GENERATED: performance-fixture-description -->
+The Rust parser benchmark parses a synthetic 10,000-line Markdown document (`large_document(10_000)`) containing ATX headings, inline bold, italic, code, and wikilinks, Obsidian tags and highlights, GFM task list items and bullet links, Swift fenced code blocks, and Obsidian note callouts (it intentionally omits tables and nested lists, which are covered by dedicated fixtures).
+<!-- END GENERATED: performance-fixture-description -->
 
 ### Running the Benchmark:
 ```bash
