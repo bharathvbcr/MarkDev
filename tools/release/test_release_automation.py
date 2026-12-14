@@ -21,6 +21,14 @@ import release  # noqa: E402
 import release_metadata  # noqa: E402
 import release_prep  # noqa: E402
 
+TOOLS_DOCS = REPO / "tools/docs"
+if str(TOOLS_DOCS) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DOCS))
+
+import check_site  # noqa: E402
+
+REPO_MANIFEST = json.loads((REPO / "release-manifest.json").read_text(encoding="utf-8"))
+
 
 @contextmanager
 def chdir(path):
@@ -48,25 +56,28 @@ def _create_fixture_repo(root):
     _git(root, "config", "user.name", "Test Maintainer")
     _git(root, "config", "user.email", "maintainer@example.com")
 
+    version = REPO_MANIFEST["version"]
+    build = REPO_MANIFEST["build"]
     (root / "project.yml").write_text(
-        'name: MarkDev\nsettings:\n  base:\n    MARKETING_VERSION: "0.0.5"\n'
-        '    CURRENT_PROJECT_VERSION: "11"\n',
+        f'name: MarkDev\nsettings:\n  base:\n    MARKETING_VERSION: "{version}"\n'
+        f'    CURRENT_PROJECT_VERSION: "{build}"\n',
         encoding="utf-8",
     )
     (root / "core").mkdir()
     (root / "core/Cargo.toml").write_text(
-        '[workspace]\nmembers = ["."]\n\n[workspace.package]\nversion = "0.0.5"\nedition = "2021"\n',
+        f'[workspace]\nmembers = ["."]\n\n[workspace.package]\nversion = "{version}"\nedition = "2021"\n',
         encoding="utf-8",
     )
     lock_blocks = "\n".join(
-        f'[[package]]\nname = "{crate}"\nversion = "0.0.5"\n'
+        f'[[package]]\nname = "{crate}"\nversion = "{version}"\n'
         for crate in release_metadata.WORKSPACE_CRATE_NAMES
     )
     (root / "core/Cargo.lock").write_text(f"version = 4\n\n{lock_blocks}", encoding="utf-8")
 
     (root / "docs/releases").mkdir(parents=True)
     shutil.copy(REPO / "docs/releases/README.md", root / "docs/releases/README.md")
-    shutil.copy(REPO / "docs/releases/v0.0.5.md", root / "docs/releases/v0.0.5.md")
+    notes = f"docs/releases/{REPO_MANIFEST['tag']}.md"
+    shutil.copy(REPO / notes, root / notes)
     shutil.copy(REPO / "release-manifest.json", root / "release-manifest.json")
 
     (root / "website").mkdir()
@@ -79,22 +90,70 @@ def _create_fixture_repo(root):
     return root
 
 
+def assert_release_metadata_consistent(case, root):
+    """The contracts every checkout must satisfy, derived from its own release-manifest.json.
+
+    A Release PR moves the version, build, and tag forward, so none of them may be spelled
+    out here: an expectation written as a literal fails the first Release PR the bot opens.
+    """
+    root = Path(root)
+    on_disk = json.loads((root / "release-manifest.json").read_text(encoding="utf-8"))
+    manifest, website_data = release_metadata.validate_repository_consistency(root)
+    case.assertEqual(manifest, on_disk)
+    case.assertEqual(manifest["tag"], f"v{manifest['version']}")
+    case.assertEqual(manifest["architectures"], ["arm64", "x86_64"])
+    case.assertEqual(website_data["source"]["tag"], manifest["tag"])
+    case.assertEqual(website_data["source"]["build"], manifest["build"])
+    case.assertEqual(website_data["published"]["tag"], manifest["published"]["tag"])
+    case.assertEqual(
+        website_data["published"]["architecture_label"],
+        release_metadata.architecture_label(manifest["published"]["architectures"]),
+    )
+    case.assertTrue((root / f"docs/releases/{manifest['tag']}.md").is_file())
+
+    index_html = (root / "website/index.html").read_text(encoding="utf-8")
+    case.assertEqual(
+        index_html,
+        release_metadata.render_website_index(index_html, website_data),
+    )
+    site_errors = []
+    check_site.check_release_metadata(site_errors, root=root)
+    case.assertEqual(site_errors, [])
+
+
 class ReleaseMetadataSchemaTests(unittest.TestCase):
     def test_repository_manifests_and_website_are_consistent(self):
-        manifest, website_data = release_metadata.validate_repository_consistency(REPO)
-        self.assertEqual(manifest["version"], "0.0.5")
-        self.assertEqual(manifest["build"], 11)
-        self.assertEqual(manifest["tag"], "v0.0.5")
-        self.assertEqual(manifest["architectures"], ["arm64", "x86_64"])
-        self.assertEqual(website_data["published"]["tag"], "v0.0.3")
-        self.assertEqual(website_data["published"]["architecture_label"], "Apple silicon only")
-        self.assertEqual(website_data["source"]["tag"], "v0.0.5")
+        assert_release_metadata_consistent(self, REPO)
 
-        index_html = (REPO / "website/index.html").read_text(encoding="utf-8")
-        self.assertEqual(
-            index_html,
-            release_metadata.render_website_index(index_html, website_data),
-        )
+    def test_metadata_contracts_still_hold_on_the_bots_release_pr(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _create_fixture_repo(Path(tmp))
+            (root / "fix.txt").write_text("fix\n", encoding="utf-8")
+            _git(root, "add", "fix.txt")
+            _git(root, "commit", "-m", "fix(editor): keep the caret visible")
+
+            result = release_prep.prepare_release(root, bump="auto")
+
+            self.assertTrue(result["prepared"])
+            self.assertNotEqual(result["tag"], REPO_MANIFEST["tag"])
+            assert_release_metadata_consistent(self, root)
+
+    def test_flags_release_docs_that_treat_the_unreleased_tag_as_existing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _create_fixture_repo(Path(tmp))
+            (root / "fix.txt").write_text("fix\n", encoding="utf-8")
+            _git(root, "add", "fix.txt")
+            _git(root, "commit", "-m", "fix(editor): keep the caret visible")
+            tag = release_prep.prepare_release(root, bump="auto")["tag"]
+            self.assertEqual(release_metadata.unreleased_tag_reference_errors(root), [])
+            notes = root / f"docs/releases/{tag}.md"
+            notes.write_text(notes.read_text(encoding="utf-8") + f"\nChanges after tag `{tag}`.\n", encoding="utf-8")
+
+            errors = release_metadata.unreleased_tag_reference_errors(root)
+            self.assertEqual(errors, [f"docs/releases/{tag}.md: references nonexistent Git tag {tag}"])
+            site_errors = []
+            check_site.check_release_metadata(site_errors, root=root)
+            self.assertEqual(site_errors, errors)
 
     def test_rejects_mismatched_tag_and_version(self):
         manifest = json.loads((REPO / "release-manifest.json").read_text(encoding="utf-8"))
@@ -342,13 +401,8 @@ class WorkflowAndDocsContractTests(unittest.TestCase):
         self.assertIn("actions/create-github-app-token@", release_yml)
         self.assertIn("tools/release/release_metadata.py render-site", pages_yml)
 
-    def test_no_nonexistent_v0_0_5_tag_references_in_release_docs(self):
-        for rel in ("docs/releases/README.md", "docs/releases/v0.0.5.md"):
-            content = (REPO / rel).read_text(encoding="utf-8")
-            with self.subTest(path=rel):
-                self.assertIsNone(
-                    re.search(r"\b(?:past|after)\s+tag\s+`?v0\.0\.5`?", content, re.IGNORECASE)
-                )
+    def test_no_references_to_the_unreleased_tag_in_release_docs(self):
+        self.assertEqual(release_metadata.unreleased_tag_reference_errors(REPO), [])
 
 
 if __name__ == "__main__":

@@ -908,14 +908,10 @@ class ProjectVersionTests(unittest.TestCase):
             "Pages build must bake website/release.json into website/index.html before check_site.py",
         )
 
-    def test_release_docs_contain_no_nonexistent_v0_0_5_tag_references(self):
-        for rel_path in ("docs/releases/README.md", "docs/releases/v0.0.5.md"):
-            text = Path(rel_path).read_text(encoding="utf-8")
-            with self.subTest(path=rel_path):
-                self.assertIsNone(
-                    re.search(r"\b(?:past|after)\s+tag\s+`?v0\.0\.5`?", text, re.IGNORECASE),
-                    f"{rel_path} must not reference nonexistent Git tag v0.0.5",
-                )
+    def test_release_docs_contain_no_references_to_the_unreleased_tag(self):
+        import release_metadata
+
+        self.assertEqual(release_metadata.unreleased_tag_reference_errors(Path(".")), [])
 
 
 if __name__ == "__main__":

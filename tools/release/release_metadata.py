@@ -366,6 +366,28 @@ def validate_repository_consistency(root=Path(".")):
     return manifest, website_data
 
 
+UNRELEASED_TAG_CLAIM_TEMPLATE = r"\b(?:past|after)\s+tag\s+`?{tag}`?"
+
+
+def unreleased_tag_reference_errors(root=Path(".")):
+    """Release docs that describe the manifest's not-yet-published tag as an existing Git tag.
+
+    The unreleased tag is read from release-manifest.json rather than named here, so the
+    check keeps meaning the same thing after every Release PR moves the version on.
+    """
+    root = Path(root)
+    manifest = validate_release_manifest(load_json_file(root / "release-manifest.json", "release-manifest.json"))
+    tag = manifest["tag"]
+    if tag == manifest["published"]["tag"]:
+        return []
+    claim = re.compile(UNRELEASED_TAG_CLAIM_TEMPLATE.format(tag=re.escape(tag)), re.IGNORECASE)
+    errors = []
+    for doc_path in sorted((root / "docs/releases").glob("*.md")):
+        if claim.search(doc_path.read_text(encoding="utf-8")):
+            errors.append(f"{doc_path.relative_to(root).as_posix()}: references nonexistent Git tag {tag}")
+    return errors
+
+
 def _signing_sentence(published):
     if published["signature"] == "ad-hoc" and not published["notarized"]:
         return "It is ad-hoc signed and not notarized."

@@ -185,14 +185,15 @@ def check_llms(errors):
     return checked
 
 
-def check_release_metadata(errors):
+def check_release_metadata(errors, root=ROOT):
+    root = Path(root)
     try:
-        _manifest, website_data = release_metadata.validate_repository_consistency(ROOT)
+        _manifest, website_data = release_metadata.validate_repository_consistency(root)
     except release_metadata.MetadataError as exc:
         errors.append(f"release-metadata: {exc}")
         return
 
-    index_path = SITE / "index.html"
+    index_path = root / "website" / "index.html"
     if not index_path.is_file():
         return
     current_html = index_path.read_text(encoding="utf-8")
@@ -207,12 +208,7 @@ def check_release_metadata(errors):
             "run `python3 tools/release/release_metadata.py render-site`"
         )
 
-    for rel_path in ("docs/releases/README.md", "docs/releases/v0.0.5.md"):
-        doc_path = ROOT / rel_path
-        if doc_path.is_file():
-            doc_text = doc_path.read_text(encoding="utf-8")
-            if re.search(r"\b(?:past|after)\s+tag\s+`?v0\.0\.5`?", doc_text, re.IGNORECASE):
-                errors.append(f"{rel_path}: references nonexistent Git tag v0.0.5")
+    errors.extend(release_metadata.unreleased_tag_reference_errors(root))
 
 
 def main():
