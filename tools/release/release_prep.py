@@ -170,8 +170,9 @@ def compute_next_version(base_version, commits, bump="auto"):
     return format_semver(major, minor, patch + 1)
 
 
-def draft_release_notes(tag, build, commits, previous_tag=None):
+def draft_release_notes(tag, build, commits, minimum_macos, previous_tag=None):
     version = tag[1:]
+    min_macos = minimum_macos.removesuffix(".0")
     archive = f"MarkDev-{version}-macos.zip"
     sections = {
         "Features": [],
@@ -203,7 +204,7 @@ def draft_release_notes(tag, build, commits, previous_tag=None):
     lines = [
         f"# MarkDev {tag}",
         "",
-        f"Version {version}, build {build}. Universal macOS release (`arm64` and `x86_64`) for **macOS 26 or later**.",
+        f"Version {version}, build {build}. Universal macOS release (`arm64` and `x86_64`) for **macOS {min_macos} or later**.",
         "",
         "## Changes",
         "",
@@ -224,7 +225,7 @@ def draft_release_notes(tag, build, commits, previous_tag=None):
     lines.extend([
         "## Download and verification",
         "",
-        f"Download `{archive}` for **Apple silicon and Intel Macs running macOS 26 or later**. "
+        f"Download `{archive}` for **Apple silicon and Intel Macs running macOS {min_macos} or later**. "
         f"Automated builds are ad-hoc signed and not notarized.",
         "",
         "Verify the archive checksum before extracting:",
@@ -283,12 +284,12 @@ def update_cargo_toml(root, version):
     path.write_text(updated, encoding="utf-8")
 
 
-def update_releases_readme_for_prep(root, tag, build):
+def update_releases_readme_for_prep(root, tag, build, minimum_macos):
     path = Path(root) / "docs/releases/README.md"
     lines = path.read_text(encoding="utf-8").splitlines()
     new_row = (
         f"| [{tag}]({tag}.md) | Release PR prepared (build {build}); pending merge and publication "
-        f"| Universal (`arm64` and `x86_64`), macOS 26+, automated release notes |"
+        f"| Universal (`arm64` and `x86_64`), macOS {minimum_macos.removesuffix('.0')}+, automated release notes |"
     )
     updated = []
     replaced = False
@@ -372,10 +373,16 @@ def prepare_release(root, bump="auto", force=False):
     notes_path = root / "docs/releases" / f"{next_tag}.md"
     notes_path.parent.mkdir(parents=True, exist_ok=True)
     notes_path.write_text(
-        draft_release_notes(next_tag, next_build, plan["commits"], previous_tag=plan["previous_tag"]),
+        draft_release_notes(
+            next_tag,
+            next_build,
+            plan["commits"],
+            manifest["minimum_macos"],
+            previous_tag=plan["previous_tag"],
+        ),
         encoding="utf-8",
     )
-    update_releases_readme_for_prep(root, next_tag, next_build)
+    update_releases_readme_for_prep(root, next_tag, next_build, manifest["minimum_macos"])
     release_metadata.sync_website_files(root)
     release_metadata.validate_repository_consistency(root)
 

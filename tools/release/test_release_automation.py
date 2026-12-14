@@ -323,6 +323,29 @@ class ReleasePrepTests(unittest.TestCase):
             with self.assertRaisesRegex(release_prep.ReleasePrepError, "did not change"):
                 release_prep.verify_tag_target(root)
 
+    def test_release_notes_state_the_manifests_minimum_macos(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _create_fixture_repo(Path(tmp))
+            manifest_path = root / "release-manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["minimum_macos"] = "14.2"
+            manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+            release_metadata.sync_website_files(root)
+            (root / "fix.txt").write_text("fix\n", encoding="utf-8")
+            _git(root, "add", ".")
+            _git(root, "commit", "-m", "fix(core): handle empty table cells")
+
+            tag = release_prep.prepare_release(root, bump="auto")["tag"]
+
+            notes = (root / f"docs/releases/{tag}.md").read_text(encoding="utf-8")
+            self.assertIn("for **macOS 14.2 or later**", notes)
+            self.assertIn("Intel Macs running macOS 14.2 or later", notes)
+            readme = (root / "docs/releases/README.md").read_text(encoding="utf-8")
+            row = next(line for line in readme.splitlines() if line.startswith(f"| [{tag}]({tag}.md) |"))
+            self.assertIn("macOS 14.2+", row)
+            for text in (notes, row):
+                self.assertNotIn("macOS 26", text)
+
     def test_skips_when_head_is_release_sync_commit(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = _create_fixture_repo(Path(tmp))
