@@ -2077,7 +2077,11 @@ fn scan_link_reference_definition(source: &str, start: usize) -> Option<usize> {
             if label_chars > 999 {
                 return None;
             }
-            i += 1;
+            // The escaped character may be several bytes long. `i` follows an
+            // ASCII backslash, so it is on a character boundary here; stepping
+            // one byte would leave it inside the character and the next
+            // `source[i..]` would panic.
+            i += source[i..].chars().next().map_or(1, char::len_utf8);
             continue;
         }
         if b == b'\\' {

@@ -520,3 +520,53 @@ fn link_reference_definition_scanner_supports_section_4_7_multiline_and_escapes(
         );
     }
 }
+/// A backslash may escape any character inside a link label, including one
+/// that is more than one byte long. The scanner once stepped over the escaped
+/// character a single byte at a time and then sliced the source on the byte it
+/// landed on — the middle of the character — which panicked. Across the FFI
+/// that is an abort, from a note line as ordinary as `[\é]: /url`.
+#[test]
+fn link_reference_labels_with_escaped_multibyte_characters_do_not_panic() {
+    let labels = ["\\é", "\\中文", "a\\😀b", "\\e\u{301}", "\\ß\\ü", "\\\u{a0}x"];
+    for label in labels {
+        let source = format!("[{label}]: /url\n\n[{label}]\n");
+        for extensions in [
+            SyntaxExtensions::commonmark(),
+            SyntaxExtensions::strict_gfm(),
+            SyntaxExtensions::obsidian_vault(),
+        ] {
+            let parsed = parse_checked_with_extensions(&source, extensions).unwrap();
+            let defs: Vec<_> = parsed
+                .blocks
+                .iter()
+                .filter(|b| b.kind == BlockKind::LinkReferenceDefinition as u16)
+                .collect();
+            assert_eq!(defs.len(), 1, "{source:?}: {defs:?}");
+            let units: Vec<u16> = source.encode_utf16().collect();
+            let slice = String::from_utf16_lossy(&units[defs[0].start as usize..defs[0].end as usize]);
+            assert_eq!(slice, format!("[{label}]: /url\n"), "{source:?}");
+        }
+        let html = render_fragment(&source, &commonmark_options()).unwrap().html;
+        assert!(html.contains("href=\"/url\""), "{source:?}: {html}");
+    }
+
+    // Generated label-shaped lines over a multibyte-heavy alphabet: whatever
+    // the scanner decides, it must decide it without panicking.
+    let alphabet = [
+        "[", "]", "\\", ":", " ", "\n", "é", "中", "😀", "\u{301}", "a", "/", "\"", "(", ")", "<", ">",
+    ];
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    for _ in 0..3000 {
+        let mut source = String::from("[");
+        for _ in 0..12 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            source.push_str(alphabet[(state >> 33) as usize % alphabet.len()]);
+        }
+        source.push_str("]: /url\n");
+        parse_checked_with_extensions(&source, SyntaxExtensions::obsidian_vault()).unwrap();
+        parse_checked_with_extensions(&source, SyntaxExtensions::commonmark()).unwrap();
+        render_fragment(&source, &commonmark_options()).unwrap();
+    }
+}
