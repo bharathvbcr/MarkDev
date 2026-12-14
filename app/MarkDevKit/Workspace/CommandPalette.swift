@@ -527,7 +527,7 @@ public struct CommandPalette: View {
     private func resultList(_ results: [Command]) -> some View {
         let titleCount = titleResults.count
         let hasContentSection = results.count > titleCount
-        ScrollViewReader { proxy in
+        return ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
                     ForEach(Array(results.enumerated()), id: \.element.id) { index, command in
