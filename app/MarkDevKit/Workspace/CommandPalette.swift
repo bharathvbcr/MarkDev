@@ -7,6 +7,85 @@
 
 import SwiftUI
 
+/// Markdown formatting transformations exposed in the Format menu and command palette.
+public enum MarkdownFormatAction: String, Sendable, Equatable, Hashable, CaseIterable {
+    case bold
+    case italic
+    case strikethrough
+    case inlineCode
+    case link
+    case heading1
+    case heading2
+    case heading3
+    case heading4
+    case heading5
+    case heading6
+    case bulletList
+    case numberedList
+    case taskList
+    case blockquote
+    case codeBlock
+
+    public var commandTitle: String {
+        switch self {
+        case .bold: "Bold"
+        case .italic: "Italic"
+        case .strikethrough: "Strikethrough"
+        case .inlineCode: "Inline Code"
+        case .link: "Insert Link"
+        case .heading1: "Heading 1"
+        case .heading2: "Heading 2"
+        case .heading3: "Heading 3"
+        case .heading4: "Heading 4"
+        case .heading5: "Heading 5"
+        case .heading6: "Heading 6"
+        case .bulletList: "Bullet List"
+        case .numberedList: "Numbered List"
+        case .taskList: "Task List"
+        case .blockquote: "Blockquote"
+        case .codeBlock: "Code Block"
+        }
+    }
+
+    public var symbol: String {
+        switch self {
+        case .bold: "bold"
+        case .italic: "italic"
+        case .strikethrough: "strikethrough"
+        case .inlineCode: "chevron.left.forwardslash.chevron.right"
+        case .link: "link"
+        case .heading1, .heading2, .heading3, .heading4, .heading5, .heading6: "number"
+        case .bulletList: "list.bullet"
+        case .numberedList: "list.number"
+        case .taskList: "checklist"
+        case .blockquote: "text.quote"
+        case .codeBlock: "curlybraces.square"
+        }
+    }
+
+    /// Human-readable shortcut label matching the native Format menu assignment.
+    public var shortcutDisplay: String {
+        switch self {
+        case .bold: "⌘B"
+        case .italic: "⌘I"
+        case .strikethrough: "⇧⌘X"
+        case .inlineCode: "⇧⌘C"
+        case .link: "⇧⌘K"
+        case .heading1: "⌥⌘1"
+        case .heading2: "⌥⌘2"
+        case .heading3: "⌥⌘3"
+        case .heading4: "⌥⌘4"
+        case .heading5: "⌥⌘5"
+        case .heading6: "⌥⌘6"
+        case .bulletList: "⇧⌘L"
+        case .numberedList: "⌥⌘L"
+        case .taskList: "⇧⌘T"
+        case .blockquote: "⌥⌘B"
+        case .codeBlock: "⌥⌘C"
+        }
+    }
+}
+
 /// Stable command identity, independent of the user-facing title.
 public enum CommandAction: Sendable, Equatable {
     case newDocument
@@ -40,6 +119,8 @@ public enum CommandAction: Sendable, Equatable {
     /// need a matching action, a matching menu item, and a matching palette
     /// row hand-written beside it.
     case setMode(EditorMode)
+    /// Apply a Markdown formatting transformation to the focused editor.
+    case format(MarkdownFormatAction)
     /// Open the inline writing panel on the selection.
     case writingTools
     /// Proofread the whole document and underline what it finds.
@@ -73,6 +154,8 @@ public enum CommandAction: Sendable, Equatable {
     case replaceInVault
     /// Prints or exports the current document as PDF.
     case printDocument
+    /// Presents the welcome sheet with vault setup and starter options.
+    case showWelcome
 }
 
 /// One pure answer to whether workspace commands can act on current state.
@@ -89,6 +172,8 @@ public struct CommandAvailability: Equatable, Sendable {
     public let maximumPaneCount: Int
     public let hasDocument: Bool
     public let hasEditorSurface: Bool
+    /// Whether the focused editor surface is currently editable (false in Reading mode).
+    public let isEditorEditable: Bool
     public let hasAttachedWritingSurface: Bool
     public let hasTextSelection: Bool
     public let hasProofreadingMarks: Bool
@@ -106,6 +191,7 @@ public struct CommandAvailability: Equatable, Sendable {
         maximumPaneCount: Int = SplitLayout.maximumPanes,
         hasDocument: Bool,
         hasEditorSurface: Bool,
+        isEditorEditable: Bool = true,
         hasAttachedWritingSurface: Bool,
         hasTextSelection: Bool,
         hasProofreadingMarks: Bool,
@@ -120,6 +206,7 @@ public struct CommandAvailability: Equatable, Sendable {
         self.maximumPaneCount = max(1, maximumPaneCount)
         self.hasDocument = hasDocument
         self.hasEditorSurface = hasEditorSurface
+        self.isEditorEditable = isEditorEditable
         self.hasAttachedWritingSurface = hasAttachedWritingSurface
         self.hasTextSelection = hasTextSelection
         self.hasProofreadingMarks = hasProofreadingMarks
@@ -152,7 +239,7 @@ public struct CommandAvailability: Equatable, Sendable {
             return hasVault && canRenameSelectedItem
         case .toggleCommandPalette, .openFile, .openVault, .showSavedVaults,
             .toggleSidebar, .toggleInspector, .toggleTerminal, .toggleGraph,
-            .setMode, .moveTerminal:
+            .setMode, .moveTerminal, .showWelcome:
             return true
         case .save, .saveAs, .exportHTML, .previewInBrowser:
             return hasDocument
@@ -174,6 +261,8 @@ public struct CommandAvailability: Equatable, Sendable {
             return hasEditorSurface
         case .printDocument:
             return hasDocument && hasEditorSurface
+        case .format:
+            return hasDocument && hasEditorSurface && isEditorEditable
         }
     }
 }

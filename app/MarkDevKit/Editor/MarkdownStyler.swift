@@ -756,6 +756,7 @@ public enum MarkdownStyler {
                     range: range
                 )
             case .link:
+                guard span.data != StyleSpan.noInfo else { break }
                 storage.addAttributes(
                     [
                         .foregroundColor: theme.linkColor,
@@ -789,6 +790,7 @@ public enum MarkdownStyler {
                 // typeset at that heading's size.
                 break
             case .image:
+                guard span.data != StyleSpan.noInfo else { break }
                 storage.addAttribute(.foregroundColor, value: theme.secondaryColor, range: range)
             case .footnoteReference:
                 let superFont = NSFont.systemFont(

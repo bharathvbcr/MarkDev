@@ -400,6 +400,51 @@ public final class MarkdownTextView: ScrollingTextView {
     /// Guards against reentrant styling.
     private var isStyling = false
 
+    /// Non-nil when the document hit a hard parser limit (or NUL byte) and the
+    /// editor is displaying editable monospace plain text until resolved.
+    public private(set) var fallbackError: ParseError?
+
+    /// Whether the editor is currently in plain-text fallback mode.
+    public var isInPlainTextFallback: Bool { fallbackError != nil }
+
+    /// Whether ``setMarkdown(_:)`` should open valid UTF-8 documents (≤ 16 MiB)
+    /// that hit hard parser limits in plain-text fallback mode instead of
+    /// refusing them. Disabled by read-only preview surfaces like Quick Look.
+    var allowsPlainTextFallback: Bool = {
+        #if MARKDEV_QUICKLOOK
+            return false
+        #else
+            return true
+        #endif
+    }()
+
+    /// Called whenever plain-text fallback mode is entered, updated, or cleared.
+    public var onFallbackStateChanged: ((ParseError?) -> Void)?
+
+    /// Why the most recent `setMarkdown(_:)` refused its document, or `nil`
+    /// when it accepted one. A refusal past the byte limit and one the parser
+    /// made are different facts, and the reader is told which.
+    public private(set) var lastRefusal: ParseError?
+
+    /// How long typing in plain-text fallback waits before the document is
+    /// parsed again to see whether live preview can resume.
+    ///
+    /// The handle is gone in fallback, so every attempt is a full parse of up
+    /// to 16 MiB; one per keystroke is the shape this editor has paid for
+    /// before. Internal, for tests.
+    static let fallbackRecoveryDelay: Duration = .milliseconds(250)
+
+    /// The pending recovery parse, while typing in fallback has not paused.
+    private var fallbackRecovery: Task<Void, Never>?
+
+    private func setFallbackError(_ error: ParseError?) {
+        let changed = fallbackError != error
+        fallbackError = error
+        if changed {
+            onFallbackStateChanged?(error)
+        }
+    }
+
     /// Holds the parse across edits so unchanged structure is not reparsed.
     private var document = IncrementalDocument(text: "")
 
@@ -901,21 +946,9 @@ public final class MarkdownTextView: ScrollingTextView {
     @discardableResult
     public func setMarkdown(_ markdown: String) -> Bool {
         guard let byteCount = MarkdownReadLimits.acceptedDocumentByteCount(markdown),
-            let storage = textStorage,
-            document.rebuild(from: markdown)
+            let storage = textStorage
         else {
             #if !MARKDEV_QUICKLOOK
-            // A refusal leaves the view holding whatever it had — for a fresh
-            // editor, nothing at all. That is indistinguishable from an empty
-            // note, and for a long time it was the *only* trace: no error, no
-            // log line, a reader looking at a blank page for a file they can
-            // see has content. Record it before returning, so the support
-            // export can say the document was refused rather than empty.
-            //
-            // The byte count is the one thing that separates the two reachable
-            // causes — a note past `maximumDocumentBytes`, or one the parser
-            // refused for its content (a NUL byte is the reachable case; it
-            // survives a UTF-8 read and dies at the FFI).
             diagnostics.emit(
                 severity: .error,
                 subsystem: .editor,
@@ -925,8 +958,40 @@ public final class MarkdownTextView: ScrollingTextView {
                     .byteCount: .integer(Int64(clamping: markdown.utf8.count))
                 ]))
             #endif
+            lastRefusal = textStorage == nil ? .invalidInput : .sourceTooLarge
             return false
         }
+
+        let rebuilt = document.rebuild(from: markdown)
+        let parseFailure: ParseError?
+        if rebuilt {
+            parseFailure = nil
+        } else {
+            let error = document.lastError ?? .invalidInput
+            guard allowsPlainTextFallback, error.supportsPlainTextFallback else {
+                #if !MARKDEV_QUICKLOOK
+                diagnostics.emit(
+                    severity: .error,
+                    subsystem: .editor,
+                    code: .editorDocumentRejected,
+                    operationID: DiagnosticOperationID(),
+                    metadata: DiagnosticMetadata([
+                        .byteCount: .integer(Int64(clamping: markdown.utf8.count))
+                    ]))
+                #endif
+                lastRefusal = error
+                return false
+            }
+            document.clear()
+            parseFailure = error
+        }
+        lastRefusal = nil
+        #if !MARKDEV_QUICKLOOK
+        // A recovery attempt describes the document being replaced.
+        fallbackRecovery?.cancel()
+        fallbackRecovery = nil
+        #endif
+
         #if !MARKDEV_QUICKLOOK
         invalidateAssetIngestion()
         pendingAssetInsertion = nil
@@ -964,11 +1029,14 @@ public final class MarkdownTextView: ScrollingTextView {
         warmedGeometry = nil
         warmedContents = []
         #endif
-        parsed = document.parsed
+        setFallbackError(parseFailure)
+        parsed = parseFailure == nil ? document.parsed : .empty
         toggledFailedBlocks.removeAll()
         refreshRevealedBlocks()
         restyle()
-        prefetchRenderedContent()
+        if parseFailure == nil {
+            prefetchRenderedContent()
+        }
         onParse?(parsed)
         return true
     }
@@ -991,16 +1059,59 @@ public final class MarkdownTextView: ScrollingTextView {
     public func reparse(edit: TextEdit? = nil) {
         unparsedChange = nil
         let previous = parsed
+        let wasFallback = isInPlainTextFallback
         let delta = edit?.delta ?? 0
         let editedRange = edit?.range
         let text = markdown
         var onlyOffsetsMoved = false
-        if let edit {
-            onlyOffsetsMoved = document.apply(
-                range: edit.replacedRange, replacement: edit.replacement, fullText: text)
-        } else {
-            document.rebuild(from: text)
+        var rejectionError: ParseError?
+
+        // Typing while the document is still past a parser limit. The
+        // incremental handle is gone, so asking the core again is a full
+        // parse of the whole note — and a rejection would then restyle the
+        // whole buffer. Style the edited line, and ask again once typing
+        // pauses.
+        if wasFallback, let edit {
+            restyle(scope: plainTextScope(for: edit))
+            scheduleFallbackRecovery()
+            return
         }
+        fallbackRecovery?.cancel()
+        fallbackRecovery = nil
+
+        if let edit {
+            switch document.apply(
+                range: edit.replacedRange, replacement: edit.replacement, fullText: text)
+            {
+            case .shifted:
+                onlyOffsetsMoved = true
+            case .reparsed:
+                onlyOffsetsMoved = false
+            case .rejected(let error):
+                rejectionError = error
+            }
+        } else if !document.rebuild(from: text) {
+            let error = document.lastError ?? .invalidInput
+            document.clear()
+            rejectionError = error
+        }
+
+        if let rejectionError {
+            setFallbackError(rejectionError)
+            guard !wasFallback else {
+                // Still past a limit: the buffer is already plain text, and
+                // the recovery attempt changed nothing on screen.
+                return
+            }
+            parsed = .empty
+            toggledFailedBlocks.removeAll()
+            revealedBlocks = []
+            restyle()
+            onParse?(parsed)
+            return
+        }
+
+        setFallbackError(nil)
         parsed = document.parsed
         if let editedRange, delta != 0, !toggledFailedBlocks.isEmpty {
             let replacedEnd = editedRange.location + editedRange.length - delta
@@ -1012,9 +1123,12 @@ public final class MarkdownTextView: ScrollingTextView {
                 })
         }
 
-        var scope = incrementalScope(
-            from: previous, to: parsed, edited: editedRange, delta: delta,
-            onlyOffsetsMoved: onlyOffsetsMoved)
+        var scope: NSRange? =
+            wasFallback
+            ? nil
+            : incrementalScope(
+                from: previous, to: parsed, edited: editedRange, delta: delta,
+                onlyOffsetsMoved: onlyOffsetsMoved)
 
         // The blocks whose syntax appeared or disappeared join the scope. An
         // edit that moves the caret into another block changes how that block
@@ -1122,6 +1236,34 @@ public final class MarkdownTextView: ScrollingTextView {
     }
     #endif
 
+    #if !MARKDEV_QUICKLOOK
+    /// The lines an edit made in plain-text fallback touched, clamped to the
+    /// buffer.
+    private func plainTextScope(for edit: TextEdit) -> NSRange {
+        let text = markdown as NSString
+        let location = min(max(edit.range.location, 0), text.length)
+        let length = min(max(edit.range.length, 0), text.length - location)
+        return text.lineRange(for: NSRange(location: location, length: length))
+    }
+
+    /// Parses the whole document again once typing in fallback pauses.
+    private func scheduleFallbackRecovery() {
+        fallbackRecovery?.cancel()
+        let delay = Self.fallbackRecoveryDelay
+        fallbackRecovery = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: delay)
+            } catch {
+                // Cancelled: a later keystroke or a new document owns recovery.
+                return
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.fallbackRecovery = nil
+            self.reparse()
+        }
+    }
+    #endif
+
     /// What the last restyle covered, or `nil` where it covered everything.
     ///
     /// Internal, for tests. "A keystroke restyles a block, not the file" is
@@ -1149,6 +1291,33 @@ public final class MarkdownTextView: ScrollingTextView {
         isStyling = true
         defer { isStyling = false }
         lastRestyleScope = scope
+
+        if isInPlainTextFallback {
+            hiddenRanges = .none
+            // Scoped like every other restyle: entering or leaving fallback
+            // passes `nil`, a keystroke inside it passes its own lines.
+            let full = NSRange(location: 0, length: storage.length)
+            let target = scope.map { NSIntersectionRange($0, full) } ?? full
+            if target.length > 0 {
+                let paragraph = NSMutableParagraphStyle()
+                paragraph.lineSpacing = theme.lineSpacing
+                storage.beginEditing()
+                storage.setAttributes(
+                    [
+                        .font: theme.monoFont,
+                        .foregroundColor: theme.textColor,
+                        .paragraphStyle: paragraph,
+                    ],
+                    range: target
+                )
+                storage.endEditing()
+            }
+            invalidateFragments(scope: scope.map { _ in target })
+            #if !MARKDEV_QUICKLOOK
+            repairTypingAttributes()
+            #endif
+            return
+        }
 
         #if MARKDEV_QUICKLOOK
         let isEditing = false
@@ -1394,6 +1563,12 @@ public final class MarkdownTextView: ScrollingTextView {
     /// there would be invisible, which looks exactly like dropped input.
     private func repairTypingAttributes() {
         var attributes = typingAttributes
+        if isInPlainTextFallback {
+            attributes[.font] = theme.monoFont
+            attributes[.foregroundColor] = theme.textColor
+            typingAttributes = attributes
+            return
+        }
         if let font = attributes[.font] as? NSFont,
             font.pointSize <= EditorTheme.hiddenMarkerFontSize
         {
@@ -2054,7 +2229,7 @@ public final class MarkdownTextView: ScrollingTextView {
     /// turn later. Tests that inspect styling need to wait for this; the app
     /// never has to, because the turn happens before the next frame.
     var hasSettledAfterTextChanges: Bool {
-        unparsedChange == nil && !isCatchUpScheduled
+        unparsedChange == nil && !isCatchUpScheduled && fallbackRecovery == nil
     }
 
     /// Whether ``storedIssues`` changed during the in-flight edit and the
@@ -2975,115 +3150,81 @@ extension MarkdownTextView {
     }
     #endif
 
-    // MARK: - Table Key Navigation
+    // MARK: - Editing Engine & Formatting
 
     #if !MARKDEV_QUICKLOOK
+    /// Applies a Markdown formatting command through AppKit's undo-tracked
+    /// text change pipeline.
+    @discardableResult
+    public func applyFormat(_ action: MarkdownFormatAction) -> Bool {
+        // A menu shortcut reaches the focused pane's editor wherever the
+        // keyboard is — ⌘B typed into the sidebar filter or the palette field
+        // would otherwise rewrite a note the reader is not typing in.
+        guard hasKeyboardFocus else { return false }
+        guard isEditable, mode != .reading, let storage = textStorage else { return false }
+        let result = MarkdownEditingEngine.apply(
+            action, to: storage.string, selection: selectedRange(), parsed: parsed)
+        return applyEditingResult(result)
+    }
+
+    /// Whether Return and Tab may rewrite the document from its structure.
+    ///
+    /// In plain-text fallback there is no parse: `parsed` is empty, so the
+    /// engine cannot tell a list from a code fence that merely contains
+    /// `- `, and would indent or continue lines inside a fence. Fallback is
+    /// plain text, and the keys behave as plain text.
+    private var acceptsStructuralEditing: Bool {
+        isEditable && mode != .reading && !isInPlainTextFallback
+    }
+
     public override func insertTab(_ sender: Any?) {
-        if handleTableTab(forward: true) { return }
+        if acceptsStructuralEditing, let storage = textStorage,
+            let result = MarkdownEditingEngine.handleTab(
+                in: storage.string, selection: selectedRange(), parsed: parsed, forward: true),
+            applyEditingResult(result)
+        {
+            return
+        }
         super.insertTab(sender)
     }
 
     public override func insertBacktab(_ sender: Any?) {
-        if handleTableTab(forward: false) { return }
+        if acceptsStructuralEditing, let storage = textStorage,
+            let result = MarkdownEditingEngine.handleTab(
+                in: storage.string, selection: selectedRange(), parsed: parsed, forward: false),
+            applyEditingResult(result)
+        {
+            return
+        }
         super.insertBacktab(sender)
     }
 
     public override func insertNewline(_ sender: Any?) {
-        if handleTableNewline() { return }
+        if acceptsStructuralEditing, let storage = textStorage,
+            let result = MarkdownEditingEngine.handleNewline(
+                in: storage.string, selection: selectedRange(), parsed: parsed),
+            applyEditingResult(result)
+        {
+            return
+        }
         super.insertNewline(sender)
     }
 
-    private func handleTableTab(forward: Bool) -> Bool {
+    @discardableResult
+    private func applyEditingResult(_ result: MarkdownEditResult) -> Bool {
         guard let storage = textStorage else { return false }
-        let text = storage.string as NSString
-        let selection = selectedRange()
-        guard selection.location <= text.length else { return false }
-
-        let lineRange = text.lineRange(for: NSRange(location: min(selection.location, max(text.length - 1, 0)), length: 0))
-        let line = text.substring(with: lineRange)
-        guard line.contains("|") else { return false }
-
-        var pipes: [Int] = []
-        for (i, char) in line.enumerated() {
-            if char == "|" {
-                pipes.append(lineRange.location + i)
-            }
-        }
-        guard pipes.count >= 2 else { return false }
-
-        if forward {
-            if let nextPipe = pipes.first(where: { $0 > selection.location }) {
-                let cellStart = nextPipe + 1
-                let targetLoc = min(cellStart + 1, text.length)
-                setSelectedRange(NSRange(location: targetLoc, length: 0))
-                return true
-            } else {
-                let nextLineLoc = lineRange.location + lineRange.length
-                if nextLineLoc < text.length {
-                    let nextLineRange = text.lineRange(for: NSRange(location: nextLineLoc, length: 0))
-                    let nextLine = text.substring(with: nextLineRange)
-                    if nextLine.contains("|"), let firstPipe = nextLine.firstIndex(of: "|") {
-                        let pipeOffset = nextLine.distance(from: nextLine.startIndex, to: firstPipe)
-                        setSelectedRange(NSRange(location: min(nextLineRange.location + pipeOffset + 2, text.length), length: 0))
-                        return true
-                    }
-                }
-                let colCount = max(pipes.count - 1, 1)
-                let newRow = "\n|" + String(repeating: "  |", count: colCount)
-                if shouldChangeText(in: NSRange(location: lineRange.location + lineRange.length, length: 0), replacementString: newRow) {
-                    storage.replaceCharacters(in: NSRange(location: lineRange.location + lineRange.length, length: 0), with: newRow)
-                    didChangeText()
-                    setSelectedRange(NSRange(location: lineRange.location + lineRange.length + 3, length: 0))
-                    return true
-                }
-            }
-        } else {
-            let prevPipes = pipes.filter { $0 < selection.location }
-            if prevPipes.count >= 2 {
-                let targetPipe = prevPipes[prevPipes.count - 2]
-                setSelectedRange(NSRange(location: min(targetPipe + 2, text.length), length: 0))
-                return true
-            } else if prevPipes.count == 1 {
-                setSelectedRange(NSRange(location: min(prevPipes[0] + 2, text.length), length: 0))
-                return true
-            }
-        }
-        return false
-    }
-
-    private func handleTableNewline() -> Bool {
-        guard let storage = textStorage else { return false }
-        let text = storage.string as NSString
-        let selection = selectedRange()
-        guard selection.location <= text.length else { return false }
-
-        let lineRange = text.lineRange(for: NSRange(location: min(selection.location, max(text.length - 1, 0)), length: 0))
-        let line = text.substring(with: lineRange)
-        guard line.contains("|") else { return false }
-
-        let pipeCount = line.filter { $0 == "|" }.count
-        guard pipeCount >= 2 else { return false }
-        let colCount = max(pipeCount - 1, 1)
-
-        let stripped = line.replacingOccurrences(of: "|", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if stripped.isEmpty && !line.contains("---") {
-            if shouldChangeText(in: lineRange, replacementString: "\n") {
-                storage.replaceCharacters(in: lineRange, with: "\n")
-                didChangeText()
-                setSelectedRange(NSRange(location: lineRange.location + 1, length: 0))
-                return true
-            }
-        }
-
-        let newRow = "\n|" + String(repeating: "  |", count: colCount)
-        let insertLoc = lineRange.location + lineRange.length
-        if shouldChangeText(in: NSRange(location: insertLoc, length: 0), replacementString: newRow) {
-            storage.replaceCharacters(in: NSRange(location: insertLoc, length: 0), with: newRow)
+        if let replacementRange = result.replacementRange {
+            guard isEditable, mode != .reading else { return false }
+            guard shouldChangeText(in: replacementRange, replacementString: result.replacementText)
+            else { return false }
+            storage.replaceCharacters(in: replacementRange, with: result.replacementText)
             didChangeText()
-            setSelectedRange(NSRange(location: insertLoc + 3, length: 0))
-            return true
         }
-        return false
+        let clampedLocation = min(max(result.selectedRange.location, 0), storage.length)
+        let clampedLength = min(
+            max(result.selectedRange.length, 0), storage.length - clampedLocation)
+        setSelectedRange(NSRange(location: clampedLocation, length: clampedLength))
+        return true
     }
     #endif
 }

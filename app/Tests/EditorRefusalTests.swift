@@ -58,8 +58,10 @@ final class EditorRefusalTests: XCTestCase {
         let (emitter, sink) = harness()
         let view = editor(emitter)
 
-        // A NUL byte is the reachable case: it survives a UTF-8 file read and
-        // is refused at the FFI, so the note opens blank on an ordinary path.
+        // Documents exceeding the 16 MiB cap remain hard-refused before reaching
+        // NSTextStorage, and read-only surfaces with fallback disabled still
+        // refuse NUL bytes.
+        view.allowsPlainTextFallback = false
         XCTAssertFalse(view.setMarkdown("before\0after"))
         XCTAssertEqual(view.markdown, "", "a refusal must not commit half a document")
 
@@ -76,6 +78,8 @@ final class EditorRefusalTests: XCTestCase {
 
         XCTAssertTrue(view.setMarkdown("# Title\n\n- one\n- two\n"))
         XCTAssertEqual(view.markdown, "# Title\n\n- one\n- two\n")
+        XCTAssertFalse(view.isInPlainTextFallback)
+        XCTAssertNil(view.fallbackError)
 
         await emitter.flush()
         let codes = await sink.codes
@@ -88,6 +92,8 @@ final class EditorRefusalTests: XCTestCase {
 
         let oversized = String(repeating: "x", count: MarkdownReadLimits.maximumDocumentBytes + 1)
         XCTAssertFalse(view.setMarkdown(oversized))
+        XCTAssertEqual(view.markdown, "")
+        XCTAssertFalse(view.isInPlainTextFallback)
 
         await emitter.flush()
         let counts = await sink.byteCounts
@@ -105,6 +111,7 @@ final class EditorRefusalTests: XCTestCase {
     func testEachDistinctRefusalIsRecordedOnce() async {
         let (emitter, sink) = harness()
         let view = editor(emitter)
+        view.allowsPlainTextFallback = false
 
         XCTAssertFalse(view.setMarkdown("first\0doc"))
         XCTAssertFalse(view.setMarkdown("second\0doc"))
@@ -118,10 +125,205 @@ final class EditorRefusalTests: XCTestCase {
     func testAnOrdinaryDocumentStillOpensAfterARefusal() async {
         let (emitter, _) = harness()
         let view = editor(emitter)
+        view.allowsPlainTextFallback = false
 
         XCTAssertFalse(view.setMarkdown("bad\0doc"))
         XCTAssertTrue(view.setMarkdown("# Recovered\n\nbody\n"))
         XCTAssertEqual(view.markdown, "# Recovered\n\nbody\n")
+    }
+
+    // MARK: - Plain-text fallback and automatic recovery
+
+    func testDeeplyNestedAndNulDocumentsOpenInPlainTextFallback() {
+        let (emitter, _) = harness()
+        let view = editor(emitter)
+        var observed: [ParseError?] = []
+        view.onFallbackStateChanged = { observed.append($0) }
+
+        let deep = String(repeating: "> ", count: 260) + "deep"
+        XCTAssertTrue(view.setMarkdown(deep))
+        XCTAssertEqual(view.markdown, deep)
+        XCTAssertTrue(view.isInPlainTextFallback)
+        XCTAssertEqual(view.fallbackError, .tooDeep)
+        XCTAssertEqual(view.parsed, .empty)
+
+        XCTAssertTrue(view.setMarkdown("before\0after"))
+        XCTAssertEqual(view.markdown, "before\0after")
+        XCTAssertTrue(view.isInPlainTextFallback)
+        XCTAssertEqual(view.fallbackError, .interiorNul)
+        XCTAssertEqual(view.parsed, .empty)
+
+        XCTAssertTrue(view.setMarkdown("# Clean\n\nProse"))
+        XCTAssertFalse(view.isInPlainTextFallback)
+        XCTAssertNil(view.fallbackError)
+        XCTAssertTrue(view.parsed.blocks.contains { $0.kind == .heading })
+        XCTAssertEqual(observed, [.tooDeep, .interiorNul, nil])
+    }
+
+    func testMidEditLimitHitEntersPlainTextFallbackAndRecoversAutomatically() async throws {
+        let (emitter, _) = harness()
+        let view = editor(emitter)
+
+        XCTAssertTrue(view.setMarkdown("# Title\n\nBody"))
+        XCTAssertFalse(view.isInPlainTextFallback)
+        XCTAssertTrue(view.parsed.blocks.contains { $0.kind == .heading })
+
+        // Simulate pasting a NUL byte mid-edit into NSTextStorage.
+        let insertLocation = 9
+        view.textStorage?.replaceCharacters(
+            in: NSRange(location: insertLocation, length: 0), with: "\0")
+        view.reparse(
+            edit: TextEdit(
+                range: NSRange(location: insertLocation, length: 1),
+                delta: 1,
+                replacement: "\0"))
+
+        XCTAssertTrue(view.isInPlainTextFallback)
+        XCTAssertEqual(view.fallbackError, .interiorNul)
+        XCTAssertEqual(view.parsed, .empty)
+        XCTAssertEqual(view.markdown, "# Title\n\n\0Body")
+
+        // Delete the NUL byte and verify live preview resumes automatically.
+        view.textStorage?.replaceCharacters(
+            in: NSRange(location: insertLocation, length: 1), with: "")
+        view.reparse(
+            edit: TextEdit(
+                range: NSRange(location: insertLocation, length: 0),
+                delta: -1,
+                replacement: ""))
+        // Recovery is attempted once typing pauses, not on the keystroke.
+        try await settle(view)
+
+        XCTAssertFalse(view.isInPlainTextFallback)
+        XCTAssertNil(view.fallbackError)
+        XCTAssertEqual(view.markdown, "# Title\n\nBody")
+        XCTAssertTrue(view.parsed.blocks.contains { $0.kind == .heading })
+    }
+
+    func testOversizedBase64ImageOpensInLivePreviewWithoutFallback() {
+        let (emitter, _) = harness()
+        let view = editor(emitter)
+
+        let payload = String(repeating: "A", count: 50_000)
+        let source = "# Heading\n\n![inline](data:image/png;base64,\(payload))\n\n**Bold** prose.\n"
+
+        XCTAssertTrue(view.setMarkdown(source))
+        XCTAssertEqual(view.markdown, source)
+        XCTAssertFalse(view.isInPlainTextFallback)
+        XCTAssertNil(view.fallbackError)
+        XCTAssertTrue(view.parsed.blocks.contains { $0.kind == .heading })
+        XCTAssertTrue(view.parsed.spans.contains { $0.kind == .strong })
+        let imageSpan = view.parsed.spans.first { $0.kind == .image }
+        XCTAssertEqual(imageSpan?.data, StyleSpan.noInfo)
+        if let imageSpan {
+            XCTAssertNil(view.parsed.target(for: imageSpan))
+        }
+    }
+
+    /// Waits for the editor's deferred work, including a pending fallback
+    /// recovery, which waits out `fallbackRecoveryDelay` by design.
+    private func settle(_ view: MarkdownTextView) async throws {
+        let deadline = Date().addingTimeInterval(5)
+        while !view.hasSettledAfterTextChanges, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(view.hasSettledAfterTextChanges, "the editor never settled")
+    }
+
+    /// Restyling is scoped, in fallback as everywhere else. Every keystroke
+    /// used to parse the whole note again and, still refused, set attributes
+    /// over the entire buffer and invalidate every fragment in it.
+    func testAKeystrokeInPlainTextFallbackRestylesItsLineNotTheDocument() async throws {
+        let (emitter, _) = harness()
+        let view = editor(emitter)
+        let body = (0..<200).map { "line \($0) of a long note" }.joined(separator: "\n")
+        XCTAssertTrue(view.setMarkdown("before\0after\n" + body))
+        XCTAssertTrue(view.isInPlainTextFallback)
+        XCTAssertNil(view.lastRestyleScope, "entering fallback styles the whole buffer, once")
+
+        let at = (view.markdown as NSString).range(of: "line 100 ").location
+        view.textStorage?.replaceCharacters(in: NSRange(location: at, length: 0), with: "x")
+        view.reparse(
+            edit: TextEdit(range: NSRange(location: at, length: 1), delta: 1, replacement: "x"))
+
+        let scope = try XCTUnwrap(
+            view.lastRestyleScope, "a keystroke in fallback must not restyle the whole buffer")
+        XCTAssertTrue(NSLocationInRange(at, scope))
+        XCTAssertLessThanOrEqual(
+            scope.length, ("xline 100 of a long note\n" as NSString).length,
+            "the keystroke's own line, and nothing else")
+        let font = view.textStorage?.attribute(.font, at: at, effectiveRange: nil) as? NSFont
+        XCTAssertEqual(font, view.theme.monoFont, "what was typed is plain text like the rest")
+
+        // The recovery attempt runs once typing pauses; still refused, it
+        // repaints nothing.
+        try await settle(view)
+        XCTAssertTrue(view.isInPlainTextFallback)
+        XCTAssertEqual(view.fallbackError, .interiorNul)
+        XCTAssertEqual(view.lastRestyleScope, scope)
+    }
+
+    /// With no parse, Return and Tab cannot tell a list from a fence that
+    /// merely contains `- `, so in fallback they are plain keys.
+    func testStructuralKeysAreInertInPlainTextFallback() throws {
+        let (emitter, _) = harness()
+        let view = editor(emitter)
+        let doc = "```\n- item\n```\n\0"
+        XCTAssertTrue(view.setMarkdown(doc))
+        XCTAssertTrue(view.isInPlainTextFallback)
+
+        let item = (view.markdown as NSString).range(of: "- item")
+        view.setSelectedRange(NSRange(location: NSMaxRange(item), length: 0))
+        view.insertNewline(nil)
+        XCTAssertEqual(
+            view.markdown, "```\n- item\n\n```\n\0",
+            "Return inside a fence must not continue a list")
+
+        view.setSelectedRange(NSRange(location: item.location + 2, length: 0))
+        view.insertTab(nil)
+        XCTAssertEqual(
+            view.markdown, "```\n- \titem\n\n```\n\0",
+            "Tab inside a fence must not indent it as a list item")
+    }
+
+    /// The refusal alert names its reason. It used to say "exceeds MarkDev's
+    /// 16 MiB editing limit" for every refusal, including a three-byte note
+    /// refused for a NUL.
+    func testTheRefusalAlertNamesItsReason() {
+        let (emitter, _) = harness()
+        let view = editor(emitter)
+        view.allowsPlainTextFallback = false
+        let coordinator = coordinator()
+        var messages: [String] = []
+        coordinator.onDocumentRejected = { messages.append($0) }
+
+        coordinator.push("before\0after", into: view)
+        XCTAssertEqual(view.lastRefusal, .interiorNul)
+        coordinator.push(
+            String(repeating: "x", count: MarkdownReadLimits.maximumDocumentBytes + 1),
+            into: view)
+        XCTAssertEqual(view.lastRefusal, .sourceTooLarge)
+
+        XCTAssertEqual(messages.count, 2)
+        XCTAssertEqual(messages.first, ParseError.interiorNul.documentRefusalMessage)
+        XCTAssertFalse(messages.first?.contains("16 MiB") ?? true)
+        XCTAssertEqual(messages.last, ParseError.sourceTooLarge.documentRefusalMessage)
+        XCTAssertTrue(messages.last?.contains("16 MiB") ?? false)
+
+        let reasons: [ParseError] = [
+            .sourceTooLarge, .tooManyEvents, .tooDeep, .tooManyRecords, .tooManyStrings,
+            .stringTooLong, .tooManyStringBytes, .interiorNul, .invalidInput,
+        ]
+        XCTAssertEqual(
+            Set(reasons.map(\.documentRefusalMessage)).count, reasons.count,
+            "each reason has its own wording")
+        for reason in reasons where reason != .sourceTooLarge {
+            XCTAssertFalse(reason.documentRefusalMessage.contains("16 MiB"), "\(reason)")
+        }
+
+        coordinator.push("# Fine\n", into: view)
+        XCTAssertNil(view.lastRefusal)
+        XCTAssertEqual(messages.count, 2)
     }
 
     // MARK: - The retry the bridge must not make

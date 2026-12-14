@@ -16,6 +16,7 @@ final class CommandAvailabilityTests: XCTestCase {
         maximumPaneCount: Int = SplitLayout.maximumPanes,
         hasDocument: Bool = true,
         hasEditorSurface: Bool = true,
+        isEditorEditable: Bool = true,
         hasAttachedWritingSurface: Bool = true,
         hasTextSelection: Bool = true,
         hasProofreadingMarks: Bool = true,
@@ -31,6 +32,7 @@ final class CommandAvailabilityTests: XCTestCase {
             maximumPaneCount: maximumPaneCount,
             hasDocument: hasDocument,
             hasEditorSurface: hasEditorSurface,
+            isEditorEditable: isEditorEditable,
             hasAttachedWritingSurface: hasAttachedWritingSurface,
             hasTextSelection: hasTextSelection,
             hasProofreadingMarks: hasProofreadingMarks,
@@ -194,7 +196,7 @@ final class CommandAvailabilityTests: XCTestCase {
             .focusPreviousPane, .setMode(.source), .writingTools, .proofreadDocument,
             .clearProofreading, .analyzeNote, .askHarness, .openHarnessTerminal,
             .moveTerminal, .zoomIn, .zoomOut, .resetZoom, .exportHTML, .previewInBrowser,
-            .exportVaultSite, .findInVault, .replaceInVault, .printDocument,
+            .exportVaultSite, .findInVault, .replaceInVault, .printDocument, .showWelcome,
         ] {
             XCTAssertFalse(state.allows(action), "\(action) must wait for the operation")
         }
@@ -203,6 +205,37 @@ final class CommandAvailabilityTests: XCTestCase {
         XCTAssertFalse(state.allows(.file(URL(fileURLWithPath: "/tmp/note.md"))))
         XCTAssertFalse(
             state.allows(.searchResult(URL(fileURLWithPath: "/tmp/note.md"), line: 1)))
+    }
+
+    func testFormatActionsRequireDocumentMountedSurfaceAndEditableMode() {
+        let editable = availability(
+            hasDocument: true, hasEditorSurface: true, isEditorEditable: true)
+        let readingMode = availability(
+            hasDocument: true, hasEditorSurface: true, isEditorEditable: false)
+        let noDocument = availability(
+            hasDocument: false, hasEditorSurface: true, isEditorEditable: true)
+        let noSurface = availability(
+            hasDocument: true, hasEditorSurface: false, isEditorEditable: true)
+        let busy = availability(
+            hasDocument: true, hasEditorSurface: true, isEditorEditable: true,
+            isPerformingDestructiveOperation: true)
+
+        for formatAction in MarkdownFormatAction.allCases {
+            let action = CommandAction.format(formatAction)
+            XCTAssertTrue(editable.allows(action), "\(formatAction) should be enabled when editable")
+            XCTAssertFalse(
+                readingMode.allows(action),
+                "\(formatAction) must be disabled in Reading mode")
+            XCTAssertFalse(
+                noDocument.allows(action),
+                "\(formatAction) must be disabled without a document")
+            XCTAssertFalse(
+                noSurface.allows(action),
+                "\(formatAction) must be disabled without a mounted editor surface")
+            XCTAssertFalse(
+                busy.allows(action),
+                "\(formatAction) must be disabled during destructive operations")
+        }
     }
 }
 

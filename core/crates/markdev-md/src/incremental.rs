@@ -45,6 +45,15 @@ use super::extensions::SyntaxExtensions;
 use super::model::{ParseResult, MAX_DOCUMENT_BYTES};
 use super::parse::{parse_checked_with_extensions, ParseError};
 
+/// Why [`Document::replace_checked`] rejected an edit without mutating the document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplaceError {
+    /// The byte range was inverted, out of bounds, or split a UTF-8 scalar.
+    InvalidRange,
+    /// The resulting document would violate a parser contract.
+    Parse(ParseError),
+}
+
 /// What a [`Document::replace`] actually did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reparse {
@@ -152,6 +161,19 @@ impl Document {
     /// Takes the shift-only fast path when the edit cannot change structure;
     /// otherwise reparses in full.
     pub fn replace(&mut self, range: Range<usize>, replacement: &str) -> Reparse {
+        match self.replace_checked(range, replacement) {
+            Ok(reparse) => reparse,
+            Err(_) => Reparse::Rejected,
+        }
+    }
+
+    /// Replaces the bytes in `range` with `replacement`, returning the exact
+    /// reason when the edit is rejected without mutating the document.
+    pub fn replace_checked(
+        &mut self,
+        range: Range<usize>,
+        replacement: &str,
+    ) -> Result<Reparse, ReplaceError> {
         let valid = range.start <= range.end
             && range.end <= self.text.len()
             && self.text.is_char_boundary(range.start)
@@ -159,7 +181,7 @@ impl Document {
         if !valid {
             // Refuse to corrupt the buffer: leave it untouched rather than
             // silently mangling it.
-            return Reparse::Rejected;
+            return Err(ReplaceError::InvalidRange);
         }
 
         let removed_bytes = range.end - range.start;
@@ -169,10 +191,10 @@ impl Document {
             .checked_sub(removed_bytes)
             .and_then(|count| count.checked_add(replacement.len()))
         else {
-            return Reparse::Rejected;
+            return Err(ReplaceError::Parse(ParseError::SourceTooLarge));
         };
         if new_byte_count > MAX_DOCUMENT_BYTES {
-            return Reparse::Rejected;
+            return Err(ReplaceError::Parse(ParseError::SourceTooLarge));
         }
 
         let shiftable = self.is_shiftable(&range, replacement);
@@ -187,12 +209,11 @@ impl Document {
             // intact instead of committing text with a stale parse.
             let mut candidate = self.text.clone();
             candidate.replace_range(range, replacement);
-            let Ok(parsed) = parse_checked_with_extensions(&candidate, self.extensions) else {
-                return Reparse::Rejected;
-            };
+            let parsed = parse_checked_with_extensions(&candidate, self.extensions)
+                .map_err(ReplaceError::Parse)?;
             self.text = candidate;
             self.result = parsed;
-            return Reparse::Full;
+            return Ok(Reparse::Full);
         }
 
         self.text.replace_range(range.clone(), replacement);
@@ -210,7 +231,7 @@ impl Document {
         );
 
         let end = (range.start as i64 + replacement.len() as i64) as usize;
-        Reparse::Shifted(range.start..end)
+        Ok(Reparse::Shifted(range.start..end))
     }
 
     /// Whether the edit can be applied by shifting offsets alone.

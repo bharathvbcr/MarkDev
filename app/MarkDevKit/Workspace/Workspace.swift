@@ -35,6 +35,7 @@ struct DocumentEditGeneration: Equatable, Sendable {
 public struct OpenDocument: Identifiable, Sendable, Equatable {
     public let id: UUID
     public internal(set) var url: URL?
+    public internal(set) var untitledTitle: String?
     public internal(set) var text: String
     public internal(set) var hasUnsavedChanges: Bool
     /// A save has published this exact baseline, but the containing directory
@@ -60,6 +61,7 @@ public struct OpenDocument: Identifiable, Sendable, Equatable {
     public init(
         id: UUID = UUID(),
         url: URL? = nil,
+        untitledTitle: String? = nil,
         text: String = "",
         hasUnsavedChanges: Bool = false
     ) {
@@ -70,6 +72,7 @@ public struct OpenDocument: Identifiable, Sendable, Equatable {
                 ? $0.standardizedFileURL
                 : nil
         }
+        self.untitledTitle = url == nil ? untitledTitle : nil
         self.text = text
         // A path lookup is not exact content authority. Compatibility callers
         // that cannot supply the descriptor-coherent version must remain
@@ -93,6 +96,7 @@ public struct OpenDocument: Identifiable, Sendable, Equatable {
     ) {
         id = UUID()
         self.url = url.standardizedFileURL
+        self.untitledTitle = nil
         self.text = text
         hasUnsavedChanges = false
         hasUnconfirmedDurability = false
@@ -218,7 +222,7 @@ public struct OpenDocument: Identifiable, Sendable, Equatable {
 
     /// Title for the tab. Untitled documents still need a stable label.
     public var title: String {
-        url?.deletingPathExtension().lastPathComponent ?? "Untitled"
+        url?.deletingPathExtension().lastPathComponent ?? untitledTitle ?? "Untitled"
     }
 
     public var requiresCloseReview: Bool {
@@ -1680,6 +1684,38 @@ public final class Workspace {
 
         let document = OpenDocument()
         state.documents.append(document)
+        state.selection = document.id
+        panes[pane] = state
+        return document.id
+    }
+
+    /// Opens an in-memory untitled document with initial text (such as the
+    /// welcome sample note) without writing anything to disk.
+    ///
+    /// Replaces a lone pristine untitled tab so first launch does not leave an
+    /// empty tab beside the sample note; otherwise appends a new tab without
+    /// replacing existing open tabs.
+    @discardableResult
+    public func openUntitledDocument(
+        title: String? = nil,
+        text: String,
+        in pane: PaneID
+    ) -> OpenDocument.ID? {
+        guard var state = panes[pane] else { return nil }
+        // The editor and the Rust ABI refuse anything past the document byte
+        // limit; a tab holding such text would open as a page that can never
+        // be shown or saved through the normal path.
+        guard MarkdownReadLimits.acceptedDocumentByteCount(text) != nil else { return nil }
+        let document = OpenDocument(
+            url: nil,
+            untitledTitle: title,
+            text: text,
+            hasUnsavedChanges: false)
+        if state.documents.count == 1, state.documents[0].isPristineUntitled {
+            state.documents[0] = document
+        } else {
+            state.documents.append(document)
+        }
         state.selection = document.id
         panes[pane] = state
         return document.id

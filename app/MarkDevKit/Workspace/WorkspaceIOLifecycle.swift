@@ -323,6 +323,7 @@ public enum WorkspaceIOFailure {
     public enum Operation: Sendable {
         case openDocument
         case openVault
+        case createStarterVault
         case createDocument
         case createFolder
         case renameDocument
@@ -353,6 +354,8 @@ public enum WorkspaceIOFailure {
             return bounded("Could not open \(name ?? "that document") safely.")
         case .openVault:
             return bounded("Could not open \(name ?? "that vault") safely.")
+        case .createStarterVault:
+            return bounded("Could not create the starter vault in \(name ?? "that folder") safely.")
         case .createDocument:
             return bounded("Could not create a note in \(name ?? "that folder") safely.")
         case .createFolder:

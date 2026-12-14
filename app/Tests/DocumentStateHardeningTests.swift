@@ -427,40 +427,43 @@ final class WorkspaceBoundaryHardeningTests: XCTestCase {
 
     func testIncrementalEditRejectsAUTF16OffsetThatDoesNotFitTheCoreABI() {
         let document = IncrementalDocument(text: "# Safe")
-        let before = document.parsed
 
-        XCTAssertFalse(
+        XCTAssertEqual(
             document.apply(
                 range: NSRange(location: Int(UInt32.max) + 1, length: 0),
                 replacement: "",
-                fullText: "# Safe"))
-        XCTAssertEqual(document.parsed, before)
+                fullText: "# Safe"),
+            .rejected(.invalidInput))
+        XCTAssertEqual(document.parsed, .empty)
+        XCTAssertEqual(document.lastError, .invalidInput)
     }
 
     func testIncrementalEditRejectsOverflowingRangeArithmetic() {
         let document = IncrementalDocument(text: "# Safe")
-        let before = document.parsed
 
-        XCTAssertFalse(
+        XCTAssertEqual(
             document.apply(
                 range: NSRange(location: 1, length: Int.max),
                 replacement: "",
-                fullText: "# Safe"))
-        XCTAssertEqual(document.parsed, before)
+                fullText: "# Safe"),
+            .rejected(.invalidInput))
+        XCTAssertEqual(document.parsed, .empty)
+        XCTAssertEqual(document.lastError, .invalidInput)
     }
 
     func testSameLengthCoreRefusalIsNotMisreportedAsAFullReparse() {
         let document = IncrementalDocument(text: "# Safe")
-        let before = document.parsed
         let fullBefore = document.fullReparses
 
-        XCTAssertFalse(
+        XCTAssertEqual(
             document.apply(
                 range: NSRange(location: 2, length: 1),
                 replacement: "\0",
-                fullText: "# \0afe"))
+                fullText: "# \0afe"),
+            .rejected(.interiorNul))
 
-        XCTAssertEqual(document.parsed, before)
+        XCTAssertEqual(document.parsed, .empty)
+        XCTAssertEqual(document.lastError, .interiorNul)
         XCTAssertEqual(document.rejectedEdits, 1)
         XCTAssertEqual(document.fullReparses, fullBefore)
         XCTAssertEqual(document.resyncs, 0)
@@ -471,22 +474,25 @@ final class WorkspaceBoundaryHardeningTests: XCTestCase {
         let before = document.parsed
         XCTAssertFalse(document.rebuild(from: "before\0after"))
         XCTAssertEqual(document.parsed, before)
+        XCTAssertEqual(document.lastError, .interiorNul)
         XCTAssertEqual(document.rejectedEdits, 1)
 
         // The refusal cost the handle nothing: an ordinary edit is still
         // absorbed by the *incremental* path rather than forcing a rebuild.
         //
         // The offset is past the fourth column deliberately. `apply` reports
-        // `true` only for a shift — a full reparse is a success that returns
-        // `false` — and `clear_of_line_start` refuses any edit nearer the
-        // margin than that, since four columns of indent open an indented code
-        // block. Asked at offset 2, this can only ever reparse, so the shift
-        // it was written to prove was unreachable there.
-        XCTAssertTrue(
+        // `.shifted` only for a shift — a full reparse is `.reparsed` — and
+        // `clear_of_line_start` refuses any edit nearer the margin than that,
+        // since four columns of indent open an indented code block. Asked at
+        // offset 2, this can only ever reparse, so the shift it was written to
+        // prove was unreachable there.
+        XCTAssertEqual(
             document.apply(
                 range: NSRange(location: 6, length: 1),
                 replacement: "X",
-                fullText: "plain Xrose here"))
+                fullText: "plain Xrose here"),
+            .shifted)
+        XCTAssertNil(document.lastError)
         XCTAssertEqual(document.rejectedEdits, 1, "an accepted edit must not count as refused")
         XCTAssertEqual(document.shiftedEdits, 1)
         XCTAssertEqual(document.resyncs, 0, "the Rust and Swift copies must not have drifted")

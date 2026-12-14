@@ -139,6 +139,18 @@ impl ParseAccumulator {
         Ok(index)
     }
 
+    fn intern_or_omit(&mut self, value: &str) -> u32 {
+        match self.intern(value) {
+            Ok(index) => index,
+            Err(
+                ParseError::StringTooLong
+                | ParseError::TooManyStrings
+                | ParseError::TooManyStringBytes,
+            ) => NO_INFO,
+            Err(_) => NO_INFO,
+        }
+    }
+
     fn finish(self) -> ParseResult {
         self.result
     }
@@ -775,11 +787,15 @@ fn open_frame(
             dest_url,
             ..
         } => {
-            let dest = result.intern(dest_url)?;
             let kind = if matches!(link_type, LinkType::WikiLink { .. }) {
                 SpanKind::WikiLink
             } else {
                 SpanKind::Link
+            };
+            let dest = if kind == SpanKind::Link {
+                result.intern_or_omit(dest_url)
+            } else {
+                result.intern(dest_url)?
             };
             frame.span = Some((kind, dest));
         }
@@ -788,7 +804,6 @@ fn open_frame(
             dest_url,
             ..
         } => {
-            let dest = result.intern(dest_url)?;
             // `![[Note]]` transcludes a note in Obsidian. It is a link to that
             // note, not a picture: drawn as one it is a broken image, and the
             // vault would miss the connection it makes.
@@ -802,6 +817,11 @@ fn open_frame(
                 SpanKind::Link
             } else {
                 SpanKind::Image
+            };
+            let dest = if matches!(kind, SpanKind::Link | SpanKind::Image) {
+                result.intern_or_omit(dest_url)
+            } else {
+                result.intern(dest_url)?
             };
             frame.span = Some((kind, dest));
         }

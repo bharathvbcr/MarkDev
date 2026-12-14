@@ -1,13 +1,17 @@
 use std::ptr;
 
 use markdev::ffi::{
-    md_blocks, md_document_blocks, md_document_free, md_document_len_utf16, md_document_markers,
-    md_document_new, md_document_replace, md_document_spans, md_document_string,
-    md_document_string_count, md_free, md_markers, md_parse, md_spans, md_string, md_string_count,
+    md_abi_version, md_blocks, md_document_blocks, md_document_free, md_document_len_utf16,
+    md_document_markers, md_document_new, md_document_replace, md_document_spans,
+    md_document_string, md_document_string_count, md_free, md_markers, md_parse, md_spans,
+    md_string, md_string_count, PARSE_ERROR_INTERIOR_NUL, PARSE_ERROR_INVALID_INPUT,
+    PARSE_ERROR_NONE, PARSE_ERROR_SOURCE_TOO_LARGE, PARSE_ERROR_STRING_TOO_LONG,
+    PARSE_ERROR_TOO_DEEP,
 };
 use markdev::md::{
-    parse_checked, ParseError, MAX_DOCUMENT_BYTES, MAX_INTERNED_STRINGS, MAX_INTERNED_STRING_BYTES,
-    MAX_PARSE_NESTING, MAX_STRUCTURAL_RECORDS, MAX_TOTAL_STRING_BYTES,
+    parse_checked, BlockKind, ParseError, SpanKind, MAX_DOCUMENT_BYTES, MAX_INTERNED_STRINGS,
+    MAX_INTERNED_STRING_BYTES, MAX_PARSE_NESTING, MAX_STRUCTURAL_RECORDS, MAX_TOTAL_STRING_BYTES,
+    NO_INFO,
 };
 
 #[test]
@@ -56,21 +60,29 @@ fn parse_null_pointer_is_valid_only_for_empty_input() {
 
 #[test]
 fn incremental_construction_rejects_invalid_pairs_and_oversized_input() {
-    let empty = unsafe { md_document_new(ptr::null(), 0) };
+    assert_eq!(md_abi_version(), 4);
+
+    let mut error = u8::MAX;
+    let empty = unsafe { md_document_new(ptr::null(), 0, &mut error) };
     assert!(!empty.is_null());
+    assert_eq!(error, PARSE_ERROR_NONE);
     unsafe { md_document_free(empty) };
 
-    assert!(unsafe { md_document_new(ptr::null(), 1) }.is_null());
+    assert!(unsafe { md_document_new(ptr::null(), 1, &mut error) }.is_null());
+    assert_eq!(error, PARSE_ERROR_INVALID_INPUT);
 
     let oversized = vec![b'a'; MAX_DOCUMENT_BYTES + 1];
-    assert!(unsafe { md_document_new(oversized.as_ptr(), oversized.len()) }.is_null());
+    assert!(unsafe { md_document_new(oversized.as_ptr(), oversized.len(), &mut error) }.is_null());
+    assert_eq!(error, PARSE_ERROR_SOURCE_TOO_LARGE);
 }
 
 #[test]
 fn incremental_plus_one_edit_is_rejected_without_mutating_the_document() {
     let exact = vec![b'a'; MAX_DOCUMENT_BYTES];
-    let document = unsafe { md_document_new(exact.as_ptr(), exact.len()) };
+    let mut error = u8::MAX;
+    let document = unsafe { md_document_new(exact.as_ptr(), exact.len(), &mut error) };
     assert!(!document.is_null());
+    assert_eq!(error, PARSE_ERROR_NONE);
     let before = unsafe { md_document_len_utf16(document) };
 
     let replacement = b"bb";
@@ -81,10 +93,12 @@ fn incremental_plus_one_edit_is_rejected_without_mutating_the_document() {
             before,
             replacement.as_ptr(),
             replacement.len(),
+            &mut error,
         )
     };
 
     assert_eq!(status, 0, "oversized edits must report rejection");
+    assert_eq!(error, PARSE_ERROR_SOURCE_TOO_LARGE);
     assert_eq!(
         unsafe { md_document_len_utf16(document) },
         before,
@@ -96,28 +110,32 @@ fn incremental_plus_one_edit_is_rejected_without_mutating_the_document() {
 #[test]
 fn incremental_replacement_pointer_pairs_and_utf8_are_rejected_atomically() {
     let source = b"plain prose";
-    let document = unsafe { md_document_new(source.as_ptr(), source.len()) };
+    let document = unsafe { md_document_new(source.as_ptr(), source.len(), ptr::null_mut()) };
     assert!(!document.is_null());
     let before = unsafe { md_document_len_utf16(document) };
 
-    let empty_status = unsafe { md_document_replace(document, 2, 2, ptr::null(), 0) };
+    let mut error = u8::MAX;
+    let empty_status = unsafe { md_document_replace(document, 2, 2, ptr::null(), 0, &mut error) };
     assert!(
         empty_status == 1 || empty_status == 2,
         "null plus zero is a valid empty replacement"
     );
+    assert_eq!(error, PARSE_ERROR_NONE);
     assert_eq!(unsafe { md_document_len_utf16(document) }, before);
 
     assert_eq!(
-        unsafe { md_document_replace(document, 2, 2, ptr::null(), 1) },
+        unsafe { md_document_replace(document, 2, 2, ptr::null(), 1, &mut error) },
         0
     );
+    assert_eq!(error, PARSE_ERROR_INVALID_INPUT);
     assert_eq!(unsafe { md_document_len_utf16(document) }, before);
 
     let invalid_utf8 = [0xff_u8];
     assert_eq!(
-        unsafe { md_document_replace(document, 2, 2, invalid_utf8.as_ptr(), 1) },
+        unsafe { md_document_replace(document, 2, 2, invalid_utf8.as_ptr(), 1, &mut error) },
         0
     );
+    assert_eq!(error, PARSE_ERROR_INVALID_INPUT);
     assert_eq!(
         unsafe { md_document_len_utf16(document) },
         before,
@@ -157,13 +175,68 @@ fn parser_rejects_the_first_structural_record_past_the_cap() {
 
 #[test]
 fn individual_interned_strings_are_bounded_before_copying() {
-    let exact_target = "a".repeat(MAX_INTERNED_STRING_BYTES);
-    let exact = format!("[x]({exact_target})");
+    // Non-degrading interned strings (such as fenced code info strings) still
+    // enforce MAX_INTERNED_STRING_BYTES.
+    let exact_lang = "a".repeat(MAX_INTERNED_STRING_BYTES);
+    let exact = format!("```{exact_lang}\ncode\n```\n");
     assert!(parse_checked(&exact).is_ok());
 
-    let oversized_target = "a".repeat(MAX_INTERNED_STRING_BYTES + 1);
-    let oversized = format!("[x]({oversized_target})");
+    let oversized_lang = "a".repeat(MAX_INTERNED_STRING_BYTES + 1);
+    let oversized = format!("```{oversized_lang}\ncode\n```\n");
     assert_eq!(parse_checked(&oversized), Err(ParseError::StringTooLong));
+}
+
+#[test]
+fn oversized_link_and_image_destinations_degrade_to_no_info() {
+    // A 50 KiB inline base64 image and an oversized URL must degrade per
+    // construct without aborting the parse or losing surrounding structure.
+    let base64_payload = "A".repeat(50 * 1024);
+    let long_url = format!(
+        "https://example.com/{}",
+        "q".repeat(MAX_INTERNED_STRING_BYTES + 128)
+    );
+    let source = format!(
+        "# Heading\n\n![diagram](data:image/png;base64,{base64_payload})\n\n[long]({long_url})\n\n**bold** [ok](https://example.com)\n"
+    );
+    let parsed = parse_checked(&source).expect("oversized destinations must degrade gracefully");
+
+    assert!(parsed
+        .blocks
+        .iter()
+        .any(|b| b.kind == BlockKind::Heading as u16));
+    assert!(parsed
+        .spans
+        .iter()
+        .any(|s| s.kind == SpanKind::Strong as u16));
+
+    let image = parsed
+        .spans
+        .iter()
+        .find(|s| s.kind == SpanKind::Image as u16)
+        .expect("image span");
+    assert_eq!(
+        image.data, NO_INFO,
+        "oversized base64 image destination must degrade to NO_INFO"
+    );
+
+    let links: Vec<_> = parsed
+        .spans
+        .iter()
+        .filter(|s| s.kind == SpanKind::Link as u16)
+        .collect();
+    assert_eq!(links.len(), 2);
+    assert_eq!(
+        links[0].data, NO_INFO,
+        "oversized link destination must degrade to NO_INFO"
+    );
+    assert_ne!(
+        links[1].data, NO_INFO,
+        "ordinary link in the same document must still intern"
+    );
+    assert_eq!(
+        parsed.strings[links[1].data as usize],
+        "https://example.com"
+    );
 }
 
 #[test]
@@ -176,12 +249,12 @@ fn aggregate_interned_string_bytes_are_bounded() {
                 "{prefix}{}",
                 "a".repeat(MAX_INTERNED_STRING_BYTES - prefix.len())
             );
-            source.push_str("[x](");
+            source.push_str("```");
             source.push_str(&target);
-            source.push_str(")\n");
+            source.push_str("\nx\n```\n");
         }
         if trailing {
-            source.push_str("[x](overflow)\n");
+            source.push_str("```overflow\nx\n```\n");
         }
         source
     }
@@ -199,16 +272,27 @@ fn aggregate_interned_string_bytes_are_bounded() {
         parse_checked(&oversized),
         Err(ParseError::TooManyStringBytes)
     );
+
+    // Once the string table is full, a trailing link/image degrades to NO_INFO
+    // instead of aborting the parse.
+    let with_degraded_link = format!("{exact}[x](overflow)\n");
+    let degraded = parse_checked(&with_degraded_link).expect("full string table degrades links");
+    let link = degraded
+        .spans
+        .iter()
+        .find(|s| s.kind == SpanKind::Link as u16)
+        .expect("degraded link span");
+    assert_eq!(link.data, NO_INFO);
 }
 
 #[test]
 fn distinct_interned_string_count_is_bounded() {
     fn document(count: usize) -> String {
-        let mut source = String::with_capacity(count * 16);
+        let mut source = String::with_capacity(count * 24);
         for index in 0..count {
-            source.push_str("[x](value-");
+            source.push_str("```v");
             source.push_str(&format!("{index:05x}"));
-            source.push_str(")\n");
+            source.push_str("\nx\n```\n");
         }
         source
     }
@@ -231,38 +315,74 @@ fn nul_in_text_or_string_bearing_construct_rejects_the_whole_parse() {
     ] {
         assert_eq!(parse_checked(source), Err(ParseError::InteriorNul));
         assert!(unsafe { md_parse(source.as_ptr(), source.len()) }.is_null());
-        assert!(unsafe { md_document_new(source.as_ptr(), source.len()) }.is_null());
+        let mut error = u8::MAX;
+        assert!(unsafe { md_document_new(source.as_ptr(), source.len(), &mut error) }.is_null());
+        assert_eq!(error, PARSE_ERROR_INTERIOR_NUL);
     }
 }
 
 #[test]
 fn incremental_parser_rejections_preserve_the_complete_previous_state() {
     let source = b"[x](safe)";
-    let document = unsafe { md_document_new(source.as_ptr(), source.len()) };
+    let mut error = u8::MAX;
+    let document = unsafe { md_document_new(source.as_ptr(), source.len(), &mut error) };
     assert!(!document.is_null());
+    assert_eq!(error, PARSE_ERROR_NONE);
     let before_length = unsafe { md_document_len_utf16(document) };
     assert_eq!(unsafe { md_document_string_count(document) }, 1);
 
-    let oversized_target = format!("[x]({})", "a".repeat(MAX_INTERNED_STRING_BYTES + 1));
+    let oversized_fence = format!(
+        "```{}\ncode\n```",
+        "a".repeat(MAX_INTERNED_STRING_BYTES + 1)
+    );
     assert_eq!(
         unsafe {
             md_document_replace(
                 document,
                 0,
                 before_length,
-                oversized_target.as_ptr(),
-                oversized_target.len(),
+                oversized_fence.as_ptr(),
+                oversized_fence.len(),
+                &mut error,
             )
         },
         0
     );
+    assert_eq!(error, PARSE_ERROR_STRING_TOO_LONG);
+    assert_eq!(unsafe { md_document_len_utf16(document) }, before_length);
+
+    let too_deep = format!("{}text", "> ".repeat(MAX_PARSE_NESTING));
+    assert_eq!(
+        unsafe {
+            md_document_replace(
+                document,
+                0,
+                before_length,
+                too_deep.as_ptr(),
+                too_deep.len(),
+                &mut error,
+            )
+        },
+        0
+    );
+    assert_eq!(error, PARSE_ERROR_TOO_DEEP);
     assert_eq!(unsafe { md_document_len_utf16(document) }, before_length);
 
     let nul = b"before\0after";
     assert_eq!(
-        unsafe { md_document_replace(document, 0, before_length, nul.as_ptr(), nul.len(),) },
+        unsafe {
+            md_document_replace(
+                document,
+                0,
+                before_length,
+                nul.as_ptr(),
+                nul.len(),
+                &mut error,
+            )
+        },
         0
     );
+    assert_eq!(error, PARSE_ERROR_INTERIOR_NUL);
     assert_eq!(unsafe { md_document_len_utf16(document) }, before_length);
     assert_eq!(unsafe { md_document_string_count(document) }, 1);
     let mut length = 0usize;
@@ -300,7 +420,7 @@ fn output_accessors_require_writable_count_or_length_pointers() {
     assert_eq!(length, 0);
     unsafe { md_free(handle) };
 
-    let document = unsafe { md_document_new(source.as_ptr(), source.len()) };
+    let document = unsafe { md_document_new(source.as_ptr(), source.len(), ptr::null_mut()) };
     assert!(!document.is_null());
     assert!(unsafe { md_document_spans(document, ptr::null_mut()) }.is_null());
     assert!(unsafe { md_document_markers(document, ptr::null_mut()) }.is_null());
