@@ -160,7 +160,7 @@ final class CommandAvailabilityTests: XCTestCase {
             .focusPreviousPane, .setMode(.source), .writingTools, .proofreadDocument,
             .clearProofreading, .analyzeNote, .askHarness, .openHarnessTerminal,
             .moveTerminal, .zoomIn, .zoomOut, .resetZoom, .exportHTML, .previewInBrowser,
-            .exportVaultSite, .printDocument,
+            .exportVaultSite, .printDocument, .showWelcome,
         ] {
             XCTAssertFalse(state.allows(action), "\(action) must wait for the operation")
         }

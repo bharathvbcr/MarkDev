@@ -141,6 +141,9 @@ targets:
       - path: app/MarkDev
       - path: app/PrivacyInfo.xcprivacy
         buildPhase: resources
+      - path: app/StarterVault
+        type: folder
+        buildPhase: resources
     dependencies:
       - target: MarkDevKit
       - target: MarkDevQuickLook

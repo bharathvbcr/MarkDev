@@ -64,6 +64,8 @@ public enum CommandAction: Sendable, Equatable {
     case exportVaultSite
     /// Prints or exports the current document as PDF.
     case printDocument
+    /// Presents the welcome sheet with vault setup and starter options.
+    case showWelcome
 }
 
 /// One pure answer to whether workspace commands can act on current state.
@@ -135,7 +137,7 @@ public struct CommandAvailability: Equatable, Sendable {
             return hasFocusedPane
         case .toggleCommandPalette, .openFile, .openVault, .showSavedVaults,
             .toggleSidebar, .toggleInspector, .toggleTerminal, .toggleGraph,
-            .setMode, .moveTerminal:
+            .setMode, .moveTerminal, .showWelcome:
             return true
         case .save, .saveAs, .exportHTML, .previewInBrowser:
             return hasDocument
