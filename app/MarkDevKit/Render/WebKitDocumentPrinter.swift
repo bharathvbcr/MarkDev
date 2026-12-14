@@ -37,8 +37,14 @@ public final class WebKitDocumentPrinter: NSObject, WKNavigationDelegate {
     /// A borderless window that is never shown. WebKit paginates a printing
     /// view only once its web view is hosted in a window: unhosted, the same
     /// print reported no page range and ran on writing pages without end.
-    private var offscreenHost: NSWindow?
+    private(set) var offscreenHost: NSWindow?
     private var loadContinuation: CheckedContinuation<Void, Error>?
+    private var loadWatchdog: Task<Void, Never>?
+
+    /// How long the page may take to load into the off-screen web view. A
+    /// load that never reports back -- its web content process gone, say --
+    /// ends here as a failure rather than holding the export open.
+    var loadTimeout: Duration = .seconds(60)
 
     private func makePrintInfo(
         paperSize: ExportPaperSize,
@@ -86,15 +92,49 @@ public final class WebKitDocumentPrinter: NSObject, WKNavigationDelegate {
         offscreenHost = host
         activeWebView = webView
 
-        if let pending = loadContinuation {
-            loadContinuation = nil
-            pending.resume(throwing: CancellationError())
-        }
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            loadContinuation = continuation
-            webView.loadHTMLString(html, baseURL: baseURL)
+        finishLoad(throwing: CancellationError())
+        let timeout = loadTimeout
+        do {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                loadContinuation = continuation
+                // Armed before the load starts, so nothing the load does can
+                // keep the deadline from being set.
+                loadWatchdog = Task { @MainActor [weak self] in
+                    do { try await Task.sleep(for: timeout) } catch { return }
+                    self?.finishLoad(throwing: HTMLExporterError.printingTimedOut)
+                }
+                webView.loadHTMLString(html, baseURL: baseURL)
+            }
+        } catch {
+            tearDown(host)
+            throw error
         }
         return webView
+    }
+
+    /// Ends the pending load, if there is one, exactly once.
+    private func finishLoad(throwing error: Error? = nil) {
+        loadWatchdog?.cancel()
+        loadWatchdog = nil
+        guard let pending = loadContinuation else { return }
+        loadContinuation = nil
+        if let error {
+            pending.resume(throwing: error)
+        } else {
+            pending.resume()
+        }
+    }
+
+    /// Takes the off-screen web view and its window down -- but only if they
+    /// are still the ones this export built, so a later export's are left alone.
+    private func tearDown(_ host: NSWindow) {
+        guard offscreenHost === host else { return }
+        activeWebView?.stopLoading()
+        activeWebView?.navigationDelegate = nil
+        activeWebView = nil
+        host.contentView = nil
+        host.orderOut(nil)
+        offscreenHost = nil
     }
 
     public func print(
@@ -137,17 +177,32 @@ public final class WebKitDocumentPrinter: NSObject, WKNavigationDelegate {
         else {
             throw HTMLExporterError.renderingFailed
         }
+        // Nor may the print system be the one to find out that a folder
+        // refuses writes. It reports that by catching its own exception and
+        // putting up an app-modal alert, whose nested modal loop holds the
+        // caller until somebody clicks it away -- in a test run, forever.
+        let fileManager = FileManager.default
+        guard fileManager.isWritableFile(atPath: destination.deletingLastPathComponent().path) else {
+            throw HTMLExporterError.renderingFailed
+        }
+        // The PDF is printed into a private staging folder and moved over the
+        // destination only once it exists and is non-empty, so a failed print
+        // can neither be reported as an export nor leave a partial file where
+        // the reader asked for one -- nor be mistaken for success because an
+        // older file already sat at that path. The print system therefore only
+        // ever writes into a folder this export created, and a folder that
+        // stops accepting writes after the check above fails in the move,
+        // as a thrown error, not inside the print system.
+        let stagingFolder = try fileManager.url(
+            for: .itemReplacementDirectory, in: .userDomainMask,
+            appropriateFor: destination, create: true)
+        defer { try? fileManager.removeItem(at: stagingFolder) }
+        let staging = stagingFolder.appendingPathComponent(
+            destination.lastPathComponent, isDirectory: false)
         let webView = try await loadLightModeWebView(
             html: html, baseURL: baseURL, paperSize: paperSize)
-        // The PDF is printed beside the destination and moved over it only
-        // once it exists and is non-empty, so a failed print can neither be
-        // reported as an export nor leave a partial file where the reader
-        // asked for one -- nor be mistaken for success because an older file
-        // already sat at that path.
-        let fileManager = FileManager.default
-        let staging = destination.deletingLastPathComponent().appendingPathComponent(
-            ".\(destination.lastPathComponent).\(UUID().uuidString).tmp", isDirectory: false)
-        defer { try? fileManager.removeItem(at: staging) }
+        guard let host = offscreenHost else { throw HTMLExporterError.renderingFailed }
+        defer { tearDown(host) }
         let info = makePrintInfo(paperSize: paperSize, margins: margins, saveURL: staging)
         let operation = webView.printOperation(with: info)
         operation.showsPrintPanel = false
@@ -161,8 +216,10 @@ public final class WebKitDocumentPrinter: NSObject, WKNavigationDelegate {
         // form blocks the main actor while WebKit's printing view waits on its
         // web content process, and was measured writing an unbounded PDF --
         // 3.5 GB before it was stopped -- for a two-line note.
-        guard let host = offscreenHost, await runModal(operation, for: host) else {
-            throw HTMLExporterError.renderingFailed
+        switch await runModal(operation, for: host) {
+        case .completed: break
+        case .failed: throw HTMLExporterError.renderingFailed
+        case .timedOut: throw HTMLExporterError.printingTimedOut
         }
         let size = (try? fileManager.attributesOfItem(atPath: staging.path)[.size] as? Int) ?? 0
         guard size > 0 else { throw HTMLExporterError.renderingFailed }
@@ -174,32 +231,56 @@ public final class WebKitDocumentPrinter: NSObject, WKNavigationDelegate {
     }
 
     /// How long a PDF export waits for the print system to report back. A
-    /// failure inside it -- a destination it cannot write, say -- is caught
-    /// by AppKit and never reaches the completion, so without a bound the
-    /// export would wait forever.
+    /// print that never calls its completion ends here, as a failure, rather
+    /// than holding the export open forever.
     var completionTimeout: Duration = .seconds(180)
 
-    private func runModal(_ operation: NSPrintOperation, for window: NSWindow) async -> Bool {
-        let timeout = completionTimeout
-        let success = await withCheckedContinuation {
-            (continuation: CheckedContinuation<Bool, Never>) in
-            let completion = PrintOperationCompletion(continuation)
-            // AppKit does not retain the delegate of a window-modal run.
-            pendingCompletion = completion
-            operation.runModal(
-                for: window, delegate: completion,
-                didRun: #selector(PrintOperationCompletion.printOperationDidRun(_:success:contextInfo:)),
-                contextInfo: nil)
-            Task { @MainActor [weak completion] in
-                try? await Task.sleep(for: timeout)
-                completion?.finish(false)
-            }
-        }
-        pendingCompletion = nil
-        return success
+    /// Starts a configured print operation against its host window and calls
+    /// `completion` when it has run. What it returns is kept alive until the
+    /// export ends: AppKit does not retain the delegate of a window-modal run.
+    typealias PrintOperationRunner = @MainActor (
+        _ operation: NSPrintOperation,
+        _ window: NSWindow,
+        _ completion: @escaping @MainActor (_ success: Bool) -> Void
+    ) -> AnyObject?
+
+    /// The seam tests use to stand in for the print system: one that never
+    /// calls back, calls back twice, or calls back after the deadline.
+    var runOperation: PrintOperationRunner = WebKitDocumentPrinter.runWindowModal
+
+    static func runWindowModal(
+        _ operation: NSPrintOperation,
+        for window: NSWindow,
+        completion: @escaping @MainActor (Bool) -> Void
+    ) -> AnyObject? {
+        let delegate = PrintOperationDidRun(completion)
+        operation.runModal(
+            for: window, delegate: delegate,
+            didRun: #selector(PrintOperationDidRun.printOperationDidRun(_:success:contextInfo:)),
+            contextInfo: nil)
+        return delegate
     }
 
-    private var pendingCompletion: PrintOperationCompletion?
+    private func runModal(_ operation: NSPrintOperation, for window: NSWindow) async -> PrintOutcome {
+        let timeout = completionTimeout
+        let runner = runOperation
+        let completion = PrintOperationCompletion()
+        let outcome = await withCheckedContinuation {
+            (continuation: CheckedContinuation<PrintOutcome, Never>) in
+            completion.continuation = continuation
+            // Armed before the operation starts, so an operation that never
+            // returns control -- or never calls back -- still has a deadline.
+            completion.watchdog = Task { @MainActor [weak completion] in
+                do { try await Task.sleep(for: timeout) } catch { return }
+                completion?.finish(.timedOut)
+            }
+            completion.retained = runner(operation, window) { [weak completion] success in
+                completion?.finish(success ? .completed : .failed)
+            }
+        }
+        withExtendedLifetime(completion) {}
+        return outcome
+    }
 
     public static func makeShareItems(
         markdown: String,
@@ -235,8 +316,8 @@ public final class WebKitDocumentPrinter: NSObject, WKNavigationDelegate {
     }
 
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        loadContinuation?.resume()
-        loadContinuation = nil
+        guard webView === activeWebView else { return }
+        finishLoad()
     }
 
     public func webView(
@@ -244,8 +325,8 @@ public final class WebKitDocumentPrinter: NSObject, WKNavigationDelegate {
         didFail navigation: WKNavigation!,
         withError error: Error
     ) {
-        loadContinuation?.resume(throwing: error)
-        loadContinuation = nil
+        guard webView === activeWebView else { return }
+        finishLoad(throwing: error)
     }
 
     public func webView(
@@ -253,29 +334,57 @@ public final class WebKitDocumentPrinter: NSObject, WKNavigationDelegate {
         didFailProvisionalNavigation navigation: WKNavigation!,
         withError error: Error
     ) {
-        loadContinuation?.resume(throwing: error)
-        loadContinuation = nil
+        guard webView === activeWebView else { return }
+        finishLoad(throwing: error)
+    }
+
+    /// A web content process that dies mid-load reports neither a finish nor
+    /// a failure, so without this the load would wait out its whole deadline.
+    public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard webView === activeWebView else { return }
+        finishLoad(throwing: HTMLExporterError.renderingFailed)
     }
 }
 
-/// Bridges `NSPrintOperation`'s window-modal completion selector to async.
-@MainActor
-private final class PrintOperationCompletion: NSObject {
-    private var continuation: CheckedContinuation<Bool, Never>?
+/// How a print operation ended.
+enum PrintOutcome: Equatable {
+    case completed
+    case failed
+    case timedOut
+}
 
-    init(_ continuation: CheckedContinuation<Bool, Never>) {
-        self.continuation = continuation
+/// The one place a print's outcome is decided: the operation's completion
+/// and the deadline race, and whichever comes first resumes the export.
+@MainActor
+private final class PrintOperationCompletion {
+    var continuation: CheckedContinuation<PrintOutcome, Never>?
+    var watchdog: Task<Void, Never>?
+    /// Whatever the runner needs kept alive while the operation runs.
+    var retained: AnyObject?
+
+    /// Resumes once; every later call -- a second completion, or a deadline
+    /// that fires after the completion -- is ignored.
+    func finish(_ outcome: PrintOutcome) {
+        guard let continuation else { return }
+        self.continuation = nil
+        watchdog?.cancel()
+        watchdog = nil
+        continuation.resume(returning: outcome)
+    }
+}
+
+/// Bridges `NSPrintOperation`'s window-modal completion selector to a closure.
+@MainActor
+private final class PrintOperationDidRun: NSObject {
+    private let completion: @MainActor (Bool) -> Void
+
+    init(_ completion: @escaping @MainActor (Bool) -> Void) {
+        self.completion = completion
     }
 
     @objc func printOperationDidRun(
         _ operation: NSPrintOperation, success: Bool, contextInfo: UnsafeMutableRawPointer?
     ) {
-        finish(success)
-    }
-
-    /// Resumes once; whichever of the completion and the timeout comes first.
-    func finish(_ success: Bool) {
-        continuation?.resume(returning: success)
-        continuation = nil
+        completion(success)
     }
 }

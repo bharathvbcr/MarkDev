@@ -199,6 +199,7 @@ public enum HTMLExporterError: Error, Equatable, LocalizedError {
     case renderingFailed
     case invalidRendererOutput
     case siteExportFailed(String)
+    case printingTimedOut
 
     public var errorDescription: String? {
         switch self {
@@ -214,6 +215,8 @@ public enum HTMLExporterError: Error, Equatable, LocalizedError {
             "The HTML renderer returned invalid text."
         case .siteExportFailed(let reason):
             reason
+        case .printingTimedOut:
+            "The print system did not finish in time, so MarkDev stopped waiting for it."
         }
     }
 }
