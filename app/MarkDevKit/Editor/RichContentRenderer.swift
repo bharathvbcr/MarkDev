@@ -1396,7 +1396,37 @@ public final class RichContentRenderer {
         NSGraphicsContext.restoreGraphicsState()
 
         guard let cgImage = context.makeImage() else { return nil }
-        return RenderedContent(cgImage: cgImage, size: drawnSize)
+        // The standalone SVG paints its canvas edge to edge, so its first pixel
+        // is the background colour, whichever palette the engine chose. Crop to
+        // the ink exactly as the BeautifulMermaid path does: the SVG's padding
+        // is canvas, and kept here it becomes a blank band in the document.
+        guard let canvas = canvasColour(of: context) else { return nil }
+        return cropDiagramCanvas(
+            cgImage, context: context, background: canvas,
+            originalSize: drawnSize, originalFit: ratio, maxWidth: maxWidth)
+    }
+
+    /// The colour of a premultiplied RGBA bitmap's first pixel, unpremultiplied
+    /// and expressed in the bitmap's own colour space. `cropDiagramCanvas`
+    /// converts the background it is given into that space before comparing,
+    /// so a colour built in sRGB from these bytes comes back shifted — enough,
+    /// on a dark canvas, that every pixel of padding reads as ink and nothing
+    /// is cropped.
+    private nonisolated static func canvasColour(of context: CGContext) -> CGColor? {
+        guard let data = context.data, context.width > 0, context.height > 0,
+            let space = context.colorSpace
+        else { return nil }
+        let pixel = data.assumingMemoryBound(to: UInt8.self)
+        let alpha = CGFloat(pixel[3]) / 255
+        let unpremultiply = alpha > 0 ? alpha : 1
+        return CGColor(
+            colorSpace: space,
+            components: [
+                CGFloat(pixel[0]) / 255 / unpremultiply,
+                CGFloat(pixel[1]) / 255 / unpremultiply,
+                CGFloat(pixel[2]) / 255 / unpremultiply,
+                alpha,
+            ])
     }
 
     private func scheduleDiagram(_ request: RenderRequest) -> ScheduledRaster {
