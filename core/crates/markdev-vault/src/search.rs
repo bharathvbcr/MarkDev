@@ -6,6 +6,7 @@
 //! whose features would go unused.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -164,6 +165,70 @@ pub fn text_fingerprint(text: &str) -> String {
     format!("{hash:016x}-{}", text.len())
 }
 
+/// One match, found the way both the preview and Replace find them.
+pub(crate) struct LineMatch<'t> {
+    /// 1-based line number.
+    pub line_number: u32,
+    /// Byte offset of the line's first character in the whole text.
+    pub line_start_byte: usize,
+    /// UTF-16 offset of the line's first character in the whole text.
+    pub line_start_utf16: u32,
+    /// The line, without its `\n` and without a trailing `\r`.
+    pub line_text: &'t str,
+    /// Captures against `line_text`.
+    pub captures: regex::Captures<'t>,
+}
+
+impl LineMatch<'_> {
+    pub(crate) fn matched(&self) -> regex::Match<'_> {
+        self.captures
+            .get(0)
+            .expect("capture group 0 is always the whole match")
+    }
+}
+
+/// Visits every match of `matcher` in `text` line by line, with each line's
+/// `\n` and trailing `\r` outside the haystack — so a pattern never spans a
+/// line break, and `$` matches before a CRLF exactly as before an LF.
+///
+/// This is the one matcher: the preview's list and Replace's edits both come
+/// from it, so Replace cannot change text the reader was never shown.
+pub(crate) fn for_each_line_match<'t>(
+    text: &'t str,
+    matcher: &Regex,
+    mut visit: impl FnMut(LineMatch<'t>) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    let mut line_number: u32 = 1;
+    let mut line_start_utf16: u32 = 0;
+    let mut byte_cursor: usize = 0;
+    loop {
+        let remaining = &text[byte_cursor..];
+        let (line_end_rel, newline_bytes) = match remaining.find('\n') {
+            Some(pos) => (pos, 1usize),
+            None => (remaining.len(), 0usize),
+        };
+        let raw_line = &remaining[..line_end_rel];
+        let line_text = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        for captures in matcher.captures_iter(line_text) {
+            visit(LineMatch {
+                line_number,
+                line_start_byte: byte_cursor,
+                line_start_utf16,
+                line_text,
+                captures,
+            })?;
+        }
+        if newline_bytes == 0 {
+            return ControlFlow::Continue(());
+        }
+        let full_line_bytes = line_end_rel + newline_bytes;
+        line_start_utf16 = line_start_utf16
+            .saturating_add(remaining[..full_line_bytes].encode_utf16().count() as u32);
+        line_number = line_number.saturating_add(1);
+        byte_cursor += full_line_bytes;
+    }
+}
+
 /// Token to the notes containing it.
 #[derive(Debug, Default)]
 pub struct SearchIndex {
@@ -288,72 +353,36 @@ impl SearchIndex {
         let mut total_matches: usize = 0;
         let mut truncated = false;
 
-        'notes: for index in sorted_indices {
+        for index in sorted_indices {
             let note = &notes[index];
             let mut note_matches: Vec<VaultSearchMatch> = Vec::new();
-            let mut line_number: u32 = 1;
-            let mut line_start_utf16: u32 = 0;
-            let mut byte_cursor: usize = 0;
-
-            while byte_cursor <= note.text.len() {
-                let remaining = &note.text[byte_cursor..];
-                let (line_end_rel, newline_bytes) = match remaining.find('\n') {
-                    Some(pos) => (pos, 1usize),
-                    None => (remaining.len(), 0usize),
-                };
-                let raw_line = &remaining[..line_end_rel];
-                let line_content = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-
-                for captures in matcher.captures_iter(line_content) {
-                    let Some(matched) = captures.get(0) else {
-                        continue;
-                    };
-                    if total_matches >= limit {
-                        truncated = true;
-                        if !note_matches.is_empty() {
-                            files.push(VaultSearchFileGroup {
-                                path: note.path.clone(),
-                                title: note.title.clone(),
-                                fingerprint: text_fingerprint(&note.text),
-                                matches: note_matches,
-                            });
-                        }
-                        break 'notes;
-                    }
-
-                    let prefix_utf16 =
-                        line_content[..matched.start()].encode_utf16().count() as u32;
-                    let length_utf16 = line_content[matched.start()..matched.end()]
-                        .encode_utf16()
-                        .count() as u32;
-                    let (line_text, match_start, match_end) =
-                        format_line_snippet(line_content, matched.start(), matched.end());
-                    let replacement = query
-                        .replace_with
-                        .as_deref()
-                        .map(|rep| expand_replacement(&captures, rep, query.regex));
-
-                    note_matches.push(VaultSearchMatch {
-                        line: line_number,
-                        offset: line_start_utf16.saturating_add(prefix_utf16),
-                        length: length_utf16,
-                        line_text,
-                        match_start,
-                        match_end,
-                        replacement,
-                    });
-                    total_matches += 1;
+            let flow = for_each_line_match(&note.text, &matcher, |found| {
+                if total_matches >= limit {
+                    truncated = true;
+                    return ControlFlow::Break(());
                 }
-
-                let full_line_bytes = line_end_rel + newline_bytes;
-                line_start_utf16 = line_start_utf16
-                    .saturating_add(remaining[..full_line_bytes].encode_utf16().count() as u32);
-                line_number = line_number.saturating_add(1);
-                if newline_bytes == 0 {
-                    break;
-                }
-                byte_cursor += full_line_bytes;
-            }
+                let matched = found.matched();
+                let line = found.line_text;
+                let prefix_utf16 = line[..matched.start()].encode_utf16().count() as u32;
+                let length_utf16 = matched.as_str().encode_utf16().count() as u32;
+                let (line_text, match_start, match_end) =
+                    format_line_snippet(line, matched.start(), matched.end());
+                let replacement = query
+                    .replace_with
+                    .as_deref()
+                    .map(|rep| expand_replacement(&found.captures, rep, query.regex));
+                note_matches.push(VaultSearchMatch {
+                    line: found.line_number,
+                    offset: found.line_start_utf16.saturating_add(prefix_utf16),
+                    length: length_utf16,
+                    line_text,
+                    match_start,
+                    match_end,
+                    replacement,
+                });
+                total_matches += 1;
+                ControlFlow::Continue(())
+            });
 
             if !note_matches.is_empty() {
                 files.push(VaultSearchFileGroup {
@@ -362,6 +391,9 @@ impl SearchIndex {
                     fingerprint: text_fingerprint(&note.text),
                     matches: note_matches,
                 });
+            }
+            if flow.is_break() {
+                break;
             }
         }
 

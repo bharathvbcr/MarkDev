@@ -55,6 +55,10 @@ public struct VaultSearchFilter: Equatable, Sendable {
 
 /// Why Replace All cannot be offered for a preview.
 public enum VaultReplacePlanError: Error, Equatable, Sendable {
+    /// The preview stopped at its cap, so some matches were never shown and
+    /// their true number is unknown. Replacing them would rewrite text the
+    /// reader never saw.
+    case previewTruncated
     /// Every shown match is excluded.
     case nothingToReplace
 }
@@ -83,6 +87,7 @@ public struct VaultReplacePlan: Equatable, Sendable {
         excludedPaths: Set<String>,
         excludedOffsets: [String: Set<UInt32>]
     ) throws -> VaultReplacePlan {
+        guard !response.truncated else { throw VaultReplacePlanError.previewTruncated }
         var counts: [String: Int] = [:]
         var fingerprints: [String: String] = [:]
         var excludedByPath: [String: [UInt32]] = [:]
@@ -345,7 +350,12 @@ public struct VaultSearchView: View {
                         isBusy
                             || query.isEmpty
                             || response.error != nil
+                            || response.truncated
                             || includedStats.matches == 0)
+                    .help(
+                        response.truncated
+                            ? "The preview stopped at 1,000 matches. Narrow the search to replace."
+                            : "Replace every match shown")
                 }
                 .padding(.leading, 18)
             }

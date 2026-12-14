@@ -460,6 +460,30 @@ final class VaultIndexTests: XCTestCase {
             "old beta\nplus a line written elsewhere\n")
     }
 
+    func testReplacePlanRefusesATruncatedPreview() {
+        let group = VaultSearchFileGroup(
+            path: "A.md",
+            title: "A",
+            fingerprint: "f",
+            matches: [
+                VaultSearchMatch(
+                    line: 1, offset: 0, length: 3, lineText: "old", matchStart: 0, matchEnd: 3)
+            ])
+        let truncated = VaultSearchResponse(
+            files: [group], totalMatches: 1_000, truncated: true, error: nil)
+
+        XCTAssertThrowsError(
+            try VaultReplacePlan.make(
+                response: truncated,
+                query: VaultSearchQuery(query: "old"),
+                replacement: "new",
+                excludedPaths: [],
+                excludedOffsets: [:])
+        ) { error in
+            XCTAssertEqual(error as? VaultReplacePlanError, .previewTruncated)
+        }
+    }
+
     func testReplacePlanSkippingUnsavedNotesDropsThemFromTheRequest() throws {
         func group(_ path: String) -> VaultSearchFileGroup {
             VaultSearchFileGroup(

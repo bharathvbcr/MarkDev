@@ -17,14 +17,16 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use std::ops::ControlFlow;
+
 use super::index::{
     read_regular_file, validated_relative_path, ReadRegularFile, Vault, DEFAULT_MAX_NOTE_BYTES,
 };
 use super::note::Note;
 use super::rename::{commit_staged_write, existing_regular_file, stage_atomic_write};
 use super::search::{
-    compile_matcher, expand_replacement, note_matches_filters, text_fingerprint,
-    VaultSearchQuery,
+    compile_matcher, expand_replacement, for_each_line_match, note_matches_filters,
+    text_fingerprint, VaultSearchQuery,
 };
 
 /// Request for a cross-file replace operation across the vault.
@@ -283,8 +285,10 @@ impl Vault {
     }
 }
 
-/// Applies non-excluded regex/literal replacements to one note, returning the
-/// rewritten text and the number of replaced occurrences.
+/// Applies non-excluded replacements to one note, returning the rewritten
+/// text and the number of replaced occurrences. Matches come from
+/// [`for_each_line_match`], the preview's own matcher, so the offsets the
+/// reader excluded are the offsets found here.
 fn apply_replacements_to_note(
     text: &str,
     matcher: &regex::Regex,
@@ -294,33 +298,25 @@ fn apply_replacements_to_note(
 ) -> (String, u32) {
     let mut output = String::with_capacity(text.len());
     let mut last_byte = 0usize;
-    let mut utf16_cursor = 0u32;
     let mut replaced = 0u32;
 
-    for captures in matcher.captures_iter(text) {
-        let Some(matched) = captures.get(0) else {
-            continue;
-        };
-        let start = matched.start();
-        let end = matched.end();
-        if start < last_byte {
-            continue;
-        }
-        utf16_cursor =
-            utf16_cursor.saturating_add(text[last_byte..start].encode_utf16().count() as u32);
-        let match_utf16_offset = utf16_cursor;
-
+    let _ = for_each_line_match(text, matcher, |found| {
+        let matched = found.matched();
+        let start = found.line_start_byte + matched.start();
+        let end = found.line_start_byte + matched.end();
+        let offset = found
+            .line_start_utf16
+            .saturating_add(found.line_text[..matched.start()].encode_utf16().count() as u32);
         output.push_str(&text[last_byte..start]);
-        if excluded_offsets.contains(&match_utf16_offset) {
+        if excluded_offsets.contains(&offset) {
             output.push_str(&text[start..end]);
         } else {
-            let expanded = expand_replacement(&captures, replacement, is_regex);
-            output.push_str(&expanded);
+            output.push_str(&expand_replacement(&found.captures, replacement, is_regex));
             replaced = replaced.saturating_add(1);
         }
-        utf16_cursor = utf16_cursor.saturating_add(text[start..end].encode_utf16().count() as u32);
         last_byte = end;
-    }
+        ControlFlow::Continue(())
+    });
 
     if replaced == 0 {
         return (String::new(), 0);
@@ -551,6 +547,42 @@ mod tests {
         assert_eq!(
             fs::read_to_string(root.join("a.md")).unwrap(),
             "needle on disk\n"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn replace_changes_exactly_what_the_preview_listed() {
+        let (root, mut vault) = temp_vault(&[
+            ("crlf.md", "foo\r\nbar\r\n"),
+            ("span.md", "foo\nbar\n"),
+        ]);
+        let request = previewed(
+            &vault,
+            VaultReplaceRequest {
+                query: VaultSearchQuery {
+                    query: r"foo$|foo\nbar".to_string(),
+                    regex: true,
+                    ..VaultSearchQuery::default()
+                },
+                replacement: "baz".to_string(),
+                ..VaultReplaceRequest::default()
+            },
+        );
+        let preview = vault.search_structured(&request.query);
+
+        let outcome = vault.replace_in_vault(&request);
+
+        assert_eq!(outcome.replaced_matches, preview.total_matches);
+        assert_eq!(
+            fs::read_to_string(root.join("crlf.md")).unwrap(),
+            "baz\r\nbar\r\n",
+            "`$` before a CRLF is a match in the preview, so it is one here"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("span.md")).unwrap(),
+            "baz\nbar\n",
+            "no match may span a line break the preview never showed spanned"
         );
         let _ = fs::remove_dir_all(&root);
     }
