@@ -330,6 +330,12 @@ impl Utf16Checkpoints {
         }
     }
 
+    /// How many checkpoints the table holds; zero for an ASCII document.
+    #[cfg(test)]
+    pub(crate) fn checkpoint_count(&self) -> usize {
+        self.checkpoints.as_ref().map_or(0, Vec::len)
+    }
+
     pub(crate) fn len_utf16(&self) -> u32 {
         self.len_utf16
     }
@@ -464,7 +470,24 @@ impl Utf16Checkpoints {
         }
 
         cps.splice(keep_prefix..tail_start, bridge);
+        let count = cps.len();
         self.len_utf16 = (self.len_utf16 as i64 + delta_u16).max(0) as u32;
+
+        // Each edit re-derives checkpoints only between its neighbours, and
+        // the last gap it leaves before the retained tail can be short. Those
+        // short gaps accumulate across edits, so the table is rebuilt once it
+        // holds twice what a fresh one would. A rebuild needs roughly a
+        // fresh table's worth of growth since the last one, which keeps its
+        // O(n) cost amortised over at least that many edits.
+        if count > Self::compaction_threshold(new_source.len()) {
+            *self = Self::new(new_source);
+        }
+    }
+
+    /// Checkpoint count above which [`Utf16Checkpoints::apply_edit`] rebuilds:
+    /// twice the most a fresh table of `len` bytes holds.
+    fn compaction_threshold(len: usize) -> usize {
+        2 * (len / UTF16_CHECKPOINT_BYTES) + 4
     }
 }
 

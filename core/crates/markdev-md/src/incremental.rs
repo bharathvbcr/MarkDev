@@ -544,4 +544,49 @@ mod extension_tests {
             .iter()
             .any(|s| s.kind == SpanKind::Tag as u16));
     }
+
+    /// The cached UTF-16 table must stay as sparse as a freshly built one,
+    /// whatever sequence of shift-only edits reached it. Each edit re-derives
+    /// checkpoints only between its neighbours, and the last gap it leaves
+    /// can be short; without compaction, alternately inserting and deleting
+    /// inert non-ASCII prose ratcheted the table to six times the fresh
+    /// bound — heading towards one entry per scalar, the input-sized
+    /// allocation the stride exists to avoid.
+    #[test]
+    fn shift_only_edits_keep_the_utf16_table_sparse() {
+        let para = format!(
+            "Start {}end of the paragraph here.",
+            "\u{e9}\u{e9}\u{e9}\u{e9} ".repeat(200)
+        );
+        let mut doc = Document::new(format!("Intro.\n\n{para}\n"));
+        let insertion = "\u{e9}".repeat(33);
+        for i in 0..2000 {
+            let anchor = doc.text().find("Start ").unwrap() + 8 + (i * 37) % 1500;
+            let at = (0..=anchor)
+                .rev()
+                .find(|&b| doc.text().is_char_boundary(b))
+                .unwrap();
+            assert!(matches!(
+                doc.replace(at..at, &insertion),
+                Reparse::Shifted(_)
+            ));
+            assert!(matches!(
+                doc.replace(at + 2..at + 66, ""),
+                Reparse::Shifted(_)
+            ));
+
+            let len = doc.text().len();
+            let count = doc.utf16.checkpoint_count();
+            let bound = 2 * (len / crate::model::UTF16_CHECKPOINT_BYTES) + 4;
+            assert!(
+                count <= bound,
+                "step {i}: {count} checkpoints for {len} bytes (bound {bound})"
+            );
+        }
+        let fresh = crate::model::Utf16Mapper::new(doc.text());
+        assert_eq!(doc.len_utf16(), fresh.len_utf16());
+        for unit in 0..=fresh.len_utf16() {
+            assert_eq!(doc.byte_offset(unit), fresh.to_byte(unit));
+        }
+    }
 }
