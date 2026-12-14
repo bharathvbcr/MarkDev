@@ -435,7 +435,7 @@ private func runAllScenarios() -> BenchReport {
     return BenchReport(
         schemaVersion: 1,
         configuration: config,
-        abiVersion: ParsedDocument.MarkDevCore.actualABIVersion,
+        abiVersion: MarkDevCore.actualABIVersion,
         scenarios: results
     )
 }
