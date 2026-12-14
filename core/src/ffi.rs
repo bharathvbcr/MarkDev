@@ -36,6 +36,7 @@ use crate::md::{
     parse_checked, BlockDescriptor, Document, ParseResult, Reparse, StyleSpan, SyntaxMarker,
     MAX_DOCUMENT_BYTES,
 };
+use crate::vault::ignore::{is_valid_ignore_query_path, IgnoreEngine};
 use crate::vault::{Vault, DEFAULT_MAX_NOTE_BYTES};
 
 /// Maximum UTF-8 bytes accepted for any vault-relative or root path.
@@ -933,6 +934,101 @@ pub unsafe extern "C" fn md_vault_update(
     }
 }
 
+/// Opaque handle to a vault ignore matcher backed by `.gitignore`,
+/// `.git/info/exclude`, `.markdevignore`, and baseline artifact rules.
+pub struct IgnoreHandle {
+    engine: IgnoreEngine,
+}
+
+/// Opens a symlink-safe ignore matcher rooted at `root`.
+///
+/// Returns null when `root` is null, empty, oversized, relative, or cannot be
+/// canonicalized as an existing directory.
+///
+/// # Safety
+///
+/// `root` must be a NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn md_ignore_new(root: *const c_char) -> *mut IgnoreHandle {
+    let Some(root) = read_bounded_str(root, VAULT_MAX_PATH_BYTES) else {
+        return ptr::null_mut();
+    };
+    if root.is_empty() || !Path::new(root).is_absolute() {
+        return ptr::null_mut();
+    }
+    let Ok(canonical) = std::fs::canonicalize(root) else {
+        return ptr::null_mut();
+    };
+    if !canonical.is_dir() {
+        return ptr::null_mut();
+    }
+    Box::into_raw(Box::new(IgnoreHandle {
+        engine: IgnoreEngine::new(canonical),
+    }))
+}
+
+/// Releases an ignore matcher handle.
+///
+/// # Safety
+///
+/// `handle` must come from [`md_ignore_new`] and must not be used after.
+#[no_mangle]
+pub unsafe extern "C" fn md_ignore_free(handle: *mut IgnoreHandle) {
+    if !handle.is_null() {
+        drop(Box::from_raw(handle));
+    }
+}
+
+/// Evaluates whether `relative_path` (or any of its ancestor directories) is
+/// ignored under `handle`'s vault root.
+///
+/// Invalid, empty, absolute, or traversal paths fail closed (`true`).
+///
+/// # Safety
+///
+/// `handle` must be live; `relative_path` must be NUL-terminated UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn md_ignore_is_ignored(
+    handle: *mut IgnoreHandle,
+    relative_path: *const c_char,
+    is_dir: bool,
+) -> bool {
+    let Some(handle) = handle.as_mut() else {
+        return false;
+    };
+    let Some(path) = read_bounded_str(relative_path, VAULT_MAX_PATH_BYTES) else {
+        return true;
+    };
+    if !is_valid_ignore_query_path(path) {
+        return true;
+    }
+    handle.engine.is_ignored(path, is_dir)
+}
+
+/// Evaluates whether `relative_path` is ignored under `handle`'s vault root.
+///
+/// # Safety
+///
+/// `handle` must be live; `relative_path` must be NUL-terminated UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn md_vault_is_ignored(
+    handle: *const VaultHandle,
+    relative_path: *const c_char,
+    is_dir: bool,
+) -> bool {
+    let Some(handle) = handle.as_ref() else {
+        return false;
+    };
+    let Some(path) = read_bounded_str(relative_path, VAULT_MAX_PATH_BYTES) else {
+        return true;
+    };
+    if !is_valid_ignore_query_path(path) {
+        return true;
+    }
+    let mut engine = IgnoreEngine::new(handle.vault.root());
+    engine.is_ignored(path, is_dir)
+}
+
 /// Drops `path` from the index after its file has left the disk.
 ///
 /// The caller deletes or trashes the file; this forgets the note so backlinks
@@ -1825,6 +1921,47 @@ mod tests {
         assert!(unsafe { md_vault_tags(ptr::null_mut()) }.is_null());
         assert!(unsafe { md_vault_notes_with_tag(ptr::null_mut(), ptr::null()) }.is_null());
         unsafe { md_vault_free(ptr::null_mut()) };
+        assert!(unsafe { md_ignore_new(ptr::null()) }.is_null());
+        assert!(!unsafe { md_ignore_is_ignored(ptr::null_mut(), ptr::null(), false) });
+        assert!(!unsafe { md_vault_is_ignored(ptr::null(), ptr::null(), false) });
+        unsafe { md_ignore_free(ptr::null_mut()) };
+    }
+
+    #[test]
+    fn ignore_ffi_evaluates_gitignore_dot_paths_and_rejects_traversal() {
+        let root = std::env::temp_dir().join(format!(
+            "markdev-ffi-ignore-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("vendor/pkg")).expect("create");
+        std::fs::create_dir_all(root.join("docs")).expect("create");
+        std::fs::write(root.join(".gitignore"), "vendor/\n*.tmp.md\n").expect("write");
+
+        let root_c = CString::new(root.to_string_lossy().as_ref()).expect("root");
+        let handle = unsafe { md_ignore_new(root_c.as_ptr()) };
+        assert!(!handle.is_null());
+
+        let ignored_dir = CString::new("vendor").unwrap();
+        let ignored_nested = CString::new("vendor/pkg/README.md").unwrap();
+        let ignored_file = CString::new("docs/scratch.tmp.md").unwrap();
+        let dot_file = CString::new(".git/COMMIT_EDITMSG.md").unwrap();
+        let baseline = CString::new("node_modules/a/README.md").unwrap();
+        let allowed = CString::new("docs/Guide.md").unwrap();
+        let traversal = CString::new("../secret.md").unwrap();
+
+        assert!(unsafe { md_ignore_is_ignored(handle, ignored_dir.as_ptr(), true) });
+        assert!(unsafe { md_ignore_is_ignored(handle, ignored_nested.as_ptr(), false) });
+        assert!(unsafe { md_ignore_is_ignored(handle, ignored_file.as_ptr(), false) });
+        assert!(unsafe { md_ignore_is_ignored(handle, dot_file.as_ptr(), false) });
+        assert!(unsafe { md_ignore_is_ignored(handle, baseline.as_ptr(), false) });
+        assert!(!unsafe { md_ignore_is_ignored(handle, allowed.as_ptr(), false) });
+        assert!(unsafe { md_ignore_is_ignored(handle, traversal.as_ptr(), false) });
+        assert!(unsafe { md_ignore_is_ignored(handle, ptr::null(), false) });
+
+        unsafe { md_ignore_free(handle) };
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

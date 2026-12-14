@@ -266,4 +266,40 @@ final class VaultIndexTests: XCTestCase {
         let result = await task.value
         XCTAssertTrue(result.isEmpty)
     }
+
+    func testInitialScanStatusDecodesTopSkippedDirectoriesAndFormatsSummary() throws {
+        let json = """
+            {
+              "scan_performed": true,
+              "visited_entries": 100000,
+              "discovered_files": 12,
+              "discovered_bytes": 1024,
+              "selected_files": 12,
+              "selected_bytes": 1024,
+              "indexed_files": 12,
+              "indexed_bytes": 1024,
+              "skipped_files": 0,
+              "skipped_symlinks": 0,
+              "unreadable_directories": 0,
+              "unreadable_entries": 0,
+              "unreadable_files": 0,
+              "oversized_files": 0,
+              "hit_depth_limit": false,
+              "hit_entry_limit": true,
+              "hit_total_byte_limit": false,
+              "top_skipped_directories": [
+                { "path": "huge_unignored", "count": 99980 }
+              ]
+            }
+            """
+        let status = try JSONDecoder().decode(
+            VaultInitialScanStatus.self, from: Data(json.utf8))
+
+        XCTAssertFalse(status.isComplete)
+        XCTAssertEqual(
+            status.topSkippedDirectories,
+            [SkippedDirectoryStat(path: "huge_unignored", count: 99_980)])
+        XCTAssertTrue(status.incompleteSummaryMessage.contains("entry limit"))
+        XCTAssertTrue(status.incompleteSummaryMessage.contains("huge_unignored"))
+    }
 }

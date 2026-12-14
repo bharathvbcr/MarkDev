@@ -3003,6 +3003,7 @@ public final class Workspace {
             let omittedCount: Int
         }
         let paths = await Task.detached(priority: .utility) {
+            let ignoreMatcher = VaultIgnoreMatcher(root: capturedRoot)
             var seen: Set<String> = []
             var entries: [(url: URL, relativePath: String)] = []
             var omittedCount = 0
@@ -3016,6 +3017,11 @@ public final class Workspace {
                     FileTree.isMarkdown(url),
                     !url.hasDirectoryPath
                 else { continue }
+                let relativeComponents = components.dropFirst(rootComponents.count)
+                guard !relativeComponents.contains(where: { $0.hasPrefix(".") }) else { continue }
+                let relativePath = relativeComponents.joined(separator: "/")
+                guard !ignoreMatcher.isIgnored(relativePath: relativePath, isDirectory: false)
+                else { continue }
                 if seen.contains(url.path) { continue }
                 guard entries.count < boundedMaximum else {
                     // Once the budget is full, do not retain additional path
@@ -3024,10 +3030,7 @@ public final class Workspace {
                     continue
                 }
                 seen.insert(url.path)
-                entries.append((
-                    url: url,
-                    relativePath: components.dropFirst(rootComponents.count)
-                        .joined(separator: "/")))
+                entries.append((url: url, relativePath: relativePath))
             }
             entries.sort { $0.url.path < $1.url.path }
             return BoundedPaths(entries: entries, omittedCount: omittedCount)
