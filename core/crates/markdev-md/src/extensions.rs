@@ -99,12 +99,21 @@ impl SyntaxExtensions {
         Self::empty()
     }
 
-    /// Preset for portable GitHub Flavored Markdown (tables, strikethrough,
-    /// task lists, and standard GFM alerts) with no Obsidian, math, footnote,
-    /// definition-list, frontmatter, or media-embed rewrites.
+    /// Preset for portable GitHub Flavored Markdown: what GitHub itself renders
+    /// in a README — tables, strikethrough, task lists, standard GFM alerts,
+    /// footnotes, YAML/TOML frontmatter and math — with no Obsidian,
+    /// definition-list, or media-embed rewrites.
     #[inline]
     pub const fn strict_gfm() -> Self {
-        Self(Self::TABLES.0 | Self::STRIKETHROUGH.0 | Self::TASKLISTS.0 | Self::GFM_ALERTS.0)
+        Self(
+            Self::TABLES.0
+                | Self::STRIKETHROUGH.0
+                | Self::TASKLISTS.0
+                | Self::GFM_ALERTS.0
+                | Self::FOOTNOTES.0
+                | Self::FRONTMATTER.0
+                | Self::MATH.0,
+        )
     }
 
     /// Preset for MarkDev's full Obsidian-compatible vault dialect.
@@ -281,12 +290,12 @@ mod tests {
                 | SyntaxExtensions::STRIKETHROUGH
                 | SyntaxExtensions::TASKLISTS
                 | SyntaxExtensions::GFM_ALERTS
+                | SyntaxExtensions::FOOTNOTES
+                | SyntaxExtensions::FRONTMATTER
+                | SyntaxExtensions::MATH
         );
         assert!(!SyntaxExtensions::strict_gfm().intersects(
-            SyntaxExtensions::MATH
-                | SyntaxExtensions::FOOTNOTES
-                | SyntaxExtensions::DEFINITION_LISTS
-                | SyntaxExtensions::FRONTMATTER
+            SyntaxExtensions::DEFINITION_LISTS
                 | SyntaxExtensions::MEDIA_EMBEDS
                 | SyntaxExtensions::WIKILINKS
                 | SyntaxExtensions::COMMENTS

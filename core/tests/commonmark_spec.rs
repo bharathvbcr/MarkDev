@@ -357,14 +357,14 @@ fn intentional_security_policies_outside_spec_json_remain_enforced() {
 }
 
 #[test]
-fn strict_gfm_has_zero_commonmark_extension_leaks() {
-    let opts = strict_gfm_options();
+fn commonmark_has_zero_extension_leaks() {
+    let opts = commonmark_options();
 
     // §2.4: Backslash escapes `\[\\\]` must not be hijacked by delimited math.
     let escaped_brackets = render_fragment("\\[\\\\\\]\n", &opts).unwrap().html;
     assert_eq!(escaped_brackets, "<p>[\\]</p>\n");
     let parsed_brackets =
-        parse_checked_with_extensions("\\[\\\\\\]\n", SyntaxExtensions::strict_gfm()).unwrap();
+        parse_checked_with_extensions("\\[\\\\\\]\n", SyntaxExtensions::commonmark()).unwrap();
     assert!(!parsed_brackets
         .blocks
         .iter()
@@ -382,7 +382,7 @@ fn strict_gfm_has_zero_commonmark_extension_leaks() {
         "leading --- must not be consumed as YAML frontmatter: {dividers}"
     );
     let parsed_dividers =
-        parse_checked_with_extensions("---\nfoo\n---\n", SyntaxExtensions::strict_gfm()).unwrap();
+        parse_checked_with_extensions("---\nfoo\n---\n", SyntaxExtensions::commonmark()).unwrap();
     assert!(!parsed_dividers
         .blocks
         .iter()
@@ -392,7 +392,7 @@ fn strict_gfm_has_zero_commonmark_extension_leaks() {
     let ref_link = render_fragment("[^1]: /url\n\n[^1]\n", &opts).unwrap().html;
     assert_eq!(ref_link, "<p><a href=\"/url\">^1</a></p>\n");
     let parsed_ref =
-        parse_checked_with_extensions("[^1]: /url\n\n[^1]\n", SyntaxExtensions::strict_gfm())
+        parse_checked_with_extensions("[^1]: /url\n\n[^1]\n", SyntaxExtensions::commonmark())
             .unwrap();
     assert!(!parsed_ref
         .blocks
@@ -409,7 +409,7 @@ fn strict_gfm_has_zero_commonmark_extension_leaks() {
         .html;
     assert_eq!(colon_cont, "<p>Term\n: continuation</p>\n");
     let parsed_colon =
-        parse_checked_with_extensions("Term\n: continuation\n", SyntaxExtensions::strict_gfm())
+        parse_checked_with_extensions("Term\n: continuation\n", SyntaxExtensions::commonmark())
             .unwrap();
     assert!(!parsed_colon
         .blocks
@@ -425,7 +425,7 @@ fn strict_gfm_has_zero_commonmark_extension_leaks() {
             && media_imgs.contains("<img src=\"spec.pdf\" alt=\"doc\"")
             && !media_imgs.contains("<video")
             && !media_imgs.contains("pdf-embed"),
-        "strict_gfm must not rewrite .mp4/.pdf images: {media_imgs}"
+        "commonmark must not rewrite .mp4/.pdf images: {media_imgs}"
     );
 
     // §6.7: `$x$` prose must remain literal text, not inline math.
@@ -434,12 +434,61 @@ fn strict_gfm_has_zero_commonmark_extension_leaks() {
         .html;
     assert_eq!(dollar_prose, "<p>Price is $x$ and $y$.</p>\n");
     let parsed_dollar =
-        parse_checked_with_extensions("Price is $x$ and $y$.\n", SyntaxExtensions::strict_gfm())
+        parse_checked_with_extensions("Price is $x$ and $y$.\n", SyntaxExtensions::commonmark())
             .unwrap();
     assert!(!parsed_dollar
         .spans
         .iter()
         .any(|s| s.kind == SpanKind::InlineMath as u16));
+}
+
+/// `strict_gfm()` is what GitHub renders, and GitHub renders footnotes,
+/// YAML frontmatter and `$` math: a README that opens with frontmatter must not
+/// come back as a rule and a setext heading. Definition lists and media
+/// embeds are not GitHub's, so those stay literal here as in CommonMark.
+#[test]
+fn strict_gfm_renders_what_github_renders() {
+    let opts = strict_gfm_options();
+
+    let readme = "---\ntitle: MarkDev\n---\n# MarkDev\n";
+    let html = render_fragment(readme, &opts).unwrap().html;
+    assert!(!html.contains("<hr"), "frontmatter must not render as a rule: {html}");
+    assert!(!html.contains("title: MarkDev"), "frontmatter must not render as text: {html}");
+    let parsed = parse_checked_with_extensions(readme, SyntaxExtensions::strict_gfm()).unwrap();
+    assert!(parsed
+        .blocks
+        .iter()
+        .any(|b| b.kind == BlockKind::Frontmatter as u16));
+
+    let footnote = "Claim.[^1]\n\n[^1]: Source.\n";
+    let html = render_fragment(footnote, &opts).unwrap().html;
+    assert!(html.contains("footnote"), "footnotes must render: {html}");
+    let parsed = parse_checked_with_extensions(footnote, SyntaxExtensions::strict_gfm()).unwrap();
+    assert!(parsed
+        .blocks
+        .iter()
+        .any(|b| b.kind == BlockKind::FootnoteDefinition as u16));
+    assert!(parsed
+        .spans
+        .iter()
+        .any(|s| s.kind == SpanKind::FootnoteReference as u16));
+
+    let math = "Energy is $E = mc^2$.\n";
+    let parsed = parse_checked_with_extensions(math, SyntaxExtensions::strict_gfm()).unwrap();
+    assert!(parsed
+        .spans
+        .iter()
+        .any(|s| s.kind == SpanKind::InlineMath as u16));
+
+    let colon_cont = render_fragment("Term\n: continuation\n", &opts)
+        .unwrap()
+        .html;
+    assert_eq!(colon_cont, "<p>Term\n: continuation</p>\n");
+    let media_imgs = render_fragment("![clip](demo.mp4)\n", &opts).unwrap().html;
+    assert!(
+        media_imgs.contains("<img src=\"demo.mp4\"") && !media_imgs.contains("<video"),
+        "strict_gfm must not rewrite .mp4 images: {media_imgs}"
+    );
 }
 
 #[test]
@@ -520,6 +569,7 @@ fn link_reference_definition_scanner_supports_section_4_7_multiline_and_escapes(
         );
     }
 }
+
 /// A backslash may escape any character inside a link label, including one
 /// that is more than one byte long. The scanner once stepped over the escaped
 /// character a single byte at a time and then sliced the source on the byte it
