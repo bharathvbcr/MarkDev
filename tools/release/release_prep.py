@@ -99,6 +99,21 @@ def collect_unreleased_commits(root, since_ref):
     return commits
 
 
+def first_parent_manifest_tag(root):
+    """The release-manifest.json tag at HEAD's first parent, or None when it cannot be read."""
+    parent = _git(root, "show", "HEAD^1:release-manifest.json", check=False)
+    if parent.returncode != 0:
+        return None
+    try:
+        data = json.loads(parent.stdout)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    tag = data.get("tag")
+    return tag if isinstance(tag, str) else None
+
+
 def head_is_release_commit(root):
     subject = _git(root, "log", "-1", "--format=%s", "HEAD").stdout.strip()
     return is_release_commit_subject(subject)
@@ -358,6 +373,17 @@ def verify_tag_target(root):
     root = Path(root)
     manifest, _ = release_metadata.validate_repository_consistency(root)
     tag = manifest["tag"]
+    parent_tag = first_parent_manifest_tag(root)
+    if parent_tag is None:
+        raise ReleasePrepError(
+            "cannot read release-manifest.json at HEAD's first parent; "
+            "a release tag is only created for a merge that changes it"
+        )
+    if parent_tag == tag:
+        raise ReleasePrepError(
+            f"HEAD did not change the release-manifest.json tag ({tag} at its first parent too); "
+            "refusing to tag a merge that is not a Release PR"
+        )
     notes_path = root / "docs/releases" / f"{tag}.md"
     if not notes_path.is_file() or not notes_path.read_text(encoding="utf-8").strip():
         raise ReleasePrepError(f"missing or empty release notes: {notes_path}")

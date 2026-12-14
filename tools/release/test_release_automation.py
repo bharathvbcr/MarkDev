@@ -269,6 +269,17 @@ class ReleasePrepTests(unittest.TestCase):
             self.assertEqual(plan["next_version"], "0.0.6")
             self.assertEqual(plan["next_build"], 12)
 
+    def test_verify_tag_target_refuses_a_merge_that_did_not_change_the_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _create_fixture_repo(Path(tmp))
+            # The fixture's manifest names a tag that does not exist yet, exactly as main
+            # does between releases: tagging here would publish whatever main holds.
+            (root / "fix.txt").write_text("fix\n", encoding="utf-8")
+            _git(root, "add", "fix.txt")
+            _git(root, "commit", "-m", "fix(core): handle empty table cells")
+            with self.assertRaisesRegex(release_prep.ReleasePrepError, "did not change"):
+                release_prep.verify_tag_target(root)
+
     def test_skips_when_head_is_release_sync_commit(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = _create_fixture_repo(Path(tmp))
@@ -400,6 +411,25 @@ class WorkflowAndDocsContractTests(unittest.TestCase):
         self.assertIn("actions/create-github-app-token@", prep_yml)
         self.assertIn("actions/create-github-app-token@", release_yml)
         self.assertIn("tools/release/release_metadata.py render-site", pages_yml)
+
+    def test_tag_release_fires_only_for_this_repositorys_release_next_branch(self):
+        prep_yml = (REPO / ".github/workflows/release-prep.yml").read_text(encoding="utf-8")
+        job = re.search(r"(?ms)^  tag-release:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)", prep_yml)
+        self.assertIsNotNone(job)
+        condition = re.search(r"(?ms)^    if: >-\n(?P<expr>(?:      [^\n]*\n)+)", job.group("body"))
+        self.assertIsNotNone(condition, "tag-release must carry a folded if: condition")
+        expr = " ".join(condition.group("expr").split())
+        for clause in (
+            "github.event_name == 'pull_request'",
+            "github.event.pull_request.merged == true",
+            "github.event.pull_request.head.ref == 'release/next'",
+            "github.event.pull_request.head.repo.full_name == github.repository",
+        ):
+            self.assertIn(clause, expr)
+        # Every clause must hold: a label or a fork's release/next branch is not a Release PR.
+        self.assertNotIn("||", expr)
+        self.assertNotIn("labels", expr)
+        self.assertIn("release_prep.py verify-tag-target", job.group("body"))
 
     def test_no_references_to_the_unreleased_tag_in_release_docs(self):
         self.assertEqual(release_metadata.unreleased_tag_reference_errors(REPO), [])
