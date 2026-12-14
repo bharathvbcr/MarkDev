@@ -84,7 +84,7 @@ public enum StarterVaultInstaller {
         // Check with `lstat` so even a dangling symlink is caught and never overwritten.
         var existingStat = stat()
         if lstat(destination.path, &existingStat) == 0 {
-            throw WorkspaceError.destinationExists(destination)
+            throw WorkspaceError.destinationExists(existingEntry(at: destination))
         }
 
         // Validate every expected note exists as a regular file before touching disk.
@@ -102,7 +102,7 @@ public enum StarterVaultInstaller {
         // Atomic directory creation: fails with EEXIST if another process raced us.
         if mkdir(destination.path, 0o755) != 0 {
             if errno == EEXIST {
-                throw WorkspaceError.destinationExists(destination)
+                throw WorkspaceError.destinationExists(existingEntry(at: destination))
             }
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
@@ -125,6 +125,16 @@ public enum StarterVaultInstaller {
 
         let welcomeURL = destination.appendingPathComponent(welcomeFilename, isDirectory: false)
         return InstallResult(vaultRoot: destination, welcomeURL: welcomeURL)
+    }
+
+    /// The colliding entry named as what it is: a directory URL only when a
+    /// directory is there. `destination` is built as a directory, and naming
+    /// a file or a dangling link with a trailing slash reports a different
+    /// item from the one the reader has to move.
+    private static func existingEntry(at destination: URL) -> URL {
+        var st = stat()
+        let isDirectory = lstat(destination.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR
+        return URL(fileURLWithPath: destination.path, isDirectory: isDirectory)
     }
 
     private static func isRegularFile(at url: URL) -> Bool {
