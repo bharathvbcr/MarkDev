@@ -1292,6 +1292,12 @@ public final class RichContentRenderer {
     /// class, state, ER, and Gantt charts) with `BeautifulMermaid` retained as
     /// a fallback for diagram types outside the six canonical Rust kinds (such
     /// as `xychart-beta`).
+    ///
+    /// A Rust *failure* also falls back. The Rust frontend refuses sources the
+    /// older engine draws — any `click` line, an `%%{init}%%` naming an icon
+    /// or URL — and a note that rendered before must not become an error
+    /// banner. Rust's reason is shown only when `BeautifulMermaid` fails too,
+    /// because it is the more specific of the two.
     fileprivate nonisolated static func produceDiagram(
         _ source: String,
         maxWidth: CGFloat,
@@ -1310,25 +1316,45 @@ public final class RichContentRenderer {
                 result = .failure(RenderFailure(reason: "Could not rasterise diagram"))
             }
         case .failure(let reason):
-            result = .failure(RenderFailure(reason: reason))
-        case .unsupported, .unavailable:
-            do {
-                let theme: DiagramTheme = dark ? .zincDark : .zincLight
-                let mermaid = MermaidHTML.sanitized(source)
-                let positioned = MermaidSubgraphPack.applied(
-                    to: try MermaidRenderer.layout(mermaid))
-                if let rendered = rasterise(
-                    positioned, theme: theme, maxWidth: maxWidth, scale: scale)
-                {
-                    result = .success(rendered)
-                } else {
-                    result = .failure(RenderFailure(reason: "Could not rasterise diagram"))
-                }
-            } catch {
-                result = .failure(RenderFailure(reason: describe(error)))
+            switch produceBeautifulMermaid(source, maxWidth: maxWidth, dark: dark, scale: scale) {
+            case .success(let rendered):
+                result = .success(rendered)
+            case .failure:
+                result = .failure(RenderFailure(reason: reason))
             }
+        case .unsupported, .unavailable:
+            result = produceBeautifulMermaid(source, maxWidth: maxWidth, dark: dark, scale: scale)
         }
         return TimedRaster(result: result, draw: clock.now - started)
+    }
+
+    /// Lays out and rasterises a diagram through `BeautifulMermaid`. No cache
+    /// access: safe on ``RasterLane``.
+    ///
+    /// The zinc presets are the neutral pair; a themed diagram should sit in
+    /// the document, not shout a palette of its own. README mermaid writes
+    /// HTML inside labels; the native renderer paints those tags as text.
+    /// Sanitize before layout so the picture shows the words GitHub would
+    /// have formatted. Packing runs after layout: ELK stacks disconnected LR
+    /// subgraphs into a column, which is not what `flowchart LR` asked for.
+    private nonisolated static func produceBeautifulMermaid(
+        _ source: String,
+        maxWidth: CGFloat,
+        dark: Bool,
+        scale: CGFloat
+    ) -> Result<RenderedContent, RenderFailure> {
+        do {
+            let theme: DiagramTheme = dark ? .zincDark : .zincLight
+            let mermaid = MermaidHTML.sanitized(source)
+            let positioned = MermaidSubgraphPack.applied(
+                to: try MermaidRenderer.layout(mermaid))
+            guard let rendered = rasterise(
+                positioned, theme: theme, maxWidth: maxWidth, scale: scale)
+            else { return .failure(RenderFailure(reason: "Could not rasterise diagram")) }
+            return .success(rendered)
+        } catch {
+            return .failure(RenderFailure(reason: describe(error)))
+        }
     }
 
     /// Rasterises a sanitized standalone SVG produced by `RustMermaidRenderer`

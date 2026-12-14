@@ -579,6 +579,28 @@ final class RichContentRendererTests: XCTestCase {
         }
     }
 
+    func testAFlowchartTheRustEngineRefusesStillRendersThroughTheFallback() {
+        // The Rust frontend refuses any flowchart carrying a `click` line, and
+        // that refusal used to reach the reader as an error banner — on a note
+        // that rendered before the Rust engine existed. Its failure must fall
+        // back to BeautifulMermaid, exactly as an unsupported type does.
+        let source = """
+            flowchart TD
+              A[Start] --> B[End]
+              click A callback
+            """
+        guard case .failure = RustMermaidRenderer.render(source, dark: true) else {
+            return XCTFail("the Rust engine is expected to refuse a click line; this test needs a source it refuses")
+        }
+        switch makeRenderer().diagram(source, maxWidth: 400, dark: true) {
+        case .success(let content):
+            XCTAssertGreaterThan(content.size.width, 0)
+            XCTAssertGreaterThan(content.size.height, 0)
+        case .failure(let failure):
+            XCTFail("a flowchart with a click line should render: \(failure.reason)")
+        }
+    }
+
     func testWideDiagramsAreScaledToFitRatherThanClipped() {
         // A diagram cut off at the column edge is worse than a smaller
         // readable one.
