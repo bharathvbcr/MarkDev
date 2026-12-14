@@ -1107,6 +1107,96 @@ public final class VaultIndex {
         }
     #endif
 
+    /// Moves a directory and rewrites every link affected by the move.
+    public func renameDirectory(from: String, to: String) -> RenameOutcome? {
+        #if canImport(CMarkDev)
+            guard VaultBoundary.acceptsCString(
+                from, maximumBytes: VaultBoundary.maximumPathBytes),
+                VaultBoundary.acceptsCString(
+                    to, maximumBytes: VaultBoundary.maximumPathBytes)
+            else { return nil }
+            return coreLock.withLock {
+                guard let handle else { return nil }
+                let payload: RenameOutcomePayload? = from.withCString { fromPointer in
+                    to.withCString { toPointer in
+                        decode(md_vault_rename_directory(handle, fromPointer, toPointer))
+                    }
+                }
+                guard let payload else { return nil }
+                contentVersion = contentVersion.advanced()
+                return RenameOutcome(
+                    rewrittenNotes: Int(payload.rewritten_notes),
+                    rewrittenLinks: Int(payload.rewritten_links),
+                    failedRewrites: Int(payload.failed_rewrites),
+                    isComplete: payload.complete)
+            }
+        #else
+            return nil
+        #endif
+    }
+
+    /// Runs the Rust directory move and descendant link rewrite away from
+    /// MainActor. The exact handle identity is checked under the same lock as
+    /// the mutation, so a delayed rename can never land on a newly opened vault.
+    public func renameDirectoryOffMain(from: String, to: String) async throws -> RenameOutcome {
+        guard VaultBoundary.acceptsCString(
+            from, maximumBytes: VaultBoundary.maximumPathBytes),
+            VaultBoundary.acceptsCString(
+                to, maximumBytes: VaultBoundary.maximumPathBytes)
+        else { throw VaultIndexError.renameRefused }
+        try Task.checkCancellation()
+
+        #if canImport(CMarkDev)
+            let expectedIdentity = coreLock.withLock { coreIdentity }
+            let worker = Task.detached(priority: .userInitiated) { [self] in
+                try renameDirectoryLocked(
+                    from: from,
+                    to: to,
+                    expectedIdentity: expectedIdentity)
+            }
+            let outcome = try await withTaskCancellationHandler {
+                try await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+
+            let stillCurrent = coreLock.withLock { coreIdentity == expectedIdentity }
+            guard stillCurrent else { throw VaultIndexError.superseded }
+            contentVersion = contentVersion.advanced()
+            return outcome
+        #else
+            throw VaultIndexError.renameRefused
+        #endif
+    }
+
+    #if canImport(CMarkDev)
+        private nonisolated func renameDirectoryLocked(
+            from: String,
+            to: String,
+            expectedIdentity: UUID
+        ) throws -> RenameOutcome {
+            try coreLock.withLock {
+                guard !Task.isCancelled else { throw CancellationError() }
+                guard coreIdentity == expectedIdentity else {
+                    throw VaultIndexError.superseded
+                }
+                guard let handle else { throw VaultIndexError.renameRefused }
+                let payload: RenameOutcomePayload? = from.withCString { fromPointer in
+                    to.withCString { toPointer in
+                        Self.decodeBorrowed(
+                            md_vault_rename_directory(handle, fromPointer, toPointer))
+                    }
+                }
+                guard let payload else { throw VaultIndexError.renameRefused }
+                return RenameOutcome(
+                    rewrittenNotes: Int(payload.rewritten_notes),
+                    rewrittenLinks: Int(payload.rewritten_links),
+                    failedRewrites: Int(payload.failed_rewrites),
+                    isComplete: payload.complete)
+            }
+        }
+    #endif
+
     /// The link graph, laid out and ready to draw.
     ///
     /// One call rather than nodes-then-edges-then-positions: the layout is a

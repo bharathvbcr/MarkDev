@@ -21,6 +21,7 @@ public final class WorkspaceIOLifecycle {
         case vault
         case sessionRestore
         case createNote(PaneID)
+        case createFolder
         case watcher
         case watchCatchUp
         case rename
@@ -246,7 +247,9 @@ public enum WorkspaceIOFailure {
         case openDocument
         case openVault
         case createDocument
+        case createFolder
         case renameDocument
+        case renameFolder
         case reloadDocument
         case watchVault
         case restoreSession
@@ -275,8 +278,12 @@ public enum WorkspaceIOFailure {
             return bounded("Could not open \(name ?? "that vault") safely.")
         case .createDocument:
             return bounded("Could not create a note in \(name ?? "that folder") safely.")
+        case .createFolder:
+            return bounded("Could not create a folder in \(name ?? "that folder") safely.")
         case .renameDocument:
             return bounded("Could not move \(name ?? "that note") safely.")
+        case .renameFolder:
+            return bounded("Could not rename \(name ?? "that folder") safely.")
         case .reloadDocument:
             return bounded("Could not reload \(name ?? "that note") safely.")
         case .watchVault:

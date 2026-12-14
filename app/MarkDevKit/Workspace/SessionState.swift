@@ -31,7 +31,7 @@ public struct DocumentSnapshot: Codable, Equatable, Sendable {
     }
 }
 
-/// One pane's tabs and which of them is frontmost.
+/// One pane's tabs, which of them is frontmost, and its writing mode.
 public struct PaneSnapshot: Codable, Equatable, Sendable {
     public let pane: PaneID
     public let documents: [DocumentSnapshot]
@@ -39,12 +39,14 @@ public struct PaneSnapshot: Codable, Equatable, Sendable {
     /// newly-created document after relaunch, so new snapshots use the URL.
     public let selection: UUID?
     public let selectedDocumentURL: String?
+    public let mode: EditorMode
 
     public init(
         pane: PaneID,
         documents: [DocumentSnapshot],
         selection: UUID?,
-        selectedDocumentURL: String? = nil
+        selectedDocumentURL: String? = nil,
+        mode: EditorMode = EditorPreferences.storedMode()
     ) {
         self.pane = pane
         let canonicalDocuments = Self.canonicalDocuments(documents)
@@ -54,6 +56,7 @@ public struct PaneSnapshot: Codable, Equatable, Sendable {
         self.selectedDocumentURL = canonicalDocuments.contains(where: {
             $0.url == canonicalSelection
         }) ? canonicalSelection : nil
+        self.mode = mode
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -61,6 +64,7 @@ public struct PaneSnapshot: Codable, Equatable, Sendable {
         case documents
         case selection
         case selectedDocumentURL
+        case mode
     }
 
     public init(from decoder: Decoder) throws {
@@ -85,12 +89,16 @@ public struct PaneSnapshot: Codable, Equatable, Sendable {
             }
             documents.append(try values.decode(DocumentSnapshot.self))
         }
+        let rawMode = try container.decodeIfPresent(String.self, forKey: .mode)
+        let decodedMode = rawMode.flatMap(EditorMode.init(rawValue:))
+            ?? EditorPreferences.storedMode()
         self.init(
             pane: pane,
             documents: documents,
             selection: try container.decodeIfPresent(UUID.self, forKey: .selection),
             selectedDocumentURL: try container.decodeIfPresent(
-                String.self, forKey: .selectedDocumentURL))
+                String.self, forKey: .selectedDocumentURL),
+            mode: decodedMode)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -99,6 +107,7 @@ public struct PaneSnapshot: Codable, Equatable, Sendable {
         try container.encode(documents, forKey: .documents)
         try container.encodeIfPresent(selection, forKey: .selection)
         try container.encodeIfPresent(selectedDocumentURL, forKey: .selectedDocumentURL)
+        try container.encode(mode, forKey: .mode)
     }
 
     private static func canonicalDocuments(
@@ -156,7 +165,8 @@ public struct WorkspaceSnapshot: Codable, Equatable, Sendable {
                     pane: pane,
                     documents: documents,
                     selection: source?.selection,
-                    selectedDocumentURL: selected))
+                    selectedDocumentURL: selected,
+                    mode: source?.mode ?? EditorPreferences.storedMode()))
         }
         self.panes = canonicalPanes
         self.focusedPane = live.contains(focusedPane) ? focusedPane : layoutPanes[0]

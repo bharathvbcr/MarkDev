@@ -266,4 +266,32 @@ final class VaultIndexTests: XCTestCase {
         let result = await task.value
         XCTAssertTrue(result.isEmpty)
     }
+
+    func testRenameDirectoryOffMainMovesDescendantsAndRewritesLinks() async throws {
+        let root = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
+        let guides = root.appendingPathComponent("Guides", isDirectory: true)
+        try FileManager.default.createDirectory(at: guides, withIntermediateDirectories: true)
+        try write("# Setup\n", to: guides.appendingPathComponent("Setup.md"))
+        let indexFile = root.appendingPathComponent("Index.md")
+        try write(
+            "# Index\n\nSee [[Guides/Setup]] and [Setup](Guides/Setup.md).\n",
+            to: indexFile)
+
+        let vault = VaultIndex()
+        vault.open(root)
+
+        let outcome = try await vault.renameDirectoryOffMain(from: "Guides", to: "Docs")
+
+        XCTAssertTrue(outcome.isComplete)
+        XCTAssertEqual(outcome.rewrittenNotes, 1)
+        XCTAssertEqual(outcome.rewrittenLinks, 2)
+        XCTAssertEqual(outcome.failedRewrites, 0)
+        XCTAssertTrue(
+            FileManager.default.fileExists(
+                atPath: root.appendingPathComponent("Docs/Setup.md").path))
+        let updated = try String(contentsOf: indexFile, encoding: .utf8)
+        XCTAssertTrue(updated.contains("[[Docs/Setup]]"))
+        XCTAssertTrue(updated.contains("[Setup](Docs/Setup.md)"))
+    }
 }

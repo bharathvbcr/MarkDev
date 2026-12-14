@@ -30,9 +30,10 @@ struct WorkspaceView: View {
     @State private var transientPresentation = TransientPresentationCoordinator()
     @State private var focusRestorer = WindowFocusRestorer()
     @State private var dropTargetPane: PaneID?
+    @State private var selectedNavigatorURL: URL?
 
     // Shell preferences outlive the window. Resizing the navigator or picking
-    // a writing mode is a decision about how someone works, not about the
+    // a theme is a decision about how someone works, not about the
     // document in front of them, and making them re-make it at every launch
     // is the whole reason chrome settings feel disposable.
     @AppStorage("shell.showSidebar") private var showSidebar = true
@@ -40,8 +41,6 @@ struct WorkspaceView: View {
     @AppStorage("shell.showInspector") private var showInspector = true
     @AppStorage("shell.preferredNarrowPanel") private var preferredNarrowPanel:
         WorkspaceNarrowPanelPreference = .sidebar
-    @AppStorage(EditorPreferences.Key.mode)
-    private var mode: EditorMode = EditorPreferences.defaultMode
     @AppStorage(EditorPreferences.Key.themePreset)
     private var themePreset: EditorPreferences.ThemePreset = EditorPreferences.defaultThemePreset
     @AppStorage("shell.inspectorTab") private var inspectorTab: InspectorTab = .outline
@@ -1142,8 +1141,24 @@ struct WorkspaceView: View {
         .accessibilityIdentifier("workspace.toolbar.search.compact")
     }
 
+    private var focusedMode: EditorMode {
+        workspace.mode(for: workspace.focusedPane)
+    }
+
+    private var focusedModeBinding: Binding<EditorMode> {
+        Binding(
+            get: { workspace.mode(for: workspace.focusedPane) },
+            set: { setMode($0, for: workspace.focusedPane) })
+    }
+
+    private func setMode(_ editorMode: EditorMode, for pane: PaneID) {
+        retireSessionRestore()
+        workspace.setMode(editorMode, for: pane)
+        persistSession()
+    }
+
     private var modePicker: some View {
-        ModeSwitcher(mode: $mode)
+        ModeSwitcher(mode: focusedModeBinding)
             .padding(.horizontal, GlassTheme.Spacing.tight)
             .padding(.vertical, 3)
             .glassEffect(.regular.interactive(), in: .capsule)
@@ -1151,24 +1166,27 @@ struct WorkspaceView: View {
     }
 
     private var compactModeMenu: some View {
-        Menu {
+        let currentMode = focusedMode
+        return Menu {
             ForEach(EditorMode.allCases, id: \.self) { option in
                 Button {
-                    mode = option
+                    setMode(option, for: workspace.focusedPane)
                 } label: {
-                    Label(option.commandTitle, systemImage: option == mode ? "checkmark" : option.symbol)
+                    Label(
+                        option.commandTitle,
+                        systemImage: option == currentMode ? "checkmark" : option.symbol)
                 }
             }
         } label: {
-            Image(systemName: mode.symbol)
+            Image(systemName: currentMode.symbol)
                 .controlTarget(Circle())
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
         .glassEffect(.regular.interactive(), in: .circle)
-        .help("Writing mode: \(mode.title)")
-        .accessibilityLabel("Writing mode: \(mode.title)")
+        .help("Writing mode: \(currentMode.title)")
+        .accessibilityLabel("Writing mode: \(currentMode.title)")
         .accessibilityIdentifier("workspace.toolbar.mode.compact")
     }
 
@@ -1225,9 +1243,11 @@ struct WorkspaceView: View {
                 onPeek: { peek = $0 },
                 onOpenTerminal: { openTerminal(in: $0) },
                 onCreateNote: { createNote(in: $0) },
-                onRename: { renameNote(at: $0) },
+                onCreateFolder: { createFolder(in: $0) },
+                onRename: { renameItem(at: $0) },
                 onDelete: { trashVaultItem(at: $0) },
-                onDropNotes: { urls, folder in dropNotes(urls, into: folder) }
+                onDropNotes: { urls, folder in dropNotes(urls, into: folder) },
+                onSelectionChange: { selectedNavigatorURL = $0 }
             )
             .onChange(of: vaultRevision) { _, _ in
                 refreshVault()
@@ -1276,7 +1296,8 @@ struct WorkspaceView: View {
                     workspace.split(pane, edge: $0)
                     persistSession()
                 },
-                onClosePane: { closePane(pane) }
+                onClosePane: { closePane(pane) },
+                onSelectMode: { setMode($0, for: pane) }
             )
 
             // Surfaced the moment the watcher sees it, not at save time when
@@ -1302,7 +1323,7 @@ struct WorkspaceView: View {
                         scheduleAutosave()
                     }
                 ),
-                mode: mode,
+                mode: state.mode,
                 theme: themePreset.theme,
                 prefetchOwner: ContentPrefetcher.Owner(id: pane.id),
                 documentDirectory: workspace.document(in: pane)?.url?
@@ -1726,6 +1747,7 @@ struct WorkspaceView: View {
                 return false
             }
             workspace.vaultRoot = root
+            selectedNavigatorURL = nil
             vault = index
             startWatching(root)
             refreshVault()
@@ -1909,26 +1931,249 @@ struct WorkspaceView: View {
     /// over which version is real.
     private func renameNote(at url: URL) {
         Task { @MainActor in
-            guard let name = await prompt(
-                "Rename", field: url.deletingPathExtension().lastPathComponent)
-            else { return }
+            await renameNotePrompt(at: url)
+        }
+    }
+
+    /// Prompts for a folder name and creates it inside `parentFolder` off the
+    /// main actor while enforcing vault containment.
+    private func createFolder(in parentFolder: URL) {
+        guard let vaultRoot = workspace.vaultRoot,
+            BoundedRegularFileReader.hasLocalFileAuthority(vaultRoot),
+            BoundedRegularFileReader.hasLocalFileAuthority(parentFolder),
+            parentFolder.standardizedFileURL == vaultRoot.standardizedFileURL
+                || isLexicallyInside(parentFolder, root: vaultRoot)
+        else {
+            errorMessage = WorkspaceIOFailure.presentation(
+                WorkspaceError.unsafeDestination(parentFolder),
+                operation: .createFolder,
+                item: parentFolder)
+            return
+        }
+        let expectedRoot = vaultRoot.standardizedFileURL
+        let scope = WorkspaceIOLifecycle.Scope.createFolder
+        guard !workspaceIOTasks.isActive(scope) else {
+            errorMessage = "A folder is already being created."
+            return
+        }
+        Task { @MainActor in
+            guard let name = await prompt("New Folder", field: "Untitled Folder") else { return }
             let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-            // A name is one path component: separators would invent folders
-            // and `..` would walk out of them. Refused here rather than
-            // "handled" downstream, because a rename that lands somewhere
-            // unexpected reads as the note having vanished.
-            guard !trimmed.isEmpty, !trimmed.contains("/"), trimmed != ".", trimmed != "..",
-                !trimmed.hasPrefix(".")
-            else { return }
+            guard !trimmed.isEmpty, !trimmed.contains("/"), !trimmed.contains("\\"),
+                trimmed != ".", trimmed != "..", !trimmed.hasPrefix(".")
+            else {
+                errorMessage = "Folder names must be a single name without slashes or leading dots."
+                return
+            }
+            guard workspace.vaultRoot?.standardizedFileURL == expectedRoot else { return }
+            let token = workspaceIOLifecycle.begin(scope)
+            workspaceIOTasks.launch(in: scope, priority: .userInitiated) {
+                do {
+                    _ = try await workspace.createDirectoryAsync(
+                        named: trimmed,
+                        in: parentFolder,
+                        within: expectedRoot
+                    ) {
+                        workspaceIOLifecycle.isCurrent(token)
+                            && workspace.vaultRoot?.standardizedFileURL == expectedRoot
+                    }
+                    guard workspaceIOLifecycle.isCurrent(token),
+                        workspace.vaultRoot?.standardizedFileURL == expectedRoot
+                    else { return }
+                    vaultRevision += 1
+                    refreshVault()
+                    errorMessage = nil
+                } catch is CancellationError {
+                    return
+                } catch {
+                    guard workspaceIOLifecycle.isCurrent(token) else { return }
+                    emitWorkspaceIO(.workspaceCreateFailed, item: parentFolder)
+                    errorMessage = WorkspaceIOFailure.presentation(
+                        error,
+                        operation: .createFolder,
+                        item: parentFolder)
+                }
+                workspaceIOLifecycle.finish(token)
+            }
+        }
+    }
 
-            guard workspace.vaultRoot != nil,
-                !workspace.isOutsideVault(url)
-            else { return }
-            let destination = url.deletingLastPathComponent()
-                .appendingPathComponent(trimmed)
-                .appendingPathExtension("md")
+    /// Classifies `url` off the main actor and routes to file or directory
+    /// renaming so both share vault containment and link-safe rewriting.
+    private func renameItem(at url: URL) {
+        guard workspace.vaultRoot != nil,
+            BoundedRegularFileReader.hasLocalFileAuthority(url),
+            workspace.isInsideVault(url)
+        else { return }
+        Task { @MainActor in
+            let kind = (try? await workspace.classifyLocalEntry(at: url)) ?? .unsupported
+            switch kind {
+            case .directory:
+                await renameDirectory(at: url)
+            case .regularFile:
+                await renameNotePrompt(at: url)
+            case .unsupported:
+                errorMessage = WorkspaceIOFailure.presentation(
+                    WorkspaceError.unsupportedLocation(url),
+                    operation: .renameDocument,
+                    item: url)
+            }
+        }
+    }
 
-            applyRename(from: url, to: destination)
+    private func renameNotePrompt(at url: URL) async {
+        guard let name = await prompt(
+            "Rename", field: url.deletingPathExtension().lastPathComponent)
+        else { return }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        // A name is one path component: separators would invent folders
+        // and `..` would walk out of them. Refused here rather than
+        // "handled" downstream, because a rename that lands somewhere
+        // unexpected reads as the note having vanished.
+        guard !trimmed.isEmpty, !trimmed.contains("/"), trimmed != ".", trimmed != "..",
+            !trimmed.hasPrefix(".")
+        else { return }
+
+        guard workspace.vaultRoot != nil,
+            !workspace.isOutsideVault(url)
+        else { return }
+        let destination = url.deletingLastPathComponent()
+            .appendingPathComponent(trimmed)
+            .appendingPathExtension("md")
+
+        applyRename(from: url, to: destination)
+    }
+
+    /// Asks for a new folder name, then moves the folder through Rust FFI,
+    /// rewrites all affected descendant links, and rebases open tabs.
+    private func renameDirectory(at url: URL) async {
+        guard let name = await prompt("Rename Folder", field: url.lastPathComponent) else { return }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("/"), !trimmed.contains("\\"),
+            trimmed != ".", trimmed != "..", !trimmed.hasPrefix(".")
+        else {
+            errorMessage = "Folder names must be a single name without slashes or leading dots."
+            return
+        }
+        guard let vaultRoot = workspace.vaultRoot,
+            BoundedRegularFileReader.hasLocalFileAuthority(vaultRoot),
+            BoundedRegularFileReader.hasLocalFileAuthority(url),
+            workspace.isInsideVault(url)
+        else { return }
+        let destination = url.deletingLastPathComponent()
+            .appendingPathComponent(trimmed, isDirectory: true)
+            .standardizedFileURL
+        guard isLexicallyInside(destination, root: vaultRoot),
+            workspace.isInsideVault(destination)
+        else {
+            errorMessage = WorkspaceIOFailure.presentation(
+                WorkspaceError.unsafeDestination(destination),
+                operation: .renameFolder,
+                item: url)
+            return
+        }
+        applyDirectoryRename(from: url.standardizedFileURL, to: destination)
+    }
+
+    private func applyDirectoryRename(from url: URL, to destination: URL) {
+        guard let vaultRoot = workspace.vaultRoot,
+            BoundedRegularFileReader.hasLocalFileAuthority(vaultRoot),
+            isLexicallyInside(url, root: vaultRoot),
+            isLexicallyInside(destination, root: vaultRoot)
+        else {
+            errorMessage = WorkspaceIOFailure.presentation(
+                WorkspaceError.unsafeDestination(destination),
+                operation: .renameFolder,
+                item: url)
+            return
+        }
+        let root = vaultRoot.standardizedFileURL
+        let scope = WorkspaceIOLifecycle.Scope.rename
+        guard !workspaceIOTasks.isActive(scope) else {
+            errorMessage = "Finish the current rename before starting another."
+            return
+        }
+        let index = vault
+        let token = workspaceIOLifecycle.begin(scope)
+        stopWatching()
+        workspaceIOTasks.launch(in: scope, priority: .userInitiated) {
+            defer {
+                if workspaceIOLifecycle.isCurrent(token),
+                    workspace.vaultRoot?.standardizedFileURL == root,
+                    vault === index
+                {
+                    startWatching(root)
+                }
+                workspaceIOLifecycle.finish(token)
+            }
+            do {
+                let fromRelative = relativePath(of: url, from: root)
+                let toRelative = relativePath(of: destination, from: root)
+                let outcome = try await index.renameDirectoryOffMain(
+                    from: fromRelative,
+                    to: toRelative)
+                guard workspaceIOLifecycle.isCurrent(token),
+                    workspace.vaultRoot?.standardizedFileURL == root,
+                    vault === index
+                else { return }
+
+                var issueMessage: String?
+                do {
+                    let report = try await workspace.rebaseDirectoryFromDiskAsync(
+                        from: url,
+                        to: destination,
+                        within: root)
+                    let rebaseFailures = report.staleDocumentCount
+                        + report.failedItemNames.count
+                        + report.omittedFailureCount
+                        + report.omittedDocumentCount
+                    let linkFailures = max(outcome.failedRewrites, outcome.isComplete ? 0 : 1)
+                    let failureCount = linkFailures + rebaseFailures
+                    if failureCount > 0 {
+                        emitWorkspaceIO(
+                            .workspaceRenameFailed,
+                            item: url,
+                            failedCount: failureCount)
+                        issueMessage = "The folder moved, but \(failureCount) related updates failed."
+                    }
+                } catch is CancellationError {
+                    guard workspaceIOLifecycle.isCurrent(token),
+                        workspace.vaultRoot?.standardizedFileURL == root,
+                        vault === index
+                    else { return }
+                    emitWorkspaceIO(.workspaceRenameFailed, item: url)
+                    issueMessage = "The folder moved, but its open-tab updates were interrupted."
+                } catch {
+                    guard workspaceIOLifecycle.isCurrent(token),
+                        workspace.vaultRoot?.standardizedFileURL == root,
+                        vault === index
+                    else { return }
+                    emitWorkspaceIO(.workspaceRenameFailed, item: url)
+                    issueMessage = "The folder moved, but its open-tab updates could not be completed."
+                }
+
+                guard workspaceIOLifecycle.isCurrent(token),
+                    workspace.vaultRoot?.standardizedFileURL == root,
+                    vault === index
+                else { return }
+
+                if selectedNavigatorURL?.standardizedFileURL == url {
+                    selectedNavigatorURL = destination
+                }
+                vaultRevision += 1
+                refreshVault()
+                persistSession()
+                errorMessage = issueMessage
+            } catch is CancellationError {
+                return
+            } catch {
+                guard workspaceIOLifecycle.isCurrent(token) else { return }
+                emitWorkspaceIO(.workspaceRenameFailed, item: url)
+                errorMessage = WorkspaceIOFailure.presentation(
+                    error,
+                    operation: .renameFolder,
+                    item: url)
+            }
         }
     }
 
@@ -2366,11 +2611,11 @@ struct WorkspaceView: View {
     /// alert plumbing.
     private func prompt(_ title: String, field prefill: String) async -> String? {
         guard let window = windowForFocus else {
-            errorMessage = "The rename sheet needs an open document window."
+            errorMessage = "This dialog needs an open document window."
             return nil
         }
         guard window.attachedSheet == nil else {
-            errorMessage = "Finish the current dialog before renaming a note."
+            errorMessage = "Finish the current dialog before starting another."
             return nil
         }
         guard let lease = beginNativePanel() else { return nil }
@@ -2986,7 +3231,33 @@ struct WorkspaceView: View {
                 transientPresentation.isPerformingDestructiveOperation,
             canSaveVault: workspace.vaultRoot.map { !savedVaults.contains($0) } == true
                 && savedVaults.loadError == nil,
-            hasVault: workspace.vaultRoot != nil)
+            hasVault: workspace.vaultRoot != nil,
+            canRenameSelectedItem: renameTargetURL != nil)
+    }
+
+    private var renameTargetURL: URL? {
+        if let selected = selectedNavigatorURL, workspace.isInsideVault(selected) {
+            return selected
+        }
+        if let docURL = workspace.document(in: workspace.focusedPane)?.url,
+            workspace.isInsideVault(docURL)
+        {
+            return docURL
+        }
+        return nil
+    }
+
+    private func createFolderFromSelection() {
+        guard let root = workspace.vaultRoot else { return }
+        guard let selected = selectedNavigatorURL, workspace.isInsideVault(selected) else {
+            createFolder(in: root)
+            return
+        }
+        Task { @MainActor in
+            let kind = (try? await workspace.classifyLocalEntry(at: selected)) ?? .unsupported
+            let parent = kind == .directory ? selected : selected.deletingLastPathComponent()
+            createFolder(in: parent)
+        }
     }
 
     private var commands: [Command] {
@@ -2995,8 +3266,17 @@ struct WorkspaceView: View {
                 title: "New Document", symbol: "doc.badge.plus",
                 kind: .action(.newDocument), shortcut: "⌘N"),
             Command(
+                title: "New Folder…", symbol: "folder.badge.plus",
+                kind: .action(.newFolder)),
+            Command(
+                title: "Rename…", symbol: "pencil",
+                kind: .action(.renameSelectedItem)),
+            Command(
                 title: "New Window", symbol: "macwindow.on.rectangle",
                 kind: .action(.newWindow)),
+            Command(
+                title: "Close Tab", symbol: "xmark",
+                kind: .action(.closeTab), shortcut: "⌘W"),
             Command(
                 title: "Open File…", symbol: "doc",
                 kind: .action(.openFile), shortcut: "⌘O"),
@@ -3197,6 +3477,12 @@ struct WorkspaceView: View {
             retireSessionRestore()
             workspace.newDocument(in: workspace.focusedPane)
             refreshVault()
+        case .newFolder:
+            createFolderFromSelection()
+        case .renameSelectedItem:
+            if let target = renameTargetURL {
+                renameItem(at: target)
+            }
         case .newWindow:
             openWindow(id: MarkDevApp.workspaceWindowID)
         case .toggleCommandPalette: showPalette.toggle()
@@ -3234,10 +3520,11 @@ struct WorkspaceView: View {
             retireSessionRestore()
             workspace.split(workspace.focusedPane, edge: .bottom)
             persistSession()
+        case .closeTab: closeActiveTab()
         case .closePane: closePane(workspace.focusedPane)
         case .focusNextPane: workspace.focusPane(offset: 1)
         case .focusPreviousPane: workspace.focusPane(offset: -1)
-        case .setMode(let editorMode): mode = editorMode
+        case .setMode(let editorMode): setMode(editorMode, for: workspace.focusedPane)
         case .writingTools: writingTools.inline.open()
         case .proofreadDocument: runProofreading()
         case .clearProofreading: writingTools.document.clearIssues()
@@ -3552,6 +3839,18 @@ struct WorkspaceView: View {
         } catch {
             errorMessage = error.localizedDescription
             return false
+        }
+    }
+
+    private func closeActiveTab() {
+        let pane = workspace.focusedPane
+        let state = workspace.state(for: pane)
+        if state.documents.count > 1, let current = state.current {
+            closeDocument(current.id, in: pane)
+        } else if workspace.layout.paneCount > 1 {
+            closePane(pane)
+        } else {
+            windowForFocus?.performClose(nil)
         }
     }
 
