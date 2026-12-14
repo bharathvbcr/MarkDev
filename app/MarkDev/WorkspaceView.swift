@@ -571,7 +571,8 @@ struct WorkspaceView: View {
                 context: context,
                 hostWindow: windowForFocus,
                 onDismiss: { exportStudioContext = nil },
-                onError: { message in errorMessage = message })
+                onError: { message in errorMessage = message },
+                choosePanelURL: { panel in await chooseExportPanelURL(panel) })
         }
         .alert(
             "Couldn’t Complete Action",
@@ -3341,6 +3342,29 @@ struct WorkspaceView: View {
             documentURL: doc?.url,
             baseDirectory: doc?.url?.deletingLastPathComponent(),
             vaultRoot: workspace.vaultRoot)
+    }
+
+    /// Presents an Export Studio save or open panel as a sheet, under the
+    /// window's native-panel lease, never as a nested modal run loop.
+    ///
+    /// The studio is itself a sheet on this window, and AppKit queues a second
+    /// sheet on a window until the first ends — so the panel goes on the
+    /// studio's own sheet window, where the reader is looking.
+    private func chooseExportPanelURL(_ panel: NSSavePanel) async -> URL? {
+        guard let host = windowForFocus else {
+            errorMessage = "Exporting needs an open document window."
+            return nil
+        }
+        let window = host.attachedSheet ?? host
+        guard window.attachedSheet == nil else {
+            errorMessage = "Finish the current dialog before exporting."
+            return nil
+        }
+        guard let lease = beginNativePanel() else { return nil }
+        defer { finishNativePanel(lease) }
+        let response = await panel.beginSheetModal(for: window)
+        guard nativePanelIsCurrent(lease), response == .OK else { return nil }
+        return panel.url
     }
 
     private func copyAsRichText() {

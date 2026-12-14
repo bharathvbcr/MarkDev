@@ -100,7 +100,11 @@ final class CloseReviewUXContractTests: XCTestCase {
     /// event loop: doing so lets unrelated commands and teardown callbacks
     /// re-enter half-completed UI state while the modal call is on the stack.
     func testInteractivePanelsNeverUseNestedModalRunLoops() throws {
-        for path in ["app/MarkDev/WorkspaceView.swift", "app/MarkDev/SettingsView.swift"] {
+        for path in [
+            "app/MarkDev/WorkspaceView.swift",
+            "app/MarkDev/SettingsView.swift",
+            "app/MarkDev/ExportStudioSheet.swift",
+        ] {
             let source = try source(path)
             XCTAssertFalse(
                 source.contains("runModal()"),

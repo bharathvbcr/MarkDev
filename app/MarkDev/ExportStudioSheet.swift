@@ -45,6 +45,11 @@ struct ExportStudioSheet: View {
     let onDismiss: () -> Void
     let onError: (String) -> Void
     let onNotice: (String) -> Void
+    /// Presents a save or open panel as a sheet under the workspace's
+    /// native-panel lease and answers the chosen URL, or nil when the reader
+    /// cancelled or the panel could not be presented. Never a nested modal
+    /// run loop.
+    let choosePanelURL: @MainActor (NSSavePanel) async -> URL?
 
     @State private var selectedTab: ExportStudioTab
     @State private var paperSize: ExportPaperSize = .letter
@@ -64,13 +69,15 @@ struct ExportStudioSheet: View {
         hostWindow: NSWindow?,
         onDismiss: @escaping () -> Void,
         onError: @escaping (String) -> Void,
-        onNotice: @escaping (String) -> Void = { _ in }
+        onNotice: @escaping (String) -> Void = { _ in },
+        choosePanelURL: @escaping @MainActor (NSSavePanel) async -> URL?
     ) {
         self.context = context
         self.hostWindow = hostWindow
         self.onDismiss = onDismiss
         self.onError = onError
         self.onNotice = onNotice
+        self.choosePanelURL = choosePanelURL
         _selectedTab = State(initialValue: context.initialTab)
     }
 
@@ -609,8 +616,7 @@ struct ExportStudioSheet: View {
         let savePanel = NSSavePanel()
         savePanel.allowedContentTypes = [.pdf]
         savePanel.nameFieldStringValue = "\(context.documentTitle).pdf"
-        let response = savePanel.runModal()
-        guard response == .OK, let destination = savePanel.url else { return }
+        guard let destination = await choosePanelURL(savePanel) else { return }
 
         isExporting = true
         defer { isExporting = false }
@@ -645,8 +651,7 @@ struct ExportStudioSheet: View {
         let savePanel = NSSavePanel()
         savePanel.allowedContentTypes = [.html]
         savePanel.nameFieldStringValue = "\(context.documentTitle).html"
-        let response = savePanel.runModal()
-        guard response == .OK, let destination = savePanel.url else { return }
+        guard let destination = await choosePanelURL(savePanel) else { return }
 
         isExporting = true
         defer { isExporting = false }
@@ -679,8 +684,7 @@ struct ExportStudioSheet: View {
         panel.allowsMultipleSelection = false
         panel.prompt = "Export Website"
         panel.message = "Choose a folder for the static website."
-        let response = panel.runModal()
-        guard response == .OK, let output = panel.url else { return }
+        guard let output = await choosePanelURL(panel) else { return }
 
         isExporting = true
         defer { isExporting = false }
