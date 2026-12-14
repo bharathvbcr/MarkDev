@@ -2601,8 +2601,8 @@ fn highlight_is_valid(text: &str, open: usize, close: usize) -> bool {
 ///
 /// Shared with the parser, HTML renderer, and vault indexer so a tag means the
 /// same thing everywhere. A tag must contain at least one Unicode letter,
-/// must not end with `/`, and must not be a 7+ character lowercase hex commit
-/// SHA (e.g. `#a169b67`).
+/// must not end with `/`, and must not read as a lowercase hex commit SHA
+/// (`#a169b67`; see [`is_lowercase_hex_sha`]).
 pub fn scan_tags(text: &str) -> Vec<Range<usize>> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
@@ -2631,8 +2631,13 @@ pub fn scan_tags(text: &str) -> Vec<Range<usize>> {
     out
 }
 
+/// A commit SHA as people paste it: seven or more lowercase hex characters
+/// with at least one digit among them. Requiring the digit is what keeps
+/// ordinary words spelled from a–f (`#defaced`, `#effaced`, `#acceded`)
+/// tags; a tag of nothing but digits is already refused for having no letter.
 fn is_lowercase_hex_sha(candidate: &str) -> bool {
     candidate.len() >= 7
+        && candidate.bytes().any(|b| b.is_ascii_digit())
         && candidate
             .bytes()
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -3073,6 +3078,19 @@ Visible ==hi== #tag %%secret #hidden ==nope==%% ^blk
         assert!(scan_tags("#123-456 #___ #///").is_empty());
         let valid = scan_tags("keep #tag #nested/tag #2024/q1 #日本語 #facade");
         assert_eq!(valid.len(), 5);
+    }
+
+    /// A commit SHA is refused as a tag only when it reads like one: seven or
+    /// more lowercase hex characters *with a digit among them*. A word spelled
+    /// entirely from a–f (`#defaced`, `#effaced`) is a word, and a tag.
+    #[test]
+    fn scan_tags_keeps_words_spelled_in_hex_letters() {
+        let text = "#defaced #effaced #accede #a169b67 #deadbeef01 #0a1b2c3d";
+        let found: Vec<&str> = scan_tags(text).into_iter().map(|r| &text[r]).collect();
+        assert_eq!(found, ["#defaced", "#effaced", "#accede"]);
+        let parsed =
+            parse_checked_with_extensions(text, SyntaxExtensions::obsidian_vault()).unwrap();
+        assert_eq!(count_span(&parsed, SpanKind::Tag), 3);
     }
 
     #[test]
