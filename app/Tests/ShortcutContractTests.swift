@@ -149,7 +149,7 @@ final class ShortcutContractTests: XCTestCase {
             "Command palette must include all MarkdownFormatAction entries"
         )
         XCTAssertTrue(
-            workspace.contains("isEditorEditable: mode != .reading"),
+            workspace.contains("isEditorEditable: focusedMode != .reading"),
             "CommandAvailability must disable formatting in Reading mode"
         )
 

@@ -3472,7 +3472,7 @@ struct WorkspaceView: View {
             paneCount: workspace.layout.paneCount,
             hasDocument: workspace.document(in: focusedPane) != nil,
             hasEditorSurface: focusedSurface != nil,
-            isEditorEditable: mode != .reading && focusedSurface?.isEditable == true,
+            isEditorEditable: focusedMode != .reading && focusedSurface?.isEditable == true,
             hasAttachedWritingSurface: hasAttachedWritingSurface,
             hasTextSelection: (selectionStats[focusedPane]?.chars ?? 0) > 0,
             hasProofreadingMarks: hasAttachedWritingSurface
