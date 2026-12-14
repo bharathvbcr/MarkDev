@@ -503,6 +503,35 @@ public enum ParseError: UInt8, Equatable, Sendable, Error {
         }
     }
 
+    /// The alert shown when a document is refused outright rather than opened
+    /// in plain text — past the byte limit, or on a surface that cannot fall
+    /// back. Each reason is named: telling a reader a 3 KB note with a NUL
+    /// byte "exceeds the 16 MiB editing limit" sends them looking for a size
+    /// problem they do not have.
+    public var documentRefusalMessage: String {
+        let lead = "This document could not be opened because"
+        switch self {
+        case .sourceTooLarge:
+            return "\(lead) it exceeds MarkDev's 16 MiB editing limit."
+        case .interiorNul:
+            return "\(lead) it contains a NUL byte, which Markdown text cannot hold."
+        case .tooDeep:
+            return "\(lead) its nesting exceeds 256 levels."
+        case .tooManyRecords:
+            return "\(lead) it exceeds 1,000,000 structural records."
+        case .tooManyEvents:
+            return "\(lead) it exceeds 2,000,000 parser events."
+        case .tooManyStrings:
+            return "\(lead) it exceeds 65,536 interned syntax strings."
+        case .stringTooLong:
+            return "\(lead) a syntax token in it exceeds 4 KiB."
+        case .tooManyStringBytes:
+            return "\(lead) its interned syntax strings exceed 4 MiB."
+        case .invalidInput:
+            return "\(lead) MarkDev could not read it as Markdown text."
+        }
+    }
+
     /// Detailed guidance shown in the non-blocking banner's Learn more popover.
     public var fallbackHelpText: String {
         switch self {

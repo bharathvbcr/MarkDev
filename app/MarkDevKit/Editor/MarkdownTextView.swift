@@ -421,6 +421,11 @@ public final class MarkdownTextView: ScrollingTextView {
     /// Called whenever plain-text fallback mode is entered, updated, or cleared.
     public var onFallbackStateChanged: ((ParseError?) -> Void)?
 
+    /// Why the most recent `setMarkdown(_:)` refused its document, or `nil`
+    /// when it accepted one. A refusal past the byte limit and one the parser
+    /// made are different facts, and the reader is told which.
+    public private(set) var lastRefusal: ParseError?
+
     /// How long typing in plain-text fallback waits before the document is
     /// parsed again to see whether live preview can resume.
     ///
@@ -953,6 +958,7 @@ public final class MarkdownTextView: ScrollingTextView {
                     .byteCount: .integer(Int64(clamping: markdown.utf8.count))
                 ]))
             #endif
+            lastRefusal = textStorage == nil ? .invalidInput : .sourceTooLarge
             return false
         }
 
@@ -973,11 +979,13 @@ public final class MarkdownTextView: ScrollingTextView {
                         .byteCount: .integer(Int64(clamping: markdown.utf8.count))
                     ]))
                 #endif
+                lastRefusal = error
                 return false
             }
             document.clear()
             parseFailure = error
         }
+        lastRefusal = nil
         #if !MARKDEV_QUICKLOOK
         // A recovery attempt describes the document being replaced.
         fallbackRecovery?.cancel()

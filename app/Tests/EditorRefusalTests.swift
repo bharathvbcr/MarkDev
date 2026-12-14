@@ -263,6 +263,46 @@ final class EditorRefusalTests: XCTestCase {
         XCTAssertEqual(view.lastRestyleScope, scope)
     }
 
+    /// The refusal alert names its reason. It used to say "exceeds MarkDev's
+    /// 16 MiB editing limit" for every refusal, including a three-byte note
+    /// refused for a NUL.
+    func testTheRefusalAlertNamesItsReason() {
+        let (emitter, _) = harness()
+        let view = editor(emitter)
+        view.allowsPlainTextFallback = false
+        let coordinator = coordinator()
+        var messages: [String] = []
+        coordinator.onDocumentRejected = { messages.append($0) }
+
+        coordinator.push("before\0after", into: view)
+        XCTAssertEqual(view.lastRefusal, .interiorNul)
+        coordinator.push(
+            String(repeating: "x", count: MarkdownReadLimits.maximumDocumentBytes + 1),
+            into: view)
+        XCTAssertEqual(view.lastRefusal, .sourceTooLarge)
+
+        XCTAssertEqual(messages.count, 2)
+        XCTAssertEqual(messages.first, ParseError.interiorNul.documentRefusalMessage)
+        XCTAssertFalse(messages.first?.contains("16 MiB") ?? true)
+        XCTAssertEqual(messages.last, ParseError.sourceTooLarge.documentRefusalMessage)
+        XCTAssertTrue(messages.last?.contains("16 MiB") ?? false)
+
+        let reasons: [ParseError] = [
+            .sourceTooLarge, .tooManyEvents, .tooDeep, .tooManyRecords, .tooManyStrings,
+            .stringTooLong, .tooManyStringBytes, .interiorNul, .invalidInput,
+        ]
+        XCTAssertEqual(
+            Set(reasons.map(\.documentRefusalMessage)).count, reasons.count,
+            "each reason has its own wording")
+        for reason in reasons where reason != .sourceTooLarge {
+            XCTAssertFalse(reason.documentRefusalMessage.contains("16 MiB"), "\(reason)")
+        }
+
+        coordinator.push("# Fine\n", into: view)
+        XCTAssertNil(view.lastRefusal)
+        XCTAssertEqual(messages.count, 2)
+    }
+
     // MARK: - The retry the bridge must not make
 
     private func coordinator() -> MarkdownEditorView.Coordinator {

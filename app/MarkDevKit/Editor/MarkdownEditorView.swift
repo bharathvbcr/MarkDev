@@ -282,21 +282,7 @@ public struct MarkdownEditorView: View {
             // Only push text in when it genuinely differs, or every keystroke
             // would reset the document and collapse the selection.
             if context.coordinator.shouldPush(text, currentlyShowing: textView.markdown) {
-                let selection = textView.selectedRange()
-                let accepted = textView.setMarkdown(text)
-                context.coordinator.recordPush(of: text, accepted: accepted)
-                if accepted {
-                    let length = (textView.markdown as NSString).length
-                    textView.setSelectedRange(
-                        NSRange(location: min(selection.location, length), length: 0))
-                } else {
-                    // Reported once per distinct document, not once per update
-                    // pass: the alert is modal, and a window that re-raises it
-                    // every time SwiftUI recomputes cannot be dismissed.
-                    context.coordinator.onDocumentRejected?(
-                        "This document could not be opened because it exceeds "
-                            + "MarkDev's 16 MiB editing limit.")
-                }
+                context.coordinator.push(text, into: textView)
             }
 
             // Applied once per request. Comparing identities rather than offsets
@@ -402,6 +388,28 @@ public struct MarkdownEditorView: View {
         }
 
         /// Records the outcome of a push so the next update can act on it.
+        /// Hands `text` to the editor, keeping the caret where it can, and
+        /// reports a refusal with the reason the editor gave for it.
+        ///
+        /// Reported once per distinct document, not once per update pass: the
+        /// alert is modal, and a window that re-raises it every time SwiftUI
+        /// recomputes cannot be dismissed. `shouldPush` is what stops the
+        /// repeat; this is only ever called past it.
+        @MainActor
+        func push(_ text: String, into textView: MarkdownTextView) {
+            let selection = textView.selectedRange()
+            let accepted = textView.setMarkdown(text)
+            recordPush(of: text, accepted: accepted)
+            if accepted {
+                let length = (textView.markdown as NSString).length
+                textView.setSelectedRange(
+                    NSRange(location: min(selection.location, length), length: 0))
+            } else {
+                onDocumentRejected?(
+                    (textView.lastRefusal ?? .invalidInput).documentRefusalMessage)
+            }
+        }
+
         func recordPush(of text: String, accepted: Bool) {
             refusedText = accepted ? nil : text
         }
