@@ -339,3 +339,180 @@ fn vault_site_export_renders_mermaid_as_inline_svg_with_source_disclosure() {
     assert!(html.contains("default-src 'none'"));
     assert!(!html.to_ascii_lowercase().contains("<script"));
 }
+
+#[test]
+fn site_export_preserves_index_md_bundles_assets_and_emits_nav_backlinks_search_and_discovery() {
+    use markdev::site::{
+        export_site_with_options, render_site_preview_page, SiteExportOptions, SiteHomePage,
+    };
+
+    let scratch = Scratch::new("full-site");
+    let outside = scratch.0.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("secret.pdf"), b"%PDF-1.4 SECRET").unwrap();
+
+    let vault_dir = scratch.0.join("docs-vault");
+    std::fs::create_dir_all(&vault_dir).unwrap();
+    let vault = Scratch(vault_dir);
+    vault.write(
+        "index.md",
+        b"# MarkDev Documentation Vault\n\nCustom homepage.\n\n![Badge](https://img.shields.io/badge/build-passing-0969da)\n\nSee [[Getting Started]] and [Spec](assets/spec.pdf) and ![Audio](assets/demo.mp3) and [Outside](../outside/secret.pdf).\n",
+    );
+    vault.write(
+        "guides/Getting Started.md",
+        b"# Getting Started\n\nReturn to [[index|Overview]] or see [[CLI Commands]].\n",
+    );
+    vault.write(
+        "api/CLI Commands.md",
+        b"# CLI Commands\n\nBack to [[index|Overview]].\n",
+    );
+    vault.write("assets/spec.pdf", b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n");
+    vault.write("assets/demo.mp3", b"ID3\x03\x00\x00\x00\x00\x00\x00");
+
+    let out = scratch.0.join("site-out");
+    let opts = SiteExportOptions {
+        remote_media: true,
+        base_url: Some("https://docs.example.com/".to_owned()),
+        home_page: SiteHomePage::PreserveIndex,
+        copy_assets: true,
+        navigation: true,
+        backlinks: true,
+        search: true,
+        sitemap: true,
+        robots: true,
+        llms_txt: true,
+        rss: true,
+        ..Default::default()
+    };
+
+    let report = export_site_with_options(&vault.0, &out, &opts).unwrap();
+    assert_eq!(report.pages, 3);
+    assert_eq!(report.copied_assets, 2);
+    assert!(report.skipped.is_empty());
+
+    // 1. Custom index.md is preserved (not clobbered by directory listing)
+    let index_html = read(&out.join("index.html"));
+    assert!(index_html.contains("MarkDev Documentation Vault"));
+    assert!(index_html.contains("Custom homepage."));
+    // 2. Remote media allowed when opted in, with no-referrer
+    assert!(index_html.contains("img-src 'self' data: file: https: http:;"));
+    assert!(index_html.contains("referrerpolicy=\"no-referrer\""));
+    // 3. CSP allows only 'self' scripts, never 'unsafe-inline'
+    assert!(index_html.contains("script-src 'self'; connect-src 'self';"));
+    assert!(!index_html.contains("script-src 'unsafe-inline'"));
+    assert!(index_html.contains("<script src=\"search-index.js\" defer></script>"));
+    assert!(index_html.contains("<script src=\"search.js\" defer></script>"));
+    // 4. Folder navigation and backlinks
+    assert!(index_html.contains("<nav class=\"site-nav\""));
+    assert!(index_html.contains("<details class=\"site-nav-folder\" open>"));
+    assert!(index_html.contains("<section class=\"site-backlinks\""));
+    assert!(index_html.contains("Getting Started"));
+    assert!(index_html.contains("CLI Commands"));
+    // 5. Bundled PDF & audio assets inside output/ with local relative hrefs
+    assert!(out.join("assets/spec.pdf").exists());
+    assert!(out.join("assets/demo.mp3").exists());
+    assert!(index_html.contains("href=\"assets/spec.pdf\""));
+    assert!(index_html.contains("src=\"assets/demo.mp3\""));
+    // Outside-vault PDF must NOT be copied
+    assert!(!out.join("secret.pdf").exists());
+    assert!(!out.join("outside/secret.pdf").exists());
+
+    // Nested page has `../` root prefix for scripts, nav, and backlinks
+    let guide_html = read(&out.join("guides/Getting Started.html"));
+    assert!(guide_html.contains("data-site-root=\"../\""));
+    assert!(guide_html.contains("<script src=\"../search.js\" defer></script>"));
+    assert!(guide_html.contains("href=\"../index.html\""));
+
+    // 6. Search files
+    let search_json = read(&out.join("search-index.json"));
+    let parsed: serde_json::Value = serde_json::from_str(&search_json).expect("valid JSON");
+    let arr = parsed.as_array().expect("array of search entries");
+    assert_eq!(arr.len(), 3);
+    assert!(out.join("search-index.js").exists());
+    assert!(out.join("search.js").exists());
+
+    // 7. Discovery files with normalized base URL
+    let sitemap = read(&out.join("sitemap.xml"));
+    assert!(sitemap.contains("<loc>https://docs.example.com/index.html</loc>"));
+    assert!(sitemap.contains("<loc>https://docs.example.com/guides/Getting%20Started.html</loc>"));
+
+    let robots = read(&out.join("robots.txt"));
+    assert!(robots.contains("User-agent: *"));
+    assert!(robots.contains("Sitemap: https://docs.example.com/sitemap.xml"));
+
+    let llms = read(&out.join("llms.txt"));
+    assert!(llms.contains("# docs-vault"));
+    assert!(llms.contains("https://docs.example.com/index.html"));
+
+    let rss = read(&out.join("rss.xml"));
+    assert!(rss.contains("<rss version=\"2.0\">"));
+    assert!(rss.contains("<link>https://docs.example.com</link>"));
+    assert!(rss.contains("<title>MarkDev Documentation Vault</title>"));
+
+    // 8. In-memory site preview works without writing files
+    let preview = render_site_preview_page(&vault.0, None, &opts).unwrap();
+    assert!(preview.contains("MarkDev Documentation Vault"));
+    assert!(preview.contains("class=\"site-nav\""));
+    assert!(preview.contains("id=\"markdev-search-input\""));
+    assert!(!preview.contains("<script"));
+}
+
+#[cfg(feature = "ffi")]
+#[test]
+fn ffi_site_export_and_preview_configured_work_end_to_end() {
+    use markdev::ffi::{
+        md_html_bytes, md_html_free, md_site_export_configured, md_site_preview_configured,
+    };
+
+    let scratch = Scratch::new("ffi-site");
+    let vault = Scratch(scratch.0.join("vault"));
+    std::fs::create_dir_all(&vault.0).unwrap();
+    vault.write("index.md", b"# Home\n\nWelcome to [[Guide]].");
+    vault.write("Guide.md", b"# Guide\n\nBack to [[index]].");
+    let out = scratch.0.join("out");
+
+    let vault_s = vault.0.to_string_lossy();
+    let out_s = out.to_string_lossy();
+    let config =
+        r#"{"base_url":"https://example.org","search":true,"navigation":true,"backlinks":true}"#;
+
+    let handle = unsafe {
+        md_site_export_configured(
+            vault_s.as_ptr(),
+            vault_s.len(),
+            out_s.as_ptr(),
+            out_s.len(),
+            config.as_ptr(),
+            config.len(),
+        )
+    };
+    assert!(!handle.is_null());
+    let mut len = 0;
+    let ptr = unsafe { md_html_bytes(handle, &mut len) };
+    let json_str = std::str::from_utf8(unsafe { std::slice::from_raw_parts(ptr, len) }).unwrap();
+    let val: serde_json::Value = serde_json::from_str(json_str).unwrap();
+    assert_eq!(val["pages"], 2);
+    unsafe { md_html_free(handle) };
+
+    assert!(out.join("search-index.json").exists());
+    assert!(out.join("sitemap.xml").exists());
+
+    let preview_handle = unsafe {
+        md_site_preview_configured(
+            vault_s.as_ptr(),
+            vault_s.len(),
+            std::ptr::null(),
+            0,
+            config.as_ptr(),
+            config.len(),
+        )
+    };
+    assert!(!preview_handle.is_null());
+    let mut plen = 0;
+    let pptr = unsafe { md_html_bytes(preview_handle, &mut plen) };
+    let preview_html =
+        std::str::from_utf8(unsafe { std::slice::from_raw_parts(pptr, plen) }).unwrap();
+    assert!(preview_html.contains("Welcome to"));
+    assert!(preview_html.contains("site-nav"));
+    unsafe { md_html_free(preview_handle) };
+}

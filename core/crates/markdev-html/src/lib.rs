@@ -13,7 +13,7 @@
 //! sized pictures, audio/video embeds, and `![[note]]` transclusion.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::ops::Range;
@@ -124,6 +124,48 @@ pub struct ExportOptions<'a> {
     /// Defaults to [`DialectPolicy::Explicit`] with
     /// [`SyntaxExtensions::obsidian_vault()`].
     pub dialect_policy: DialectPolicy,
+    /// Color theme applied to the rendered HTML document.
+    pub theme: ExportTheme,
+    /// Optional paper size hint emitted into `@page` print CSS.
+    pub paper_size: Option<PrintPaperSize>,
+    /// Optional page margin preset emitted into `@page` print CSS.
+    pub margins: Option<PrintMargins>,
+    /// When rendering a vault site, copy referenced non-image vault assets
+    /// (PDF, audio, video) into the site output folder and rewrite their links.
+    pub copy_assets: bool,
+}
+
+/// Color theme for exported HTML and static site pages.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportTheme {
+    /// Follow the reader's system appearance (`prefers-color-scheme`).
+    #[default]
+    Auto,
+    /// Force the light palette on screen and in print.
+    Light,
+    /// Force the dark palette on screen (`@media print` still prints in light mode).
+    Dark,
+}
+
+/// Paper size preset for `@page` print and PDF export.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrintPaperSize {
+    #[default]
+    Letter,
+    A4,
+    Legal,
+}
+
+/// Margin preset for `@page` print and PDF export.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrintMargins {
+    #[default]
+    Default,
+    Narrow,
+    Wide,
 }
 
 /// How Markdown syntax extensions are selected for a render.
@@ -259,8 +301,10 @@ pub fn render_document_with_options(
         .saturating_add(16 * 1024)
         .min(MAX_OUTPUT_BYTES);
     let mut output = BoundedHTMLWriter::new(MAX_OUTPUT_BYTES, initial_capacity);
+    // Single-file HTML exports always remain script-free (`site_search = false`).
+    let prefix = build_document_prefix(export.remote_media, false, export.theme);
     output
-        .write_all(DOCUMENT_PREFIX.as_bytes())
+        .write_all(prefix.as_bytes())
         .map_err(|_| output.error())?;
     html::write_html_io(
         &mut output,
@@ -269,6 +313,19 @@ pub fn render_document_with_options(
     .map_err(|_| output.error())?;
     output
         .write_all(DOCUMENT_MIDDLE.as_bytes())
+        .map_err(|_| output.error())?;
+    let extra_css = build_theme_and_print_css(export.theme, export.paper_size, export.margins);
+    if !extra_css.is_empty() {
+        output.write_all(b"<style>\n").map_err(|_| output.error())?;
+        output
+            .write_all(extra_css.as_bytes())
+            .map_err(|_| output.error())?;
+        output
+            .write_all(b"</style>\n")
+            .map_err(|_| output.error())?;
+    }
+    output
+        .write_all(DOCUMENT_BODY_OPEN.as_bytes())
         .map_err(|_| output.error())?;
     write_body(&mut output, clean_source.as_ref(), export)?;
     output
@@ -324,10 +381,50 @@ fn without_nul(text: &str) -> Cow<'_, str> {
     }
 }
 
+/// Rendered body and site metadata for one note in a vault website.
+pub(crate) struct SiteBodyOutput {
+    pub html: String,
+    pub headings: Vec<FragmentHeading>,
+    pub frontmatter: Option<String>,
+    pub linked_notes: BTreeSet<PathBuf>,
+    pub referenced_assets: BTreeSet<PathBuf>,
+}
+
+/// Renders one note body for [`crate::site::export_site_with_options`],
+/// returning both the sanitized HTML body and the vault-relative note links
+/// and admitted non-image assets referenced during rendering.
+pub(crate) fn render_site_body(
+    source: &str,
+    export: &ExportOptions<'_>,
+) -> Result<SiteBodyOutput, HTMLExportError> {
+    if source.len() > MAX_SOURCE_BYTES {
+        return Err(HTMLExportError::SourceTooLarge {
+            actual: source.len(),
+            maximum: MAX_SOURCE_BYTES,
+        });
+    }
+    let clean_source = without_nul(source);
+    let initial_capacity = clean_source
+        .len()
+        .saturating_add(16 * 1024)
+        .min(MAX_OUTPUT_BYTES);
+    let mut output = BoundedHTMLWriter::new(MAX_OUTPUT_BYTES, initial_capacity);
+    let body = write_body(&mut output, clean_source.as_ref(), export)?;
+    Ok(SiteBodyOutput {
+        html: String::from_utf8(output.into_bytes()).expect("HTML writer emitted invalid UTF-8"),
+        headings: body.headings,
+        frontmatter: body.frontmatter,
+        linked_notes: body.linked_notes,
+        referenced_assets: body.referenced_assets,
+    })
+}
+
 /// What rendering a body learned besides its HTML.
 struct Body {
     headings: Vec<FragmentHeading>,
     frontmatter: Option<String>,
+    linked_notes: BTreeSet<PathBuf>,
+    referenced_assets: BTreeSet<PathBuf>,
 }
 
 /// Renders `source` into `output`: the one body pipeline both entry points
@@ -346,9 +443,14 @@ fn write_body(
         &mut context,
     );
     html::write_html_io(&mut *output, &mut events).map_err(|_| output.error())?;
+    let headings = std::mem::take(&mut events.outline);
+    let frontmatter = events.frontmatter.take();
+    drop(events);
     Ok(Body {
-        headings: std::mem::take(&mut events.outline),
-        frontmatter: events.frontmatter.take(),
+        headings,
+        frontmatter,
+        linked_notes: context.linked_notes,
+        referenced_assets: context.referenced_assets,
     })
 }
 
@@ -885,6 +987,9 @@ struct ExportContext {
     vault_canonical: Option<PathBuf>,
     remote_media: bool,
     extensions: SyntaxExtensions,
+    copy_assets: bool,
+    linked_notes: BTreeSet<PathBuf>,
+    referenced_assets: BTreeSet<PathBuf>,
 }
 
 /// Checks whether the explicitly configured `vault_root` directly contains a
@@ -970,6 +1075,9 @@ impl ExportContext {
             vault_canonical,
             remote_media: export.remote_media,
             extensions,
+            copy_assets: export.copy_assets,
+            linked_notes: BTreeSet::new(),
+            referenced_assets: BTreeSet::new(),
         }
     }
 
@@ -999,24 +1107,51 @@ impl ExportContext {
         }
     }
 
-    /// How the page refers to a note or wrapped SVG asset: its page in the
-    /// site when rendering a vault site, else the file itself.
-    fn note_href(&self, path: &Path) -> String {
-        if let Some((vault, output)) = &self.site {
+    /// How the page refers to a note, wrapped SVG asset, or copied vault asset:
+    /// its page/asset in the site when rendering a vault site, else the file itself.
+    fn note_href(&mut self, path: &Path) -> String {
+        if let Some((vault, output)) = self.site.clone() {
             let absolute = absolute_path(path);
             let ext = absolute
                 .extension()
                 .map(|e| e.to_string_lossy().to_ascii_lowercase());
-            if let Ok(relative) = absolute.strip_prefix(vault) {
+            if let Ok(relative) = absolute.strip_prefix(&vault) {
                 if matches!(ext.as_deref(), Some("md" | "markdown")) {
-                    return self.href_for(&output.join(relative).with_extension("html"));
+                    let target_html = relative.with_extension("html");
+                    self.linked_notes.insert(target_html.clone());
+                    return self.href_for(&output.join(target_html));
                 }
                 if matches!(ext.as_deref(), Some("svg")) {
                     if let Some(admitted) = self.admit(&absolute) {
-                        if let Ok(admitted_relative) = admitted.strip_prefix(vault) {
+                        if let Ok(admitted_relative) = admitted.strip_prefix(&vault) {
                             return self
-                                .href_for(&svg_wrapper_output_path(output, admitted_relative));
+                                .href_for(&svg_wrapper_output_path(&output, admitted_relative));
                         }
+                    }
+                }
+                if self.copy_assets && ext.as_deref().is_some_and(is_copyable_site_asset_ext) {
+                    if let Some(admitted) = self.admit(&absolute) {
+                        if let Ok(admitted_relative) = admitted.strip_prefix(&vault) {
+                            let rel = admitted_relative.to_path_buf();
+                            self.referenced_assets.insert(rel.clone());
+                            return self.href_for(&output.join(rel));
+                        }
+                    }
+                }
+            }
+        }
+        self.href_for(path)
+    }
+
+    /// How the page refers to an admitted non-image local asset (PDF, audio, video).
+    fn asset_href(&mut self, path: &Path) -> String {
+        if self.copy_assets {
+            if let Some((vault, output)) = self.site.clone() {
+                if let Some(admitted) = self.admit(path) {
+                    if let Ok(admitted_relative) = admitted.strip_prefix(&vault) {
+                        let rel = admitted_relative.to_path_buf();
+                        self.referenced_assets.insert(rel.clone());
+                        return self.href_for(&output.join(rel));
                     }
                 }
             }
@@ -2036,7 +2171,7 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
     /// A relative local destination written in this note (`other.md#x`,
     /// `media/clip.mp4`), rewritten to point there from the page. `None` for
     /// anything that is not a relative path: fragments, URLs, e-mail.
-    fn rebase_relative(&self, destination: &str) -> Option<String> {
+    fn rebase_relative(&mut self, destination: &str) -> Option<String> {
         let base = self.base.as_ref()?;
         let (path, fragment) = match destination.split_once('#') {
             Some((path, fragment)) => (path, Some(fragment)),
@@ -2227,7 +2362,17 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                     })
             }
         };
+        let is_audio = obsidian::is_audio_target(destination);
+        let is_video = obsidian::is_video_target(destination);
+        let is_pdf = destination
+            .to_ascii_lowercase()
+            .split('#')
+            .next()
+            .is_some_and(|d| d.ends_with(".pdf"));
         let href = match (&found, &self.base) {
+            (Some(path), Some(_)) if is_audio || is_video || is_pdf => {
+                self.context.asset_href(path)
+            }
             (Some(path), Some(_)) => self.context.href_for(path),
             (None, Some(base)) if wiki && safe.as_ref() != "#" => {
                 self.context.href_for(&base.join(destination))
@@ -2260,22 +2405,17 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
             String::new()
         };
 
-        if obsidian::is_audio_target(destination) {
+        if is_audio {
             return format!(
                 "<audio class=\"media-embed\" controls src=\"{href}\"{withheld}{title_attr}></audio>"
             );
         }
-        if obsidian::is_video_target(destination) {
+        if is_video {
             return format!(
                 "<video class=\"media-embed\" controls src=\"{href}\"{withheld}{size_attrs}{title_attr}></video>"
             );
         }
-        if destination
-            .to_ascii_lowercase()
-            .split('#')
-            .next()
-            .is_some_and(|d| d.ends_with(".pdf"))
-        {
+        if is_pdf {
             let name = destination.rsplit('/').next().unwrap_or(destination);
             let label = if alt_text.is_empty() { name } else { alt_text };
             return format!(
@@ -3089,6 +3229,113 @@ fn base64_encode_into(bytes: &[u8], output: &mut String) {
     }
 }
 
+fn is_copyable_site_asset_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "pdf"
+            | "mp3"
+            | "wav"
+            | "m4a"
+            | "ogg"
+            | "oga"
+            | "flac"
+            | "aac"
+            | "opus"
+            | "mp4"
+            | "webm"
+            | "mov"
+            | "m4v"
+            | "ogv"
+    )
+}
+
+/// Builds the Content-Security-Policy header value for an exported HTML page.
+///
+/// Single-file HTML exports always pass `site_search = false` and stay strictly
+/// script-free. When `site_search` is enabled for a vault website, scripts are
+/// restricted to `'self'` (never `'unsafe-inline'` or remote script origins).
+pub(crate) fn build_csp(remote_media: bool, site_search: bool) -> String {
+    let media_sources = if remote_media {
+        "'self' data: file: https: http:"
+    } else {
+        "'self' data: file:"
+    };
+    let script_directives = if site_search {
+        " script-src 'self'; connect-src 'self';"
+    } else {
+        ""
+    };
+    format!(
+        "default-src 'none';{script_directives} img-src {media_sources}; media-src {media_sources}; style-src 'unsafe-inline'; font-src data:; object-src 'none'; base-uri 'none'; form-action 'none'"
+    )
+}
+
+pub(crate) fn build_document_prefix(
+    remote_media: bool,
+    site_search: bool,
+    theme: ExportTheme,
+) -> String {
+    let color_scheme = match theme {
+        ExportTheme::Auto => "light dark",
+        ExportTheme::Light => "light",
+        ExportTheme::Dark => "dark",
+    };
+    let csp = build_csp(remote_media, site_search);
+    format!(
+        "<!doctype html>\n\
+<html lang=\"en\">\n\
+<head>\n\
+<meta charset=\"utf-8\">\n\
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+<meta name=\"color-scheme\" content=\"{color_scheme}\">\n\
+<meta name=\"generator\" content=\"MarkDev\">\n\
+<meta name=\"referrer\" content=\"no-referrer\">\n\
+<meta http-equiv=\"Content-Security-Policy\" content=\"{csp}\">\n\
+<title>"
+    )
+}
+
+pub(crate) fn build_theme_and_print_css(
+    theme: ExportTheme,
+    paper_size: Option<PrintPaperSize>,
+    margins: Option<PrintMargins>,
+) -> String {
+    let mut css = String::new();
+    match theme {
+        ExportTheme::Auto => {}
+        ExportTheme::Light => {
+            css.push_str(
+                ":root { color-scheme: light; --text: #1f2328; --muted: #59636e; --bg: #ffffff; --subtle: #f6f8fa; --border: #d1d9e0; --link: #0969da; --mark: #fff8c5; --accent: #b91c1c; --note: #0969da; --tip: #1a7f37; --important: #8250df; --warning: #9a6700; --caution: #cf222e; --cyan: #0a8f8c; --orange: #c2410c; --gray: #6e7781; --hl-keyword: #cf222e; --hl-string: #0a3069; --hl-number: #0550ae; --hl-comment: #59636e; --hl-function: #8250df; --hl-type: #953800; --hl-constant: #0550ae; --hl-variable: #1f2328; --hl-operator: #cf222e; --hl-punctuation: #59636e; --hl-attribute: #116329; --md-canvas: #fafbfc; --md-node-bg: #ffffff; --md-node-stroke: #0969da; --md-accent-stroke: #0a8f8c; --md-muted-stroke: #8c959f; --md-edge: #0969da; --md-edge-accent: #1a7f37; --md-note-bg: #fff8c5; --md-gantt-bg: #f6f8fa; --md-gantt-done: #1a7f37; --md-gantt-active: #0969da; --md-gantt-crit: #cf222e; }\n",
+            );
+        }
+        ExportTheme::Dark => {
+            css.push_str(
+                "@media screen { :root { color-scheme: dark; --text: #e6edf3; --muted: #9198a1; --bg: #0d1117; --subtle: #151b23; --border: #3d444d; --link: #4493f8; --mark: #bb800926; --accent: #f87171; --note: #4493f8; --tip: #3fb950; --important: #ab7df8; --warning: #d29922; --caution: #f85149; --cyan: #2cc7c3; --orange: #fb923c; --gray: #9198a1; --hl-keyword: #ff7b72; --hl-string: #a5d6ff; --hl-number: #79c0ff; --hl-comment: #8b949e; --hl-function: #d2a8ff; --hl-type: #ffa657; --hl-constant: #79c0ff; --hl-variable: #e6edf3; --hl-operator: #ff7b72; --hl-punctuation: #9198a1; --hl-attribute: #7ee787; --md-canvas: #060e20; --md-node-bg: #131b2e; --md-node-stroke: #38bdf8; --md-accent-stroke: #34d399; --md-muted-stroke: #3e484f; --md-edge: #38bdf8; --md-edge-accent: #34d399; --md-note-bg: #222a3d; --md-gantt-bg: #131b2e; --md-gantt-done: #34d399; --md-gantt-active: #38bdf8; --md-gantt-crit: #f87171; } }\n",
+            );
+        }
+    }
+    if paper_size.is_some() || margins.is_some() {
+        let size_css = match paper_size.unwrap_or_default() {
+            PrintPaperSize::Letter => "letter",
+            PrintPaperSize::A4 => "A4",
+            PrintPaperSize::Legal => "legal",
+        };
+        let margin_css = match margins.unwrap_or_default() {
+            PrintMargins::Default => "0.75in",
+            PrintMargins::Narrow => "0.4in",
+            PrintMargins::Wide => "1.1in",
+        };
+        css.push_str(&format!(
+            "@page {{ size: {size_css}; margin: {margin_css}; }}\n"
+        ));
+    }
+    css
+}
+
+pub(crate) fn escape_html_text(text: &str) -> String {
+    escape_html(text)
+}
+
 const DOCUMENT_PREFIX: &str = r#"<!doctype html>
 <html lang="en">
 <head>
@@ -3103,7 +3350,7 @@ const DOCUMENT_PREFIX: &str = r#"<!doctype html>
 /// Plain CSS that works in every current browser engine (Safari, Chrome,
 /// Edge, Firefox) without script, fonts, or network access. Colours are
 /// custom properties so the dark palette and print styles only swap values.
-const DOCUMENT_MIDDLE: &str = r#"</title>
+pub(crate) const DOCUMENT_MIDDLE: &str = r#"</title>
 <style>
 :root {
   color-scheme: light dark;
@@ -3292,10 +3539,9 @@ sup { line-height: 0; }
   h1, h2, h3, h4, h5, h6 { break-after: avoid; }
 }
 </style>
-</head>
-<body>
-<main>
 "#;
+
+const DOCUMENT_BODY_OPEN: &str = "</head>\n<body>\n<main>\n";
 
 const DOCUMENT_SUFFIX: &str = "</main>\n</body>\n</html>\n";
 
@@ -3327,6 +3573,7 @@ pub(crate) fn render_svg_wrapper_page(title: &str, sanitized_svg_bytes: &[u8]) -
     out.push_str(DOCUMENT_PREFIX);
     out.push_str(&escaped_title);
     out.push_str(DOCUMENT_MIDDLE);
+    out.push_str(DOCUMENT_BODY_OPEN);
     out.push_str("<figure><img src=\"");
     out.push_str(&uri);
     out.push_str("\" alt=\"");
