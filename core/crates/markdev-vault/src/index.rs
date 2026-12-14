@@ -127,7 +127,11 @@ pub struct SkippedDirectoryStat {
 }
 
 /// What the initial filesystem scan was actually able to cover.
+///
+/// Not `Copy` (it carries [`SkippedDirectoryStat`]s), and non-exhaustive so
+/// coverage fields can be added without breaking callers outside this crate.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct VaultScanStatus {
     pub scan_performed: bool,
     pub visited_entries: usize,
