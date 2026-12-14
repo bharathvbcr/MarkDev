@@ -315,7 +315,7 @@ check: check-site check-specs test-release fmt-check lint-core test
 ci-core: verify-core-toolchain check-site test-release fmt-check lint-core test-core test-core-features build-core
     python3 tools/docs/sync_contracts.py --check
     python3 -m unittest discover -s tools/perf -p 'test_*.py' -v
-    host_target=$(rustc -vV | awk -F': ' '/^host:/ {print $2}') && cd core && cargo test --locked --release --target "$host_target" --test performance -- --nocapture
+    host_target=$(rustc -vV | awk -F': ' '/^host:/ {print $2}') && cd core && cargo test --locked --release --target "$host_target" --test performance --test export_performance -- --nocapture
     cd core && cargo bench --locked --bench pipeline_stages
 
 verify-core-toolchain:

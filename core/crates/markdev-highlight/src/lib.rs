@@ -8,11 +8,18 @@
 //! Offsets are UTF-16 and relative to the code block's own text, matching the
 //! rest of the FFI so Swift never converts anything.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 use tree_sitter_highlight::{HighlightConfiguration, HighlightEvent, Highlighter};
+
+thread_local! {
+    /// Reused per-thread tree-sitter highlighter so multi-block documents do
+    /// not rebuild parser state on every fenced code block.
+    static HIGHLIGHTER: RefCell<Highlighter> = RefCell::new(Highlighter::new());
+}
 
 /// Maximum UTF-8 bytes admitted to one tree-sitter highlight pass.
 pub const MAX_HIGHLIGHT_CODE_BYTES: usize = 1024 * 1024;
@@ -321,7 +328,25 @@ pub fn highlight_bytes_checked(
         return Ok(Vec::new());
     };
 
-    let mut highlighter = Highlighter::new();
+    HIGHLIGHTER.with(|cell| {
+        if let Ok(mut cached) = cell.try_borrow_mut() {
+            let result = highlight_with(&mut cached, config, code);
+            if result.is_err() {
+                *cached = Highlighter::new();
+            }
+            result
+        } else {
+            let mut fallback = Highlighter::new();
+            highlight_with(&mut fallback, config, code)
+        }
+    })
+}
+
+fn highlight_with(
+    highlighter: &mut Highlighter,
+    config: &HighlightConfiguration,
+    code: &str,
+) -> Result<Vec<ByteSpan>, HighlightError> {
     let events = highlighter
         .highlight(config, code.as_bytes(), None, |_| None)
         .map_err(|_| HighlightError::Grammar)?;
@@ -586,5 +611,46 @@ mod limit_tests {
                 assert_eq!(mapper.to_utf16(byte), expected);
             }
         }
+    }
+
+    #[test]
+    fn reentrant_call_falls_back_to_temporary_highlighter() {
+        let code = "fn main() { let x = \"hello\"; }\n";
+        let expected = highlight_bytes_checked("rust", code).expect("baseline highlight");
+
+        let reentrant = HIGHLIGHTER.with(|cell| {
+            let _active_borrow = cell.borrow_mut();
+            highlight_bytes_checked("rust", code).expect("reentrant fallback highlight")
+        });
+
+        assert_eq!(reentrant, expected);
+
+        let after = highlight_bytes_checked("rust", code).expect("post-reentrancy highlight");
+        assert_eq!(after, expected);
+    }
+
+    #[test]
+    fn cached_highlighter_recovers_after_span_limit_error() {
+        let rust_code = "fn main() { let answer = 42; }\n";
+        let expected_rust = highlight_bytes_checked("rust", rust_code).expect("baseline rust");
+
+        // Each `1` in JSON is a distinct Number span separated by unhighlighted `,`,
+        // exceeding MAX_HIGHLIGHT_SPANS (250_000) while staying under MAX_HIGHLIGHT_CODE_BYTES.
+        let mut oversized_json = String::with_capacity(520_000);
+        oversized_json.push('[');
+        for _ in 0..255_000 {
+            oversized_json.push_str("1,");
+        }
+        oversized_json.push_str("1]");
+        assert!(oversized_json.len() <= MAX_HIGHLIGHT_CODE_BYTES);
+
+        assert_eq!(
+            highlight_bytes_checked("json", &oversized_json),
+            Err(HighlightError::TooManySpans)
+        );
+
+        let recovered_rust =
+            highlight_bytes_checked("rust", rust_code).expect("recovered rust highlight");
+        assert_eq!(recovered_rust, expected_rust);
     }
 }
