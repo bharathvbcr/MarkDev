@@ -135,6 +135,12 @@ class ReleaseTests(unittest.TestCase):
         for path in self.privacy_manifests:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(plistlib.dumps(privacy_manifest))
+        self.starter_vault = (
+            self.app / "Contents/Frameworks/MarkDevKit.framework/Versions/A/Resources/StarterVault"
+        )
+        self.starter_vault.mkdir()
+        for name in release_module.STARTER_VAULT_NOTES:
+            (self.starter_vault / name).write_text(f"# {name}\n")
 
         math_payload = (
             "Asana-Math.otf", "Asana-Math.plist", "Euler-Math.otf",
@@ -1112,6 +1118,57 @@ release.stage("v0.1.4")
                 extra.write_text("stale build output\n")
                 self.assertNotEqual(self.run_recipe("release-stage").returncode, 0)
                 extra.unlink()
+
+    def test_framework_starter_vault_is_required_and_exact(self):
+        main_info = plistlib.loads(self.plists[0].read_bytes())
+        expected = {
+            "version": "0.1.4",
+            "build": "9",
+            "commit": main_info["MarkDevSourceCommit"],
+        }
+        with self.direct_release_context():
+            release_module.verify_bundle(self.app, expected)
+
+            backup = self.root / "products/starter-vault-backup"
+            self.starter_vault.rename(backup)
+            try:
+                with self.assertRaises(
+                    release_module.ReleaseError,
+                    msg="the app opens the starter vault from the framework; it must ship",
+                ):
+                    release_module.verify_bundle(self.app, expected)
+            finally:
+                backup.rename(self.starter_vault)
+
+            extra = self.starter_vault / "Stale Note.md"
+            extra.write_text("stale build output\n")
+            try:
+                with self.assertRaises(release_module.ReleaseError):
+                    release_module.verify_bundle(self.app, expected)
+            finally:
+                extra.unlink()
+
+            note = self.starter_vault / release_module.STARTER_VAULT_NOTES[0]
+            target = self.root / "products/outside-note.md"
+            note.rename(target)
+            note.symlink_to(target)
+            try:
+                with self.assertRaises(
+                    release_module.ReleaseError,
+                    msg="a starter note must be a regular file, not a link out of the bundle",
+                ):
+                    release_module.verify_bundle(self.app, expected)
+            finally:
+                note.unlink()
+                target.rename(note)
+
+    def test_starter_vault_contract_matches_the_source_tree(self):
+        source = REPO / "app/StarterVault"
+        self.assertEqual(
+            tuple(sorted(child.name for child in source.iterdir())),
+            tuple(sorted(release_module.STARTER_VAULT_NOTES)),
+            "release.py STARTER_VAULT_NOTES must list exactly the notes in app/StarterVault",
+        )
 
     def test_optional_pkginfo_must_be_a_regular_file(self):
         pkginfo = self.app / "Contents/PkgInfo"

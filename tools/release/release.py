@@ -31,6 +31,17 @@ EXPECTED_PRIVACY_MANIFEST = {
     "NSPrivacyCollectedDataTypes": [],
 }
 
+# The notes MarkDevKit ships as the starter vault (project.yml copies
+# app/StarterVault into the framework's resources). The app opens it from the
+# framework, so a release without it, or with a stale extra note, is wrong.
+# test_release.py holds this list to the source tree.
+STARTER_VAULT_NOTES = (
+    "Linking Notes.md",
+    "Math and Diagrams.md",
+    "Shortcuts.md",
+    "Welcome.md",
+)
+
 RELEASE_ARCHITECTURES = ("arm64", "x86_64")
 RELEASE_DERIVED_DATA = "build/DerivedData/Release"
 RELEASE_MINIMUM_MACOS = "15.0"
@@ -644,9 +655,14 @@ def verify_bundle(app, expected, signature_verifier=verify_automated_signature):
     )
     require_children(
         framework / "Versions/A/Resources",
-        {"Info.plist", "PrivacyInfo.xcprivacy"},
+        {"Info.plist", "PrivacyInfo.xcprivacy", "StarterVault"},
         "MarkDevKit.framework/Versions/A/Resources",
     )
+    starter_vault = framework / "Versions/A/Resources/StarterVault"
+    require_children(
+        starter_vault, set(STARTER_VAULT_NOTES), "MarkDevKit.framework starter vault")
+    for name in STARTER_VAULT_NOTES:
+        require_regular_file(starter_vault / name, f"starter vault note {name}")
     require_regular_file(
         framework / "Versions/A/Resources/PrivacyInfo.xcprivacy",
         "MarkDevKit privacy manifest",
