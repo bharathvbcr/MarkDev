@@ -227,7 +227,10 @@ class ReleasePrepTests(unittest.TestCase):
             self.assertEqual(manifest["version"], "0.1.0")
             self.assertEqual(manifest["build"], 12)
             self.assertEqual(website_data["source"]["version"], "0.1.0")
-            self.assertEqual(website_data["published"]["version"], "0.0.3")
+            # Preparing a release must leave the published record as it was
+            # seeded from this repository's manifest.
+            self.assertEqual(
+                website_data["published"]["version"], REPO_MANIFEST["published"]["version"])
 
             notes = (root / "docs/releases/v0.1.0.md").read_text(encoding="utf-8")
             self.assertIn("# MarkDev v0.1.0", notes)
