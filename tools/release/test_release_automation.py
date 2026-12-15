@@ -425,35 +425,54 @@ class ReleasePublishAndSyncTests(unittest.TestCase):
             ]
             commands = []
 
-            def fake_run(*args, **_kwargs):
-                commands.append(args)
-                if args[:2] == ("git", "ls-remote"):
-                    return subprocess.CompletedProcess(args, 0, f"{'1' * 40}\trefs/tags/v0.1.0^{{}}\n", "")
-                if args[:3] == ("gh", "release", "edit"):
-                    return subprocess.CompletedProcess(args, 0, "", "")
-                if args[:3] == ("gh", "release", "view"):
-                    return subprocess.CompletedProcess(
-                        args,
-                        0,
-                        json.dumps({
+            def publish_with_latest(latest_tag):
+                commands = []
+
+                def fake_run(*args, **_kwargs):
+                    commands.append(args)
+                    if args[:2] == ("git", "ls-remote"):
+                        return subprocess.CompletedProcess(args, 0, f"{'1' * 40}\trefs/tags/v0.1.0^{{}}\n", "")
+                    if args[:3] == ("gh", "release", "edit"):
+                        return subprocess.CompletedProcess(args, 0, "", "")
+                    if args[:3] == ("gh", "release", "view"):
+                        requested = args[args.index("--json") + 1].split(",")
+                        unknown = sorted(set(requested) - GH_RELEASE_VIEW_JSON_FIELDS)
+                        if unknown:
+                            # What the pinned gh does with a field it does not have.
+                            raise release.ReleaseError(f"gh failed (1): Unknown JSON field: {unknown[0]!r}")
+                        view = {
                             "tagName": "v0.1.0",
                             "isDraft": False,
-                            "isLatest": True,
                             "url": "https://github.com/bharathvbcr/MarkDev/releases/tag/v0.1.0",
                             "publishedAt": "2026-12-13T18:00:00Z",
-                        }),
-                        "",
-                    )
-                raise AssertionError(f"unexpected command: {args}")
+                        }
+                        return subprocess.CompletedProcess(
+                            args, 0, json.dumps({key: view[key] for key in requested}), "")
+                    if args[:3] == ("gh", "api", "repos/{owner}/{repo}/releases/latest"):
+                        return subprocess.CompletedProcess(args, 0, latest_tag + "\n", "")
+                    raise AssertionError(f"unexpected command: {args}")
 
-            with chdir(root), \
-                mock.patch.object(release, "_verify_assets_locked", return_value={"tag": "v0.1.0", "version": "0.1.0", "build": "12", "commit": "1" * 40}), \
-                mock.patch.object(release, "release_view", return_value={"tagName": "v0.1.0", "isDraft": True, "assets": remote_assets, "url": "https://example.com/draft"}), \
-                mock.patch.object(release, "run", side_effect=fake_run):
-                published = release._publish_locked("v0.1.0")
+                with chdir(root), \
+                    mock.patch.object(release, "_verify_assets_locked", return_value={"tag": "v0.1.0", "version": "0.1.0", "build": "12", "commit": "1" * 40}), \
+                    mock.patch.object(release, "release_view", return_value={"tagName": "v0.1.0", "isDraft": True, "assets": remote_assets, "url": "https://example.com/draft"}), \
+                    mock.patch.object(release, "run", side_effect=fake_run):
+                    return release._publish_locked("v0.1.0"), commands
 
+            published, commands = publish_with_latest("v0.1.0")
             self.assertFalse(published["isDraft"])
             self.assertIn(("gh", "release", "edit", "v0.1.0", "--draft=false", "--latest"), commands)
+
+            with self.assertRaisesRegex(release.ReleaseError, "Latest"):
+                publish_with_latest("v0.0.9")
+
+
+# The fields `gh release view --json` accepts in the pinned GitHub CLI
+# (gh 2.95.0, `just verify-github-cli`). It has no `isLatest`.
+GH_RELEASE_VIEW_JSON_FIELDS = frozenset({
+    "apiUrl", "assets", "author", "body", "createdAt", "databaseId", "id",
+    "isDraft", "isImmutable", "isPrerelease", "name", "publishedAt", "tagName",
+    "tarballUrl", "targetCommitish", "uploadUrl", "url", "zipballUrl",
+})
 
 
 def _write_notarized_assets(root, tag, cask_digest=None):
@@ -521,6 +540,8 @@ class NotarizedAssetTests(unittest.TestCase):
                     return subprocess.CompletedProcess(args, 0, "", "")
                 if args[:3] == ("gh", "release", "view"):
                     return subprocess.CompletedProcess(args, 0, json.dumps({"tagName": "v0.1.0", "isDraft": False, "url": "u"}), "")
+                if args[:3] == ("gh", "api", "repos/{owner}/{repo}/releases/latest"):
+                    return subprocess.CompletedProcess(args, 0, "v0.1.0\n", "")
                 raise AssertionError(f"unexpected command: {args}")
 
             verified = {"tag": "v0.1.0", "version": "0.1.0", "build": "12", "commit": "1" * 40}

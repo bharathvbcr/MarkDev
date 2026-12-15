@@ -1733,13 +1733,22 @@ def _publish_locked(tag):
     verify_remote_assets(release, frozen_assets, require_all=True)
     require_unchanged_assets(paths, frozen_assets)
     run("gh", "release", "edit", tag, "--draft=false", "--latest", timeout=120)
+    # The pinned gh has no `isLatest` field on `release view`; which release
+    # is Latest is asked of the API instead.
     verified = run(
-        "gh", "release", "view", tag, "--json", "tagName,isDraft,isLatest,url,publishedAt",
+        "gh", "release", "view", tag, "--json", "tagName,isDraft,url,publishedAt",
         timeout=120,
     )
     published = json.loads(verified.stdout)
     if published.get("tagName") != tag or published.get("isDraft") is not False:
         raise ReleaseError(f"release {tag} did not transition out of draft state")
+    latest = run(
+        "gh", "api", "repos/{owner}/{repo}/releases/latest", "--jq", ".tag_name",
+        timeout=120,
+    ).stdout.strip()
+    if latest != tag:
+        raise ReleaseError(f"release {tag} was published but Latest is {latest!r}")
+    published["isLatest"] = True
     print(f"published release {tag}: {published['url']}")
     return published
 
