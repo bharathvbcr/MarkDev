@@ -20,6 +20,8 @@ struct BlockDecorationPalette: Sendable {
     let tableBorder: CGColor
     let quoteColor: CGColor
     let secondaryColor: CGColor
+    /// Structural lines — a thematic break — held to WCAG's 3:1 for graphics.
+    let graphic: CGColor
     let labelFont: CTFont
     /// Font for the explanation shown where content could not be rendered.
     /// Larger than ``labelFont``: this is a sentence the reader has to read and
@@ -48,6 +50,7 @@ struct BlockDecorationPalette: Sendable {
         tableBorder = theme.tableBorder.cgColor
         quoteColor = theme.quoteColor.cgColor
         secondaryColor = theme.secondaryColor.cgColor
+        graphic = theme.graphicColor.cgColor
         labelFont = CTFontCreateUIFontForLanguage(.smallSystem, 9, nil)
             ?? CTFontCreateWithName("Helvetica" as CFString, 9, nil)
         failureFont = CTFontCreateUIFontForLanguage(.smallSystem, 11, nil)
@@ -59,7 +62,7 @@ struct BlockDecorationPalette: Sendable {
         controlHighlight = theme.controlHighlight.cgColor
         controlBorder = theme.controlBorder.cgColor
         accent = theme.accentColor.cgColor
-        checkmark = NSColor.white.cgColor
+        checkmark = EditorInk.legibleInk(on: accent)
         callouts = CalloutKind.allCases.map { theme.calloutAccent($0).cgColor }
         highlightFill = theme.highlightBackground.cgColor
         tagFill = theme.tagBackground.cgColor
@@ -408,13 +411,22 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
     var gutterRect: CGRect? {
         let gutter: CGFloat
         let inset: CGFloat
+        // How far past the gutter's leading edge the marker's own glyphs
+        // reach. The marker is right-aligned in a fixed gutter, so a wide one
+        // ("10." — or any number once the text is scaled to 200%) grows
+        // leftwards, and a surface that stops at the gutter clips it.
+        var overhang: CGFloat = 0
         switch (decoration.taskChecked, listMarker) {
         case (.some, _):
             gutter = Metrics.checkboxGutter
             inset = Metrics.checkboxInset
-        case (nil, .some):
+        case (nil, .some(let marker)):
             gutter = Metrics.listMarkerGutter
             inset = 0
+            if let palette {
+                let width = measuredLine(text: marker, font: palette.listMarkerFont, kern: 0).width
+                overhang = max(0, width + Metrics.listMarkerGap - gutter)
+            }
         default:
             return nil
         }
@@ -423,7 +435,9 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
             textIndent: textIndent, indentCarriedByFragment: indentCarriedByFragment,
             gutter: gutter, inset: inset)
         guard x.isFinite else { return nil }
-        return CGRect(x: x, y: 0, width: gutter, height: max(layoutFragmentFrame.height, 1))
+        return CGRect(
+            x: x - overhang, y: 0, width: gutter + overhang,
+            height: max(layoutFragmentFrame.height, 1))
     }
 
     /// The chips this fragment draws, with the rects they occupy in the space
@@ -628,7 +642,7 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
             // offset that depends on how long the language happens to be —
             // `javascript` would have run into the chip.
             drawBlockLabel(
-                in: context, at: point, colour: palette?.secondaryColor.copy(alpha: 0.75),
+                in: context, at: point, colour: palette?.secondaryColor,
                 alignment: .leading)
         case .callout(let kind, let edge):
             let accent = palette?.calloutAccent(kind)
@@ -845,11 +859,12 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
     /// A fragment repaints often — hover ticks, copy confirmations, scroll
     /// damage — and every pass used to build an attributed string, a Core
     /// Text line, and its metrics again. Colour is deliberately absent from
-    /// the key: the cached line carries none, and ``CTLineDraw`` falls back
-    /// to the context's fill colour, so one line serves every tint the
-    /// palette can produce. It lives on the fragment and dies with it, so
-    /// nothing here needs a bound of its own. Draw-time only; layout metrics
-    /// never consult it.
+    /// the key: the cached line asks for the context's fill colour with
+    /// `kCTForegroundColorFromContextAttributeName` (without it Core Text
+    /// draws black), so one line serves every tint the palette can produce. It
+    /// lives on the fragment and dies with it, so nothing here needs a bound
+    /// of its own. Consulted at draw time and for
+    /// the painted surface (`gutterRect`); line layout never reads it.
     var measuredLines: [LineKey: MeasuredLine] = [:]
 
     /// The line for `text`, measuring it on first use.
@@ -861,7 +876,15 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
             kern: kern)
         if let cached = measuredLines[key] { return cached }
 
-        var attributes: [CFString: Any] = [kCTFontAttributeName: font]
+        // Colour from the context, stated outright. Core Text does *not* fall
+        // back to the context's fill colour for an attributed string that has
+        // no foreground attribute: it paints opaque black, which is invisible
+        // on a dark page. (Measured: a white fill and no attribute draws black
+        // pixels; with this attribute it draws white.)
+        var attributes: [CFString: Any] = [
+            kCTFontAttributeName: font,
+            kCTForegroundColorFromContextAttributeName: true,
+        ]
         if kern != 0 { attributes[kCTKernAttributeName] = kern as CFNumber }
         guard
             let attributed = CFAttributedStringCreate(
@@ -1663,8 +1686,7 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
             context.strokePath()
         } else {
             context.addPath(path)
-            context.setStrokeColor(
-                palette.secondaryColor.copy(alpha: 0.55) ?? palette.secondaryColor)
+            context.setStrokeColor(palette.secondaryColor)
             context.setLineWidth(1.2)
             context.strokePath()
         }
@@ -1791,7 +1813,7 @@ extension MarkdownLayoutFragment {
         let y = rect.midY
         context.saveGState()
         defer { context.restoreGState() }
-        guard let color = palette?.secondaryColor.copy(alpha: 0.35) else { return }
+        guard let color = palette?.graphic else { return }
         context.setStrokeColor(color)
         context.setLineWidth(1)
         context.move(to: CGPoint(x: rect.minX, y: y))
@@ -1864,20 +1886,20 @@ extension EditorTheme {
     /// meaning carries over from where these notes are usually read.
     public nonisolated func calloutAccent(_ kind: CalloutKind) -> NSColor {
         switch kind {
-        case .note: .systemBlue
-        case .tip: .systemGreen
-        case .important: .systemPurple
-        case .warning: .systemOrange
-        case .caution: .systemRed
+        case .note: EditorInk.blue
+        case .tip: EditorInk.green
+        case .important: EditorInk.purple
+        case .warning: EditorInk.orange
+        case .caution: EditorInk.red
         // Obsidian's own palette for its built-in types.
-        case .abstract: .systemTeal
-        case .info, .todo: .systemBlue
-        case .success: .systemGreen
-        case .question: .systemYellow
-        case .failure, .danger: .systemRed
-        case .bug: .systemPink
-        case .example: .systemIndigo
-        case .quote: .systemGray
+        case .abstract: EditorInk.teal
+        case .info, .todo: EditorInk.blue
+        case .success: EditorInk.green
+        case .question: EditorInk.yellow
+        case .failure, .danger: EditorInk.red
+        case .bug: EditorInk.pink
+        case .example: EditorInk.indigo
+        case .quote: EditorInk.secondary
         }
     }
 }
