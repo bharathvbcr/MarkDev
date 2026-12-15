@@ -129,7 +129,10 @@ def package_dmg(tag, app_path=None, output_dir=None, identity=None, verify_app=T
             **info,
             "commit": run("git", "rev-parse", "HEAD").stdout.strip(),
         }
-        verify_bundle(app_path, expected, signature_verifier=verify_notarized_signature)
+        verify_bundle(
+            app_path, expected,
+            signature_verifier=verify_notarized_signature, identity_signed=True,
+        )
 
     output_dmg = dmg_path_for_tag(tag, output_dir=output_dir)
     output_dmg.parent.mkdir(parents=True, exist_ok=True)

@@ -1162,6 +1162,48 @@ release.stage("v0.1.4")
                 note.unlink()
                 target.rename(note)
 
+    def test_identity_signed_resource_bundles_carry_exactly_their_signature(self):
+        main_info = plistlib.loads(self.plists[0].read_bytes())
+        expected = {
+            "version": "0.1.4",
+            "build": "9",
+            "commit": main_info["MarkDevSourceCommit"],
+        }
+        bundles = (
+            self.app / "Contents/Resources/SwiftMath_SwiftMath.bundle",
+            self.app / "Contents/Resources/SwiftTerm_SwiftTerm.bundle",
+            self.app / "Contents/PlugIns/MarkDevQuickLook.appex/Contents/Resources/SwiftMath_SwiftMath.bundle",
+        )
+        with self.direct_release_context():
+            # Ad-hoc layout: no nested signature, and a signed check refuses it.
+            release_module.verify_bundle(self.app, expected)
+            with self.assertRaises(release_module.ReleaseError):
+                release_module.verify_bundle(self.app, expected, identity_signed=True)
+
+            # A real identity signs each resource bundle (what Xcode does).
+            for bundle in bundles:
+                signature = bundle / "Contents/_CodeSignature"
+                signature.mkdir()
+                for name in release_module.RESOURCE_BUNDLE_SIGNATURE:
+                    (signature / name).write_text(f"fixture {name}\n")
+            release_module.verify_bundle(self.app, expected, identity_signed=True)
+            with self.assertRaises(
+                release_module.ReleaseError,
+                msg="an ad-hoc release must not carry identity-signed resource bundles",
+            ):
+                release_module.verify_bundle(self.app, expected)
+
+            extra = bundles[0] / "Contents/_CodeSignature/Stale"
+            extra.write_text("stale\n")
+            with self.assertRaises(release_module.ReleaseError):
+                release_module.verify_bundle(self.app, expected, identity_signed=True)
+            extra.unlink()
+
+            missing = bundles[1] / "Contents/_CodeSignature/CodeResources"
+            missing.unlink()
+            with self.assertRaises(release_module.ReleaseError):
+                release_module.verify_bundle(self.app, expected, identity_signed=True)
+
     def test_starter_vault_contract_matches_the_source_tree(self):
         source = REPO / "app/StarterVault"
         self.assertEqual(

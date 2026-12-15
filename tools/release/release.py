@@ -444,10 +444,29 @@ def verify_plist_metadata(path, expected, owner):
     return toolchain, platform_version
 
 
-def verify_math_resource_bundle(path, owner):
+# The files Xcode writes into a resource bundle's _CodeSignature when it signs
+# with a real identity. An ad-hoc Release build leaves resource bundles unsigned.
+RESOURCE_BUNDLE_SIGNATURE = frozenset({
+    "CodeDirectory", "CodeRequirements", "CodeResources", "CodeSignature",
+})
+
+
+def require_resource_bundle_contents(contents, owner, identity_signed):
+    if not identity_signed:
+        require_children(contents, {"Info.plist", "Resources"}, f"{owner}/Contents")
+        return
+    require_children(
+        contents, {"Info.plist", "Resources", "_CodeSignature"}, f"{owner}/Contents")
+    signature = contents / "_CodeSignature"
+    require_children(signature, RESOURCE_BUNDLE_SIGNATURE, f"{owner} code signature")
+    for name in RESOURCE_BUNDLE_SIGNATURE:
+        require_regular_file(signature / name, f"{owner} code signature")
+
+
+def verify_math_resource_bundle(path, owner, identity_signed=False):
     require_children(path, {"Contents"}, owner)
     contents = path / "Contents"
-    require_children(contents, {"Info.plist", "Resources"}, f"{owner}/Contents")
+    require_resource_bundle_contents(contents, owner, identity_signed)
     provenance = verify_plist_metadata(
         contents / "Info.plist", SWIFTMATH_RESOURCE_METADATA, owner
     )
@@ -460,11 +479,11 @@ def verify_math_resource_bundle(path, owner):
     return provenance
 
 
-def verify_swiftterm_resource_bundle(path):
+def verify_swiftterm_resource_bundle(path, identity_signed=False):
     owner = "SwiftTerm_SwiftTerm.bundle"
     require_children(path, {"Contents"}, owner)
     contents = path / "Contents"
-    require_children(contents, {"Info.plist", "Resources"}, f"{owner}/Contents")
+    require_resource_bundle_contents(contents, owner, identity_signed)
     provenance = verify_plist_metadata(
         contents / "Info.plist", SWIFTTERM_RESOURCE_METADATA, owner
     )
@@ -528,7 +547,7 @@ def verify_automated_signature(bundle):
                 f"automated release unexpectedly carries a {architecture} team identity: {bundle}")
 
 
-def verify_bundle(app, expected, signature_verifier=verify_automated_signature):
+def verify_bundle(app, expected, signature_verifier=verify_automated_signature, identity_signed=False):
     run("codesign", "--verify", "--deep", "--strict", str(app))
     signature_verifier(app)
     contents = app / "Contents"
@@ -573,11 +592,13 @@ def verify_bundle(app, expected, signature_verifier=verify_automated_signature):
             verify_math_resource_bundle(
                 contents / "Resources/SwiftMath_SwiftMath.bundle",
                 "MarkDev SwiftMath_SwiftMath.bundle",
+                identity_signed,
             ),
         ),
         (
             "SwiftTerm_SwiftTerm.bundle",
-            verify_swiftterm_resource_bundle(contents / "Resources/SwiftTerm_SwiftTerm.bundle"),
+            verify_swiftterm_resource_bundle(
+                contents / "Resources/SwiftTerm_SwiftTerm.bundle", identity_signed),
         ),
     ]
     for architecture in RELEASE_ARCHITECTURES:
@@ -622,6 +643,7 @@ def verify_bundle(app, expected, signature_verifier=verify_automated_signature):
         verify_math_resource_bundle(
             quicklook / "Contents/Resources/SwiftMath_SwiftMath.bundle",
             "MarkDevQuickLook SwiftMath_SwiftMath.bundle",
+            identity_signed,
         ),
     ))
     required_quicklook = {

@@ -655,6 +655,7 @@ def verify(app, fingerprint, team):
         app,
         current_release_metadata(),
         signature_verifier=lambda bundle: verify_exact_signature(bundle, fingerprint, team),
+        identity_signed=True,
     )
 
 
