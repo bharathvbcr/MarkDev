@@ -159,7 +159,9 @@ def embedded_leaf_fingerprint(path, architecture):
         prefix = str(Path(directory) / "certificate")
         command(
             "/usr/bin/codesign", "--display", "--arch", architecture,
-            "--extract-certificates", prefix, str(path),
+            # An optional argument: it must be attached with '=', or codesign
+            # reads the prefix as the code to display.
+            f"--extract-certificates={prefix}", str(path),
         )
         leaf = Path(prefix + "0")
         if leaf.is_symlink() or not leaf.is_file():

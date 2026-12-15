@@ -11,6 +11,37 @@ from unittest import mock
 import signing_identity
 
 
+class EmbeddedCertificateTests(unittest.TestCase):
+    """Run the real codesign: a mocked one cannot tell how it parses options."""
+
+    APPLE_SIGNED = Path("/bin/ls")
+
+    @unittest.skipUnless(
+        sys.platform == "darwin" and Path("/usr/bin/codesign").is_file(),
+        "needs macOS codesign",
+    )
+    def test_leaf_fingerprint_is_read_from_a_real_signature(self):
+        import hashlib
+        import subprocess
+
+        # --extract-certificates takes an optional argument, so its prefix
+        # must be attached with '='; given as a separate word, codesign reads
+        # the prefix as the code to display and fails.
+        with tempfile.TemporaryDirectory(prefix="markdev cert oracle ") as directory:
+            prefix = str(Path(directory) / "oracle")
+            subprocess.run(
+                ["/usr/bin/codesign", "--display", "--arch", "arm64",
+                 f"--extract-certificates={prefix}", str(self.APPLE_SIGNED)],
+                check=True, capture_output=True,
+            )
+            expected = hashlib.sha1(Path(prefix + "0").read_bytes()).hexdigest().upper()
+
+        self.assertEqual(
+            signing_identity.embedded_leaf_fingerprint(self.APPLE_SIGNED, "arm64"),
+            expected,
+        )
+
+
 class SigningIdentityTests(unittest.TestCase):
     IDENTITIES = [
         ("A" * 40, "Apple Development: First (AAAAAAAAAA)"),
