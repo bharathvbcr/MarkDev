@@ -1,21 +1,22 @@
 {
   "schema_version": 1,
   "published": {
-    "version": "0.0.3",
-    "tag": "v0.0.3",
-    "build": 9,
-    "published_at": "2026-09-13",
-    "minimum_macos": "26.0",
+    "version": "0.0.5",
+    "tag": "v0.0.5",
+    "build": 11,
+    "published_at": "2026-12-15",
+    "minimum_macos": "15.0",
     "architectures": [
-      "arm64"
+      "arm64",
+      "x86_64"
     ],
-    "architecture_label": "Apple silicon only",
+    "architecture_label": "Universal (Apple silicon and Intel)",
     "signature": "ad-hoc",
     "hardened_runtime": false,
     "notarized": false,
-    "release_url": "https://github.com/bharathvbcr/MarkDev/releases/tag/v0.0.3",
-    "download_url": "https://github.com/bharathvbcr/MarkDev/releases/download/v0.0.3/MarkDev-0.0.3-macos.zip",
-    "archive": "MarkDev-0.0.3-macos.zip"
+    "release_url": "https://github.com/bharathvbcr/MarkDev/releases/tag/v0.0.5",
+    "download_url": "https://github.com/bharathvbcr/MarkDev/releases/download/v0.0.5/MarkDev-0.0.5-macos.zip",
+    "archive": "MarkDev-0.0.5-macos.zip"
   },
   "source": {
     "version": "0.0.5",
