@@ -18,6 +18,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
+use std::sync::LazyLock;
 
 use pulldown_cmark::{
     html, BlockQuoteKind, CodeBlockKind, CowStr, Event, LinkType, Parser, Tag, TagEnd,
@@ -33,6 +34,7 @@ pub use markdev_md::SyntaxExtensions;
 
 #[cfg(feature = "mermaid")]
 pub mod mermaid;
+pub mod palette;
 pub mod site;
 pub mod svg;
 pub mod url_policy;
@@ -357,7 +359,7 @@ pub fn render_document_with_options(
     )
     .map_err(|_| output.error())?;
     output
-        .write_all(DOCUMENT_MIDDLE.as_bytes())
+        .write_all(document_middle().as_bytes())
         .map_err(|_| output.error())?;
     let extra_css = build_theme_and_print_css(export.theme, export.paper_size, export.margins);
     if !extra_css.is_empty() {
@@ -3401,6 +3403,30 @@ pub(crate) fn build_document_prefix(
     )
 }
 
+static LIGHT_THEME_OVERRIDE_CSS: LazyLock<String> = LazyLock::new(|| {
+    let mut css = String::with_capacity(2048);
+    css.push_str("@media screen { :root { color-scheme: light; ");
+    palette::ThemePalette::LIGHT.write_css_vars(&mut css);
+    css.push_str(" } }\n@media screen and (prefers-contrast: more) { :root { ");
+    palette::ThemePalette::HIGH_CONTRAST_LIGHT.write_css_vars(&mut css);
+    css.push_str(" } }\n@media (forced-colors: active) { :root { ");
+    css.push_str(palette::ThemePalette::forced_colors_css_vars());
+    css.push_str(" } }\n");
+    css
+});
+
+static DARK_THEME_OVERRIDE_CSS: LazyLock<String> = LazyLock::new(|| {
+    let mut css = String::with_capacity(2048);
+    css.push_str("@media screen { :root { color-scheme: dark; ");
+    palette::ThemePalette::DARK.write_css_vars(&mut css);
+    css.push_str(" } }\n@media screen and (prefers-contrast: more) { :root { ");
+    palette::ThemePalette::HIGH_CONTRAST_DARK.write_css_vars(&mut css);
+    css.push_str(" } }\n@media (forced-colors: active) { :root { ");
+    css.push_str(palette::ThemePalette::forced_colors_css_vars());
+    css.push_str(" } }\n");
+    css
+});
+
 pub(crate) fn build_theme_and_print_css(
     theme: ExportTheme,
     paper_size: Option<PrintPaperSize>,
@@ -3409,16 +3435,8 @@ pub(crate) fn build_theme_and_print_css(
     let mut css = String::new();
     match theme {
         ExportTheme::Auto => {}
-        ExportTheme::Light => {
-            css.push_str(
-                ":root { color-scheme: light; --text: #1f2328; --muted: #59636e; --bg: #ffffff; --subtle: #f6f8fa; --border: #d1d9e0; --link: #0969da; --mark: #fff8c5; --accent: #b91c1c; --note: #0969da; --tip: #1a7f37; --important: #8250df; --warning: #9a6700; --caution: #cf222e; --cyan: #0a8f8c; --orange: #c2410c; --gray: #6e7781; --hl-keyword: #cf222e; --hl-string: #0a3069; --hl-number: #0550ae; --hl-comment: #59636e; --hl-function: #8250df; --hl-type: #953800; --hl-constant: #0550ae; --hl-variable: #1f2328; --hl-operator: #cf222e; --hl-punctuation: #59636e; --hl-attribute: #116329; --md-canvas: #fafbfc; --md-node-bg: #ffffff; --md-node-stroke: #0969da; --md-accent-stroke: #0a8f8c; --md-muted-stroke: #8c959f; --md-edge: #0969da; --md-edge-accent: #1a7f37; --md-note-bg: #fff8c5; --md-gantt-bg: #f6f8fa; --md-gantt-done: #1a7f37; --md-gantt-active: #0969da; --md-gantt-crit: #cf222e; }\n",
-            );
-        }
-        ExportTheme::Dark => {
-            css.push_str(
-                "@media screen { :root { color-scheme: dark; --text: #e6edf3; --muted: #9198a1; --bg: #0d1117; --subtle: #151b23; --border: #3d444d; --link: #4493f8; --mark: #bb800926; --accent: #f87171; --note: #4493f8; --tip: #3fb950; --important: #ab7df8; --warning: #d29922; --caution: #f85149; --cyan: #2cc7c3; --orange: #fb923c; --gray: #9198a1; --hl-keyword: #ff7b72; --hl-string: #a5d6ff; --hl-number: #79c0ff; --hl-comment: #8b949e; --hl-function: #d2a8ff; --hl-type: #ffa657; --hl-constant: #79c0ff; --hl-variable: #e6edf3; --hl-operator: #ff7b72; --hl-punctuation: #9198a1; --hl-attribute: #7ee787; --md-canvas: #060e20; --md-node-bg: #131b2e; --md-node-stroke: #38bdf8; --md-accent-stroke: #34d399; --md-muted-stroke: #3e484f; --md-edge: #38bdf8; --md-edge-accent: #34d399; --md-note-bg: #222a3d; --md-gantt-bg: #131b2e; --md-gantt-done: #34d399; --md-gantt-active: #38bdf8; --md-gantt-crit: #f87171; } }\n",
-            );
-        }
+        ExportTheme::Light => css.push_str(&LIGHT_THEME_OVERRIDE_CSS),
+        ExportTheme::Dark => css.push_str(&DARK_THEME_OVERRIDE_CSS),
     }
     if paper_size.is_some() || margins.is_some() {
         let size_css = match paper_size.unwrap_or_default() {
@@ -3454,42 +3472,55 @@ const DOCUMENT_PREFIX: &str = r#"<!doctype html>
 <title>"#;
 
 /// Plain CSS that works in every current browser engine (Safari, Chrome,
-/// Edge, Firefox) without script, fonts, or network access. Colours are
-/// custom properties so the dark palette and print styles only swap values.
-pub(crate) const DOCUMENT_MIDDLE: &str = r#"</title>
-<style>
-:root {
-  color-scheme: light dark;
-  --text: #1f2328; --muted: #59636e; --bg: #ffffff; --subtle: #f6f8fa;
-  --border: #d1d9e0; --link: #0969da; --mark: #fff8c5; --accent: #b91c1c;
-  --note: #0969da; --tip: #1a7f37; --important: #8250df; --warning: #9a6700; --caution: #cf222e;
-  --cyan: #0a8f8c; --orange: #c2410c; --gray: #6e7781;
-  --hl-keyword: #cf222e; --hl-string: #0a3069; --hl-number: #0550ae; --hl-comment: #59636e;
-  --hl-function: #8250df; --hl-type: #953800; --hl-constant: #0550ae; --hl-variable: #1f2328;
-  --hl-operator: #cf222e; --hl-punctuation: #59636e; --hl-attribute: #116329;
-  --md-canvas: #fafbfc; --md-node-bg: #ffffff; --md-node-stroke: #0969da;
-  --md-accent-stroke: #0a8f8c; --md-muted-stroke: #8c959f; --md-edge: #0969da;
-  --md-edge-accent: #1a7f37; --md-note-bg: #fff8c5; --md-gantt-bg: #f6f8fa;
-  --md-gantt-done: #1a7f37; --md-gantt-active: #0969da; --md-gantt-crit: #cf222e;
-  font: 17px/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif;
-  -webkit-text-size-adjust: 100%; text-size-adjust: 100%;
+/// Edge, Firefox) without script, fonts, or network access. All color tokens
+/// are generated from [`palette::ThemePalette`] and cached once per process.
+pub(crate) fn document_middle() -> &'static str {
+    static DOCUMENT_MIDDLE: LazyLock<String> = LazyLock::new(|| {
+        let mut css = String::with_capacity(16 * 1024);
+        css.push_str("</title>\n<style>\n:root {\n  color-scheme: light dark;\n  ");
+        palette::ThemePalette::LIGHT.write_css_vars(&mut css);
+        css.push_str(
+            "\n  font: 17px/1.65 -apple-system, BlinkMacSystemFont, \"Segoe UI\", \"Helvetica Neue\", Helvetica, Arial, sans-serif;\n  \
+             -webkit-text-size-adjust: 100%; text-size-adjust: 100%;\n}\n\
+             @media screen and (prefers-color-scheme: dark) {\n  :root {\n    ",
+        );
+        palette::ThemePalette::DARK.write_css_vars(&mut css);
+        css.push_str(
+            "\n  }\n}\n\
+             @media screen and (prefers-contrast: more) {\n  :root {\n    ",
+        );
+        palette::ThemePalette::HIGH_CONTRAST_LIGHT.write_css_vars(&mut css);
+        css.push_str(
+            "\n  }\n}\n\
+             @media screen and (prefers-color-scheme: dark) and (prefers-contrast: more) {\n  :root {\n    ",
+        );
+        palette::ThemePalette::HIGH_CONTRAST_DARK.write_css_vars(&mut css);
+        css.push_str(
+            "\n  }\n}\n\
+             @media (forced-colors: active) {\n  :root {\n    ",
+        );
+        css.push_str(palette::ThemePalette::forced_colors_css_vars());
+        css.push_str(
+            "\n  }\n  mark { color: MarkText; }\n  \
+             .callout, .tag, .site-nav-link.active, .svg-asset-canvas { border: 1px solid ButtonBorder; }\n  \
+             .svg-asset-canvas { background: Canvas; }\n}\n",
+        );
+        css.push_str(DOCUMENT_RULES_CSS);
+        css.push_str(&format!(
+            ".svg-asset-canvas {{ display: flex; justify-content: center; padding: 1.25rem; border: 1px solid var(--border); border-radius: 10px; background: {}; }}\n",
+            palette::ThemePalette::LIGHT.bg
+        ));
+        css.push_str("@media print {\n  :root { color-scheme: light; ");
+        palette::ThemePalette::PRINT.write_css_vars(&mut css);
+        css.push_str(" font-size: 11pt; }\n");
+        css.push_str(DOCUMENT_PRINT_RULES_CSS);
+        css.push_str("}\n</style>\n");
+        css
+    });
+    &DOCUMENT_MIDDLE
 }
-@media (prefers-color-scheme: dark) {
-  :root {
-    --text: #e6edf3; --muted: #9198a1; --bg: #0d1117; --subtle: #151b23;
-    --border: #3d444d; --link: #4493f8; --mark: #bb800926; --accent: #f87171;
-    --note: #4493f8; --tip: #3fb950; --important: #ab7df8; --warning: #d29922; --caution: #f85149;
-    --cyan: #2cc7c3; --orange: #fb923c; --gray: #9198a1;
-    --hl-keyword: #ff7b72; --hl-string: #a5d6ff; --hl-number: #79c0ff; --hl-comment: #8b949e;
-    --hl-function: #d2a8ff; --hl-type: #ffa657; --hl-constant: #79c0ff; --hl-variable: #e6edf3;
-    --hl-operator: #ff7b72; --hl-punctuation: #9198a1; --hl-attribute: #7ee787;
-    --md-canvas: #060e20; --md-node-bg: #131b2e; --md-node-stroke: #38bdf8;
-    --md-accent-stroke: #34d399; --md-muted-stroke: #3e484f; --md-edge: #38bdf8;
-    --md-edge-accent: #34d399; --md-note-bg: #222a3d; --md-gantt-bg: #131b2e;
-    --md-gantt-done: #34d399; --md-gantt-active: #38bdf8; --md-gantt-crit: #f87171;
-  }
-}
-*, *::before, *::after { box-sizing: border-box; }
+
+const DOCUMENT_RULES_CSS: &str = r#"*, *::before, *::after { box-sizing: border-box; }
 html { background: var(--bg); }
 body { max-width: 780px; margin: 0 auto; padding: 3rem 1.5rem 5rem; color: var(--text); background: var(--bg); overflow-wrap: break-word; }
 h1, h2, h3, h4, h5, h6 { position: relative; margin: 1.8em 0 .6em; line-height: 1.25; font-weight: 650; scroll-margin-top: 1rem; }
@@ -3500,8 +3531,8 @@ main > :first-child { margin-top: 0; }
 .anchor { margin-inline-start: .35em; color: var(--muted); text-decoration: none; font-weight: 400; opacity: 0; transition: opacity .15s; }
 h1:hover .anchor, h2:hover .anchor, h3:hover .anchor, h4:hover .anchor, h5:hover .anchor, h6:hover .anchor, .anchor:focus { opacity: 1; }
 p, ul, ol, dl, table, pre, blockquote, figure { margin: 0 0 1em; }
-a { color: var(--link); text-underline-offset: .15em; }
-a:not(:hover) { text-decoration: none; }
+a { color: var(--link); text-decoration: underline; text-underline-offset: .15em; }
+a:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; border-radius: 2px; }
 strong { font-weight: 650; }
 mark { background: var(--mark); color: inherit; padding: 0 .15em; border-radius: 3px; }
 del { color: var(--muted); }
@@ -3634,17 +3665,16 @@ sup { line-height: 0; }
   body { padding: 1.5rem 1rem 3rem; }
   pre { margin-inline: -1rem; border-radius: 0; border-inline: 0; }
 }
-@media print {
-  :root { --text: #000; --muted: #444; --bg: #fff; --subtle: #f5f5f5; --border: #bbb; --link: #000; --md-canvas: #fff; --md-node-bg: #fff; --md-node-stroke: #111; --md-accent-stroke: #333; --md-muted-stroke: #666; --md-edge: #111; --md-edge-accent: #222; --md-gantt-bg: #fff; --md-gantt-done: #444; --md-gantt-active: #222; --md-gantt-crit: #000; font-size: 11pt; }
-  body { max-width: none; padding: 0; }
+"#;
+
+const DOCUMENT_PRINT_RULES_CSS: &str = r#"  body { max-width: none; padding: 0; }
   .anchor { display: none; }
   .mermaid-source { display: none; }
+  .svg-asset-canvas { background: var(--bg); }
   a[href^="http"]::after { content: " (" attr(href) ")"; font-size: .85em; color: var(--muted); overflow-wrap: anywhere; }
   pre { white-space: pre-wrap; }
   pre, blockquote, table, img, figure { break-inside: avoid; }
   h1, h2, h3, h4, h5, h6 { break-after: avoid; }
-}
-</style>
 "#;
 
 const DOCUMENT_BODY_OPEN: &str = "</head>\n<body>\n<main>\n";
@@ -3668,19 +3698,20 @@ pub(crate) fn render_svg_wrapper_page(title: &str, sanitized_svg_bytes: &[u8]) -
     base64_encode_into(sanitized_svg_bytes, &mut uri);
 
     let escaped_title = escape_html(title);
+    let middle = document_middle();
     let mut out = String::with_capacity(
         DOCUMENT_PREFIX.len()
-            + DOCUMENT_MIDDLE.len()
+            + middle.len()
             + DOCUMENT_SUFFIX.len()
             + uri.len()
             + escaped_title.len() * 2
-            + 96,
+            + 128,
     );
     out.push_str(DOCUMENT_PREFIX);
     out.push_str(&escaped_title);
-    out.push_str(DOCUMENT_MIDDLE);
+    out.push_str(middle);
     out.push_str(DOCUMENT_BODY_OPEN);
-    out.push_str("<figure><img src=\"");
+    out.push_str("<figure class=\"svg-asset-canvas\"><img src=\"");
     out.push_str(&uri);
     out.push_str("\" alt=\"");
     out.push_str(&escaped_title);

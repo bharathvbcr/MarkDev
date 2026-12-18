@@ -1237,3 +1237,85 @@ fn ffi_configured_renders_honor_the_dialect_policy_and_refuse_unknown_bits() {
         "an unknown mode must be refused"
     );
 }
+
+#[test]
+fn typed_palette_css_isolates_screen_themes_emits_full_print_and_accessibility_modes() {
+    use markdev::html::palette::ThemePalette;
+    use markdev::html::site::{export_site, SiteExportOptions};
+    use markdev::html::ExportTheme;
+
+    let auto = render_document("# Palette Test\n\n[Link](https://example.com) #tag", "Auto")
+        .expect("auto render");
+
+    // Exact CSP preserved (script-free).
+    assert!(auto.contains(
+        "default-src 'none'; img-src 'self' data: file:; media-src 'self' data: file:; style-src 'unsafe-inline'; font-src data:; object-src 'none'; base-uri 'none'; form-action 'none'"
+    ));
+
+    // Dark mode is scoped to @media screen so it cannot leak into @media print.
+    assert!(auto.contains("@media screen and (prefers-color-scheme: dark)"));
+    assert!(!auto.contains("@media (prefers-color-scheme: dark)"));
+
+    // High-contrast and forced-colors media blocks are emitted.
+    assert!(auto.contains("@media screen and (prefers-contrast: more)"));
+    assert!(auto
+        .contains("@media screen and (prefers-color-scheme: dark) and (prefers-contrast: more)"));
+    assert!(auto.contains("@media (forced-colors: active)"));
+    assert!(auto.contains("--bg: Canvas;"));
+    assert!(auto.contains("--text: CanvasText;"));
+
+    // Print block contains the complete PRINT ThemePalette (syntax, callouts, Mermaid).
+    let print_idx = auto.find("@media print {").expect("@media print block");
+    let print_block = &auto[print_idx..];
+    assert!(print_block.contains(&format!(
+        "--hl-keyword: {};",
+        ThemePalette::PRINT.hl_keyword
+    )));
+    assert!(print_block.contains(&format!("--caution: {};", ThemePalette::PRINT.caution)));
+    assert!(print_block.contains(&format!(
+        "--md-note-bg: {};",
+        ThemePalette::PRINT.md_note_bg
+    )));
+    assert!(print_block.contains(&format!("--border: {};", ThemePalette::PRINT.border)));
+
+    // Links are underlined by default (WCAG 2.2 SC 1.4.1).
+    assert!(auto.contains("a { color: var(--link); text-decoration: underline;"));
+    assert!(!auto.contains("a:not(:hover) { text-decoration: none; }"));
+
+    // Explicit ExportTheme::Light and ExportTheme::Dark overrides are scoped to @media screen.
+    let light = render_document_with_options(
+        "# Light",
+        "Light",
+        &ExportOptions {
+            theme: ExportTheme::Light,
+            ..Default::default()
+        },
+    )
+    .expect("light render");
+    assert!(light.contains("@media screen { :root { color-scheme: light;"));
+    assert!(!light.contains("\n:root { color-scheme: light;"));
+
+    // Static site export shares screen-scoped theme overrides and SVG wrapper canvas.
+    let scratch = Scratch::new("site_palette");
+    scratch.write("index.md", b"# Home\n\n[Diagram](diagram.svg)\n\n#tag\n");
+    scratch.write(
+        "diagram.svg",
+        br##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect width="40" height="40" fill="#111111"/></svg>"##,
+    );
+    let out_dir = scratch.0.join("site_out");
+    let site_opts = SiteExportOptions {
+        theme: ExportTheme::Light,
+        ..Default::default()
+    };
+    export_site(&scratch.0, &out_dir, &site_opts).expect("site export");
+
+    let index_html = std::fs::read_to_string(out_dir.join("index.html")).expect("index.html");
+    assert!(index_html.contains("@media screen { :root { color-scheme: light;"));
+    assert!(index_html.contains(".site-nav-link.active"));
+    assert!(index_html.contains("border-inline-start: 2px solid var(--link);"));
+
+    let svg_wrapper =
+        std::fs::read_to_string(out_dir.join("diagram.svg.html")).expect("diagram.svg.html");
+    assert!(svg_wrapper.contains("<figure class=\"svg-asset-canvas\">"));
+    assert!(svg_wrapper.contains(".svg-asset-canvas {"));
+}
