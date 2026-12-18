@@ -787,7 +787,12 @@ fn assemble_site_page(
 ) -> String {
     let depth = rel_key.matches('/').count();
     let root_prefix = "../".repeat(depth);
-    let prefix = build_document_prefix(options.remote_media, include_search_scripts, options.theme);
+    let policy = crate::ExportSecurityPolicy::new(
+        FileAccess::Vault,
+        options.remote_media,
+        include_search_scripts,
+    );
+    let prefix = build_document_prefix(policy, options.theme);
     let extra_css = build_theme_and_print_css(options.theme, None, None);
 
     let full_title = if page_title == site_title {

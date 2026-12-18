@@ -111,6 +111,13 @@ fn ffi_url_classify_matches_rust_policy_and_handles_edge_cases() {
         ("ssh://evil.example", UrlPolicyClass::Disallowed),
         ("foo:bar", UrlPolicyClass::Disallowed),
         ("file://evil.example/share", UrlPolicyClass::Disallowed),
+        ("file://evil.example\\share", UrlPolicyClass::Disallowed),
+        ("file:\\\\evil.example\\share", UrlPolicyClass::Disallowed),
+        ("file:/\\evil.example/share", UrlPolicyClass::Disallowed),
+        ("file:\\/evil.example/share", UrlPolicyClass::Disallowed),
+        ("\\\\evil.com/x", UrlPolicyClass::Disallowed),
+        ("/\\evil.com/x", UrlPolicyClass::Disallowed),
+        ("\\/evil.com/x", UrlPolicyClass::Disallowed),
     ];
 
     for (input, expected) in cases {
