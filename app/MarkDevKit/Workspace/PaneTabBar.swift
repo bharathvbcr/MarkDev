@@ -273,22 +273,41 @@ private struct TabChip: View {
     let onClose: () -> Void
 
     @State private var isHovering = false
+    @FocusState private var isFocused: Bool
 
     var body: some View {
         HStack(spacing: GlassTheme.Spacing.tight) {
-            Text(document.title)
-                .font(.caption)
-                .lineLimit(1)
+            Button(action: onSelect) {
+                HStack(spacing: GlassTheme.Spacing.tight) {
+                    Text(document.title)
+                        .font(.caption)
+                        .lineLimit(1)
 
-            if document.hasUnsavedChanges {
-                // A dot, not a close button that turns into a dot on hover:
-                // unsaved state should never be ambiguous.
-                Circle()
-                    .fill(Color.accentColor)
-                    .frame(width: 6, height: 6)
-                    .transition(.scale.combined(with: .opacity))
-                    .accessibilityLabel("Unsaved changes")
+                    if document.hasUnsavedChanges {
+                        // A dot, not a close button that turns into a dot on hover:
+                        // unsaved state should never be ambiguous.
+                        Circle()
+                            .fill(Color.accentColor)
+                            .frame(width: 6, height: 6)
+                            .transition(.scale.combined(with: .opacity))
+                            .accessibilityLabel("Unsaved changes")
+                    }
+                }
+                .padding(.leading, GlassTheme.Spacing.snug)
+                .padding(.trailing, showClose ? 0 : GlassTheme.Spacing.snug)
+                .padding(.vertical, 5)
+                .contentShape(.capsule)
             }
+            .buttonStyle(.plain)
+            .focused($isFocused)
+            .focusEffectDisabled()
+            // One accessible element: activation selects, the named action closes
+            // — which is how a keyboard or screen-reader reader reaches a
+            // background tab's close that the pointer-only ✕ used to hide.
+            .accessibilityLabel("\(document.title), tab \(position) of \(tabCount)")
+            .accessibilityHint(isCurrent ? "Current tab" : "Activates this tab")
+            .accessibilityAddTraits(isCurrent ? [.isSelected] : [])
+            .accessibilityAction(named: "Close Tab") { onClose() }
 
             if showClose {
                 Button(action: onClose) {
@@ -303,21 +322,27 @@ private struct TabChip: View {
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(.secondary)
+                .padding(.trailing, GlassTheme.Spacing.tight)
                 // Faded rather than absent when idle: an absent control is
                 // absent from the accessibility tree too, which left every
                 // background tab unclosable by anything but the pointer.
-                .opacity(isHovering || isCurrent ? 1 : 0)
+                .opacity(isHovering || isCurrent || isFocused ? 1 : 0)
                 .transition(.scale.combined(with: .opacity))
                 .accessibilityLabel("Close \(document.title)")
+                .accessibilityHidden(true)
             }
         }
-        .padding(.horizontal, GlassTheme.Spacing.snug)
-        .padding(.vertical, 5)
         .glassChromeSurface(
             in: Capsule(),
             tint: isCurrent ? .accentColor.opacity(0.28) : nil,
             interactive: isCurrent
         )
+        .overlay {
+            if isFocused {
+                Capsule()
+                    .strokeBorder(Color.accentColor, lineWidth: 2)
+            }
+        }
         .foregroundStyle(isCurrent ? Color.primary : Color.secondary)
         // Selecting a tab must work anywhere on the chip, including the gap
         // beside a short title, not only on the glyphs the tap lands on.
@@ -326,7 +351,6 @@ private struct TabChip: View {
         // which one the pointer is actually on before it is clicked.
         .scaleEffect(isHovering && !isCurrent ? 1.04 : 1)
         .onHover { isHovering = $0 }
-        .onTapGesture(perform: onSelect)
         .animation(
             GlassTheme.motion(GlassTheme.quickSpring, reduceMotion: reduceMotion),
             value: isHovering)
@@ -335,17 +359,12 @@ private struct TabChip: View {
             value: isCurrent)
         .animation(
             GlassTheme.motion(GlassTheme.quickSpring, reduceMotion: reduceMotion),
+            value: isFocused)
+        .animation(
+            GlassTheme.motion(GlassTheme.quickSpring, reduceMotion: reduceMotion),
             value: document.hasUnsavedChanges)
         .contextMenu { tabMenu }
         .modifier(MiddleClickCatcher(action: onClose))
-        // One accessible element: activation selects, the named action closes
-        // — which is how a keyboard or screen-reader reader reaches a
-        // background tab's close that the pointer-only ✕ used to hide.
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(document.title), tab \(position) of \(tabCount)")
-        .accessibilityHint(isCurrent ? "Current tab" : "Activates this tab")
-        .accessibilityAddTraits(isCurrent ? [.isButton, .isSelected] : [.isButton])
-        .accessibilityAction(named: "Close Tab") { onClose() }
     }
 
     @ViewBuilder

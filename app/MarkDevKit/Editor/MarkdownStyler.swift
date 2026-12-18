@@ -325,7 +325,8 @@ public enum MarkdownStyler {
         hidden: HiddenRanges,
         to storage: NSTextStorage,
         theme: EditorTheme = .standard,
-        scope: NSRange? = nil
+        scope: NSRange? = nil,
+        zoomFactor: CGFloat = 1.0
     ) -> NSRange {
         let empty = NSRange(location: 0, length: 0)
         let full = NSRange(location: 0, length: storage.length)
@@ -346,7 +347,7 @@ public enum MarkdownStyler {
         applyBase(to: storage, range: target, theme: theme)
         applyBlocks(
             document.blocks, document: document, to: storage, limit: full, scope: target,
-            theme: theme)
+            theme: theme, zoomFactor: zoomFactor)
         applyBlockSpacing(document.blocks, to: storage, limit: full, scope: target, theme: theme)
         applySpans(document.spans, to: storage, limit: full, scope: target, theme: theme)
         applyLinkTargets(document, to: storage, limit: full, scope: target)
@@ -428,7 +429,8 @@ public enum MarkdownStyler {
         to storage: NSTextStorage,
         limit: NSRange,
         scope: NSRange,
-        theme: EditorTheme
+        theme: EditorTheme,
+        zoomFactor: CGFloat = 1.0
     ) {
         // Built once, then searched per list item. Re-filtering or scanning
         // all blocks in that inner loop is quadratic for list-heavy notes.
@@ -523,7 +525,7 @@ public enum MarkdownStyler {
                 let own = ownText(of: block, among: listBlocks, limit: limit)
                 let marker = document.taskMarker(overlapping: own)
                 if marker != nil {
-                    indent += MarkdownLayoutFragment.Metrics.checkboxGutter
+                    indent += MarkdownLayoutFragment.Metrics.checkboxGutter(scale: zoomFactor)
                 }
                 paragraph.firstLineHeadIndent = indent
                 paragraph.headIndent = indent
