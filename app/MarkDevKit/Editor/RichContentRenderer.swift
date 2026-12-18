@@ -74,6 +74,8 @@ public struct RenderContext: Equatable {
     /// The column the content has to fit, in points.
     public let width: CGFloat
     public let dark: Bool
+    /// Whether macOS Increase Contrast is active for the rendering view.
+    public let highContrast: Bool
     /// Point size a display formula is typeset at.
     public let mathFontSize: CGFloat
     /// Ink a formula is typeset in.
@@ -84,12 +86,14 @@ public struct RenderContext: Equatable {
     public init(
         width: CGFloat,
         dark: Bool,
+        highContrast: Bool = false,
         mathFontSize: CGFloat,
         textColor: NSColor,
         scale: CGFloat = 2.0
     ) {
         self.width = width
         self.dark = dark
+        self.highContrast = highContrast
         self.mathFontSize = mathFontSize
         self.textColor = textColor
         self.scale = scale
@@ -174,6 +178,7 @@ public final class RichContentRenderer {
         let source: String
         let scale: ScalarKey
         let dark: Bool
+        var highContrast = false
         /// Descriptor-derived authority for a file-backed entry. Non-file
         /// renders and request-only failures leave this nil.
         var fileGeneration: BoundedRegularFileGeneration? = nil
@@ -463,6 +468,7 @@ public final class RichContentRenderer {
             return diagram(
                 request.block.source, maxWidth: request.context.width,
                 dark: request.context.dark,
+                highContrast: request.context.highContrast,
                 scale: request.context.scale)
         case .image:
             return image(
@@ -478,7 +484,8 @@ public final class RichContentRenderer {
             return noteEmbed(
                 request.block.source, title: title, relativeTo: request.directory,
                 maxWidth: request.context.width, textColor: request.context.textColor,
-                dark: request.context.dark)
+                dark: request.context.dark,
+                highContrast: request.context.highContrast)
         }
     }
 
@@ -496,7 +503,7 @@ public final class RichContentRenderer {
     /// in full; the editor shows an excerpt, and the card opens large.
     public func noteEmbed(
         _ target: String, title: String, relativeTo base: URL?, maxWidth: CGFloat,
-        textColor: NSColor, dark: Bool
+        textColor: NSColor, dark: Bool, highContrast: Bool = false
     ) -> Result<RenderedContent, RenderFailure> {
         let parts = target.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
         let page = parts.first.map(String.init) ?? target
@@ -518,7 +525,7 @@ public final class RichContentRenderer {
         }
         let modified = attributes[.modificationDate] as? Date ?? .distantPast
         let width = max(160, min(maxWidth, 760)).rounded()
-        let cacheKey = [url.path, anchor ?? "", title, "\(width)", "\(dark)"]
+        let cacheKey = [url.path, anchor ?? "", title, "\(width)", "\(dark)", "\(highContrast)"]
             .joined(separator: "\u{1F}")
         if let cached = noteEmbedCache[cacheKey], cached.modified == modified {
             return .success(cached.content)
@@ -531,7 +538,8 @@ public final class RichContentRenderer {
         let excerpt = Self.noteExcerpt(text, anchor: anchor)
         guard
             let content = Self.drawNoteCard(
-                title: title, body: excerpt, width: width, textColor: textColor)
+                title: title, body: excerpt, width: width,
+                dark: dark, highContrast: highContrast)
         else {
             return .failure(RenderFailure(reason: "\(page) could not be drawn"))
         }
@@ -653,8 +661,15 @@ public final class RichContentRenderer {
 
     /// Draws an embed card at twice its point size, so the text stays sharp.
     private static func drawNoteCard(
-        title: String, body: String, width: CGFloat, textColor: NSColor
+        title: String, body: String, width: CGFloat, dark: Bool, highContrast: Bool
     ) -> RenderedContent? {
+        let appearance = SemanticPalette.Appearance(dark: dark, highContrast: highContrast)
+        let backgroundColor = SemanticPalette.Tokens.noteCardBackground.color(for: appearance)
+        let borderColor = SemanticPalette.Tokens.noteCardBorder.color(for: appearance)
+        let accentBarColor = SemanticPalette.Tokens.noteCardAccentBar.color(for: appearance)
+        let headingColor = SemanticPalette.Tokens.noteCardHeading.color(for: appearance)
+        let bodyColor = SemanticPalette.Tokens.noteCardBody.color(for: appearance)
+
         let padding: CGFloat = 12
         let bar: CGFloat = 3
         let paragraph = NSMutableParagraphStyle()
@@ -663,13 +678,13 @@ public final class RichContentRenderer {
             string: "↪ " + title,
             attributes: [
                 .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
-                .foregroundColor: textColor.withAlphaComponent(0.7),
+                .foregroundColor: headingColor,
             ])
         let text = NSAttributedString(
             string: body.isEmpty ? "Nothing to show." : body,
             attributes: [
                 .font: NSFont.systemFont(ofSize: 12.5),
-                .foregroundColor: textColor,
+                .foregroundColor: bodyColor,
                 .paragraphStyle: paragraph,
             ])
         let inner = max(width - padding * 2 - bar, 40)
@@ -683,9 +698,13 @@ public final class RichContentRenderer {
                     .height), 420)
         let size = CGSize(width: width, height: padding * 2 + headingHeight + 6 + textHeight)
         let image = NSImage(size: size, flipped: true) { rect in
-            textColor.withAlphaComponent(0.05).setFill()
-            NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6).fill()
-            textColor.withAlphaComponent(0.25).setFill()
+            let cardPath = NSBezierPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), xRadius: 6, yRadius: 6)
+            backgroundColor.setFill()
+            cardPath.fill()
+            borderColor.setStroke()
+            cardPath.lineWidth = 1
+            cardPath.stroke()
+            accentBarColor.setFill()
             NSRect(x: 0, y: 0, width: bar, height: rect.height).fill()
             heading.draw(
                 with: NSRect(x: bar + padding, y: padding, width: inner, height: headingHeight),
@@ -765,7 +784,8 @@ public final class RichContentRenderer {
             else { return nil }
             return key(
                 forDiagram: request.block.source, maxWidth: request.context.width,
-                dark: request.context.dark, scale: request.context.scale)
+                dark: request.context.dark, highContrast: request.context.highContrast,
+                scale: request.context.scale)
         case .image:
             let requested = Self.sanitised(Self.requestedWidth(for: request))
             return key(
@@ -819,10 +839,11 @@ public final class RichContentRenderer {
     }
 
     private func key(
-        forDiagram source: String, maxWidth: CGFloat, dark: Bool, scale: CGFloat
+        forDiagram source: String, maxWidth: CGFloat, dark: Bool, highContrast: Bool, scale: CGFloat
     ) -> Key {
         Key(
             kind: "mermaid", source: source, scale: Self.scalarKey(maxWidth), dark: dark,
+            highContrast: highContrast,
             raster: Self.scalarKey(Self.canonicalRasterScale(scale)),
             backingScale: Self.scalarKey(Self.canonicalRasterScale(scale)))
     }
@@ -1245,14 +1266,19 @@ public final class RichContentRenderer {
         _ source: String,
         maxWidth: CGFloat,
         dark: Bool,
+        highContrast: Bool = false,
         scale: CGFloat = RichContentRenderer.rasterScale
     ) -> Result<RenderedContent, RenderFailure> {
-        switch preparedDiagram(source, maxWidth: maxWidth, dark: dark, scale: scale) {
+        switch preparedDiagram(
+            source, maxWidth: maxWidth, dark: dark, highContrast: highContrast, scale: scale)
+        {
         case .ready(let result):
             return result
         case .raster(let key):
             return storeProduced(
-                Self.produceDiagram(source, maxWidth: maxWidth, dark: dark, scale: scale).result,
+                Self.produceDiagram(
+                    source, maxWidth: maxWidth, dark: dark, highContrast: highContrast, scale: scale
+                ).result,
                 for: key)
         }
     }
@@ -1263,13 +1289,16 @@ public final class RichContentRenderer {
         _ source: String,
         maxWidth: CGFloat,
         dark: Bool,
+        highContrast: Bool,
         scale: CGFloat
     ) -> PreparedDiagram {
         guard Self.sourceFits(source, byteLimit: Self.maxDiagramBytes) else {
             return .ready(.failure(
                 RenderFailure(reason: "Diagram too long (limit 64.0 KB)")))
         }
-        let key = key(forDiagram: source, maxWidth: maxWidth, dark: dark, scale: scale)
+        let key = key(
+            forDiagram: source, maxWidth: maxWidth, dark: dark, highContrast: highContrast,
+            scale: scale)
         if let cached = cache[key] { return .ready(.success(cached)) }
         if let failed = failures[key] { return .ready(.failure(failed)) }
         guard Self.isDrawable(maxWidth) else {
@@ -1302,13 +1331,14 @@ public final class RichContentRenderer {
         _ source: String,
         maxWidth: CGFloat,
         dark: Bool,
+        highContrast: Bool,
         scale: CGFloat
     ) -> TimedRaster {
         let clock = ContinuousClock()
         let started = clock.now
         let result: Result<RenderedContent, RenderFailure>
 
-        switch RustMermaidRenderer.render(source, dark: dark) {
+        switch RustMermaidRenderer.render(source, dark: dark, highContrast: highContrast) {
         case .svg(let svgData):
             if let rendered = rasteriseMermaidSVG(svgData, maxWidth: maxWidth, scale: scale) {
                 result = .success(rendered)
@@ -1433,8 +1463,11 @@ public final class RichContentRenderer {
         let source = request.block.source
         let maxWidth = request.context.width
         let dark = request.context.dark
+        let highContrast = request.context.highContrast
         let scale = request.context.scale
-        switch preparedDiagram(source, maxWidth: maxWidth, dark: dark, scale: scale) {
+        switch preparedDiagram(
+            source, maxWidth: maxWidth, dark: dark, highContrast: highContrast, scale: scale)
+        {
         case .ready(let result):
             return .immediate(result)
         case .raster(let key):
@@ -1443,7 +1476,9 @@ public final class RichContentRenderer {
                     width: min(max(maxWidth, 1), Self.maxDrawnLength),
                     height: Self.pendingDiagramHeight))
             let ticket = enqueue(key: key, placeholder: placeholder) {
-                Self.produceDiagram(source, maxWidth: maxWidth, dark: dark, scale: scale)
+                Self.produceDiagram(
+                    source, maxWidth: maxWidth, dark: dark, highContrast: highContrast, scale: scale
+                )
             } adopt: { produced in
                 self.storeProduced(produced.result, for: key)
             }

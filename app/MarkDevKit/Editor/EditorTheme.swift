@@ -52,23 +52,16 @@ public struct EditorTheme {
         paragraphSpacing: 12,
         contentWidth: 720,
         insets: NSSize(width: 32, height: 28),
-        textColor: .labelColor,
-        secondaryColor: .secondaryLabelColor,
+        textColor: SemanticPalette.text,
+        secondaryColor: SemanticPalette.secondary,
         accentColor: .controlAccentColor,
-        codeColor: .systemPink,
-        // Not derived from `quaternaryLabelColor`: that colour is already
-        // heavily transparent, so tinting it again lands around 2% ink — a
-        // panel too faint to read as a surface at all, which is most of why
-        // code blocks looked like plain indented text.
-        codeBackground: EditorTheme.adaptive(
-            "codeSurface",
-            light: NSColor(white: 0, alpha: 0.045),
-            dark: NSColor(white: 1, alpha: 0.075)),
-        linkColor: .linkColor,
-        tagColor: .systemTeal,
-        highlightBackground: NSColor.systemYellow.withAlphaComponent(0.28),
-        quoteColor: .secondaryLabelColor,
-        markerColor: .tertiaryLabelColor
+        codeColor: SemanticPalette.code,
+        codeBackground: SemanticPalette.codeBackground,
+        linkColor: SemanticPalette.link,
+        tagColor: SemanticPalette.tag,
+        highlightBackground: SemanticPalette.highlightBackground,
+        quoteColor: SemanticPalette.quote,
+        markerColor: SemanticPalette.marker
     )
 
     public static let serif = EditorTheme(
@@ -79,19 +72,16 @@ public struct EditorTheme {
         paragraphSpacing: 14,
         contentWidth: 720,
         insets: NSSize(width: 32, height: 28),
-        textColor: .labelColor,
-        secondaryColor: .secondaryLabelColor,
+        textColor: SemanticPalette.text,
+        secondaryColor: SemanticPalette.secondary,
         accentColor: .controlAccentColor,
-        codeColor: .systemPink,
-        codeBackground: EditorTheme.adaptive(
-            "codeSurface",
-            light: NSColor(white: 0, alpha: 0.045),
-            dark: NSColor(white: 1, alpha: 0.075)),
-        linkColor: .linkColor,
-        tagColor: .systemTeal,
-        highlightBackground: NSColor.systemYellow.withAlphaComponent(0.28),
-        quoteColor: .secondaryLabelColor,
-        markerColor: .tertiaryLabelColor
+        codeColor: SemanticPalette.code,
+        codeBackground: SemanticPalette.codeBackground,
+        linkColor: SemanticPalette.link,
+        tagColor: SemanticPalette.tag,
+        highlightBackground: SemanticPalette.highlightBackground,
+        quoteColor: SemanticPalette.quote,
+        markerColor: SemanticPalette.marker
     )
 
     public static let mono = EditorTheme(
@@ -102,19 +92,16 @@ public struct EditorTheme {
         paragraphSpacing: 10,
         contentWidth: 780,
         insets: NSSize(width: 32, height: 28),
-        textColor: .labelColor,
-        secondaryColor: .secondaryLabelColor,
+        textColor: SemanticPalette.text,
+        secondaryColor: SemanticPalette.secondary,
         accentColor: .controlAccentColor,
-        codeColor: .systemPink,
-        codeBackground: EditorTheme.adaptive(
-            "codeSurface",
-            light: NSColor(white: 0, alpha: 0.045),
-            dark: NSColor(white: 1, alpha: 0.075)),
-        linkColor: .linkColor,
-        tagColor: .systemTeal,
-        highlightBackground: NSColor.systemYellow.withAlphaComponent(0.28),
-        quoteColor: .secondaryLabelColor,
-        markerColor: .tertiaryLabelColor
+        codeColor: SemanticPalette.code,
+        codeBackground: SemanticPalette.codeBackground,
+        linkColor: SemanticPalette.link,
+        tagColor: SemanticPalette.tag,
+        highlightBackground: SemanticPalette.highlightBackground,
+        quoteColor: SemanticPalette.quote,
+        markerColor: SemanticPalette.marker
     )
 
     public init(
@@ -232,43 +219,23 @@ public struct EditorTheme {
     /// Hairline around a code panel, so it reads as a card rather than a
     /// stretch of tinted paragraph.
     public var codeBorder: NSColor {
-        Self.adaptive(
-            "codeBorder",
-            light: NSColor(white: 0, alpha: 0.11),
-            dark: NSColor(white: 1, alpha: 0.14),
-            highContrastLight: NSColor(white: 0, alpha: 0.45),
-            highContrastDark: NSColor(white: 1, alpha: 0.50))
+        SemanticPalette.codeBorder
     }
 
     /// Fill behind a table's header row.
     public var tableHeaderBackground: NSColor {
-        Self.adaptive(
-            "tableHeader",
-            light: NSColor(white: 0, alpha: 0.065),
-            dark: NSColor(white: 1, alpha: 0.10),
-            highContrastLight: NSColor(white: 0, alpha: 0.22),
-            highContrastDark: NSColor(white: 1, alpha: 0.28))
+        SemanticPalette.tableHeaderBackground
     }
 
     /// Fill behind alternate body rows. Faint on purpose: banding should help
     /// the eye track across a wide row, not draw attention to itself.
     public var tableStripeBackground: NSColor {
-        Self.adaptive(
-            "tableStripe",
-            light: NSColor(white: 0, alpha: 0.028),
-            dark: NSColor(white: 1, alpha: 0.05),
-            highContrastLight: NSColor(white: 0, alpha: 0.12),
-            highContrastDark: NSColor(white: 1, alpha: 0.16))
+        SemanticPalette.tableStripeBackground
     }
 
     /// The grid's own lines.
     public var tableBorder: NSColor {
-        Self.adaptive(
-            "tableBorder",
-            light: NSColor(white: 0, alpha: 0.14),
-            dark: NSColor(white: 1, alpha: 0.17),
-            highContrastLight: NSColor(white: 0, alpha: 0.48),
-            highContrastDark: NSColor(white: 1, alpha: 0.55))
+        SemanticPalette.tableBorder
     }
 
     /// Fill behind a block's copy or zoom chip.
@@ -278,38 +245,51 @@ public struct EditorTheme {
     /// picture happens to be, and a 6% tint over a photograph is a control
     /// nobody can find.
     public var controlBackground: NSColor {
-        Self.adaptive(
-            "controlChip",
-            light: NSColor(white: 1, alpha: 0.86),
-            dark: NSColor(white: 0.24, alpha: 0.9))
+        SemanticPalette.controlBackground
     }
 
     /// The same chip under the pointer.
     public var controlHighlight: NSColor {
-        Self.adaptive(
-            "controlChipHover",
-            light: NSColor(white: 1, alpha: 1),
-            dark: NSColor(white: 0.34, alpha: 1))
+        SemanticPalette.controlHighlight
     }
 
     /// Hairline around a chip, so it keeps an edge on a background that
     /// happens to match its fill.
     public var controlBorder: NSColor {
-        Self.adaptive(
-            "controlChipBorder",
-            light: NSColor(white: 0, alpha: 0.17),
-            dark: NSColor(white: 1, alpha: 0.22))
+        SemanticPalette.controlBorder
+    }
+
+    /// Stroke colour for thematic breaks (`---`), meeting WCAG 2.2 SC 1.4.11.
+    public var ruleColor: NSColor {
+        SemanticPalette.rule
+    }
+
+    /// Stroke colour for unticked task checkboxes.
+    public var checkboxUncheckedBorder: NSColor {
+        SemanticPalette.checkboxUncheckedBorder
+    }
+
+    /// Fill behind an HTML flow remote-image badge chip.
+    public var htmlBadgeFill: NSColor {
+        SemanticPalette.htmlBadgeFill
     }
 
     /// Fill behind a `#tag` pill.
     public var tagBackground: NSColor {
-        tagColor.withAlphaComponent(0.16)
+        SemanticPalette.tagBackground
     }
 
-    /// The tick inside a checked checkbox. Always the light value, because it
-    /// sits on the accent colour rather than on the page.
+    /// The tick inside a checked checkbox. Adapts to the resolved luminance of
+    /// `accentColor` (keeping user-configured macOS accent hues dynamic while
+    /// preserving legibility on bright accents such as Yellow).
     public var checkmarkColor: NSColor {
-        .white
+        Self.checkmarkColor(for: accentColor)
+    }
+
+    /// Returns a dynamic checkmark ink that selects light or dark ink from the
+    /// manifest based on the resolved WCAG relative luminance of `accent`.
+    public nonisolated static func checkmarkColor(for accent: NSColor) -> NSColor {
+        SemanticPalette.checkmarkColor(for: accent)
     }
 
     /// Point size that collapses a syntax marker to visually nothing.
