@@ -812,6 +812,7 @@ fn assemble_site_page(
     out.push_str("</style>\n</head>\n<body class=\"markdev-site\" data-site-root=\"");
     out.push_str(&escape_html_text(&root_prefix));
     out.push_str("\">\n");
+    out.push_str("<a class=\"site-skip-link\" href=\"#main-content\">Skip to main content</a>\n");
 
     if options.navigation || options.search {
         out.push_str("<header class=\"site-header\">\n<a class=\"site-brand\" href=\"");
@@ -822,8 +823,9 @@ fn assemble_site_page(
         if options.search {
             out.push_str(
                 "<div class=\"site-search\">\n\
-<input id=\"markdev-search-input\" type=\"search\" placeholder=\"Search vault…\" aria-label=\"Search vault\" autocomplete=\"off\">\n\
-<div id=\"markdev-search-results\" class=\"site-search-results\" role=\"region\" aria-label=\"Search results\" hidden></div>\n\
+<input id=\"markdev-search-input\" type=\"search\" placeholder=\"Search vault…\" aria-label=\"Search vault\" autocomplete=\"off\" role=\"combobox\" aria-autocomplete=\"list\" aria-controls=\"markdev-search-results\" aria-expanded=\"false\" aria-activedescendant=\"\">\n\
+<div id=\"markdev-search-status\" class=\"sr-only\" role=\"status\" aria-live=\"polite\" aria-atomic=\"true\"></div>\n\
+<div id=\"markdev-search-results\" class=\"site-search-results\" role=\"listbox\" aria-label=\"Search results\" hidden></div>\n\
 </div>\n",
             );
         }
@@ -847,7 +849,7 @@ fn assemble_site_page(
         out.push_str("</nav>\n");
     }
 
-    out.push_str("<main class=\"site-main\">\n<article class=\"site-article\">\n");
+    out.push_str("<main id=\"main-content\" class=\"site-main\" tabindex=\"-1\">\n<article class=\"site-article\">\n");
     out.push_str(body_html);
     out.push_str("</article>\n");
 
@@ -876,7 +878,7 @@ fn assemble_site_page(
     }
 
     out.push_str("</body>\n</html>\n");
-    out
+    crate::a11y::normalize_html_bounded(&out, crate::MAX_OUTPUT_BYTES).unwrap_or(out)
 }
 
 fn build_nav_tree(notes: &[RenderedNote]) -> NavFolder {
@@ -1410,15 +1412,20 @@ fn escape_markdown(text: &str) -> String {
 }
 
 const SITE_CHROME_CSS: &str = r#"body.markdev-site { max-width: none; margin: 0; padding: 0; min-height: 100vh; display: flex; flex-direction: column; }
+.site-skip-link { position: absolute; left: -9999px; top: auto; width: 1px; height: 1px; overflow: hidden; }
+.site-skip-link:focus, .site-skip-link:focus-visible { position: fixed; left: 1rem; top: .75rem; width: auto; height: auto; overflow: visible; z-index: 100; padding: .5rem .9rem; border-radius: 7px; background: var(--bg); color: var(--link); border: 2px solid var(--link); font-weight: 600; text-decoration: none; box-shadow: 0 4px 16px rgba(0, 0, 0, .18); outline: 2px solid var(--link); outline-offset: 2px; }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 .site-header { position: sticky; top: 0; z-index: 20; display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: .7rem 1.25rem; background: var(--bg); border-bottom: 1px solid var(--border); }
 .site-brand { font-weight: 650; font-size: 1rem; color: var(--text); text-decoration: none; white-space: nowrap; }
 .site-brand:hover { color: var(--link); }
+.site-brand:focus-visible, .site-nav-link:focus-visible, .site-nav-folder > summary:focus-visible, .site-search input:focus-visible, .site-search-item:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
 .site-search { position: relative; width: min(280px, 50vw); }
 .site-search input { width: 100%; padding: .38rem .7rem; border: 1px solid var(--border); border-radius: 7px; background: var(--subtle); color: var(--text); font: inherit; font-size: .88rem; }
 .site-search input:focus { outline: 2px solid var(--link); outline-offset: -1px; background: var(--bg); }
 .site-search-results { position: absolute; top: calc(100% + 6px); right: 0; width: min(380px, 85vw); max-height: 60vh; overflow-y: auto; background: var(--bg); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 12px 32px rgba(0, 0, 0, .14); padding: .35rem; z-index: 30; }
 .site-search-item { display: block; padding: .5rem .65rem; border-radius: 7px; color: var(--text); text-decoration: none; }
-.site-search-item:hover, .site-search-item:focus { background: var(--subtle); text-decoration: none; }
+.site-search-item:hover, .site-search-item:focus, .site-search-item[aria-selected="true"] { background: var(--subtle); text-decoration: none; }
+.site-search-item[aria-selected="true"] { outline: 2px solid var(--link); outline-offset: -2px; }
 .site-search-item-title { font-weight: 600; font-size: .9rem; color: var(--link); }
 .site-search-item-meta { font-size: .75rem; color: var(--muted); }
 .site-search-item-excerpt { font-size: .8rem; color: var(--muted); margin-top: .15rem; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
@@ -1432,6 +1439,7 @@ const SITE_CHROME_CSS: &str = r#"body.markdev-site { max-width: none; margin: 0;
 .site-nav-folder > summary { cursor: pointer; padding: .25rem .4rem; font-weight: 600; color: var(--muted); font-size: .82rem; letter-spacing: .01em; user-select: none; }
 .site-nav-children { padding-left: .75rem; border-left: 1px solid var(--border); margin-left: .5rem; }
 .site-main { flex: 1; min-width: 0; padding: 2.25rem 2.5rem 4rem; }
+.site-main:focus { outline: none; }
 .site-article { max-width: 780px; margin: 0 auto; }
 .site-article > :first-child { margin-top: 0; }
 .site-backlinks { max-width: 780px; margin: 2.5rem auto 0; padding-top: 1rem; border-top: 1px solid var(--border); }
@@ -1444,8 +1452,11 @@ const SITE_CHROME_CSS: &str = r#"body.markdev-site { max-width: none; margin: 0;
   .site-nav { width: 100%; border-right: 0; border-bottom: 1px solid var(--border); max-height: 35vh; }
   .site-main { padding: 1.5rem 1.1rem 3rem; }
 }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; animation: none !important; scroll-behavior: auto !important; }
+}
 @media print {
-  .site-header, .site-nav, .site-search { display: none !important; }
+  .site-skip-link, .site-header, .site-nav, .site-search { display: none !important; }
   .site-main { padding: 0; }
   .site-article, .site-backlinks { max-width: none; }
 }
@@ -1454,10 +1465,46 @@ const SITE_CHROME_CSS: &str = r#"body.markdev-site { max-width: none; margin: 0;
 const SITE_SEARCH_JS: &str = r#"(function () {
   var input = document.getElementById("markdev-search-input");
   var panel = document.getElementById("markdev-search-results");
+  var status = document.getElementById("markdev-search-status");
   if (!input || !panel) return;
   var root = document.body.getAttribute("data-site-root") || "";
   var index = Array.isArray(window.__MARKDEV_SEARCH_INDEX__) ? window.__MARKDEV_SEARCH_INDEX__ : null;
   var loading = false;
+  var options = [];
+  var activeIndex = -1;
+
+  function announce(message) {
+    if (status) {
+      status.textContent = message;
+    }
+  }
+
+  function setActive(nextIndex) {
+    for (var i = 0; i < options.length; i++) {
+      options[i].setAttribute("aria-selected", "false");
+    }
+    if (nextIndex >= 0 && nextIndex < options.length) {
+      activeIndex = nextIndex;
+      var activeEl = options[activeIndex];
+      activeEl.setAttribute("aria-selected", "true");
+      input.setAttribute("aria-activedescendant", activeEl.id);
+      if (typeof activeEl.scrollIntoView === "function") {
+        activeEl.scrollIntoView({ block: "nearest" });
+      }
+    } else {
+      activeIndex = -1;
+      input.setAttribute("aria-activedescendant", "");
+    }
+  }
+
+  function closePanel(clearStatus) {
+    panel.hidden = true;
+    input.setAttribute("aria-expanded", "false");
+    setActive(-1);
+    if (clearStatus) {
+      announce("");
+    }
+  }
 
   function ensureIndex(cb) {
     if (index) { cb(index); return; }
@@ -1486,8 +1533,10 @@ const SITE_SEARCH_JS: &str = r#"(function () {
 
   function renderResults(query, items) {
     while (panel.firstChild) panel.removeChild(panel.firstChild);
+    options = [];
+    setActive(-1);
     var trimmed = query.trim();
-    if (!trimmed) { panel.hidden = true; return; }
+    if (!trimmed) { closePanel(true); return; }
     var terms = trimmed.toLowerCase().split(/\s+/).filter(Boolean);
     var scored = [];
     for (var i = 0; i < items.length; i++) {
@@ -1501,13 +1550,18 @@ const SITE_SEARCH_JS: &str = r#"(function () {
       empty.textContent = "No matching notes";
       panel.appendChild(empty);
       panel.hidden = false;
+      input.setAttribute("aria-expanded", "true");
+      announce("No matching notes");
       return;
     }
     var limit = Math.min(scored.length, 12);
     for (var j = 0; j < limit; j++) {
       var e = scored[j].entry;
       var a = document.createElement("a");
+      a.id = "markdev-search-option-" + j;
       a.className = "site-search-item";
+      a.setAttribute("role", "option");
+      a.setAttribute("aria-selected", "false");
       a.setAttribute("href", root + e.path);
       var tEl = document.createElement("div");
       tEl.className = "site-search-item-title";
@@ -1526,25 +1580,52 @@ const SITE_SEARCH_JS: &str = r#"(function () {
         a.appendChild(exEl);
       }
       panel.appendChild(a);
+      options.push(a);
     }
     panel.hidden = false;
+    input.setAttribute("aria-expanded", "true");
+    if (scored.length === 1) {
+      announce("1 matching note");
+    } else if (scored.length > limit) {
+      announce("Showing " + limit + " of " + scored.length + " matching notes");
+    } else {
+      announce(scored.length + " matching notes");
+    }
   }
 
   input.addEventListener("input", function () {
     var q = input.value;
-    if (!q.trim()) { panel.hidden = true; return; }
+    if (!q.trim()) { closePanel(true); return; }
     ensureIndex(function (items) { renderResults(q, items); });
   });
 
   document.addEventListener("click", function (ev) {
     if (!panel.contains(ev.target) && ev.target !== input) {
-      panel.hidden = true;
+      closePanel(false);
     }
   });
 
   input.addEventListener("keydown", function (ev) {
-    if (ev.key === "Escape") {
-      panel.hidden = true;
+    if (ev.key === "ArrowDown") {
+      if (!panel.hidden && options.length > 0) {
+        ev.preventDefault();
+        setActive((activeIndex + 1) % options.length);
+      }
+    } else if (ev.key === "ArrowUp") {
+      if (!panel.hidden && options.length > 0) {
+        ev.preventDefault();
+        setActive(activeIndex <= 0 ? options.length - 1 : activeIndex - 1);
+      }
+    } else if (ev.key === "Enter") {
+      if (!panel.hidden && activeIndex >= 0 && activeIndex < options.length) {
+        ev.preventDefault();
+        options[activeIndex].click();
+      }
+    } else if (ev.key === "Escape") {
+      if (!panel.hidden) {
+        ev.preventDefault();
+      }
+      closePanel(true);
       input.blur();
     }
   });
