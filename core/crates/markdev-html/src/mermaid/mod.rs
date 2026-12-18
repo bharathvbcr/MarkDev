@@ -104,15 +104,15 @@ pub fn render_mermaid_block(source: &str) -> String {
     let escaped_source = svg::escape_xml(source.trim_end_matches('\n'));
     match render_mermaid_svg(source) {
         Err(MermaidError::UnsupportedDiagram(_)) => {
-            format!("<pre><code class=\"language-mermaid\">{escaped_source}</code></pre>\n")
+            format!("<pre tabindex=\"0\"><code class=\"language-mermaid\">{escaped_source}</code></pre>\n")
         }
         Ok((kind, sanitized_svg)) => {
             format!(
                 "<figure class=\"mermaid-diagram\" data-mermaid-kind=\"{}\">\n\
-                 <div class=\"mermaid-canvas\">{sanitized_svg}</div>\n\
+                 <div class=\"mermaid-canvas\" tabindex=\"0\">{sanitized_svg}</div>\n\
                  <details class=\"mermaid-source\">\n\
                  <summary>View Mermaid source</summary>\n\
-                 <pre><code class=\"language-mermaid\">{escaped_source}</code></pre>\n\
+                 <pre tabindex=\"0\"><code class=\"language-mermaid\">{escaped_source}</code></pre>\n\
                  </details>\n\
                  </figure>\n",
                 kind.as_str()
@@ -123,7 +123,7 @@ pub fn render_mermaid_block(source: &str) -> String {
             format!(
                 "<div class=\"mermaid-fallback\" role=\"note\">\n\
                  <p class=\"mermaid-error\"><strong>Mermaid diagram could not be rendered:</strong> {reason}</p>\n\
-                 <pre><code class=\"language-mermaid\">{escaped_source}</code></pre>\n\
+                 <pre tabindex=\"0\"><code class=\"language-mermaid\">{escaped_source}</code></pre>\n\
                  </div>\n"
             )
         }
@@ -266,7 +266,7 @@ mod tests {
         ));
         let html = render_mermaid_block(click_src);
         assert!(html.contains("class=\"mermaid-fallback\""));
-        assert!(html.contains("<pre><code class=\"language-mermaid\">"));
+        assert!(html.contains("<pre tabindex=\"0\"><code class=\"language-mermaid\">"));
 
         let remote_theme =
             "%%{init: {'themeURL': 'https://evil.example/theme.css'}}%%\nflowchart TD\n  A --> B";
@@ -305,7 +305,7 @@ mod tests {
             assert!(!html.contains("mermaid-fallback"), "{src}: {html}");
             assert!(!html.contains("mermaid-error"), "{src}: {html}");
             assert!(
-                html.starts_with("<pre><code class=\"language-mermaid\">"),
+                html.starts_with("<pre tabindex=\"0\"><code class=\"language-mermaid\">"),
                 "{src}: {html}"
             );
         }
@@ -432,7 +432,7 @@ mod tests {
             assert!(html.contains("class=\"mermaid-fallback\""), "{bad}: {html}");
             assert!(html.contains("class=\"mermaid-error\""), "{bad}: {html}");
             assert!(
-                html.contains("<pre><code class=\"language-mermaid\">"),
+                html.contains("<pre tabindex=\"0\"><code class=\"language-mermaid\">"),
                 "{bad}: {html}"
             );
         }

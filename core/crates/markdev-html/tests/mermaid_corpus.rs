@@ -261,7 +261,7 @@ flowchart TD
             Err(MermaidError::UnsupportedDiagram(_))
         ));
         let html = render_mermaid_block(unsupported);
-        assert!(html.starts_with("<pre><code class=\"language-mermaid\">"));
+        assert!(html.starts_with("<pre tabindex=\"0\"><code class=\"language-mermaid\">"));
         assert!(!html.contains("mermaid-error"));
     }
 }
