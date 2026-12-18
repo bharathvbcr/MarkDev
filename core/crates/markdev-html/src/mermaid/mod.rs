@@ -6,10 +6,11 @@
 //! `<figure class="mermaid-diagram">` alongside a `<details class="mermaid-source">`
 //! disclosure holding the escaped Mermaid source.
 //!
-//! Parse errors, unsupported directives (such as remote themes or `click`
-//! JavaScript callbacks), budget overflows, or sanitizer rejections degrade
-//! cleanly to a styled fallback notice above the original
-//! `<pre><code class="language-mermaid">` block.
+//! Parse errors, budget overflows, or sanitizer rejections degrade cleanly
+//! to a styled fallback notice above the original
+//! `<pre><code class="language-mermaid">` block. Inert `click` lines and
+//! `%%{init:...}%%` directives are stripped during preprocessing so diagrams
+//! render as sanitized static SVG without active links or remote assets.
 
 pub mod class_diagram;
 pub mod er;
@@ -258,22 +259,33 @@ mod tests {
     }
 
     #[test]
-    fn rejects_click_callbacks_and_remote_theme_directives() {
+    fn strips_click_callbacks_and_remote_theme_directives_to_inert_svg() {
         let click_src = "flowchart TD\n  A --> B\n  click A \"javascript:alert(1)\"";
-        assert!(matches!(
-            render_mermaid_svg(click_src),
-            Err(MermaidError::UnsupportedDirective(_))
-        ));
+        let (kind, svg) =
+            render_mermaid_svg(click_src).expect("click line should be stripped cleanly");
+        assert_eq!(kind, DiagramKind::Flowchart);
+        let lower_svg = svg.to_ascii_lowercase();
+        assert!(svg.starts_with("<svg ") && svg.ends_with("</svg>"));
+        assert!(!lower_svg.contains("javascript:"));
+        assert!(!lower_svg.contains("<script"));
+        assert!(!lower_svg.contains("<a "));
+        assert!(!lower_svg.contains("onclick"));
         let html = render_mermaid_block(click_src);
-        assert!(html.contains("class=\"mermaid-fallback\""));
-        assert!(html.contains("<pre><code class=\"language-mermaid\">"));
+        assert!(html.contains("<figure class=\"mermaid-diagram\""));
+        assert!(!html.contains("class=\"mermaid-fallback\""));
 
         let remote_theme =
             "%%{init: {'themeURL': 'https://evil.example/theme.css'}}%%\nflowchart TD\n  A --> B";
-        assert!(matches!(
-            render_mermaid_svg(remote_theme),
-            Err(MermaidError::UnsupportedDirective(_))
-        ));
+        let (kind, svg) =
+            render_mermaid_svg(remote_theme).expect("remote theme directive should be stripped");
+        assert_eq!(kind, DiagramKind::Flowchart);
+        let lower_remote = svg
+            .to_ascii_lowercase()
+            .replace("xmlns=\"http://www.w3.org/2000/svg\"", "");
+        assert!(!lower_remote.contains("evil.example"));
+        assert!(!lower_remote.contains("http://"));
+        assert!(!lower_remote.contains("https://"));
+        assert!(!lower_remote.contains("themeurl"));
     }
 
     #[test]

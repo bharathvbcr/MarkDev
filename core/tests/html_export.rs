@@ -1010,8 +1010,9 @@ flowchart TD
     let html = render_document(md, "Fallback").expect("export should not fail");
     assert!(!html.to_ascii_lowercase().contains("<script>"));
     assert!(!html.to_ascii_lowercase().contains("foreignobject"));
-    assert_eq!(html.matches("class=\"mermaid-fallback\"").count(), 2);
-    assert_eq!(html.matches("<figure class=\"mermaid-diagram\"").count(), 1);
+    assert!(!html.to_ascii_lowercase().contains("href=\"javascript:"));
+    assert_eq!(html.matches("class=\"mermaid-fallback\"").count(), 1);
+    assert_eq!(html.matches("<figure class=\"mermaid-diagram\"").count(), 2);
     assert!(html.contains("<pre><code class=\"language-mermaid\">"));
 }
 

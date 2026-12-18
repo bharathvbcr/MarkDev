@@ -231,7 +231,7 @@ fn adversarial_and_security_inputs_are_inert_or_rejected() {
     assert!(svg.contains("&lt;script&gt;"));
     assert!(svg.contains("&lt;b onclick="));
 
-    // 2. Multiline malicious %%{init:...}%% directive must be rejected.
+    // 2. Multiline %%{init:...}%% directive with remote themeURL is stripped to inert SVG.
     let multiline_evil_init = "\
 %%{init: {
   'theme': 'base',
@@ -239,17 +239,26 @@ fn adversarial_and_security_inputs_are_inert_or_rejected() {
 }}%%
 flowchart TD
   A --> B";
-    assert!(matches!(
-        render_mermaid_svg(multiline_evil_init),
-        Err(MermaidError::UnsupportedDirective(_))
-    ));
+    let (kind, svg) =
+        render_mermaid_svg(multiline_evil_init).expect("multiline init directive should strip");
+    assert_eq!(kind, DiagramKind::Flowchart);
+    let lower_init = svg
+        .to_ascii_lowercase()
+        .replace("xmlns=\"http://www.w3.org/2000/svg\"", "");
+    assert!(!lower_init.contains("evil.example"));
+    assert!(!lower_init.contains("https://"));
+    assert!(!lower_init.contains("http://"));
+    assert!(!lower_init.contains("<script"));
 
-    // 3. Click callbacks must be rejected.
+    // 3. Click callbacks are stripped to inert SVG with no links or event handlers.
     let click_cb = "flowchart TD\n  A --> B\n  click A call evilFn()";
-    assert!(matches!(
-        render_mermaid_svg(click_cb),
-        Err(MermaidError::UnsupportedDirective(_))
-    ));
+    let (kind, svg) = render_mermaid_svg(click_cb).expect("click callback should strip");
+    assert_eq!(kind, DiagramKind::Flowchart);
+    let lower_click = svg.to_ascii_lowercase();
+    assert!(!lower_click.contains("evilfn"));
+    assert!(!lower_click.contains("onclick"));
+    assert!(!lower_click.contains("<a "));
+    assert!(!lower_click.contains("<script"));
 
     // 4. Unsupported diagram types stay plain escaped code blocks without error banner.
     for unsupported in [

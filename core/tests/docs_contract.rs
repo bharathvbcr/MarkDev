@@ -423,6 +423,44 @@ fn markdown_support_table_matches_mermaid_capability_ledger() {
 }
 
 #[test]
+fn website_mermaid_feature_matches_mermaid_capability_ledger() {
+    let ledger: MermaidContract =
+        serde_json::from_str(&read("contracts/conformance/mermaid_capabilities.json"))
+            .expect("parse contracts/conformance/mermaid_capabilities.json");
+    let html: Vec<String> = ledger
+        .diagrams
+        .iter()
+        .filter(|d| d.html_export == "supported")
+        .map(|d| d.label.clone())
+        .collect();
+    let native_only: Vec<String> = ledger
+        .diagrams
+        .iter()
+        .filter(|d| d.native_editor == "supported" && d.html_export != "supported")
+        .map(|d| d.label.clone())
+        .collect();
+
+    let base = format!(
+        "Math, Mermaid diagrams ({}), tables, and local images render natively and export as zero-JavaScript inline SVG",
+        oxford_join(&html)
+    );
+    let expected = if native_only.is_empty() {
+        format!("<p>{base}.</p>")
+    } else {
+        format!(
+            "<p>{base}; {} render in native preview only.</p>",
+            oxford_join(&native_only)
+        )
+    };
+
+    let actual = extract_managed_block(&read("website/index.html"), "website-mermaid-feature");
+    assert_eq!(
+        actual, expected,
+        "website/index.html Mermaid feature card drifted from contracts/conformance/mermaid_capabilities.json — run `just sync-docs`"
+    );
+}
+
+#[test]
 fn performance_doc_and_readme_managed_blocks_match_baseline_manifest() {
     let baseline: PerfBaselineContract =
         serde_json::from_str(&read("contracts/perf/baseline.json"))
