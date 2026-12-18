@@ -24,6 +24,7 @@ public struct GraphView: View {
 
     @State private var hovered: String?
     @State private var selected: String?
+    @FocusState private var isCanvasFocused: Bool
     @Environment(\.colorScheme) private var colorScheme
 
     public init(
@@ -52,6 +53,7 @@ public struct GraphView: View {
                 }
             }
             .onTapGesture { point in
+                isCanvasFocused = true
                 // A click on empty canvas clears the selection rather than
                 // opening whichever note is least far away.
                 guard let node = graph.node(nearest: point, in: size) else {
@@ -60,6 +62,19 @@ public struct GraphView: View {
                 }
                 selected = node.path
                 onOpen(node.path)
+            }
+            .focusable()
+            .focused($isCanvasFocused)
+            .onKeyPress(keys: [.rightArrow, .downArrow, .leftArrow, .upArrow, .return, .space, .escape]) { press in
+                handleKeyPress(press.key)
+            }
+            .overlay {
+                if isCanvasFocused {
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(Color.accentColor.opacity(0.7), lineWidth: 2)
+                        .padding(1)
+                        .allowsHitTesting(false)
+                }
             }
             .accessibilityLabel(accessibilitySummary)
             // The nodes themselves, spoken and activatable. A picture with a
@@ -131,6 +146,14 @@ public struct GraphView: View {
                     x: point.x - radius, y: point.y - radius,
                     width: radius * 2, height: radius * 2))
             context.fill(circle, with: .color(nodeColor(node, dimmed: dim)))
+            let isFocusedNode = isCanvasFocused && node.path == selected
+            if isFocusedNode {
+                let ring = Path(
+                    ellipseIn: CGRect(
+                        x: point.x - radius - 4, y: point.y - radius - 4,
+                        width: (radius + 4) * 2, height: (radius + 4) * 2))
+                context.stroke(ring, with: .color(.accentColor), lineWidth: 2.5)
+            }
             if isHighlighted {
                 context.stroke(circle, with: .color(.primary), lineWidth: 2)
             }
@@ -226,6 +249,59 @@ public struct GraphView: View {
         return "\(notes) of \(graph.totalNotes), \(links)"
     }
 
+    private func handleKeyPress(_ key: KeyEquivalent) -> KeyPress.Result {
+        switch key {
+        case .rightArrow, .downArrow:
+            guard let next = GraphKeyboardNavigator.step(
+                in: accessibleNodes,
+                current: selected,
+                delta: 1
+            ) else { return .ignored }
+            selected = next
+            return .handled
+        case .leftArrow, .upArrow:
+            guard let previous = GraphKeyboardNavigator.step(
+                in: accessibleNodes,
+                current: selected,
+                delta: -1
+            ) else { return .ignored }
+            selected = previous
+            return .handled
+        case .return, .space:
+            guard let target = selected ?? accessibleNodes.first?.path else {
+                return .ignored
+            }
+            selected = target
+            onOpen(target)
+            return .handled
+        case .escape:
+            guard selected != nil else { return .ignored }
+            selected = nil
+            return .handled
+        default:
+            return .ignored
+        }
+    }
+}
+
+/// Deterministic keyboard stepping helper for ``GraphView`` node traversal.
+public enum GraphKeyboardNavigator {
+    /// Steps forward (`delta > 0`) or backward (`delta < 0`) through `nodes`,
+    /// wrapping around at the ends. When `current` is nil or absent, stepping
+    /// forward picks the first node and stepping backward picks the last node.
+    public static func step(
+        in nodes: [VaultGraphNode],
+        current: String?,
+        delta: Int
+    ) -> String? {
+        guard !nodes.isEmpty, delta != 0 else { return nil }
+        if let current, let index = nodes.firstIndex(where: { $0.path == current }) {
+            let count = nodes.count
+            let next = ((index + delta) % count + count) % count
+            return nodes[next].path
+        }
+        return delta > 0 ? nodes.first?.path : nodes.last?.path
+    }
 }
 
 /// The canvas's synthetic accessibility children.

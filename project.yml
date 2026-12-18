@@ -267,6 +267,8 @@ targets:
       - path: app/MarkDevKit/Editor/BlockControl.swift
       - path: app/MarkDevKit/Editor/BlockDecoration.swift
       - path: app/MarkDevKit/Editor/CodeBlockSource.swift
+      - path: app/MarkDevKit/Editor/DocumentAccessibilityIndex.swift
+      - path: app/MarkDevKit/Editor/DocumentFocusManager.swift
       - path: app/MarkDevKit/Editor/EditorTheme.swift
       - path: app/MarkDevKit/Editor/FrontmatterLayout.swift
       - path: app/MarkDevKit/Editor/HTMLComment.swift

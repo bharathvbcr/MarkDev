@@ -114,6 +114,14 @@ public enum CommandAction: Sendable, Equatable {
     case closePane
     case focusNextPane
     case focusPreviousPane
+    /// Moves keyboard focus to the next interactive document element.
+    case focusNextInteractiveElement
+    /// Moves keyboard focus to the previous interactive document element.
+    case focusPreviousInteractiveElement
+    /// Toggles the focused task checkbox or the task on the caret's line.
+    case toggleTaskAtCaret
+    /// Runs the primary action on the focused interactive block element.
+    case runBlockAction
     /// One case for every writing mode, rather than one case per mode.
     /// ``EditorMode`` already enumerates them, and a fourth mode should not
     /// need a matching action, a matching menu item, and a matching palette
@@ -264,6 +272,10 @@ public struct CommandAvailability: Equatable, Sendable {
             return hasFocusedPane && paneCount < maximumPaneCount
         case .closePane, .focusNextPane, .focusPreviousPane:
             return hasFocusedPane && paneCount > 1
+        case .focusNextInteractiveElement, .focusPreviousInteractiveElement, .runBlockAction:
+            return hasDocument && hasEditorSurface
+        case .toggleTaskAtCaret:
+            return hasDocument && hasEditorSurface && isEditorEditable
         case .writingTools, .proofreadDocument, .analyzeNote, .askHarness:
             return hasDocument && hasAttachedWritingSurface
         case .clearProofreading:
