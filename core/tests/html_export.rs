@@ -609,9 +609,13 @@ fn wikilinks_resolve_to_notes_in_other_folders() {
 fn dollar_math_is_typeset_as_mathml() {
     let html = render_document("Euler: $e^{i\\pi}+1=0$\n\n$$\\int_0^1 x^2\\,dx$$", "Math").unwrap();
     let body = main_of(&html);
-    assert!(body.contains("<span class=\"math math-inline\"><math display=\"inline\">"));
+    assert!(body.contains(
+        "<span class=\"math math-inline\" aria-label=\"e^{i\\pi}+1=0\"><math display=\"inline\">"
+    ));
     assert!(body.contains("<mi>π</mi>"));
-    assert!(body.contains("<span class=\"math math-display\"><math display=\"block\">"));
+    assert!(body.contains(
+        "<span class=\"math math-display\" tabindex=\"0\" aria-label=\"\\int_0^1 x^2\\,dx\"><math display=\"block\">"
+    ));
     assert!(body.contains("∫"));
     assert!(!body.contains("math-source"));
 }
@@ -645,7 +649,9 @@ fn currency_is_prose_and_unknown_commands_fall_back_to_source() {
     .unwrap();
     let body = main_of(&html);
     assert!(body.contains("It costs $5 and $10 today."));
-    assert!(body.contains("<span class=\"math math-inline math-source\">\\notacommand{x}</span>"));
+    assert!(body.contains(
+        "<span class=\"math math-inline math-source\" aria-label=\"\\notacommand{x}\">\\notacommand{x}</span>"
+    ));
     assert!(!body.contains("merror"));
 }
 
@@ -684,8 +690,10 @@ fn without_mathml_formulas_stay_as_source() {
     let html = render_document("$x^2$ and \\(y\\)", "Plain").unwrap();
     let body = main_of(&html);
     assert!(!body.contains("<math"));
-    assert!(body.contains("<span class=\"math math-inline math-source\">x^2</span>"));
-    assert!(body.contains("<span class=\"math math-inline math-source\">y</span>"));
+    assert!(
+        body.contains("<span class=\"math math-inline math-source\" aria-label=\"x^2\">x^2</span>")
+    );
+    assert!(body.contains("<span class=\"math math-inline math-source\" aria-label=\"y\">y</span>"));
 }
 
 // MARK: - Link bases
@@ -1012,7 +1020,7 @@ flowchart TD
     assert!(!html.to_ascii_lowercase().contains("foreignobject"));
     assert_eq!(html.matches("class=\"mermaid-fallback\"").count(), 2);
     assert_eq!(html.matches("<figure class=\"mermaid-diagram\"").count(), 1);
-    assert!(html.contains("<pre><code class=\"language-mermaid\">"));
+    assert!(html.contains("<pre tabindex=\"0\"><code class=\"language-mermaid\">"));
 }
 
 #[cfg(feature = "mermaid")]
@@ -1236,4 +1244,118 @@ fn ffi_configured_renders_honor_the_dialect_policy_and_refuse_unknown_bits() {
         render(r#"{"dialect_policy":{"mode":"sometimes"}}"#).is_none(),
         "an unknown mode must be refused"
     );
+}
+
+#[test]
+fn exported_document_satisfies_wcag_semantics_and_css_contracts() {
+    let md = "\
+# Overview & \"Quotes\"
+
+Read the [guide](https://example.com) and check note[^alpha].
+
+## Data Table
+
+| Name | Score |
+|:-----|------:|
+| Ada  | 100   |
+
+```rust
+fn demo() -> usize { 42 }
+```
+
+    indented_code()
+
+$$E = mc^2$$
+
+```math
+a^2 + b^2 = c^2
+```
+
+[^alpha]: Reference details.
+";
+    let html = render_document(md, "Accessibility Contract").expect("document should export");
+
+    // Single-file exports stay script-free.
+    assert!(
+        !html.contains("<script"),
+        "single-file export must stay script-free"
+    );
+
+    // Typography uses relative root units instead of hardcoded 17px/16px.
+    assert!(
+        html.contains("font: 1.0625rem/1.65"),
+        "root font should use rem"
+    );
+    assert!(
+        html.contains(":root { font-size: 1rem; }"),
+        "mobile root font should use rem"
+    );
+    assert!(
+        !html.contains("17px/1.65"),
+        "must not hardcode 17px root font"
+    );
+    assert!(
+        !html.contains("font-size: 16px"),
+        "must not hardcode 16px root font"
+    );
+
+    // Focus-visible, reduced motion, link underlines, and print cleanup.
+    assert!(
+        html.contains(":focus-visible"),
+        "must define :focus-visible rules"
+    );
+    assert!(
+        html.contains("@media (prefers-reduced-motion: reduce)"),
+        "must define prefers-reduced-motion rule"
+    );
+    assert!(
+        !html.contains("a:not(:hover) { text-decoration: none; }"),
+        "default link underlines must not be stripped"
+    );
+    assert!(html.contains(".table-wrap { overflow-x: auto;"));
+    assert!(
+        !html.contains("table { display: block;"),
+        "table must not use display: block"
+    );
+    assert!(html.contains(".anchor, .footnote-backref { display: none; }"));
+
+    // Tables wrapped in focusable .table-wrap with scope="col".
+    assert!(html.contains("<div class=\"table-wrap\" tabindex=\"0\">\n<table>"));
+    assert!(html.contains("<th scope=\"col\" style=\"text-align: left\">Name</th>"));
+    assert!(html.contains("<th scope=\"col\" style=\"text-align: right\">Score</th>"));
+
+    // Heading anchors carry escaped heading text rather than generic text.
+    assert!(html.contains("aria-label=\"Link to section: Overview &amp; &quot;Quotes&quot;\""));
+    assert!(html.contains("aria-label=\"Link to section: Data Table\""));
+    assert!(!html.contains("aria-label=\"Link to this section\""));
+
+    // Code blocks (highlighted and indented) and display math carry tabindex="0".
+    assert!(html.contains("<pre tabindex=\"0\"><code class=\"language-rust\">"));
+    assert!(html.contains("<pre tabindex=\"0\"><code>indented_code()"));
+    assert!(
+        html.contains("class=\"math math-display\" tabindex=\"0\" aria-label=\"E = mc^2\"")
+            || html.contains(
+                "class=\"math math-display math-source\" tabindex=\"0\" aria-label=\"E = mc^2\""
+            )
+    );
+    #[cfg(feature = "mathml")]
+    assert!(html
+        .contains("<p class=\"math math-display\" tabindex=\"0\" aria-label=\"a^2 + b^2 = c^2\">"));
+
+    // Footnotes emit accessible labels and back-links.
+    assert!(html.contains(
+        "<sup class=\"footnote-reference\" id=\"fnref-alpha\"><a href=\"#alpha\" aria-label=\"Footnote alpha\">1</a></sup>"
+    ));
+    assert!(html.contains(
+        "<a class=\"footnote-backref\" href=\"#fnref-alpha\" aria-label=\"Back to footnote alpha reference\">↩</a>"
+    ));
+}
+
+#[cfg(feature = "mermaid")]
+#[test]
+fn mermaid_export_canvas_and_source_blocks_are_keyboard_focusable() {
+    let md = "```mermaid\nflowchart LR\n  A --> B\n```\n";
+    let html = render_document(md, "Mermaid A11y").expect("mermaid should export");
+    assert!(html.contains("<div class=\"mermaid-canvas\" tabindex=\"0\">"));
+    assert!(html.contains("<pre tabindex=\"0\"><code class=\"language-mermaid\">"));
 }
