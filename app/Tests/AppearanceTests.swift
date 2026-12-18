@@ -747,6 +747,244 @@ final class AppearanceTests: XCTestCase {
                     + "\(String(format: "%.2f", ratio)):1 against the page")
         }
     }
+
+    // MARK: - Rasterized Core Text glyph contrast
+
+    /// Captures `view` at an explicit Retina `scale` over a solid `pageColor`
+    /// backdrop so Core Text glyph pixels can be sampled directly.
+    private func capture(
+        _ view: MarkdownTextView, pageColor: NSColor, scale: CGFloat
+    ) throws -> NSBitmapImageRep {
+        let rep = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: Int(view.bounds.width * scale),
+            pixelsHigh: Int(view.bounds.height * scale),
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        rep.size = view.bounds.size
+        fill(rep, pageColor)
+        view.cacheDisplay(in: view.bounds, to: rep)
+        return rep
+    }
+
+    private func viewRect(
+        _ fragmentRect: CGRect, in fragment: MarkdownLayoutFragment, view: MarkdownTextView
+    ) -> CGRect {
+        fragmentRect.offsetBy(
+            dx: fragment.layoutFragmentFrame.minX + view.textContainerOrigin.x,
+            y: fragment.layoutFragmentFrame.minY + view.textContainerOrigin.y)
+    }
+
+    private func sampleRGBA(
+        in rep: NSBitmapImageRep, at point: CGPoint, scale: CGFloat
+    ) -> RGBA? {
+        let px = min(max(Int(round(point.x * scale)), 0), rep.pixelsWide - 1)
+        let py = min(max(Int(round(point.y * scale)), 0), rep.pixelsHigh - 1)
+        guard let color = rep.colorAt(x: px, y: py)?.usingColorSpace(.deviceRGB) else {
+            return nil
+        }
+        return RGBA(color.cgColor)
+    }
+
+    /// Peak WCAG 2.2 contrast ratio among all rendered pixels inside `rect`
+    /// against `background`, avoiding dilution from antialiased glyph edges.
+    private func peakContrast(
+        in rep: NSBitmapImageRep, rect: CGRect, scale: CGFloat, against background: RGBA
+    ) -> Double {
+        let minX = max(0, Int(floor(rect.minX * scale)))
+        let maxX = min(rep.pixelsWide - 1, Int(ceil(rect.maxX * scale)))
+        let minY = max(0, Int(floor(rect.minY * scale)))
+        let maxY = min(rep.pixelsHigh - 1, Int(ceil(rect.maxY * scale)))
+        guard minX <= maxX, minY <= maxY else { return 0 }
+
+        var best = 0.0
+        for py in minY...maxY {
+            for px in minX...maxX {
+                guard let sample = rep.colorAt(x: px, y: py)?.usingColorSpace(.deviceRGB) else {
+                    continue
+                }
+                let ratio = contrastRatio(RGBA(sample.cgColor), background)
+                if ratio > best { best = ratio }
+            }
+        }
+        return best
+    }
+
+    /// Every Core Text glyph drawn through `measuredLine` — ordered numbers,
+    /// bullets, code block labels, `.toggleSource` control chips, and custom
+    /// task status glyphs — must honour the graphics context fill colour and
+    /// reach WCAG 2.2 SC 1.4.3 (>= 4.5:1) across light, dark, and high-contrast
+    /// macOS appearances.
+    func testMeasuredLineGlyphsMeetContrastAcrossAppearances() async throws {
+        let doc = """
+            Intro.
+
+            1. ordered item
+
+            - bullet item
+
+            ```swift
+            let x = 1
+            ```
+
+            ```mermaid
+            gantt
+                title A gantt
+            ```
+
+            - [/] in progress task
+            """
+
+        let lightPage = NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)
+        let darkPage = NSColor(srgbRed: 0.118, green: 0.118, blue: 0.118, alpha: 1)
+        let appearances: [(NSAppearance.Name, NSColor)] = [
+            (.aqua, lightPage),
+            (.darkAqua, darkPage),
+            (.accessibilityHighContrastAqua, lightPage),
+            (.accessibilityHighContrastDarkAqua, darkPage),
+        ]
+
+        let scale: CGFloat = 2
+        for (appearanceName, pageColor) in appearances {
+            let view = makeView(doc, appearance: appearanceName)
+            try await Task.sleep(for: .milliseconds(50))
+            await view.settleRasters()
+            layout(view)
+
+            XCTAssertEqual(
+                view.effectiveAppearance.name, appearanceName,
+                "harness: view must adopt \(appearanceName.rawValue)")
+
+            let rep = try capture(view, pageColor: pageColor, scale: scale)
+            let pageRGBA = RGBA(pageColor.cgColor)
+            let fragments = allFragments(view)
+
+            // 1. Ordered list number (`drawListMarker`)
+            let ordered = try XCTUnwrap(
+                fragments.first { $0.listMarker == "1." },
+                "\(appearanceName.rawValue): expected ordered list marker fragment")
+            let orderedGutter = try XCTUnwrap(ordered.gutterRect)
+            let orderedBox = CGRect(
+                x: orderedGutter.minX,
+                y: orderedGutter.minY,
+                width: orderedGutter.width - MarkdownLayoutFragment.Metrics.listMarkerGap,
+                height: orderedGutter.height)
+            let orderedContrast = peakContrast(
+                in: rep,
+                rect: viewRect(orderedBox, in: ordered, view: view),
+                scale: scale,
+                against: pageRGBA)
+            XCTAssertGreaterThanOrEqual(
+                orderedContrast, 4.5,
+                "\(appearanceName.rawValue): ordered number contrast "
+                    + "\(String(format: "%.2f", orderedContrast)):1 is below 4.5:1")
+
+            // 2. Unordered list bullet (`drawListMarker`)
+            let bullet = try XCTUnwrap(
+                fragments.first { $0.listMarker != nil && $0.listMarker != "1." },
+                "\(appearanceName.rawValue): expected bullet list marker fragment")
+            let bulletGutter = try XCTUnwrap(bullet.gutterRect)
+            let bulletBox = CGRect(
+                x: bulletGutter.minX,
+                y: bulletGutter.minY,
+                width: bulletGutter.width - MarkdownLayoutFragment.Metrics.listMarkerGap,
+                height: bulletGutter.height)
+            let bulletContrast = peakContrast(
+                in: rep,
+                rect: viewRect(bulletBox, in: bullet, view: view),
+                scale: scale,
+                against: pageRGBA)
+            XCTAssertGreaterThanOrEqual(
+                bulletContrast, 4.5,
+                "\(appearanceName.rawValue): bullet contrast "
+                    + "\(String(format: "%.2f", bulletContrast)):1 is below 4.5:1")
+
+            // 3. Code block language label (`drawBlockLabel`)
+            let labelled = try XCTUnwrap(
+                fragments.first { $0.blockLabel != nil },
+                "\(appearanceName.rawValue): expected code block label fragment")
+            let codeRect = labelled.decorationRect
+            let stripHeight =
+                MarkdownLayoutFragment.Metrics.labelHeight
+                + MarkdownLayoutFragment.Metrics.blockPadding
+            let labelBox = CGRect(
+                x: codeRect.minX + MarkdownLayoutFragment.Metrics.panelInset - 1,
+                y: codeRect.minY + 1,
+                width: 60,
+                height: stripHeight - 2)
+            let panelBgPoint = CGPoint(
+                x: codeRect.midX + labelled.layoutFragmentFrame.minX + view.textContainerOrigin.x,
+                y: codeRect.minY + stripHeight / 2
+                    + labelled.layoutFragmentFrame.minY + view.textContainerOrigin.y)
+            let panelBg = try XCTUnwrap(
+                sampleRGBA(in: rep, at: panelBgPoint, scale: scale),
+                "\(appearanceName.rawValue): could not sample code panel background")
+            let labelContrast = peakContrast(
+                in: rep,
+                rect: viewRect(labelBox, in: labelled, view: view),
+                scale: scale,
+                against: panelBg)
+            XCTAssertGreaterThanOrEqual(
+                labelContrast, 4.5,
+                "\(appearanceName.rawValue): block label contrast "
+                    + "\(String(format: "%.2f", labelContrast)):1 is below 4.5:1")
+
+            // 4. Failed diagram `.toggleSource` control chip (`drawControls`)
+            let toggleFragment = try XCTUnwrap(
+                fragments.first { $0.offersSourceToggle },
+                "\(appearanceName.rawValue): expected failed diagram with toggleSource chip")
+            let chipRect = try XCTUnwrap(
+                toggleFragment.controlRects.first { $0.control == .toggleSource }?.rect,
+                "\(appearanceName.rawValue): expected toggleSource control rect")
+            let chipViewRect = viewRect(chipRect, in: toggleFragment, view: view)
+            let chipBg = try XCTUnwrap(
+                sampleRGBA(
+                    in: rep,
+                    at: CGPoint(x: chipViewRect.minX + 2.5, y: chipViewRect.midY),
+                    scale: scale),
+                "\(appearanceName.rawValue): could not sample toggleSource chip background")
+            let chipContrast = peakContrast(
+                in: rep,
+                rect: chipViewRect.insetBy(dx: 3, dy: 2),
+                scale: scale,
+                against: chipBg)
+            XCTAssertGreaterThanOrEqual(
+                chipContrast, 4.5,
+                "\(appearanceName.rawValue): toggleSource chip contrast "
+                    + "\(String(format: "%.2f", chipContrast)):1 is below 4.5:1")
+
+            // 5. Custom task status glyph (`drawCheckbox`)
+            let taskFragment = try XCTUnwrap(
+                fragments.first { $0.taskStatus == "/" },
+                "\(appearanceName.rawValue): expected custom task status fragment")
+            let side = MarkdownLayoutFragment.Metrics.checkboxSide
+            let boxRect = CGRect(
+                x: MarkdownLayoutFragment.checkboxX(
+                    textIndent: taskFragment.textIndent,
+                    indentCarriedByFragment: taskFragment.indentCarriedByFragment,
+                    gutter: MarkdownLayoutFragment.Metrics.checkboxGutter,
+                    inset: MarkdownLayoutFragment.Metrics.checkboxInset),
+                y: (taskFragment.layoutFragmentFrame.height - side) / 2,
+                width: side,
+                height: side)
+            let boxViewRect = viewRect(boxRect, in: taskFragment, view: view)
+            let boxBg = try XCTUnwrap(
+                sampleRGBA(
+                    in: rep,
+                    at: CGPoint(x: boxViewRect.minX + 2.5, y: boxViewRect.minY + 2.5),
+                    scale: scale),
+                "\(appearanceName.rawValue): could not sample checkbox accent background")
+            let taskContrast = peakContrast(
+                in: rep,
+                rect: boxViewRect.insetBy(dx: 2, dy: 2),
+                scale: scale,
+                against: boxBg)
+            XCTAssertGreaterThanOrEqual(
+                taskContrast, 4.5,
+                "\(appearanceName.rawValue): custom task status glyph contrast "
+                    + "\(String(format: "%.2f", taskContrast)):1 is below 4.5:1")
+        }
+    }
 }
 
 @MainActor
