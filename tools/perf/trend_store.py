@@ -47,8 +47,28 @@ def write_json(path: Path, payload: Any) -> None:
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def summarize_conformance(conformance_dir: Path) -> dict[str, Any]:
-    """Summarize committed conformance ledgers for trend tracking."""
+def _load_spec_summary(spec_results_dir: Path | None, filename: str) -> dict[str, int]:
+    """Load a dynamic spec corpus summary JSON emitted by Rust spec tests."""
+    empty = {"total": 0, "pass": 0, "policy_deviation": 0, "xfail": 0}
+    if spec_results_dir is None:
+        return empty
+    path = spec_results_dir / filename
+    if not path.is_file():
+        return empty
+    data = read_json(path)
+    return {
+        "total": int(data.get("total", 0)),
+        "pass": int(data.get("pass", 0)),
+        "policy_deviation": int(data.get("policy_deviation", 0)),
+        "xfail": int(data.get("xfail", 0)),
+    }
+
+
+def summarize_conformance(
+    conformance_dir: Path,
+    spec_results_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Summarize committed conformance ledgers and dynamic spec runs for trend tracking."""
     summary: dict[str, Any] = {
         "commonmark_gfm_obsidian": {
             "total": 0,
@@ -63,6 +83,8 @@ def summarize_conformance(conformance_dir: Path) -> dict[str, Any]:
             "divergences": 0,
             "security_cases": 0,
         },
+        "commonmark_0_31_2": _load_spec_summary(spec_results_dir, "commonmark-0.31.2.json"),
+        "gfm_0_29": _load_spec_summary(spec_results_dir, "gfm-0.29.json"),
     }
 
     ledger_path = conformance_dir / "commonmark_gfm_obsidian.json"
@@ -155,6 +177,7 @@ def collect_rust_snapshot(
     runner: str,
     commit: str,
     timestamp: str | None = None,
+    spec_results_dir: Path | None = None,
 ) -> dict[str, Any]:
     metrics: dict[str, dict[str, Any]] = {}
     for stage_name, (group, bench) in RUST_STAGE_BENCH_MAP.items():
@@ -167,7 +190,7 @@ def collect_rust_snapshot(
         "commit": commit,
         "timestamp": timestamp or utc_now_iso(),
         "metrics": metrics,
-        "conformance": summarize_conformance(conformance_dir),
+        "conformance": summarize_conformance(conformance_dir, spec_results_dir=spec_results_dir),
     }
 
 
@@ -406,13 +429,29 @@ def format_comparison_markdown(report: dict[str, Any]) -> str:
     if conformance:
         cmo = conformance.get("commonmark_gfm_obsidian", {})
         mmd = conformance.get("mermaid", {})
+        cm_spec = conformance.get("commonmark_0_31_2", {})
+        gfm_spec = conformance.get("gfm_0_29", {})
+        spec_parts = []
+        if cm_spec.get("total", 0):
+            spec_parts.append(
+                f"CommonMark 0.31.2 `{cm_spec.get('pass', 0)} pass / "
+                f"{cm_spec.get('policy_deviation', 0)} policy / "
+                f"{cm_spec.get('xfail', 0)} xfail` ({cm_spec.get('total', 0)} total)"
+            )
+        if gfm_spec.get("total", 0):
+            spec_parts.append(
+                f"GFM 0.29 `{gfm_spec.get('pass', 0)} pass / "
+                f"{gfm_spec.get('policy_deviation', 0)} policy / "
+                f"{gfm_spec.get('xfail', 0)} xfail` ({gfm_spec.get('total', 0)} total)"
+            )
+        spec_suffix = (" · " + " · ".join(spec_parts)) if spec_parts else ""
         lines.extend(
             [
                 "",
                 "**Conformance Ledger Snapshot**: "
                 f"CommonMark/GFM/Obsidian `{cmo.get('pass', 0)} pass / {cmo.get('xfail', 0)} xfail` · "
                 f"Mermaid `{mmd.get('native_supported', 0)} native / {mmd.get('html_supported', 0)} html / "
-                f"{mmd.get('divergences', 0)} divergences`",
+                f"{mmd.get('divergences', 0)} divergences`{spec_suffix}",
             ]
         )
 
@@ -510,6 +549,7 @@ def main(argv: list[str] | None = None) -> int:
     p_rust = sub.add_parser("collect-rust", help="Collect Criterion JSON and conformance counts")
     p_rust.add_argument("--criterion-dir", type=Path, required=True)
     p_rust.add_argument("--conformance-dir", type=Path, required=True)
+    p_rust.add_argument("--spec-results-dir", type=Path, default=None)
     p_rust.add_argument("--runner", required=True)
     p_rust.add_argument("--commit", required=True)
     p_rust.add_argument("--output", type=Path, required=True)
@@ -539,7 +579,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "collect-rust":
         snap = collect_rust_snapshot(
-            args.criterion_dir, args.conformance_dir, args.runner, args.commit
+            args.criterion_dir,
+            args.conformance_dir,
+            args.runner,
+            args.commit,
+            spec_results_dir=args.spec_results_dir,
         )
         write_json(args.output, snap)
         print(f"wrote Rust snapshot to {args.output}")

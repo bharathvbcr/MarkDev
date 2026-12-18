@@ -64,6 +64,8 @@ impl SyntaxExtensions {
     pub const FRONTMATTER: Self = Self(1 << 16);
     /// Rewriting `.mp3`/audio, `.mp4`/video, and `.pdf` image syntax into rich media embeds.
     pub const MEDIA_EMBEDS: Self = Self(1 << 17);
+    /// GFM §6.9 extended autolinks for bare `www.`, `http://`, `https://`, and email addresses.
+    pub const GFM_AUTOLINKS: Self = Self(1 << 18);
 
     const ALL_BITS: u32 = Self::WIKILINKS.0
         | Self::COMMENTS.0
@@ -82,7 +84,8 @@ impl SyntaxExtensions {
         | Self::FOOTNOTES.0
         | Self::DEFINITION_LISTS.0
         | Self::FRONTMATTER.0
-        | Self::MEDIA_EMBEDS.0;
+        | Self::MEDIA_EMBEDS.0
+        | Self::GFM_AUTOLINKS.0;
 
     /// Returns an empty flag set with all extensions disabled (pure CommonMark 0.31.2).
     #[inline]
@@ -117,7 +120,8 @@ impl SyntaxExtensions {
                 | Self::TASKLISTS.0
                 | Self::GFM_ALERTS.0
                 | Self::FOOTNOTES.0
-                | Self::FRONTMATTER.0,
+                | Self::FRONTMATTER.0
+                | Self::GFM_AUTOLINKS.0,
         )
     }
 
@@ -297,6 +301,7 @@ mod tests {
                 | SyntaxExtensions::GFM_ALERTS
                 | SyntaxExtensions::FOOTNOTES
                 | SyntaxExtensions::FRONTMATTER
+                | SyntaxExtensions::GFM_AUTOLINKS
         );
         assert!(!SyntaxExtensions::strict_gfm().intersects(
             SyntaxExtensions::MATH

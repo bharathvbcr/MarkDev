@@ -78,10 +78,10 @@ pub const FILE_ACCESS_VAULT: u8 = 1;
 pub const FILE_ACCESS_NONE: u8 = 2;
 
 /// `extensions` preset: portable GitHub Flavored Markdown — tables,
-/// strikethrough, task lists, GFM alerts, footnotes and frontmatter — with no
-/// Obsidian, math, definition-list, or media-embed rewrites. Equal to
-/// `SyntaxExtensions::strict_gfm().bits()`.
-pub const SYNTAX_EXT_STRICT_GFM: u32 = 0x15E00;
+/// strikethrough, task lists, GFM alerts, GFM autolinks, footnotes and
+/// frontmatter — with no Obsidian, math, definition-list, or media-embed
+/// rewrites. Equal to `SyntaxExtensions::strict_gfm().bits()`.
+pub const SYNTAX_EXT_STRICT_GFM: u32 = 0x55E00;
 /// `extensions` flag: `[[wikilink]]`, `[[note|alias]]`, and `![[embed]]`.
 pub const SYNTAX_EXT_WIKILINKS: u32 = 1 << 0;
 /// `extensions` flag: Obsidian `%%comment%%` spans.
@@ -118,9 +118,11 @@ pub const SYNTAX_EXT_DEFINITION_LISTS: u32 = 1 << 15;
 pub const SYNTAX_EXT_FRONTMATTER: u32 = 1 << 16;
 /// `extensions` flag: audio, video, and PDF image syntax as media embeds.
 pub const SYNTAX_EXT_MEDIA_EMBEDS: u32 = 1 << 17;
+/// `extensions` flag: GFM §6.9 extended autolinks (`www.`, `http(s)://`, email).
+pub const SYNTAX_EXT_GFM_AUTOLINKS: u32 = 1 << 18;
 /// `extensions` preset: every syntax extension enabled — MarkDev's Obsidian
 /// vault dialect. Equal to `SyntaxExtensions::obsidian_vault().bits()`.
-pub const SYNTAX_EXT_OBSIDIAN_VAULT: u32 = 0x3FFFF;
+pub const SYNTAX_EXT_OBSIDIAN_VAULT: u32 = 0x7FFFF;
 
 const _: () = {
     assert!(SYNTAX_EXT_STRICT_GFM == SyntaxExtensions::strict_gfm().bits());
@@ -142,6 +144,7 @@ const _: () = {
     assert!(SYNTAX_EXT_DEFINITION_LISTS == SyntaxExtensions::DEFINITION_LISTS.bits());
     assert!(SYNTAX_EXT_FRONTMATTER == SyntaxExtensions::FRONTMATTER.bits());
     assert!(SYNTAX_EXT_MEDIA_EMBEDS == SyntaxExtensions::MEDIA_EMBEDS.bits());
+    assert!(SYNTAX_EXT_GFM_AUTOLINKS == SyntaxExtensions::GFM_AUTOLINKS.bits());
     assert!(SYNTAX_EXT_OBSIDIAN_VAULT == SyntaxExtensions::obsidian_vault().bits());
     assert!(SYNTAX_EXT_OBSIDIAN_VAULT == SyntaxExtensions::all().bits());
     // Every flag is named above: the OR of them is the whole set.
@@ -163,7 +166,8 @@ const _: () = {
             | SYNTAX_EXT_FOOTNOTES
             | SYNTAX_EXT_DEFINITION_LISTS
             | SYNTAX_EXT_FRONTMATTER
-            | SYNTAX_EXT_MEDIA_EMBEDS)
+            | SYNTAX_EXT_MEDIA_EMBEDS
+            | SYNTAX_EXT_GFM_AUTOLINKS)
             == SYNTAX_EXT_OBSIDIAN_VAULT
     );
 };
@@ -3004,7 +3008,7 @@ mod tests {
         .is_null());
 
         let bad_bits = ParseOptions {
-            extensions: 1 << 18,
+            extensions: 1 << 19,
             _reserved: 0,
         };
         assert!(unsafe { md_parse(probe.as_ptr(), probe.len(), &bad_bits) }.is_null());
@@ -3085,7 +3089,7 @@ mod tests {
         .is_null());
 
         let bad_html_bits = HTMLRenderOptions {
-            extensions: 1 << 18,
+            extensions: 1 << 19,
             ..valid_html_opts
         };
         assert!(unsafe {
@@ -3133,7 +3137,7 @@ mod tests {
         .is_null());
 
         let bad_site_bits = SiteExportOptions {
-            extensions: 1 << 18,
+            extensions: 1 << 19,
             dialect_mode: DIALECT_MODE_EXPLICIT,
             _reserved: [0, 0, 0],
         };
@@ -3220,9 +3224,9 @@ mod tests {
             Some(true)
         );
         // The highest flag is accepted; the first bit past it is refused.
-        assert!(has_span(math, SYNTAX_EXT_MEDIA_EMBEDS, SpanKind::InlineMath).is_some());
-        assert_eq!(has_span(math, 1 << 18, SpanKind::InlineMath), None);
-        assert_eq!(has_block(table, 1 << 18, BlockKind::Table), None);
+        assert!(has_span(math, SYNTAX_EXT_GFM_AUTOLINKS, SpanKind::InlineMath).is_some());
+        assert_eq!(has_span(math, 1 << 19, SpanKind::InlineMath), None);
+        assert_eq!(has_block(table, 1 << 19, BlockKind::Table), None);
     }
 
     #[test]

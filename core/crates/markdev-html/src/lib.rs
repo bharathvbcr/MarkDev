@@ -23,6 +23,7 @@ use pulldown_cmark::{
     html, BlockQuoteKind, CodeBlockKind, CowStr, Event, LinkType, Parser, Tag, TagEnd,
 };
 
+use markdev_md::autolink::scan_gfm_autolinks;
 use markdev_md::model::{BlockKind, CalloutKind, SpanKind, Utf16Mapper, CALLOUT_FOLD_COLLAPSED};
 use markdev_md::obsidian;
 use markdev_md::parse::{
@@ -1644,6 +1645,9 @@ struct ExportEvents<'a, 'c> {
     frontmatter: Option<String>,
     /// Depth of enclosing Markdown links so link labels never become `#tag` pills.
     in_link: usize,
+    /// When true, `coalesce_text` may only peek `self.replay` and must not
+    /// pull ahead from `self.inner` (e.g., inside `emit_task_checkbox`).
+    scoped_replay: bool,
 }
 
 impl<'a, 'c> ExportEvents<'a, 'c> {
@@ -1671,6 +1675,7 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
             outline: Vec::new(),
             frontmatter: None,
             in_link: 0,
+            scoped_replay: false,
         }
     }
 
@@ -2074,7 +2079,10 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                     self.frontmatter = Some(text);
                 }
             }
-            Event::Text(value) => self.push_text(value, range),
+            Event::Text(value) => {
+                let (merged_value, merged_range) = self.coalesce_text(value, range);
+                self.push_text(merged_value, merged_range);
+            }
             // Preserve what the author typed, but never interpret it in the
             // browser. `push_html` escapes Text events for us.
             Event::Html(value) | Event::InlineHtml(value) => {
@@ -2150,6 +2158,15 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
         }
 
         let plain = self.plain_text(&raw_text);
+        if !has_interactive_or_embed
+            && self
+                .context
+                .extensions
+                .contains(SyntaxExtensions::GFM_AUTOLINKS)
+            && !scan_gfm_autolinks(&plain).is_empty()
+        {
+            has_interactive_or_embed = true;
+        }
         let label_text: String = plain.split_whitespace().collect::<Vec<_>>().join(" ");
         let use_label_wrapper = !has_interactive_or_embed && !label_text.is_empty();
 
@@ -2184,10 +2201,13 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
         // any previously queued replay events out of reach of inner `pull()`
         // loops (e.g. `Tag::Image`).
         let saved_replay = std::mem::take(&mut self.replay);
+        let prev_scoped = self.scoped_replay;
+        self.scoped_replay = true;
         self.replay.extend(inline_events);
         while let Some((ev, r)) = self.replay.pop_front() {
             self.handle(ev, r);
         }
+        self.scoped_replay = prev_scoped;
         if use_label_wrapper {
             self.html("</label>".to_owned());
         }
@@ -2197,8 +2217,50 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
         self.replay.extend(saved_replay);
     }
 
-    /// Plain text, with `==highlights==`, `#tags`, and a trailing
-    /// `^block-id` turned into markup.
+    /// Coalesces consecutive contiguous `Event::Text` events when text
+    /// extensions are active, so `pulldown-cmark` splits at `_`, `&`, `<`, etc.
+    /// never sever GFM §6.9 bare autolinks, highlights, or tags.
+    fn coalesce_text(
+        &mut self,
+        first: CowStr<'a>,
+        mut range: Range<usize>,
+    ) -> (CowStr<'a>, Range<usize>) {
+        if self.skip.is_some()
+            || !self.context.extensions.intersects(
+                SyntaxExtensions::GFM_AUTOLINKS
+                    | SyntaxExtensions::HIGHLIGHTS
+                    | SyntaxExtensions::TAGS,
+            )
+        {
+            return (first, range);
+        }
+        let mut combined: Option<String> = None;
+        while let Some((next_event, next_range)) = if self.scoped_replay {
+            self.replay.pop_front()
+        } else {
+            self.pull()
+        } {
+            if let Event::Text(next_val) = next_event {
+                if next_range.start == range.end {
+                    let buf = combined.get_or_insert_with(|| first.as_ref().to_owned());
+                    buf.push_str(next_val.as_ref());
+                    range.end = next_range.end;
+                    continue;
+                }
+                self.replay.push_front((Event::Text(next_val), next_range));
+                break;
+            }
+            self.replay.push_front((next_event, next_range));
+            break;
+        }
+        match combined {
+            Some(buf) => (CowStr::Boxed(buf.into_boxed_str()), range),
+            None => (first, range),
+        }
+    }
+
+    /// Plain text, with `==highlights==`, GFM §6.9 bare autolinks, `#tags`, and
+    /// a trailing `^block-id` turned into markup.
     fn push_text(&mut self, value: CowStr<'a>, range: Range<usize>) {
         let extensions = self.context.extensions;
         let text: &str = value.as_ref();
@@ -2215,20 +2277,25 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
             (text, None)
         };
         let allow_tags = extensions.contains(SyntaxExtensions::TAGS) && self.in_link == 0;
+        let allow_autolinks =
+            extensions.contains(SyntaxExtensions::GFM_AUTOLINKS) && self.in_link == 0;
         let has_math = body.contains(MATH_OPEN);
         let has_highlight = extensions.contains(SyntaxExtensions::HIGHLIGHTS)
             && body.contains([MARK_OPEN, MARK_CLOSE]);
         let has_tag = allow_tags && body.contains('#') && !scan_tags(body).is_empty();
-        if !has_math && !has_highlight && !has_tag && block_id.is_none() {
+        let has_autolink = allow_autolinks && !scan_gfm_autolinks(body).is_empty();
+        if !has_math && !has_highlight && !has_tag && !has_autolink && block_id.is_none() {
             self.pending.push_back(Event::Text(value));
             return;
         }
 
-        let effective_ext = if allow_tags {
-            extensions
-        } else {
-            extensions - SyntaxExtensions::TAGS
-        };
+        let mut effective_ext = extensions;
+        if !allow_tags {
+            effective_ext -= SyntaxExtensions::TAGS;
+        }
+        if !allow_autolinks {
+            effective_ext -= SyntaxExtensions::GFM_AUTOLINKS;
+        }
 
         let mut pieces: Vec<Event<'a>> = Vec::new();
         let mut rest = body;
@@ -2823,12 +2890,14 @@ fn is_block_markup(markup: &str) -> bool {
     .any(|prefix| markup.starts_with(prefix))
 }
 
-/// Text with highlight placeholders and `#tags` turned into markup.
+/// Text with highlight placeholders, GFM §6.9 bare autolinks, and `#tags`
+/// turned into markup.
 fn push_rich<'a>(body: &str, pieces: &mut Vec<Event<'a>>, extensions: SyntaxExtensions) {
     let highlights = extensions.contains(SyntaxExtensions::HIGHLIGHTS);
+    let autolinks = extensions.contains(SyntaxExtensions::GFM_AUTOLINKS);
     let tags = extensions.contains(SyntaxExtensions::TAGS);
     if !highlights {
-        push_maybe_tagged(body, pieces, tags);
+        push_maybe_autolinked_and_tagged(body, pieces, autolinks, tags);
         return;
     }
     let mut at = 0;
@@ -2838,11 +2907,58 @@ fn push_rich<'a>(body: &str, pieces: &mut Vec<Event<'a>>, extensions: SyntaxExte
             MARK_CLOSE => MARK_END_TAG,
             _ => continue,
         };
-        push_maybe_tagged(&body[at..index], pieces, tags);
+        push_maybe_autolinked_and_tagged(&body[at..index], pieces, autolinks, tags);
         pieces.push(Event::Html(CowStr::Borrowed(markup)));
         at = index + character.len_utf8();
     }
-    push_maybe_tagged(&body[at..], pieces, tags);
+    push_maybe_autolinked_and_tagged(&body[at..], pieces, autolinks, tags);
+}
+
+fn push_maybe_autolinked_and_tagged<'a>(
+    text: &str,
+    pieces: &mut Vec<Event<'a>>,
+    autolinks: bool,
+    tags: bool,
+) {
+    if text.is_empty() {
+        return;
+    }
+    if !autolinks {
+        push_maybe_tagged(text, pieces, tags);
+        return;
+    }
+    let matches = scan_gfm_autolinks(text);
+    if matches.is_empty() {
+        push_maybe_tagged(text, pieces, tags);
+        return;
+    }
+    let mut at = 0;
+    for m in matches {
+        if m.range.start > at {
+            push_maybe_tagged(&text[at..m.range.start], pieces, tags);
+        }
+        // Route every synthesized destination through `sanitize_destination`
+        // (and thus `url_policy::classify_url`). Use `LinkType::Autolink` so
+        // `pulldown-cmark` does not double-prefix `mailto:` and every scheme
+        // is verified by `url_policy`.
+        let safe_dest = sanitize_destination(
+            CowStr::Boxed(m.url.into_boxed_str()),
+            true,
+            LinkType::Autolink,
+        );
+        pieces.push(Event::Start(Tag::Link {
+            link_type: LinkType::Autolink,
+            dest_url: safe_dest,
+            title: CowStr::Borrowed(""),
+            id: CowStr::Borrowed(""),
+        }));
+        pieces.push(Event::Text(CowStr::Boxed(text[m.range.clone()].into())));
+        pieces.push(Event::End(TagEnd::Link));
+        at = m.range.end;
+    }
+    if at < text.len() {
+        push_maybe_tagged(&text[at..], pieces, tags);
+    }
 }
 
 fn push_maybe_tagged<'a>(text: &str, pieces: &mut Vec<Event<'a>>, tags: bool) {
