@@ -40,9 +40,9 @@
         <div class="app-toolbar"><div class="traffic-lights" aria-hidden="true"><i></i><i></i><i></i></div><span>Field notes <span class="toolbar-divider">/</span> A place to begin.md</span><span class="toolbar-end" aria-hidden="true">◧</span></div>
         <div class="app-body">
           <aside class="demo-sidebar" aria-label="Illustrated vault sidebar">
-            <p class="sidebar-label">VAULT</p><p class="vault-name">⌑ &nbsp; Field notes</p>
-            <div class="file-list"><span class="selected">▤ &nbsp; A place to begin</span><span>▤ &nbsp; Small experiments</span><span>▤ &nbsp; Reading list</span><span>▤ &nbsp; Loose threads</span></div>
-            <p class="sidebar-label saved-label">SAVED VAULTS</p><p class="saved-vault">⌑ &nbsp; Field notes</p><p class="saved-vault">⌑ &nbsp; Projects</p>
+            <p class="sidebar-label">VAULT</p><p class="vault-name"><span aria-hidden="true">⌑</span> &nbsp; Field notes</p>
+            <div class="file-list"><span class="selected"><span aria-hidden="true">▤</span> &nbsp; A place to begin</span><span><span aria-hidden="true">▤</span> &nbsp; Small experiments</span><span><span aria-hidden="true">▤</span> &nbsp; Reading list</span><span><span aria-hidden="true">▤</span> &nbsp; Loose threads</span></div>
+            <p class="sidebar-label saved-label">SAVED VAULTS</p><p class="saved-vault"><span aria-hidden="true">⌑</span> &nbsp; Field notes</p><p class="saved-vault"><span aria-hidden="true">⌑</span> &nbsp; Projects</p>
             <div class="sidebar-bottom">Ordinary folders.<br>Extraordinary possibilities.</div>
           </aside>
           <div class="demo-editor">
@@ -95,7 +95,7 @@ Leave yourself something to come back to.
       <div class="feature-grid">
         <article class="feature"><span class="feature-number">01</span><h3>Write in the moment.</h3><p>Markdown that reads like a document and edits like text. Source, Live Preview, and Reading modes share the same underlying note.</p><div class="feature-detail"><span class="type-sample">Aa</span><span>Plain text.<br>Considered presentation.</span></div></article>
         <article class="feature"><span class="feature-number">02</span><h3>Let notes meet.</h3><p>Wikilinks, backlinks, and a filtered graph help you follow a thought across your vault. Save a folder and pick it up again later.</p><div class="link-sample"><span>[[An idea]]</span><span aria-hidden="true">↔</span><span>[[Another]]</span></div></article>
-        <article class="feature"><span class="feature-number">03</span><h3>Keep the detail.</h3><p>Math, Mermaid diagrams (flowchart, sequence, class, state, ER, and XY charts), tables, and local images render natively and export as zero-JavaScript inline SVG.</p><div class="diagram-sample" aria-label="Inline Mermaid SVG preview"><svg viewBox="0 0 260 56" role="img" aria-label="Author to MarkDev to Inline SVG flowchart"><rect x="4" y="12" width="66" height="32" rx="6" class="sample-node"/><text x="37" y="32" text-anchor="middle" class="sample-label">Author</text><line x1="70" y1="28" x2="94" y2="28" class="sample-edge"/><polygon points="98,28 91,24 91,32" class="sample-arrow"/><rect x="98" y="12" width="70" height="32" rx="6" class="sample-node sample-node-accent"/><text x="133" y="32" text-anchor="middle" class="sample-label">Mermaid</text><line x1="168" y1="28" x2="192" y2="28" class="sample-edge"/><polygon points="196,28 189,24 189,32" class="sample-arrow"/><rect x="196" y="12" width="60" height="32" rx="6" class="sample-node"/><text x="226" y="32" text-anchor="middle" class="sample-label">SVG</text></svg></div></article>
+        <article class="feature"><span class="feature-number">03</span><h3>Keep the detail.</h3><p>Math, Mermaid diagrams (flowchart, sequence, class, state, ER, and XY charts), tables, and local images render natively and export as zero-JavaScript inline SVG.</p><div class="diagram-sample" role="group" aria-label="Inline Mermaid SVG preview"><svg viewBox="0 0 260 56" role="img" aria-label="Author to MarkDev to Inline SVG flowchart"><rect x="4" y="12" width="66" height="32" rx="6" class="sample-node"/><text x="37" y="32" text-anchor="middle" class="sample-label">Author</text><line x1="70" y1="28" x2="94" y2="28" class="sample-edge"/><polygon points="98,28 91,24 91,32" class="sample-arrow"/><rect x="98" y="12" width="70" height="32" rx="6" class="sample-node sample-node-accent"/><text x="133" y="32" text-anchor="middle" class="sample-label">Mermaid</text><line x1="168" y1="28" x2="192" y2="28" class="sample-edge"/><polygon points="196,28 189,24 189,32" class="sample-arrow"/><rect x="196" y="12" width="60" height="32" rx="6" class="sample-node"/><text x="226" y="32" text-anchor="middle" class="sample-label">SVG</text></svg></div></article>
         <article class="feature"><span class="feature-number">04</span><h3>Make space for work.</h3><p>Arrange notes in split panes. Keep a terminal below or beside them. Find your next file or action with the command palette.</p><div class="shortcut-sample"><kbd>⌘</kbd><kbd>K</kbd><span>A shorter path to the next thing.</span></div></article>
       </div>
     </section>
@@ -140,11 +140,11 @@ for step in observations:
     <section class="detail-section wrap" id="connections" aria-labelledby="connections-title">
       <div class="section-heading"><p class="eyebrow">04 / FOLLOW THE CONNECTION</p><h2 id="connections-title">One note opens<br>another possibility.</h2></div>
       <div class="detail-columns">
-        <div class="connection-example" aria-label="Illustrative note relationships">
+        <figure class="connection-example">
           <div class="connection-note"><span class="sample-label">THE NOTE IN FRONT OF YOU</span><h3>Small experiments</h3><p>Try one change at a time.<br>Write down what happens.</p><code>[[Field observations]]</code></div>
           <div class="relationship-list"><div><span class="relationship-arrow" aria-hidden="true">↗</span><div><span class="sample-label">OUTGOING LINK</span><strong>Field observations</strong><p>Where the next question came from.</p></div></div><div><span class="relationship-arrow" aria-hidden="true">↙</span><div><span class="sample-label">BACKLINK</span><strong>A place to begin</strong><p>Another note that points here.</p></div></div></div>
-          <p class="example-caption">An example of how notes connect, not a live vault.</p>
-        </div>
+          <figcaption class="example-caption">An example of how notes connect, not a live vault.</figcaption>
+        </figure>
         <div class="detail-copy">
           <p class="section-lede">A vault starts with a folder you already understand.</p>
           <p>Open a folder of Markdown files and work from its navigator. Save the folder to Saved Vaults so you can return to it across launches. Your documents remain in their original location.</p>
@@ -165,7 +165,7 @@ for step in observations:
         <article><span class="tool-glyph terminal-glyph" aria-hidden="true">&gt;_</span><h3>Bring your tools along.</h3><p>Keep a real terminal below your notes or in the inspector. Moving the panel preserves its sessions.</p><p class="card-footnote">Commands run with your user account’s permissions.</p></article>
         <article><span class="tool-glyph" aria-hidden="true">⌘</span><h3>Find the next thing.</h3><p>Jump to files, headings, and actions from the command palette. Hold Space over a supported link or file to peek.</p><p class="card-footnote">In-app peek is separate from Finder Quick Look.</p></article>
       </div>
-      <div class="keyboard-strip" aria-label="Useful app keyboard shortcuts"><div><kbd>⌘ K</kbd><span>Command palette</span></div><div><kbd>⌘ J</kbd><span>Terminal</span></div><div><kbd>⌥ ⌘ I</kbd><span>Inspector</span></div><div><kbd>⌥ ⌘ G</kbd><span>Link graph</span></div></div>
+      <div class="keyboard-strip" role="group" aria-label="Useful app keyboard shortcuts"><div><kbd>⌘ K</kbd><span>Command palette</span></div><div><kbd>⌘ J</kbd><span>Terminal</span></div><div><kbd>⌥ ⌘ I</kbd><span>Inspector</span></div><div><kbd>⌥ ⌘ G</kbd><span>Link graph</span></div></div>
     </section>
 
     <section class="assist wrap" id="assistance" aria-labelledby="assist-title">
@@ -205,7 +205,7 @@ for step in observations:
       </div>
     </section>
 
-    <section class="download wrap" id="get" aria-labelledby="download-title"><p class="eyebrow">MAKE ROOM FOR YOUR NEXT IDEA</p><h2 id="download-title">Begin with a note.</h2><p>Free, open source, and made for macOS.</p><!-- release-metadata:download:start --><div class="actions"><a class="button primary" href="https://github.com/bharathvbcr/MarkDev/releases/tag/v0.0.5">Download v0.0.5 <span aria-hidden="true">↗</span></a><a class="text-link" href="https://github.com/bharathvbcr/MarkDev">Explore the source <span aria-hidden="true">↗</span></a></div><div class="release-note"><p><strong>Before you download</strong> · macOS 15 or later</p><p>Latest published release (December 15, 2026): <strong>v0.0.5, Universal (Apple silicon and Intel)</strong>. It is ad-hoc signed and not notarized.</p><a href="https://github.com/bharathvbcr/MarkDev/blob/main/docs/releases/README.md">Read the version and signing notes <span aria-hidden="true">↗</span></a></div><!-- release-metadata:download:end --></section>
+    <section class="download wrap" id="get" aria-labelledby="download-title"><p class="eyebrow">MAKE ROOM FOR YOUR NEXT IDEA</p><h2 id="download-title">Begin with a note.</h2><p>Free, open source, and made for macOS.</p><!-- release-metadata:download:start --><div class="actions"><a class="button primary" href="https://github.com/bharathvbcr/MarkDev/releases/tag/v0.0.5">Download v0.0.5 <span aria-hidden="true">↗</span></a><a class="text-link" href="https://github.com/bharathvbcr/MarkDev">Explore the source <span aria-hidden="true">↗</span></a></div><div class="release-note"><p><strong>Before you download</strong> <span aria-hidden="true">·</span> macOS 15 or later</p><p>Latest published release (December 15, 2026): <strong>v0.0.5, Universal (Apple silicon and Intel)</strong>. It is ad-hoc signed and not notarized.</p><a href="https://github.com/bharathvbcr/MarkDev/blob/main/docs/releases/README.md">Read the version and signing notes <span aria-hidden="true">↗</span></a></div><!-- release-metadata:download:end --></section>
   </main>
   <footer class="site-footer wrap"><a class="wordmark" href="#">MarkDev<span class="brand-period">.</span></a><p>A home for unfinished thoughts.</p><nav aria-label="Footer navigation"><a href="https://github.com/bharathvbcr/MarkDev">GitHub</a><a href="https://github.com/bharathvbcr/MarkDev/blob/main/SECURITY.md">Security</a><a href="https://github.com/bharathvbcr/MarkDev/blob/main/LICENSE">MIT / Apache-2.0 license</a></nav></footer>
 </body>
