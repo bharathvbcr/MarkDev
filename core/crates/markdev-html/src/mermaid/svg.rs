@@ -466,8 +466,32 @@ struct StandalonePalette {
 /// light or dark diagrams without requiring an external CSS stylesheet or
 /// disallowed `<style>` tags.
 pub fn apply_standalone_theme(svg: &str, dark: bool) -> String {
-    let p = if dark {
-        StandalonePalette {
+    apply_standalone_theme_with_contrast(svg, dark, false)
+}
+
+/// Variant of [`apply_standalone_theme`] that also selects high-contrast
+/// light or dark palettes when `high_contrast` is `true`.
+pub fn apply_standalone_theme_with_contrast(svg: &str, dark: bool, high_contrast: bool) -> String {
+    let p = match (dark, high_contrast) {
+        (true, true) => StandalonePalette {
+            canvas: "#000000",
+            node_bg: "#121216",
+            node_stroke: "#70d6ff",
+            accent_stroke: "#6ee7b7",
+            muted_stroke: "#a1a1aa",
+            border: "#d4d4d8",
+            subtle: "#18181c",
+            text: "#ffffff",
+            muted: "#e4e4e7",
+            edge: "#70d6ff",
+            edge_accent: "#6ee7b7",
+            note_bg: "#2e2800",
+            gantt_bg: "#121216",
+            gantt_done: "#6ee7b7",
+            gantt_active: "#70d6ff",
+            gantt_crit: "#ff8a8a",
+        },
+        (true, false) => StandalonePalette {
             canvas: "#18181b",
             node_bg: "#27272a",
             node_stroke: "#38bdf8",
@@ -484,9 +508,26 @@ pub fn apply_standalone_theme(svg: &str, dark: bool) -> String {
             gantt_done: "#34d399",
             gantt_active: "#38bdf8",
             gantt_crit: "#f87171",
-        }
-    } else {
-        StandalonePalette {
+        },
+        (false, true) => StandalonePalette {
+            canvas: "#ffffff",
+            node_bg: "#ffffff",
+            node_stroke: "#0040a8",
+            accent_stroke: "#005a32",
+            muted_stroke: "#404040",
+            border: "#262626",
+            subtle: "#f2f4f7",
+            text: "#000000",
+            muted: "#262626",
+            edge: "#0040a8",
+            edge_accent: "#005a32",
+            note_bg: "#fff3b0",
+            gantt_bg: "#ffffff",
+            gantt_done: "#005a32",
+            gantt_active: "#0040a8",
+            gantt_crit: "#a80000",
+        },
+        (false, false) => StandalonePalette {
             canvas: "#fafbfc",
             node_bg: "#ffffff",
             node_stroke: "#0969da",
@@ -503,7 +544,7 @@ pub fn apply_standalone_theme(svg: &str, dark: bool) -> String {
             gantt_done: "#1a7f37",
             gantt_active: "#0969da",
             gantt_crit: "#cf222e",
-        }
+        },
     };
 
     let sans = "-apple-system, Helvetica, Arial, sans-serif";

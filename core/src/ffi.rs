@@ -992,12 +992,33 @@ pub unsafe extern "C" fn md_mermaid_render(
     source_len: usize,
     dark: bool,
 ) -> *mut MermaidHandle {
+    md_mermaid_render_with_contrast(source, source_len, dark, false)
+}
+
+/// Variant of [`md_mermaid_render`] that selects high-contrast standalone
+/// SVG palettes when `high_contrast` is `true`.
+///
+/// # Safety
+///
+/// A non-null `source` must point to at least `source_len` readable bytes.
+/// Null is accepted only when `source_len` is zero.
+#[no_mangle]
+pub unsafe extern "C" fn md_mermaid_render_with_contrast(
+    source: *const u8,
+    source_len: usize,
+    dark: bool,
+    high_contrast: bool,
+) -> *mut MermaidHandle {
     let Some(source_str) = read_utf8(source, source_len) else {
         return ptr::null_mut();
     };
 
     #[cfg(feature = "mermaid")]
-    let handle = match crate::html::mermaid::render_mermaid_standalone_svg(source_str, dark) {
+    let handle = match crate::html::mermaid::render_mermaid_standalone_svg_with_contrast(
+        source_str,
+        dark,
+        high_contrast,
+    ) {
         Ok((kind, svg)) => {
             let kind_code = match kind {
                 crate::html::mermaid::DiagramKind::Flowchart => MERMAID_KIND_FLOWCHART,
@@ -1030,7 +1051,7 @@ pub unsafe extern "C" fn md_mermaid_render(
 
     #[cfg(not(feature = "mermaid"))]
     let handle = {
-        let _ = (source_str, dark);
+        let _ = (source_str, dark, high_contrast);
         MermaidHandle {
             svg: Box::new([]),
             error: b"mermaid feature disabled".to_vec().into_boxed_slice(),

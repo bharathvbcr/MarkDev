@@ -13,6 +13,7 @@
 //
 
 import AppKit
+import CoreText
 import XCTest
 
 @testable import MarkDevKit
@@ -746,6 +747,273 @@ final class AppearanceTests: XCTestCase {
                 "\(appearanceName.rawValue): an open task's box reads at "
                     + "\(String(format: "%.2f", ratio)):1 against the page")
         }
+    }
+
+    /// Resolves a dynamic `NSColor` to `RGBA` under `appearance`.
+    private func resolveRGBA(_ color: NSColor, under appearance: NSAppearance) -> RGBA {
+        var cg = color.cgColor
+        appearance.performAsCurrentDrawingAppearance {
+            cg = (color.usingColorSpace(.sRGB) ?? color).cgColor
+        }
+        return RGBA(cg)
+    }
+
+    /// Extracts the foreground `RGBA` of the first glyph run in a `CTLine`.
+    private func firstRunForegroundRGBA(_ line: CTLine) -> RGBA? {
+        let runs = CTLineGetGlyphRuns(line) as NSArray
+        for case let run as CTRun in runs {
+            guard let attrs = CTRunGetAttributes(run) as? [NSAttributedString.Key: Any] else {
+                continue
+            }
+            if let nsColor = attrs[.foregroundColor] as? NSColor {
+                return RGBA((nsColor.usingColorSpace(.sRGB) ?? nsColor).cgColor)
+            }
+            let ctKey = NSAttributedString.Key(rawValue: kCTForegroundColorAttributeName as String)
+            if let value = attrs[ctKey], CFGetTypeID(value as CFTypeRef) == CGColor.typeID {
+                return RGBA(value as! CGColor)
+            }
+        }
+        return nil
+    }
+
+    /// Automated 4-appearance WCAG 2.2 Level AA contrast matrix covering
+    /// borders, rules, note cards, Yellow-accent checkmarks, markers,
+    /// inline code/tag tokens, all syntax kinds, and all callout accents.
+    func testFourAppearanceWCAGContrastMatrix() throws {
+        let lightPage = RGBA(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        let darkPage = RGBA(CGColor(red: 0.118, green: 0.118, blue: 0.118, alpha: 1))
+        let appearances: [(NSAppearance.Name, RGBA)] = [
+            (.aqua, lightPage),
+            (.darkAqua, darkPage),
+            (.accessibilityHighContrastAqua, lightPage),
+            (.accessibilityHighContrastDarkAqua, darkPage),
+        ]
+
+        let theme = EditorTheme.standard
+        for (name, page) in appearances {
+            let appearance = try XCTUnwrap(NSAppearance(named: name))
+            let label = name.rawValue
+
+            let codePanel = resolveRGBA(theme.codeBackground, under: appearance).over(page)
+            let controlSurface = resolveRGBA(theme.controlBackground, under: appearance).over(page)
+            let noteSurface = resolveRGBA(theme.noteCardBackground, under: appearance).over(page)
+
+            // Non-text UI boundaries & graphical accents (SC 1.4.11 >= 3.0:1).
+            let codeBorder = resolveRGBA(theme.codeBorder, under: appearance).over(page)
+            XCTAssertGreaterThanOrEqual(
+                contrastRatio(codeBorder, page), 3.0,
+                "\(label): codeBorder vs page")
+            let codeBorderOnPanel = resolveRGBA(theme.codeBorder, under: appearance).over(codePanel)
+            XCTAssertGreaterThanOrEqual(
+                contrastRatio(codeBorderOnPanel, codePanel), 3.0,
+                "\(label): codeBorder vs codePanel")
+
+            let tableBorder = resolveRGBA(theme.tableBorder, under: appearance).over(page)
+            XCTAssertGreaterThanOrEqual(
+                contrastRatio(tableBorder, page), 3.0,
+                "\(label): tableBorder vs page")
+
+            let controlBorder = resolveRGBA(theme.controlBorder, under: appearance).over(page)
+            XCTAssertGreaterThanOrEqual(
+                contrastRatio(controlBorder, page), 3.0,
+                "\(label): controlBorder vs page")
+            XCTAssertGreaterThanOrEqual(
+                contrastRatio(controlBorder, controlSurface), 3.0,
+                "\(label): controlBorder vs controlBackground")
+
+            let rule = resolveRGBA(theme.ruleColor, under: appearance).over(page)
+            XCTAssertGreaterThanOrEqual(
+                contrastRatio(rule, page), 3.0,
+                "\(label): ruleColor vs page")
+
+            let noteBorder = resolveRGBA(theme.noteCardBorder, under: appearance).over(page)
+            XCTAssertGreaterThanOrEqual(
+                contrastRatio(noteBorder, page), 3.0,
+                "\(label): noteCardBorder vs page")
+            let noteAccent = resolveRGBA(theme.noteCardAccent, under: appearance).over(noteSurface)
+            XCTAssertGreaterThanOrEqual(
+                contrastRatio(noteAccent, noteSurface), 3.0,
+                "\(label): noteCardAccent vs noteCardBackground")
+
+            // Checkmark on macOS Yellow accent (SC 1.4.11 >= 3.0:1).
+            var yellowTheme = theme
+            yellowTheme.accentColor = .systemYellow
+            let yellowAccent = resolveRGBA(yellowTheme.accentColor, under: appearance)
+            let yellowCheck = resolveRGBA(yellowTheme.checkmarkColor, under: appearance)
+            XCTAssertGreaterThanOrEqual(
+                contrastRatio(yellowCheck, yellowAccent), 3.0,
+                "\(label): checkmarkColor on systemYellow accent")
+
+            // Text tokens (SC 1.4.3 >= 4.5:1).
+            let marker = resolveRGBA(theme.markerColor, under: appearance).over(page)
+            XCTAssertGreaterThanOrEqual(
+                contrastRatio(marker, page), 4.5,
+                "\(label): markerColor vs page")
+
+            let codeInk = resolveRGBA(theme.codeColor, under: appearance).over(codePanel)
+            XCTAssertGreaterThanOrEqual(
+                contrastRatio(codeInk, codePanel), 4.5,
+                "\(label): codeColor vs codePanel")
+
+            let tagBg = resolveRGBA(theme.tagBackground, under: appearance).over(page)
+            let tagInk = resolveRGBA(theme.tagColor, under: appearance).over(tagBg)
+            XCTAssertGreaterThanOrEqual(
+                contrastRatio(tagInk, tagBg), 4.5,
+                "\(label): tagColor vs tagBackground")
+
+            for kind in HighlightKind.allCases {
+                let token = resolveRGBA(theme.color(for: kind), under: appearance).over(codePanel)
+                XCTAssertGreaterThanOrEqual(
+                    contrastRatio(token, codePanel), 4.5,
+                    "\(label): syntax \(kind) vs codePanel")
+            }
+
+            for kind in CalloutKind.allCases {
+                let accent = resolveRGBA(theme.calloutAccent(kind), under: appearance)
+                let calloutBg = resolveRGBA(theme.calloutBackground(kind), under: appearance).over(page)
+                XCTAssertGreaterThanOrEqual(
+                    contrastRatio(accent, page), 3.0,
+                    "\(label): calloutAccent(\(kind)) vs page")
+                XCTAssertGreaterThanOrEqual(
+                    contrastRatio(accent, calloutBg), 4.5,
+                    "\(label): calloutAccent(\(kind)) vs calloutBackground")
+            }
+        }
+    }
+
+    /// Frontmatter, HTML flow, and table cells must resolve colours against the
+    /// view's `effectiveAppearance` rather than the ambient `NSAppearance`, and
+    /// update cleanly across all four appearances.
+    func testFrontmatterHTMLFlowAndTablesFollowViewAppearance() throws {
+        let ambientDark = try XCTUnwrap(NSAppearance(named: .darkAqua))
+        let ambientLight = try XCTUnwrap(NSAppearance(named: .aqua))
+
+        let frontmatterDoc = "---\ntitle: Spec\n---\n\nBody\n"
+        var lightKeyIsDark: Bool?
+        ambientDark.performAsCurrentDrawingAppearance {
+            let view = makeView(frontmatterDoc, appearance: .aqua)
+            view.mode = .reading
+            layout(view)
+            if let row = allFragments(view).compactMap(\.frontmatter).first?.rows.first,
+                let rgba = firstRunForegroundRGBA(row.key)
+            {
+                lightKeyIsDark = rgba.luminanceIsDark
+            }
+        }
+        XCTAssertEqual(
+            lightKeyIsDark, true,
+            "frontmatter key in an Aqua view must resolve dark ink even under dark ambient appearance")
+
+        let tableDoc = "| Key | Value |\n| --- | --- |\n| one | `code` |\n"
+        var darkTableCellIsLight: Bool?
+        ambientLight.performAsCurrentDrawingAppearance {
+            let view = makeView(tableDoc, appearance: .darkAqua)
+            view.mode = .reading
+            layout(view)
+            if let line = allFragments(view).compactMap(\.tableRow).first?.cells.first?.lines.first?.line,
+                let rgba = firstRunForegroundRGBA(line)
+            {
+                darkTableCellIsLight = !rgba.luminanceIsDark
+            }
+        }
+        XCTAssertEqual(
+            darkTableCellIsLight, true,
+            "table cell in a Dark Aqua view must resolve light ink even under light ambient appearance")
+
+        // Flipping across all four appearances updates table cells without stale cache hits.
+        let view = makeView(tableDoc, appearance: .aqua)
+        view.mode = .reading
+        layout(view)
+        for (name, expectDarkInk) in [
+            (NSAppearance.Name.aqua, true),
+            (NSAppearance.Name.darkAqua, false),
+            (NSAppearance.Name.accessibilityHighContrastAqua, true),
+            (NSAppearance.Name.accessibilityHighContrastDarkAqua, false),
+        ] {
+            view.appearance = NSAppearance(named: name)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            layout(view)
+            let line = try XCTUnwrap(
+                allFragments(view).compactMap(\.tableRow).first?.cells.first?.lines.first?.line,
+                "\(name.rawValue): expected table cell line")
+            let rgba = try XCTUnwrap(firstRunForegroundRGBA(line))
+            XCTAssertEqual(
+                rgba.luminanceIsDark, expectDarkInk,
+                "\(name.rawValue): table cell kept stale ink after appearance switch")
+        }
+
+        // HTML flow links resolve against the passed appearance, not ambient.
+        let flow = HTMLFlow(
+            alignment: .leading,
+            items: [
+                .run(
+                    HTMLFlow.Run(
+                        text: "Link", bold: false, italic: false, mono: false,
+                        href: "https://example.com"))
+            ],
+            headingLevel: nil, rows: nil, columnSpan: 1, columnWidth: nil,
+            verticalAlignment: .middle)
+        var lightLinkRGBA: RGBA?
+        var darkLinkRGBA: RGBA?
+        ambientDark.performAsCurrentDrawingAppearance {
+            let layout = HTMLFlowLayout.make(
+                flow: flow, columnWidth: 320, directory: nil, theme: .standard,
+                ink: .black, appearance: ambientLight)
+            if case .text(let line, _) = layout.pieces.first {
+                lightLinkRGBA = firstRunForegroundRGBA(line)
+            }
+        }
+        ambientLight.performAsCurrentDrawingAppearance {
+            let layout = HTMLFlowLayout.make(
+                flow: flow, columnWidth: 320, directory: nil, theme: .standard,
+                ink: .white, appearance: ambientDark)
+            if case .text(let line, _) = layout.pieces.first {
+                darkLinkRGBA = firstRunForegroundRGBA(line)
+            }
+        }
+        XCTAssertNotNil(lightLinkRGBA)
+        XCTAssertNotNil(darkLinkRGBA)
+        if let l = lightLinkRGBA, let d = darkLinkRGBA {
+            XCTAssertNotEqual(
+                luminance(l), luminance(d), accuracy: 0.02,
+                "HTMLFlowLayout link colour must follow passed appearance rather than ambient")
+        }
+    }
+
+    /// `MarkdownTextView.renderContext.highContrast` reflects Increase Contrast
+    /// appearances, and Mermaid renders and caches high-contrast diagrams separately.
+    func testHighContrastRenderContextAndMermaidCaching() throws {
+        let view = makeView("```mermaid\nflowchart LR\n  A --> B\n```\n", appearance: .aqua)
+        XCTAssertFalse(view.renderContext.dark)
+        XCTAssertFalse(view.renderContext.highContrast)
+
+        view.appearance = NSAppearance(named: .accessibilityHighContrastAqua)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        XCTAssertFalse(view.renderContext.dark)
+        XCTAssertTrue(view.renderContext.highContrast)
+
+        view.appearance = NSAppearance(named: .accessibilityHighContrastDarkAqua)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        XCTAssertTrue(view.renderContext.dark)
+        XCTAssertTrue(view.renderContext.highContrast)
+
+        let source = "flowchart LR\n  A[Start] --> B[End]"
+        let block = RenderedBlock(kind: .diagram, source: source)
+        let renderer = RichContentRenderer()
+        let standardCtx = RenderContext(
+            width: 480, dark: true, highContrast: false, mathFontSize: 18, textColor: .white)
+        let hcCtx = RenderContext(
+            width: 480, dark: true, highContrast: true, mathFontSize: 18, textColor: .white)
+
+        let standardReq = RenderRequest(block: block, directory: nil, context: standardCtx)
+        let hcReq = RenderRequest(block: block, directory: nil, context: hcCtx)
+        _ = renderer.render(standardReq)
+        XCTAssertTrue(renderer.isCached(standardReq))
+        XCTAssertFalse(
+            renderer.isCached(hcReq),
+            "high-contrast Mermaid request must not collide with standard cache entry")
+        _ = renderer.render(hcReq)
+        XCTAssertTrue(renderer.isCached(hcReq))
     }
 }
 
