@@ -512,7 +512,25 @@ final class HTMLTableTests: XCTestCase {
             let font = storage.attribute(.font, at: range.location, effectiveRange: nil) as? NSFont
             XCTAssertGreaterThan(font?.pointSize ?? 0, 10, "\(word) stays prose")
         }
-        let spoken = fragments(view).compactMap { $0.accessibilityLabel() }.joined(separator: "\n")
+        let proxies = (view.accessibilityChildren() ?? []).compactMap {
+            $0 as? NSAccessibilityElement
+        }
+        let tableProxy = try XCTUnwrap(
+            proxies.first { $0.accessibilityRole() == .table },
+            "rendered HTML table should expose an accessibility .table proxy")
+        let rowProxies = (tableProxy.accessibilityRows() ?? []).compactMap {
+            $0 as? NSAccessibilityElement
+        }
+        XCTAssertFalse(rowProxies.isEmpty, "table proxy should expose .row children")
+        XCTAssertTrue(rowProxies.allSatisfy { $0.accessibilityRole() == .row })
+        let cellProxies = rowProxies.flatMap { row in
+            (row.accessibilityChildren() ?? []).compactMap { $0 as? NSAccessibilityElement }
+        }
+        XCTAssertFalse(cellProxies.isEmpty, "table rows should expose .cell children")
+        XCTAssertTrue(cellProxies.allSatisfy { $0.accessibilityRole() == .cell })
+        let spoken = ([tableProxy] + rowProxies + cellProxies)
+            .compactMap { $0.accessibilityLabel() }
+            .joined(separator: "\n")
         XCTAssertTrue(spoken.contains("Kernels"), spoken)
         XCTAssertTrue(spoken.contains("tessl"), spoken)
 
