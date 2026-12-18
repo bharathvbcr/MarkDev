@@ -146,6 +146,86 @@ class TrendStoreTests(unittest.TestCase):
             self.assertIn("keystroke_10k_lines", snap["metrics"])
             self.assertGreater(snap["metrics"]["keystroke_10k_lines"]["std_dev_ms"], 0.0)
 
+    def test_collect_rust_snapshot_records_commonmark_and_gfm_spec_summaries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            criterion_dir = tmp_path / "criterion"
+            for group, bench in trend_store.RUST_STAGE_BENCH_MAP.values():
+                est_dir = criterion_dir / group / bench / "new"
+                est_dir.mkdir(parents=True, exist_ok=True)
+                (est_dir / "estimates.json").write_text(
+                    json.dumps(
+                        {
+                            "mean": {"point_estimate": 2_500_000.0},
+                            "median": {"point_estimate": 2_450_000.0},
+                            "std_dev": {"point_estimate": 50_000.0},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            spec_dir = tmp_path / "spec-results"
+            spec_dir.mkdir(parents=True, exist_ok=True)
+            (spec_dir / "commonmark-0.31.2.json").write_text(
+                json.dumps(
+                    {
+                        "spec": "commonmark-0.31.2",
+                        "total": 652,
+                        "pass": 508,
+                        "policy_deviation": 144,
+                        "xfail": 0,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (spec_dir / "gfm-0.29.json").write_text(
+                json.dumps(
+                    {
+                        "spec": "gfm-0.29",
+                        "total": 672,
+                        "pass": 506,
+                        "policy_deviation": 166,
+                        "xfail": 0,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            conformance_dir = Path(__file__).resolve().parents[2] / "contracts" / "conformance"
+            out_path = tmp_path / "rust-snapshot.json"
+            rc = trend_store.main(
+                [
+                    "collect-rust",
+                    "--criterion-dir",
+                    str(criterion_dir),
+                    "--conformance-dir",
+                    str(conformance_dir),
+                    "--spec-results-dir",
+                    str(spec_dir),
+                    "--runner",
+                    "macos-26",
+                    "--commit",
+                    "deadbeef1234",
+                    "--output",
+                    str(out_path),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            snap = json.loads(out_path.read_text(encoding="utf-8"))
+            trend_store.validate_snapshot(snap)
+            conf = snap["conformance"]
+            self.assertEqual(
+                conf["commonmark_0_31_2"],
+                {"total": 652, "pass": 508, "policy_deviation": 144, "xfail": 0},
+            )
+            self.assertEqual(
+                conf["gfm_0_29"],
+                {"total": 672, "pass": 506, "policy_deviation": 166, "xfail": 0},
+            )
+            self.assertGreaterEqual(conf["commonmark_gfm_obsidian"]["total"], 22)
+            report = trend_store.compare_snapshot(snap, [])
+            md = trend_store.format_comparison_markdown(report)
+            self.assertIn("CommonMark 0.31.2", md)
+            self.assertIn("GFM 0.29", md)
+
 
 
 class CiWorkflowTests(unittest.TestCase):

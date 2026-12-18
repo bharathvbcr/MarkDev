@@ -106,6 +106,51 @@
       "status": "pass"
     },
     {
+      "id": "gfm-extended-autolink-www",
+      "suite": "gfm",
+      "description": "GFM §6.9 bare www. autolink renders with synthesized http:// href in HTML export",
+      "input": "Visit www.example.com/docs.",
+      "check": {
+        "kind": "html_contains",
+        "substring": "<a href=\"http://www.example.com/docs\">www.example.com/docs</a>."
+      },
+      "status": "pass"
+    },
+    {
+      "id": "gfm-extended-autolink-url",
+      "suite": "gfm",
+      "description": "GFM §6.9 bare https:// URL produces Link span with revealed text in markdev-md",
+      "input": "See https://example.org/spec?q=a(b).",
+      "check": {
+        "kind": "parse_has_span_and_revealed",
+        "span_kind": "Link",
+        "revealed": "See https://example.org/spec?q=a(b)."
+      },
+      "status": "pass"
+    },
+    {
+      "id": "gfm-extended-autolink-email",
+      "suite": "gfm",
+      "description": "GFM §6.9 bare email autolink renders with mailto: href in HTML export",
+      "input": "Contact team@example.com for details.",
+      "check": {
+        "kind": "html_contains",
+        "substring": "<a href=\"mailto:team@example.com\">team@example.com</a>"
+      },
+      "status": "pass"
+    },
+    {
+      "id": "gfm-disallowed-raw-html-escaped",
+      "suite": "gfm",
+      "description": "GFM §6.11 disallowed raw HTML tags (title, style, iframe, xmp, script) are escaped in HTML export",
+      "input": "<title>x</title> <style>body{}</style> <iframe src=\"a\"></iframe> <xmp>y</xmp>",
+      "check": {
+        "kind": "html_contains",
+        "substring": "&lt;title&gt;x&lt;/title&gt; &lt;style&gt;body{}&lt;/style&gt; &lt;iframe src=\"a\"&gt;&lt;/iframe&gt; &lt;xmp&gt;y&lt;/xmp&gt;"
+      },
+      "status": "pass"
+    },
+    {
       "id": "gfm-subscript-disabled",
       "suite": "gfm",
       "description": "Single-tilde subscript extension is intentionally disabled",

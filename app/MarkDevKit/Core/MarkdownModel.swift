@@ -262,10 +262,12 @@ public struct MarkdownSyntaxExtensions: OptionSet, Sendable, Hashable {
     public static let frontmatter = Self(rawValue: 1 << 16)
     /// Audio, video and PDF image syntax rendered as media embeds.
     public static let mediaEmbeds = Self(rawValue: 1 << 17)
+    /// GFM §6.9 extended autolinks for bare `www.`, `http://`, `https://`, and email addresses.
+    public static let gfmAutolinks = Self(rawValue: 1 << 18)
 
     /// Portable GitHub Flavored Markdown — tables, strikethrough, task lists,
-    /// GFM alerts, footnotes and frontmatter — with no Obsidian, math,
-    /// definition-list or media-embed rewrites. `SyntaxExtensions::strict_gfm`.
+    /// GFM alerts, GFM autolinks, footnotes and frontmatter — with no Obsidian,
+    /// math, definition-list or media-embed rewrites. `SyntaxExtensions::strict_gfm`.
     public static let strictGFM: Self = [
         .tables,
         .strikethrough,
@@ -273,6 +275,7 @@ public struct MarkdownSyntaxExtensions: OptionSet, Sendable, Hashable {
         .gfmAlerts,
         .footnotes,
         .frontmatter,
+        .gfmAutolinks,
     ]
     /// Full Obsidian-compatible vault dialect: every extension.
     /// `SyntaxExtensions::obsidian_vault`.
@@ -295,6 +298,7 @@ public struct MarkdownSyntaxExtensions: OptionSet, Sendable, Hashable {
         .definitionLists,
         .frontmatter,
         .mediaEmbeds,
+        .gfmAutolinks,
     ]
 }
 
