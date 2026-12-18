@@ -243,6 +243,19 @@ struct WorkspaceCommands: Commands {
                 "Focus Previous Pane", action: .focusPreviousPane, key: .leftArrow,
                 modifiers: [.option, .command])
             Divider()
+            actionButton(
+                "Focus Next Interactive Element", action: .focusNextInteractiveElement,
+                key: .downArrow, modifiers: [.option, .command])
+            actionButton(
+                "Focus Previous Interactive Element", action: .focusPreviousInteractiveElement,
+                key: .upArrow, modifiers: [.option, .command])
+            actionButton(
+                "Toggle Task", action: .toggleTaskAtCaret,
+                key: "t", modifiers: [.control, .command])
+            actionButton(
+                "Run Block Action", action: .runBlockAction,
+                key: .return, modifiers: [.control, .command])
+            Divider()
             // ⌘1–9 made visible. These replace the hidden shortcut buttons
             // that used to live in each pane: same keys, now something a
             // reader can find, and greyed rather than absent past the last

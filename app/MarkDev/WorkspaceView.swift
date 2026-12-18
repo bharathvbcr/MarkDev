@@ -3617,6 +3617,26 @@ struct WorkspaceView: View {
                 title: "Actual Size", symbol: "1.magnifyingglass",
                 kind: .action(.resetZoom), shortcut: "⌘0"),
             Command(
+                title: "Focus Next Interactive Element",
+                subtitle: "Jump focus to the next task, callout, link, or block control",
+                symbol: "arrow.down.square",
+                kind: .action(.focusNextInteractiveElement), shortcut: "⌥⌘↓"),
+            Command(
+                title: "Focus Previous Interactive Element",
+                subtitle: "Jump focus to the previous task, callout, link, or block control",
+                symbol: "arrow.up.square",
+                kind: .action(.focusPreviousInteractiveElement), shortcut: "⌥⌘↑"),
+            Command(
+                title: "Toggle Task",
+                subtitle: "Toggle the focused task checkbox or the task on the current line",
+                symbol: "checkmark.square",
+                kind: .action(.toggleTaskAtCaret), shortcut: "⌃⌘T"),
+            Command(
+                title: "Run Block Action",
+                subtitle: "Activate the focused control or run the current block's action",
+                symbol: "play.rectangle",
+                kind: .action(.runBlockAction), shortcut: "⌃⌘↩"),
+            Command(
                 title: "Export and Publish…",
                 subtitle: "Configure and preview PDF, HTML, or Vault Website exports",
                 symbol: "square.and.arrow.up.on.square",
@@ -3847,6 +3867,14 @@ struct WorkspaceView: View {
         case .closePane: closePane(workspace.focusedPane)
         case .focusNextPane: workspace.focusPane(offset: 1)
         case .focusPreviousPane: workspace.focusPane(offset: -1)
+        case .focusNextInteractiveElement:
+            _ = editorSurfaces.surface(in: workspace.focusedPane)?.focusNextInteractiveElement()
+        case .focusPreviousInteractiveElement:
+            _ = editorSurfaces.surface(in: workspace.focusedPane)?.focusPreviousInteractiveElement()
+        case .toggleTaskAtCaret:
+            _ = editorSurfaces.surface(in: workspace.focusedPane)?.toggleTaskAtCaretOrFocus()
+        case .runBlockAction:
+            _ = editorSurfaces.surface(in: workspace.focusedPane)?.runBlockActionAtCaretOrFocus()
         case .setMode(let editorMode): setMode(editorMode, for: workspace.focusedPane)
         case .format(let formatAction):
             editorSurfaces.surface(in: workspace.focusedPane)?.applyFormat(formatAction)

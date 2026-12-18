@@ -29,6 +29,9 @@ public struct EditorTheme {
     /// editor is tiring to write in.
     public var contentWidth: CGFloat
     public var insets: NSSize
+    /// Zoom scale applied to this theme (1.0 at 100%). Used to scale
+    /// decoration fonts, checkboxes, and block controls in lockstep with text.
+    public var scaleFactor: CGFloat
 
     // Colour
     public var textColor: NSColor
@@ -125,6 +128,7 @@ public struct EditorTheme {
         paragraphSpacing: CGFloat,
         contentWidth: CGFloat,
         insets: NSSize,
+        scaleFactor: CGFloat = 1.0,
         textColor: NSColor,
         secondaryColor: NSColor,
         accentColor: NSColor,
@@ -143,6 +147,7 @@ public struct EditorTheme {
         self.paragraphSpacing = paragraphSpacing
         self.contentWidth = contentWidth
         self.insets = insets
+        self.scaleFactor = scaleFactor
         self.textColor = textColor
         self.secondaryColor = secondaryColor
         self.accentColor = accentColor
@@ -165,6 +170,7 @@ public struct EditorTheme {
         copy.monoFont = scaledMono
         copy.lineSpacing = max(lineSpacing * clampedFactor, 1)
         copy.paragraphSpacing = max(paragraphSpacing * clampedFactor, 2)
+        copy.scaleFactor = clampedFactor
         return copy
     }
 

@@ -523,7 +523,7 @@ public enum MarkdownStyler {
                 let own = ownText(of: block, among: listBlocks, limit: limit)
                 let marker = document.taskMarker(overlapping: own)
                 if marker != nil {
-                    indent += MarkdownLayoutFragment.Metrics.checkboxGutter
+                    indent += MarkdownLayoutFragment.Metrics.checkboxGutter(scale: theme.scaleFactor)
                 }
                 paragraph.firstLineHeadIndent = indent
                 paragraph.headIndent = indent
