@@ -18,6 +18,7 @@ struct BlockDecorationPalette: Sendable {
     let codeBorder: CGColor
     let tableHeader: CGColor
     let tableBorder: CGColor
+    let ruleColor: CGColor
     let quoteColor: CGColor
     let secondaryColor: CGColor
     let labelFont: CTFont
@@ -46,6 +47,7 @@ struct BlockDecorationPalette: Sendable {
         codeBorder = theme.codeBorder.cgColor
         tableHeader = theme.tableHeaderBackground.cgColor
         tableBorder = theme.tableBorder.cgColor
+        ruleColor = theme.ruleColor.cgColor
         quoteColor = theme.quoteColor.cgColor
         secondaryColor = theme.secondaryColor.cgColor
         labelFont = CTFontCreateUIFontForLanguage(.smallSystem, 9, nil)
@@ -59,7 +61,7 @@ struct BlockDecorationPalette: Sendable {
         controlHighlight = theme.controlHighlight.cgColor
         controlBorder = theme.controlBorder.cgColor
         accent = theme.accentColor.cgColor
-        checkmark = NSColor.white.cgColor
+        checkmark = theme.checkmarkColor.cgColor
         callouts = CalloutKind.allCases.map { theme.calloutAccent($0).cgColor }
         highlightFill = theme.highlightBackground.cgColor
         tagFill = theme.tagBackground.cgColor
@@ -1791,7 +1793,7 @@ extension MarkdownLayoutFragment {
         let y = rect.midY
         context.saveGState()
         defer { context.restoreGState() }
-        guard let color = palette?.secondaryColor.copy(alpha: 0.35) else { return }
+        guard let color = palette?.ruleColor else { return }
         context.setStrokeColor(color)
         context.setLineWidth(1)
         context.move(to: CGPoint(x: rect.minX, y: y))
@@ -1860,24 +1862,81 @@ extension EditorTheme {
         calloutAccent(kind).withAlphaComponent(0.12)
     }
 
-    /// Accent colour for a GFM alert, matching GitHub's own semantics so the
-    /// meaning carries over from where these notes are usually read.
+    /// Accent colour for a GFM alert, calibrated to meet WCAG 2.2 Level AA
+    /// across all four macOS appearances while preserving GitHub/Obsidian
+    /// semantic hues.
     public nonisolated func calloutAccent(_ kind: CalloutKind) -> NSColor {
         switch kind {
-        case .note: .systemBlue
-        case .tip: .systemGreen
-        case .important: .systemPurple
-        case .warning: .systemOrange
-        case .caution: .systemRed
-        // Obsidian's own palette for its built-in types.
-        case .abstract: .systemTeal
-        case .info, .todo: .systemBlue
-        case .success: .systemGreen
-        case .question: .systemYellow
-        case .failure, .danger: .systemRed
-        case .bug: .systemPink
-        case .example: .systemIndigo
-        case .quote: .systemGray
+        case .note, .info, .todo:
+            Self.adaptive(
+                "calloutBlue",
+                light: NSColor(srgbRed: 0.000, green: 0.333, blue: 0.722, alpha: 1),
+                dark: NSColor(srgbRed: 0.345, green: 0.651, blue: 1.000, alpha: 1),
+                highContrastLight: NSColor(srgbRed: 0.000, green: 0.239, blue: 0.541, alpha: 1),
+                highContrastDark: NSColor(srgbRed: 0.522, green: 0.761, blue: 1.000, alpha: 1))
+        case .tip, .success:
+            Self.adaptive(
+                "calloutGreen",
+                light: NSColor(srgbRed: 0.067, green: 0.420, blue: 0.176, alpha: 1),
+                dark: NSColor(srgbRed: 0.298, green: 0.851, blue: 0.392, alpha: 1),
+                highContrastLight: NSColor(srgbRed: 0.039, green: 0.314, blue: 0.125, alpha: 1),
+                highContrastDark: NSColor(srgbRed: 0.486, green: 0.922, blue: 0.557, alpha: 1))
+        case .important:
+            Self.adaptive(
+                "calloutPurple",
+                light: NSColor(srgbRed: 0.431, green: 0.157, blue: 0.659, alpha: 1),
+                dark: NSColor(srgbRed: 0.780, green: 0.522, blue: 1.000, alpha: 1),
+                highContrastLight: NSColor(srgbRed: 0.322, green: 0.102, blue: 0.510, alpha: 1),
+                highContrastDark: NSColor(srgbRed: 0.867, green: 0.690, blue: 1.000, alpha: 1))
+        case .warning:
+            Self.adaptive(
+                "calloutOrange",
+                light: NSColor(srgbRed: 0.604, green: 0.290, blue: 0.000, alpha: 1),
+                dark: NSColor(srgbRed: 1.000, green: 0.659, blue: 0.204, alpha: 1),
+                highContrastLight: NSColor(srgbRed: 0.459, green: 0.212, blue: 0.000, alpha: 1),
+                highContrastDark: NSColor(srgbRed: 1.000, green: 0.769, blue: 0.439, alpha: 1))
+        case .caution, .failure, .danger:
+            Self.adaptive(
+                "calloutRed",
+                light: NSColor(srgbRed: 0.718, green: 0.110, blue: 0.110, alpha: 1),
+                dark: NSColor(srgbRed: 1.000, green: 0.439, blue: 0.400, alpha: 1),
+                highContrastLight: NSColor(srgbRed: 0.557, green: 0.000, blue: 0.000, alpha: 1),
+                highContrastDark: NSColor(srgbRed: 1.000, green: 0.608, blue: 0.580, alpha: 1))
+        case .abstract:
+            Self.adaptive(
+                "calloutTeal",
+                light: NSColor(srgbRed: 0.039, green: 0.400, blue: 0.439, alpha: 1),
+                dark: NSColor(srgbRed: 0.298, green: 0.831, blue: 0.910, alpha: 1),
+                highContrastLight: NSColor(srgbRed: 0.024, green: 0.302, blue: 0.329, alpha: 1),
+                highContrastDark: NSColor(srgbRed: 0.486, green: 0.910, blue: 0.973, alpha: 1))
+        case .question:
+            Self.adaptive(
+                "calloutYellow",
+                light: NSColor(srgbRed: 0.490, green: 0.341, blue: 0.000, alpha: 1),
+                dark: NSColor(srgbRed: 1.000, green: 0.839, blue: 0.267, alpha: 1),
+                highContrastLight: NSColor(srgbRed: 0.369, green: 0.251, blue: 0.000, alpha: 1),
+                highContrastDark: NSColor(srgbRed: 1.000, green: 0.898, blue: 0.502, alpha: 1))
+        case .bug:
+            Self.adaptive(
+                "calloutPink",
+                light: NSColor(srgbRed: 0.678, green: 0.078, blue: 0.341, alpha: 1),
+                dark: NSColor(srgbRed: 1.000, green: 0.420, blue: 0.576, alpha: 1),
+                highContrastLight: NSColor(srgbRed: 0.533, green: 0.055, blue: 0.310, alpha: 1),
+                highContrastDark: NSColor(srgbRed: 1.000, green: 0.580, blue: 0.698, alpha: 1))
+        case .example:
+            Self.adaptive(
+                "calloutIndigo",
+                light: NSColor(srgbRed: 0.224, green: 0.231, blue: 0.690, alpha: 1),
+                dark: NSColor(srgbRed: 0.580, green: 0.596, blue: 1.000, alpha: 1),
+                highContrastLight: NSColor(srgbRed: 0.153, green: 0.161, blue: 0.522, alpha: 1),
+                highContrastDark: NSColor(srgbRed: 0.710, green: 0.722, blue: 1.000, alpha: 1))
+        case .quote:
+            Self.adaptive(
+                "calloutGray",
+                light: NSColor(srgbRed: 0.322, green: 0.345, blue: 0.376, alpha: 1),
+                dark: NSColor(srgbRed: 0.635, green: 0.667, blue: 0.706, alpha: 1),
+                highContrastLight: NSColor(srgbRed: 0.204, green: 0.227, blue: 0.251, alpha: 1),
+                highContrastDark: NSColor(srgbRed: 0.784, green: 0.816, blue: 0.855, alpha: 1))
         }
     }
 }

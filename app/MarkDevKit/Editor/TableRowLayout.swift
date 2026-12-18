@@ -360,8 +360,10 @@ final class TableLayoutResolver {
         let spans: [SpanKey]
         let markers: [RangeKey]
 
-        func key(bold: Bool) -> StyledKey {
-            StyledKey(text: text, bold: bold, spans: spans, markers: markers)
+        func key(bold: Bool, appearanceKey: String) -> StyledKey {
+            StyledKey(
+                text: text, bold: bold, spans: spans, markers: markers,
+                appearanceKey: appearanceKey)
         }
     }
 
@@ -370,6 +372,7 @@ final class TableLayoutResolver {
         let bold: Bool
         let spans: [SpanKey]
         let markers: [RangeKey]
+        let appearanceKey: String
     }
 
     private struct DrawingKey: Hashable {
@@ -418,6 +421,7 @@ final class TableLayoutResolver {
         let highlightBackground: NSColor
         let markerColor: NSColor
         let directory: String
+        let appearanceKey: String
     }
 
     /// Drops the solved grids, keeping the styled cells.
@@ -438,7 +442,20 @@ final class TableLayoutResolver {
         tables.removeAll(keepingCapacity: true)
     }
 
-    private func flushIfThemeChanged(_ theme: EditorTheme, ink: NSColor, directory: URL?) {
+    private static func appearanceKey(for appearance: NSAppearance?) -> String {
+        let resolved = appearance ?? NSAppearance.currentDrawing()
+        let match = resolved.bestMatch(from: [
+            .accessibilityHighContrastAqua,
+            .accessibilityHighContrastDarkAqua,
+            .aqua,
+            .darkAqua,
+        ])
+        return (match ?? resolved.name).rawValue
+    }
+
+    private func flushIfThemeChanged(
+        _ theme: EditorTheme, ink: NSColor, directory: URL?, appearanceKey: String
+    ) {
         let current = Fingerprint(
             bodyFont: theme.bodyFont,
             textColor: ink,
@@ -451,7 +468,8 @@ final class TableLayoutResolver {
             tagColor: theme.tagColor,
             highlightBackground: theme.highlightBackground,
             markerColor: theme.markerColor,
-            directory: directory?.path ?? "")
+            directory: directory?.path ?? "",
+            appearanceKey: appearanceKey)
         guard current != fingerprint else { return }
         fingerprint = current
         flush()
@@ -471,9 +489,12 @@ final class TableLayoutResolver {
         availableWidth: CGFloat,
         theme: EditorTheme,
         ink: NSColor,
-        directory: URL? = nil
+        directory: URL? = nil,
+        appearance: NSAppearance? = nil
     ) -> TableRowLayout? {
-        flushIfThemeChanged(theme, ink: ink, directory: directory)
+        let resolvedAppearance = appearance ?? NSAppearance.currentDrawing()
+        let appearanceID = Self.appearanceKey(for: resolvedAppearance)
+        flushIfThemeChanged(theme, ink: ink, directory: directory, appearanceKey: appearanceID)
 
         let key = Key(
             location: table.range.location,
@@ -487,7 +508,8 @@ final class TableLayoutResolver {
             solved = solve(
                 table: table, in: document, text: text,
                 availableWidth: availableWidth, theme: theme, ink: ink,
-                directory: directory)
+                directory: directory, appearance: resolvedAppearance,
+                appearanceKey: appearanceID)
             // Bounded: the window can be dragged through hundreds of widths,
             // and an unbounded cache keyed on width would grow for its
             // lifetime. The whole map goes rather than the oldest entry —
@@ -525,7 +547,9 @@ final class TableLayoutResolver {
         availableWidth: CGFloat,
         theme: EditorTheme,
         ink: NSColor,
-        directory: URL?
+        directory: URL?,
+        appearance: NSAppearance,
+        appearanceKey: String
     ) -> Solved {
         let columnCount = max(table.tableColumnCount ?? 0, 1)
 
@@ -582,7 +606,7 @@ final class TableLayoutResolver {
             for (column, source) in sources.enumerated() {
                 let cell = styledCell(
                     source, bold: rowIndex == headerIndex, theme: theme, ink: ink,
-                    directory: directory)
+                    directory: directory, appearance: appearance, appearanceKey: appearanceKey)
                 row.append(cell)
                 demands[column] = TableColumnDemand(
                     natural: max(demands[column].natural, cell.natural),
@@ -611,7 +635,8 @@ final class TableLayoutResolver {
                             ? grid.columns[column].alignment : .auto,
                         lineSpacing: theme.lineSpacing,
                         theme: theme,
-                        ink: ink)
+                        ink: ink,
+                        appearance: appearance)
                 },
                 isHeader: rowIndex == headerIndex,
                 isLast: rowIndex == styled.count - 1
@@ -697,9 +722,9 @@ final class TableLayoutResolver {
     /// One cell's text, styled the way the document styles inline Markdown.
     private func styledCell(
         _ source: CellSource, bold: Bool, theme: EditorTheme, ink: NSColor,
-        directory: URL?
+        directory: URL?, appearance: NSAppearance, appearanceKey: String
     ) -> StyledCell {
-        let key = source.key(bold: bold)
+        let key = source.key(bold: bold, appearanceKey: appearanceKey)
         if let cached = cells[key] { return cached }
 
         if let tag = Self.cellPicture(source) {
@@ -744,25 +769,40 @@ final class TableLayoutResolver {
             let hidden = HiddenRanges(
                 document: parsed, selection: NSRange(location: NSNotFound, length: 0),
                 mode: .reading)
-            MarkdownStyler.apply(
-                document: parsed, hidden: hidden, to: storage, theme: theme)
-            InlineMathTypesetter.apply(
-                document: parsed, hidden: hidden, to: storage, theme: theme,
-                ink: ink)
+            appearance.performAsCurrentDrawingAppearance {
+                MarkdownStyler.apply(
+                    document: parsed, hidden: hidden, to: storage, theme: theme)
+                InlineMathTypesetter.apply(
+                    document: parsed, hidden: hidden, to: storage, theme: theme,
+                    ink: ink)
 
-            let whole = NSRange(location: 0, length: storage.length)
-            // The styler's paragraph styles belong to a document — indents,
-            // block spacing, the panel insets a code cell would inherit. The
-            // cell's own layout replaces all of it, and leaving them on adds
-            // a stray indent to any cell holding a list-like character.
-            storage.removeAttribute(.paragraphStyle, range: whole)
-            if bold, whole.length > 0 {
-                storage.enumerateAttribute(.font, in: whole) { value, range, _ in
-                    guard let font = value as? NSFont else { return }
-                    let descriptor = font.fontDescriptor.withSymbolicTraits(
-                        font.fontDescriptor.symbolicTraits.union(.bold))
-                    if let bolder = NSFont(descriptor: descriptor, size: font.pointSize) {
-                        storage.addAttribute(.font, value: bolder, range: range)
+                let whole = NSRange(location: 0, length: storage.length)
+                // The styler's paragraph styles belong to a document — indents,
+                // block spacing, the panel insets a code cell would inherit. The
+                // cell's own layout replaces all of it, and leaving them on adds
+                // a stray indent to any cell holding a list-like character.
+                storage.removeAttribute(.paragraphStyle, range: whole)
+                if bold, whole.length > 0 {
+                    storage.enumerateAttribute(.font, in: whole) { value, range, _ in
+                        guard let font = value as? NSFont else { return }
+                        let descriptor = font.fontDescriptor.withSymbolicTraits(
+                            font.fontDescriptor.symbolicTraits.union(.bold))
+                        if let bolder = NSFont(descriptor: descriptor, size: font.pointSize) {
+                            storage.addAttribute(.font, value: bolder, range: range)
+                        }
+                    }
+                }
+                // Bake dynamic NSColor attributes into concrete sRGB colours
+                // under the view's appearance so CoreText lines never resolve
+                // against an unrelated ambient NSAppearance during draw.
+                for attribute: NSAttributedString.Key in [
+                    .foregroundColor, .backgroundColor, .strikethroughColor, .underlineColor,
+                ] where whole.length > 0 {
+                    storage.enumerateAttribute(attribute, in: whole) { value, range, _ in
+                        guard let color = value as? NSColor,
+                            let resolved = color.usingColorSpace(.sRGB)
+                        else { return }
+                        storage.addAttribute(attribute, value: resolved, range: range)
                     }
                 }
             }
@@ -791,7 +831,8 @@ final class TableLayoutResolver {
         alignment: TableAlignment,
         lineSpacing: CGFloat,
         theme: EditorTheme,
-        ink: NSColor
+        ink: NSColor,
+        appearance: NSAppearance
     ) -> TableCellDrawing {
         let key = DrawingKey(
             style: cell.key, width: width, alignment: alignment, lineSpacing: lineSpacing)
@@ -833,8 +874,11 @@ final class TableLayoutResolver {
         } else {
             text = cell.text
         }
-        let made = TableCellDrawing.make(
-            text: text, width: width, alignment: alignment, lineSpacing: lineSpacing)
+        var made: TableCellDrawing!
+        appearance.performAsCurrentDrawingAppearance {
+            made = TableCellDrawing.make(
+                text: text, width: width, alignment: alignment, lineSpacing: lineSpacing)
+        }
         if drawings.count > 4096 { drawings.removeAll(keepingCapacity: true) }
         drawings[key] = made
         return made
