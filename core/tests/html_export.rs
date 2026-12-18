@@ -609,9 +609,9 @@ fn wikilinks_resolve_to_notes_in_other_folders() {
 fn dollar_math_is_typeset_as_mathml() {
     let html = render_document("Euler: $e^{i\\pi}+1=0$\n\n$$\\int_0^1 x^2\\,dx$$", "Math").unwrap();
     let body = main_of(&html);
-    assert!(body.contains("<span class=\"math math-inline\"><math display=\"inline\">"));
+    assert!(body.contains("<span class=\"math math-inline\" data-latex=\"e^{i\\pi}+1=0\" role=\"math\" aria-label=\"e^{i\\pi}+1=0\"><math display=\"inline\">"));
     assert!(body.contains("<mi>π</mi>"));
-    assert!(body.contains("<span class=\"math math-display\"><math display=\"block\">"));
+    assert!(body.contains("<span class=\"math math-display\" data-latex=\"\\int_0^1 x^2\\,dx\" tabindex=\"0\" role=\"math\" aria-label=\"\\int_0^1 x^2\\,dx\"><math display=\"block\">"));
     assert!(body.contains("∫"));
     assert!(!body.contains("math-source"));
 }
@@ -645,7 +645,7 @@ fn currency_is_prose_and_unknown_commands_fall_back_to_source() {
     .unwrap();
     let body = main_of(&html);
     assert!(body.contains("It costs $5 and $10 today."));
-    assert!(body.contains("<span class=\"math math-inline math-source\">\\notacommand{x}</span>"));
+    assert!(body.contains("<span class=\"math math-inline math-source\" data-latex=\"\\notacommand{x}\" role=\"math\" aria-label=\"\\notacommand{x}\">\\notacommand{x}</span>"));
     assert!(!body.contains("merror"));
 }
 
@@ -684,8 +684,8 @@ fn without_mathml_formulas_stay_as_source() {
     let html = render_document("$x^2$ and \\(y\\)", "Plain").unwrap();
     let body = main_of(&html);
     assert!(!body.contains("<math"));
-    assert!(body.contains("<span class=\"math math-inline math-source\">x^2</span>"));
-    assert!(body.contains("<span class=\"math math-inline math-source\">y</span>"));
+    assert!(body.contains("<span class=\"math math-inline math-source\" data-latex=\"x^2\" role=\"math\" aria-label=\"x^2\">x^2</span>"));
+    assert!(body.contains("<span class=\"math math-inline math-source\" data-latex=\"y\" role=\"math\" aria-label=\"y\">y</span>"));
 }
 
 // MARK: - Link bases
@@ -1012,7 +1012,7 @@ flowchart TD
     assert!(!html.to_ascii_lowercase().contains("foreignobject"));
     assert_eq!(html.matches("class=\"mermaid-fallback\"").count(), 2);
     assert_eq!(html.matches("<figure class=\"mermaid-diagram\"").count(), 1);
-    assert!(html.contains("<pre><code class=\"language-mermaid\">"));
+    assert!(html.contains("<pre tabindex=\"0\"><code class=\"language-mermaid\">"));
 }
 
 #[cfg(feature = "mermaid")]

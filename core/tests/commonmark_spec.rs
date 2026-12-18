@@ -173,11 +173,14 @@ fn strip_heading_anchors(html: &str) -> String {
             }
         }
         const ANCHOR_PREFIX: &str = "<a class=\"anchor\" href=\"#";
-        const ANCHOR_SUFFIX: &str = "\" aria-label=\"Link to this section\">#</a>";
+        const ANCHOR_END: &str = "\">#</a>";
         if html[i..].starts_with(ANCHOR_PREFIX) {
-            if let Some(end) = html[i + ANCHOR_PREFIX.len()..].find(ANCHOR_SUFFIX) {
-                i = i + ANCHOR_PREFIX.len() + end + ANCHOR_SUFFIX.len();
-                continue;
+            if let Some(end) = html[i + ANCHOR_PREFIX.len()..].find(ANCHOR_END) {
+                let candidate = &html[i + ANCHOR_PREFIX.len()..i + ANCHOR_PREFIX.len() + end];
+                if candidate.contains("\" aria-label=\"") {
+                    i = i + ANCHOR_PREFIX.len() + end + ANCHOR_END.len();
+                    continue;
+                }
             }
         }
         let ch = html[i..].chars().next().unwrap();
@@ -185,6 +188,13 @@ fn strip_heading_anchors(html: &str) -> String {
         i += ch.len_utf8();
     }
     out
+}
+
+/// Strips the WCAG 2.2 keyboard-scrollability `tabindex="0"` attribute added to
+/// `<pre>` elements by the shared `a11y` post-processor so CommonMark code-block
+/// examples can be compared directly against raw CommonMark 0.31.2 output.
+fn strip_pre_tabindex(html: &str) -> String {
+    html.replace("<pre tabindex=\"0\">", "<pre>")
 }
 
 fn strip_lazy_image_loading(html: &str) -> String {
@@ -252,7 +262,7 @@ fn commonmark_0_31_2_corpus_all_652_examples() {
             .html;
 
         let norm_exp = normalize_text_quotes(&ex.html);
-        let norm_got = normalize_text_quotes(&got);
+        let norm_got = strip_pre_tabindex(&normalize_text_quotes(&got));
 
         match manifest.get(&ex.example).copied() {
             None => {

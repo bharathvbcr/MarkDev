@@ -31,6 +31,7 @@ use markdev_md::parse::{
 };
 pub use markdev_md::SyntaxExtensions;
 
+pub mod a11y;
 #[cfg(feature = "mermaid")]
 pub mod mermaid;
 pub mod site;
@@ -472,8 +473,8 @@ struct Body {
     referenced_assets: BTreeSet<PathBuf>,
 }
 
-/// Renders `source` into `output`: the one body pipeline both entry points
-/// share.
+/// Renders `source` into `output`: the one body pipeline all entry points
+/// share, followed by the shared WCAG 2.2 accessibility post-processor.
 fn write_body(
     output: &mut BoundedHTMLWriter,
     source: &str,
@@ -487,10 +488,15 @@ fn write_body(
         export.asset_base.map(Path::to_path_buf),
         &mut context,
     );
-    html::write_html_io(&mut *output, &mut events).map_err(|_| output.error())?;
+    let remaining = output.remaining();
+    let initial_capacity = source.len().saturating_add(4 * 1024).min(remaining);
+    let mut raw = BoundedHTMLWriter::new(remaining, initial_capacity);
+    html::write_html_io(&mut raw, &mut events).map_err(|_| raw.error())?;
     let headings = std::mem::take(&mut events.outline);
     let frontmatter = events.frontmatter.take();
     drop(events);
+    let raw_html = String::from_utf8(raw.into_bytes()).expect("HTML writer emitted invalid UTF-8");
+    a11y::normalize_html(&raw_html, &mut *output).map_err(|_| output.error())?;
     Ok(Body {
         headings,
         frontmatter,
@@ -1001,11 +1007,11 @@ fn math_html(latex: &str, display: bool) -> String {
     } else {
         "math math-inline"
     };
+    let escaped_latex = escape_html(latex);
     match render_math(latex, display) {
-        Some(mathml) => format!("<span class=\"{class}\">{mathml}</span>"),
+        Some(mathml) => format!("<span class=\"{class}\" data-latex=\"{escaped_latex}\">{mathml}</span>"),
         None => format!(
-            "<span class=\"{class} math-source\">{}</span>",
-            escape_html(latex)
+            "<span class=\"{class} math-source\" data-latex=\"{escaped_latex}\">{escaped_latex}</span>"
         ),
     }
 }
@@ -2001,7 +2007,10 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                 }
                 match render_math(&latex, true) {
                     Some(mathml) => {
-                        self.html(format!("<p class=\"math math-display\">{mathml}</p>\n"))
+                        let escaped_latex = escape_html(&latex);
+                        self.html(format!(
+                            "<p class=\"math math-display\" data-latex=\"{escaped_latex}\">{mathml}</p>\n"
+                        ))
                     }
                     None => {
                         self.pending.push_back(Event::Start(Tag::CodeBlock(
@@ -3062,14 +3071,14 @@ fn callout_icon(kind: CalloutKind) -> String {
 }
 
 /// A hard allocation boundary around pulldown-cmark's streaming renderer.
-struct BoundedHTMLWriter {
+pub(crate) struct BoundedHTMLWriter {
     bytes: Vec<u8>,
     maximum: usize,
     attempted: usize,
 }
 
 impl BoundedHTMLWriter {
-    fn new(maximum: usize, initial_capacity: usize) -> Self {
+    pub(crate) fn new(maximum: usize, initial_capacity: usize) -> Self {
         Self {
             bytes: Vec::with_capacity(initial_capacity.min(maximum)),
             maximum,
@@ -3077,14 +3086,18 @@ impl BoundedHTMLWriter {
         }
     }
 
-    fn error(&self) -> HTMLExportError {
+    pub(crate) fn remaining(&self) -> usize {
+        self.maximum.saturating_sub(self.bytes.len())
+    }
+
+    pub(crate) fn error(&self) -> HTMLExportError {
         HTMLExportError::OutputTooLarge {
             actual: self.attempted.max(self.maximum.saturating_add(1)),
             maximum: self.maximum,
         }
     }
 
-    fn into_bytes(self) -> Vec<u8> {
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
         self.bytes
     }
 }
@@ -3471,7 +3484,7 @@ pub(crate) const DOCUMENT_MIDDLE: &str = r#"</title>
   --md-accent-stroke: #0a8f8c; --md-muted-stroke: #8c959f; --md-edge: #0969da;
   --md-edge-accent: #1a7f37; --md-note-bg: #fff8c5; --md-gantt-bg: #f6f8fa;
   --md-gantt-done: #1a7f37; --md-gantt-active: #0969da; --md-gantt-crit: #cf222e;
-  font: 17px/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif;
+  font: 1.0625rem/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif;
   -webkit-text-size-adjust: 100%; text-size-adjust: 100%;
 }
 @media (prefers-color-scheme: dark) {
@@ -3498,10 +3511,10 @@ h2 { font-size: 1.5em; padding-bottom: .3em; border-bottom: 1px solid var(--bord
 h3 { font-size: 1.25em; } h4 { font-size: 1em; } h5 { font-size: .9em; } h6 { font-size: .85em; color: var(--muted); }
 main > :first-child { margin-top: 0; }
 .anchor { margin-inline-start: .35em; color: var(--muted); text-decoration: none; font-weight: 400; opacity: 0; transition: opacity .15s; }
-h1:hover .anchor, h2:hover .anchor, h3:hover .anchor, h4:hover .anchor, h5:hover .anchor, h6:hover .anchor, .anchor:focus { opacity: 1; }
+h1:hover .anchor, h2:hover .anchor, h3:hover .anchor, h4:hover .anchor, h5:hover .anchor, h6:hover .anchor, .anchor:focus, .anchor:focus-visible { opacity: 1; }
 p, ul, ol, dl, table, pre, blockquote, figure { margin: 0 0 1em; }
-a { color: var(--link); text-underline-offset: .15em; }
-a:not(:hover) { text-decoration: none; }
+a { color: var(--link); text-decoration: underline; text-underline-offset: .15em; }
+:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
 strong { font-weight: 650; }
 mark { background: var(--mark); color: inherit; padding: 0 .15em; border-radius: 3px; }
 del { color: var(--muted); }
@@ -3615,7 +3628,9 @@ main p:empty { display: none; }
 li:has(> input[type="checkbox"]:checked, > label > input[type="checkbox"]:checked, > p > input[type="checkbox"]:checked, > p > label > input[type="checkbox"]:checked) { color: var(--muted); text-decoration: line-through; }
 li:has(> input[type="checkbox"]:checked, > label > input[type="checkbox"]:checked, > p > input[type="checkbox"]:checked, > p > label > input[type="checkbox"]:checked) li { color: var(--text); text-decoration: none; }
 .block-id { scroll-margin-top: 1rem; }
-table { display: block; width: max-content; max-width: 100%; overflow-x: auto; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.table-wrap { overflow-x: auto; max-width: 100%; margin: 0 0 1em; }
+.table-wrap > table { margin: 0; }
+table { width: max-content; border-collapse: collapse; font-variant-numeric: tabular-nums; }
 th, td { padding: .45rem .8rem; border: 1px solid var(--border); text-align: start; vertical-align: top; }
 th { font-weight: 650; background: var(--subtle); }
 tbody tr:nth-child(even) { background: color-mix(in srgb, var(--subtle) 60%, transparent); }
@@ -3623,6 +3638,7 @@ img { max-width: 100%; height: auto; border-radius: 4px; }
 img[src$=".svg"], img[src^="data:image/svg+xml"] { border-radius: 0; }
 sup { line-height: 0; }
 .footnote-reference a { text-decoration: none; }
+.footnote-backref { text-decoration: none; margin-inline-start: .25em; }
 .footnote-definition { display: flex; align-items: baseline; gap: .5em; margin-top: .5em; font-size: .9em; color: var(--muted); }
 .footnote-definition:first-of-type { margin-top: 2.5em; padding-top: 1em; border-top: 1px solid var(--border); }
 .footnote-definition p { margin: 0; }
@@ -3630,15 +3646,20 @@ sup { line-height: 0; }
 :target { scroll-margin-top: 1rem; }
 .footnote-definition:target, h1:target, h2:target, h3:target, h4:target { background: var(--mark); }
 @media (max-width: 600px) {
-  :root { font-size: 16px; }
+  :root { font-size: 1rem; }
   body { padding: 1.5rem 1rem 3rem; }
   pre { margin-inline: -1rem; border-radius: 0; border-inline: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; animation: none !important; scroll-behavior: auto !important; }
 }
 @media print {
   :root { --text: #000; --muted: #444; --bg: #fff; --subtle: #f5f5f5; --border: #bbb; --link: #000; --md-canvas: #fff; --md-node-bg: #fff; --md-node-stroke: #111; --md-accent-stroke: #333; --md-muted-stroke: #666; --md-edge: #111; --md-edge-accent: #222; --md-gantt-bg: #fff; --md-gantt-done: #444; --md-gantt-active: #222; --md-gantt-crit: #000; font-size: 11pt; }
   body { max-width: none; padding: 0; }
   .anchor { display: none; }
   .mermaid-source { display: none; }
+  .table-wrap { overflow-x: visible; }
+  table { width: 100%; }
   a[href^="http"]::after { content: " (" attr(href) ")"; font-size: .85em; color: var(--muted); overflow-wrap: anywhere; }
   pre { white-space: pre-wrap; }
   pre, blockquote, table, img, figure { break-inside: avoid; }
@@ -3743,7 +3764,7 @@ mod highlight_tests {
         assert!(
             fragment
                 .html
-                .contains("<pre><code class=\"language-rust\">"),
+                .contains("<pre tabindex=\"0\"><code class=\"language-rust\">"),
             "{}",
             fragment.html
         );
@@ -3776,7 +3797,7 @@ mod highlight_tests {
         let empty = render_fragment("```\nplain <text>\n```\n", &ExportOptions::default()).unwrap();
         assert!(empty
             .html
-            .contains("<pre><code>plain &lt;text&gt;\n</code></pre>"));
+            .contains("<pre tabindex=\"0\"><code>plain &lt;text&gt;\n</code></pre>"));
         assert!(!empty.html.contains("hl-"));
     }
 

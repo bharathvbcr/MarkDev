@@ -438,11 +438,19 @@ fn block_structure_nests() {
         "<blockquote>\n<p>quoted line one\nline two</p>\n</blockquote>\n"
     );
     let table = html("| a | b |\n|:-|-:|\n| `x` | **y** |");
-    assert!(table.contains("<thead><tr><th style=\"text-align: left\">a</th><th style=\"text-align: right\">b</th></tr></thead>"), "{table}");
+    assert!(
+        table.contains("<div class=\"table-wrap\" tabindex=\"0\"><table>"),
+        "{table}"
+    );
+    assert!(
+        table.contains("<thead><tr><th style=\"text-align: left\" scope=\"col\">a</th><th style=\"text-align: right\" scope=\"col\">b</th></tr></thead>"),
+        "{table}"
+    );
     assert!(
         table.contains("<td style=\"text-align: left\"><code>x</code></td>"),
         "{table}"
     );
+    assert!(table.contains("</table></div>"), "{table}");
 }
 
 /// Found by `every_document_renders_safe_balanced_html`: pulldown-latex wrote
@@ -530,7 +538,7 @@ fn code_keeps_its_language_and_drops_fence_and_indent() {
     #[cfg(feature = "highlight")]
     {
         assert!(
-            rust.starts_with("<pre><code class=\"language-rust\">"),
+            rust.starts_with("<pre tabindex=\"0\"><code class=\"language-rust\">"),
             "{rust}"
         );
         assert!(rust.ends_with("\n</code></pre>\n"), "{rust}");
@@ -543,9 +551,12 @@ fn code_keeps_its_language_and_drops_fence_and_indent() {
     #[cfg(not(feature = "highlight"))]
     assert_eq!(
         rust,
-        "<pre><code class=\"language-rust\">fn main() {}\n</code></pre>\n"
+        "<pre tabindex=\"0\"><code class=\"language-rust\">fn main() {}\n</code></pre>\n"
     );
-    assert_eq!(html("    indented"), "<pre><code>indented</code></pre>\n");
+    assert_eq!(
+        html("    indented"),
+        "<pre tabindex=\"0\"><code>indented</code></pre>\n"
+    );
 }
 
 // ---------------------------------------------------------------------------
