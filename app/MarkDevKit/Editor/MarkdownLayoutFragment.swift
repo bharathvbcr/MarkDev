@@ -32,6 +32,8 @@ struct BlockDecorationPalette: Sendable {
     let controlBackground: CGColor
     let controlHighlight: CGColor
     let controlBorder: CGColor
+    let ruleColor: CGColor
+    let checkboxUncheckedBorder: CGColor
     let accent: CGColor
     /// Contrasts with `accent`, for the tick inside a filled checkbox.
     let checkmark: CGColor
@@ -58,8 +60,10 @@ struct BlockDecorationPalette: Sendable {
         controlBackground = theme.controlBackground.cgColor
         controlHighlight = theme.controlHighlight.cgColor
         controlBorder = theme.controlBorder.cgColor
+        ruleColor = theme.ruleColor.cgColor
+        checkboxUncheckedBorder = theme.checkboxUncheckedBorder.cgColor
         accent = theme.accentColor.cgColor
-        checkmark = NSColor.white.cgColor
+        checkmark = theme.checkmarkColor.cgColor
         callouts = CalloutKind.allCases.map { theme.calloutAccent($0).cgColor }
         highlightFill = theme.highlightBackground.cgColor
         tagFill = theme.tagBackground.cgColor
@@ -634,7 +638,7 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
             let accent = palette?.calloutAccent(kind)
             drawPanel(
                 in: context, at: point, edge: edge,
-                fill: accent?.copy(alpha: 0.12), border: nil, bar: accent)
+                fill: accent?.copy(alpha: SemanticPalette.calloutFillAlpha), border: nil, bar: accent)
             drawBlockLabel(in: context, at: point, colour: accent, alignment: .leading)
         case .quote(_, let depth):
             drawQuoteBars(in: context, at: point, depth: depth)
@@ -1663,8 +1667,7 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
             context.strokePath()
         } else {
             context.addPath(path)
-            context.setStrokeColor(
-                palette.secondaryColor.copy(alpha: 0.55) ?? palette.secondaryColor)
+            context.setStrokeColor(palette.checkboxUncheckedBorder)
             context.setLineWidth(1.2)
             context.strokePath()
         }
@@ -1791,7 +1794,7 @@ extension MarkdownLayoutFragment {
         let y = rect.midY
         context.saveGState()
         defer { context.restoreGState() }
-        guard let color = palette?.secondaryColor.copy(alpha: 0.35) else { return }
+        guard let color = palette?.ruleColor else { return }
         context.setStrokeColor(color)
         context.setLineWidth(1)
         context.move(to: CGPoint(x: rect.minX, y: y))
@@ -1857,27 +1860,27 @@ extension EditorTheme {
     /// `draw(at:in:)` outside main-actor isolation, and these read only
     /// `NSColor` statics.
     public nonisolated func calloutBackground(_ kind: CalloutKind) -> NSColor {
-        calloutAccent(kind).withAlphaComponent(0.12)
+        calloutAccent(kind).withAlphaComponent(SemanticPalette.calloutFillAlpha)
     }
 
-    /// Accent colour for a GFM alert, matching GitHub's own semantics so the
-    /// meaning carries over from where these notes are usually read.
+    /// Accent colour for a GFM alert, resolved from the AA-verified semantic
+    /// palette manifest across Light, Dark, and Increase Contrast appearances.
     public nonisolated func calloutAccent(_ kind: CalloutKind) -> NSColor {
         switch kind {
-        case .note: .systemBlue
-        case .tip: .systemGreen
-        case .important: .systemPurple
-        case .warning: .systemOrange
-        case .caution: .systemRed
+        case .note: SemanticPalette.calloutBlue
+        case .tip: SemanticPalette.calloutGreen
+        case .important: SemanticPalette.calloutPurple
+        case .warning: SemanticPalette.calloutOrange
+        case .caution: SemanticPalette.calloutRed
         // Obsidian's own palette for its built-in types.
-        case .abstract: .systemTeal
-        case .info, .todo: .systemBlue
-        case .success: .systemGreen
-        case .question: .systemYellow
-        case .failure, .danger: .systemRed
-        case .bug: .systemPink
-        case .example: .systemIndigo
-        case .quote: .systemGray
+        case .abstract: SemanticPalette.calloutTeal
+        case .info, .todo: SemanticPalette.calloutBlue
+        case .success: SemanticPalette.calloutGreen
+        case .question: SemanticPalette.calloutYellow
+        case .failure, .danger: SemanticPalette.calloutRed
+        case .bug: SemanticPalette.calloutPink
+        case .example: SemanticPalette.calloutIndigo
+        case .quote: SemanticPalette.calloutGray
         }
     }
 }

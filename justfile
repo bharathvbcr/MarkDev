@@ -331,10 +331,17 @@ clean:
     cd core && cargo clean
     rm -rf build/ app/MarkDev/Assets.xcassets app/MarkDev/Resources
 
-check: check-site check-specs test-release fmt-check lint-core test
+check-palette:
+    python3 tools/theme/generate_palette.py --check
+    python3 -m unittest discover -s tools/theme -p 'test_*.py' -v
+
+generate-palette:
+    python3 tools/theme/generate_palette.py --generate
+
+check: check-palette check-site check-specs test-release fmt-check lint-core test
 
 # Run full CI suite locally (matches GitHub Actions CI workflow)
-ci-core: verify-core-toolchain check-site test-release fmt-check lint-core test-core test-core-features build-core
+ci-core: verify-core-toolchain check-palette check-site test-release fmt-check lint-core test-core test-core-features build-core
     python3 tools/docs/sync_contracts.py --check
     python3 -m unittest discover -s tools/perf -p 'test_*.py' -v
     host_target=$(rustc -vV | awk -F': ' '/^host:/ {print $2}') && cd core && cargo test --locked --release --target "$host_target" --test performance --test export_performance -- --nocapture

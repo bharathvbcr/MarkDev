@@ -37,6 +37,10 @@ jobs:
           workspaces: core
       - name: Install Tools
         run: bash tools/ci/install-pinned-tools.sh just
+      - name: Verify semantic color palette contract (WCAG 2.2)
+        run: |
+          python3 tools/theme/generate_palette.py --check
+          python3 -m unittest discover -s tools/theme -p 'test_*.py' -v
       - name: Rust, performance, and release checks
         run: just ci-core
       - name: Collect Rust Criterion and conformance snapshot

@@ -285,6 +285,7 @@ targets:
       - path: app/MarkDevKit/Editor/RevealPolicy.swift
       - path: app/MarkDevKit/Editor/RichContentRenderer.swift
       - path: app/MarkDevKit/Editor/ScrollingTextView.swift
+      - path: app/MarkDevKit/Editor/SemanticPalette.generated.swift
       - path: app/MarkDevKit/Editor/SyntaxHighlighter.swift
       - path: app/MarkDevKit/Editor/TableGrid.swift
       - path: app/MarkDevKit/Editor/TableRowLayout.swift

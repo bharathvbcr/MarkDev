@@ -17,6 +17,7 @@ pub mod flowchart;
 pub mod frontend;
 pub mod gantt;
 pub mod ir;
+mod palette_generated;
 pub mod sanitizer;
 pub mod sequence;
 pub mod state;
@@ -38,6 +39,47 @@ pub(crate) const MAX_NODES: usize = 128;
 pub(crate) const MAX_EDGES: usize = 256;
 /// Maximum bytes of sanitized SVG output per diagram.
 pub(crate) const MAX_SVG_BYTES: usize = 256 * 1024;
+
+/// Four-state visual appearance for standalone Mermaid SVG rendering, matching
+/// macOS Light, Dark, High-Contrast Light, and High-Contrast Dark modes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MermaidAppearance {
+    Light = 0,
+    Dark = 1,
+    HighContrastLight = 2,
+    HighContrastDark = 3,
+}
+
+impl MermaidAppearance {
+    pub const fn all() -> [Self; 4] {
+        [
+            Self::Light,
+            Self::Dark,
+            Self::HighContrastLight,
+            Self::HighContrastDark,
+        ]
+    }
+
+    pub const fn from_flags(dark: bool, high_contrast: bool) -> Self {
+        match (dark, high_contrast) {
+            (false, false) => Self::Light,
+            (true, false) => Self::Dark,
+            (false, true) => Self::HighContrastLight,
+            (true, true) => Self::HighContrastDark,
+        }
+    }
+
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Light),
+            1 => Some(Self::Dark),
+            2 => Some(Self::HighContrastLight),
+            3 => Some(Self::HighContrastDark),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiagramKind {
@@ -188,10 +230,10 @@ pub fn render_mermaid_svg(source: &str) -> Result<(DiagramKind, String), Mermaid
 /// returning so the allowlist security gate is never bypassed.
 pub fn render_mermaid_standalone_svg(
     source: &str,
-    dark: bool,
+    appearance: MermaidAppearance,
 ) -> Result<(DiagramKind, String), MermaidError> {
     let (kind, svg) = render_mermaid_svg(source)?;
-    let themed = svg::apply_standalone_theme(&svg, dark);
+    let themed = svg::apply_standalone_theme(&svg, appearance);
     let sanitized = sanitizer::sanitize_svg(&themed, MAX_SVG_BYTES)
         .ok_or(MermaidError::SanitizationRejected)?;
     Ok((kind, sanitized))
