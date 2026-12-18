@@ -201,19 +201,48 @@ fn svg_attributes_are_safe(element: &str, attributes: &str) -> bool {
     true
 }
 
+fn has_unterminated_entity(raw: &str) -> bool {
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        let after = &rest[amp + 1..];
+        let Some(semi) = after.find(';') else {
+            return true;
+        };
+        if after[..semi].contains('&') {
+            return true;
+        }
+        rest = &after[semi + 1..];
+    }
+    false
+}
+
 fn svg_attr_value_is_safe(value: &str) -> bool {
-    if value.contains(['<', '>', '\\', '@', '`']) {
+    if value.contains(['<', '>', '\\', '@', '`']) || has_unterminated_entity(value) {
         return false;
     }
-    let lower = value.to_ascii_lowercase();
-    !(lower.contains("javascript:")
-        || lower.contains("vbscript:")
-        || lower.contains("data:")
-        || lower.contains("http:")
-        || lower.contains("https:")
-        || lower.contains("file:")
-        || lower.contains("url(")
-        || lower.contains("expression("))
+    let (decoded, had_disallowed_entity) = crate::svg::decode_entities(value);
+    if had_disallowed_entity
+        || decoded.contains(['<', '>', '\\', '@', '`'])
+        || decoded.chars().any(|ch| ch.is_ascii_control())
+    {
+        return false;
+    }
+    let lower = decoded.to_ascii_lowercase();
+    let compact = crate::url_policy::compact_lower(&decoded);
+    for candidate in [lower.as_str(), compact.as_str()] {
+        if candidate.contains("javascript:")
+            || candidate.contains("vbscript:")
+            || candidate.contains("data:")
+            || candidate.contains("http:")
+            || candidate.contains("https:")
+            || candidate.contains("file:")
+            || candidate.contains("url(")
+            || candidate.contains("expression(")
+        {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -258,6 +287,27 @@ mod tests {
         for payload in payloads {
             assert_eq!(sanitize_svg(payload, LIMIT), None, "must reject: {payload}");
         }
+    }
+
+    #[test]
+    fn rejects_entity_obfuscated_and_unknown_entities_in_attributes() {
+        let payloads = [
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><rect fill="&#117;rl(https://evil.example/x)"/></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><rect fill="&#x75;rl(https://evil.example/x)"/></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><text aria-label="&#106;avascript:alert(1)">ok</text></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><text aria-label="java&#x09;script:alert(1)">ok</text></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><text aria-label="&evil;">ok</text></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><text aria-label="&#0;">ok</text></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><text aria-label="&lt;script&gt;">ok</text></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><rect fill="&#117rl(https://evil.example/x)"/></svg>"#,
+        ];
+        for payload in payloads {
+            assert_eq!(sanitize_svg(payload, LIMIT), None, "must reject: {payload}");
+        }
+
+        // Clean Mermaid SVG with standard &amp; in text and attribute still passes.
+        let clean = r#"<svg xmlns="http://www.w3.org/2000/svg" role="img" aria-label="A &amp; B"><text x="0" y="10">A &amp; B</text></svg>"#;
+        assert_eq!(sanitize_svg(clean, LIMIT).as_deref(), Some(clean));
     }
 
     #[test]
