@@ -54,7 +54,7 @@ property; nothing asserts the duration directly.
 ## 1. Parser Performance Gate (`cargo test --locked`)
 
 <!-- BEGIN GENERATED: performance-fixture-description -->
-The Rust parser benchmark parses a synthetic 10,000-line Markdown document (`large_document(10_000)`) containing ATX headings, inline bold, italic, code, and wikilinks, Obsidian tags and highlights, GFM task list items and bullet links, Swift fenced code blocks, and Obsidian note callouts (it intentionally omits tables and nested lists, which are covered by dedicated fixtures).
+The Rust parser benchmark parses a synthetic 10,000-line Markdown document (`large_document(10_000)`) containing ATX headings, inline bold, italic, code, and wikilinks, Obsidian tags and highlights, GFM task list items, bullet links, and multi-level nested lists, GFM tables, Swift fenced code blocks, and Obsidian note callouts.
 <!-- END GENERATED: performance-fixture-description -->
 
 ### Running the Benchmark:

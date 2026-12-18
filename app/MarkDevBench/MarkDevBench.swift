@@ -249,6 +249,7 @@ private func runAllScenarios() -> BenchReport {
     do {
         let view = MarkdownTextView.make()
         _ = view.setMarkdown(rich10k)
+        view.flushPendingParse()
         view.setSelectedRange(NSRange(location: 0, length: 0))
 
         let cycleSamples = measureSamples(iterations: 9) {
@@ -269,6 +270,7 @@ private func runAllScenarios() -> BenchReport {
         let firstSamples = measureColdSamples(attempts: 5, setUp: {
             view = MarkdownTextView.make()
             _ = view.setMarkdown(rich10k)
+            view.flushPendingParse()
             view.setSelectedRange(NSRange(location: 0, length: 0))
         }) {
             view.insertText("x", replacementRange: view.selectedRange())
@@ -316,6 +318,7 @@ private func runAllScenarios() -> BenchReport {
             let view = MarkdownTextView.make()
             view.frame = NSRect(x: 0, y: 0, width: 700, height: 900)
             _ = view.setMarkdown(tableDocument(lines: lines))
+            view.flushPendingParse()
             view.setSelectedRange(NSRange(location: 0, length: 0))
             return measureSamples(iterations: 8) {
                 view.insertText("x", replacementRange: NSRange(location: 0, length: 0))
@@ -359,6 +362,7 @@ private func runAllScenarios() -> BenchReport {
     do {
         let view = MarkdownTextView.make()
         _ = view.setMarkdown(proseDocument(lines: 10_000))
+        view.flushPendingParse()
         let text = view.markdown as NSString
         let anchor = text.range(of: "numbered 300 ")
         precondition(anchor.location != NSNotFound, "prose fixture missing anchor")
@@ -390,6 +394,7 @@ private func runAllScenarios() -> BenchReport {
             let view = MarkdownTextView.make()
             view.mode = .source
             _ = view.setMarkdown(source)
+            view.flushPendingParse()
             view.setSelectedRange(NSRange(location: 0, length: 0))
             let localParse = measureSamples(iterations: 5) {
                 _ = ParsedDocument.parse(source)
@@ -397,6 +402,7 @@ private func runAllScenarios() -> BenchReport {
             let cycle = measureSamples(iterations: 7) {
                 view.insertText("x", replacementRange: view.selectedRange())
             }
+            view.flushPendingParse()
             let scopeLength = view.lastRestyleScope?.length ?? -1
             return (cycle.map { max(0, $0 - localParse) }, scopeLength)
         }
@@ -415,6 +421,7 @@ private func runAllScenarios() -> BenchReport {
     do {
         let view = MarkdownTextView.make()
         _ = view.setMarkdown(rich10k)
+        view.flushPendingParse()
         view.setSelectedRange(NSRange(location: 0, length: 0))
         let caretSamples = measureSamples(iterations: 11) {
             let current = view.selectedRange().location
