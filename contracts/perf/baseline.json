@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "description": "Pinned reference performance baseline manifest for offline local runs and generated documentation tables.",
-  "updated_at": "2026-12-13T00:00:00Z",
+  "updated_at": "2026-12-18T00:00:00Z",
   "fixture": {
     "name": "large_document(10_000)",
     "lines": 10000,
@@ -9,14 +9,12 @@
       "ATX headings",
       "inline bold, italic, code, and wikilinks",
       "Obsidian tags and highlights",
-      "GFM task list items and bullet links",
+      "GFM task list items, bullet links, and multi-level nested lists",
+      "GFM tables",
       "Swift fenced code blocks",
       "Obsidian note callouts"
     ],
-    "excluded_constructs": [
-      "tables",
-      "nested lists"
-    ]
+    "excluded_constructs": []
   },
   "gates": [
     {
@@ -62,10 +60,10 @@
   ],
   "rust_stages": {
     "stage1_parse": {
-      "description": "Full release parse of 10,000-line mixed Markdown document",
-      "median_ms": 2.55,
-      "mean_ms": 2.60,
-      "std_dev_ms": 0.12,
+      "description": "Full release parse of 10,000-line mixed Markdown document including GFM tables and multi-level nested lists",
+      "median_ms": 3.95,
+      "mean_ms": 4.05,
+      "std_dev_ms": 0.20,
       "budget_ms": 16.6
     },
     "stage2_incremental": {
@@ -110,6 +108,12 @@
       "std_dev_ms": 0.02,
       "budget_ms": 0.83
     },
+    "warm_decision_scaling_4x": {
+      "median_ms": 40.0,
+      "mean_ms": 41.0,
+      "std_dev_ms": 3.50,
+      "budget_ms": 166.0
+    },
     "keystroke_10k_lines": {
       "median_ms": 4.50,
       "mean_ms": 4.65,
@@ -122,10 +126,34 @@
       "std_dev_ms": 0.45,
       "budget_ms": 16.6
     },
+    "open_table_heavy_10k_lines": {
+      "median_ms": 18.0,
+      "mean_ms": 19.0,
+      "std_dev_ms": 1.50,
+      "budget_ms": 50.0
+    },
+    "keystroke_table_heavy_10k_lines": {
+      "median_ms": 6.50,
+      "mean_ms": 6.75,
+      "std_dev_ms": 0.50,
+      "budget_ms": 16.6
+    },
+    "open_rich_10k_lines": {
+      "median_ms": 15.0,
+      "mean_ms": 15.5,
+      "std_dev_ms": 1.20,
+      "budget_ms": 50.0
+    },
     "prose_keystroke_10k_lines": {
       "median_ms": 3.00,
       "mean_ms": 3.10,
       "std_dev_ms": 0.25,
+      "budget_ms": 16.6
+    },
+    "source_mode_keystroke_tables": {
+      "median_ms": 4.50,
+      "mean_ms": 4.70,
+      "std_dev_ms": 0.40,
       "budget_ms": 16.6
     },
     "caret_movement_10k_lines": {

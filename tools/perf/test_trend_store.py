@@ -149,20 +149,100 @@ class TrendStoreTests(unittest.TestCase):
 
 
 class CiWorkflowTests(unittest.TestCase):
-    """The PR comparison is a report, never a gate.
+    """CI enforces statistical performance trend gates on pull requests."""
 
-    One snapshot of history and a +10% mean threshold are well inside a shared
-    CI runner's run-to-run noise, so a comparison allowed to fail the job would
-    fail pull requests for nothing they changed.
-    """
-
-    def test_pull_request_comparisons_do_not_fail_on_regression(self) -> None:
+    def test_pull_request_comparisons_fail_on_regression(self) -> None:
         workflow = (
             Path(__file__).resolve().parents[2] / ".github" / "workflows" / "ci.yml"
         ).read_text(encoding="utf-8")
         compare_steps = workflow.count("trend_store.py compare")
         self.assertEqual(compare_steps, 2, "expected the Rust and Swift compare steps")
-        self.assertNotIn("--fail-on-regression", workflow)
+        self.assertEqual(
+            workflow.count("--fail-on-regression"),
+            2,
+            "both rust-checks and macos-app must pass --fail-on-regression",
+        )
+
+    def test_cli_exits_one_on_simulated_rust_and_swift_regressions(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        baseline_path = repo_root / "contracts" / "perf" / "baseline.json"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            rust_cand = tmp_dir / "rust-cand.json"
+            rust_cand.write_text(
+                json.dumps(_make_rust_snapshot("reg0001", "2026-12-18T00:00:00Z", 9.00)),
+                encoding="utf-8",
+            )
+            rust_code = trend_store.main(
+                [
+                    "compare",
+                    "--candidate",
+                    str(rust_cand),
+                    "--baseline",
+                    str(baseline_path),
+                    "--fail-on-regression",
+                ]
+            )
+            self.assertEqual(rust_code, 1, "simulated Rust regression must exit 1")
+
+            swift_cand = tmp_dir / "swift-cand.json"
+            swift_cand.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "suite": "swift_release",
+                        "runner": "xcode-27",
+                        "commit": "reg0002",
+                        "timestamp": "2026-12-18T00:00:00Z",
+                        "metrics": {
+                            "open_table_heavy_10k_lines": {
+                                "mean_ms": 40.0,
+                                "median_ms": 40.0,
+                                "std_dev_ms": 0.5,
+                                "p95_ms": 41.0,
+                                "min_ms": 39.0,
+                                "max_ms": 41.5,
+                                "sample_count": 5,
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            swift_code = trend_store.main(
+                [
+                    "compare",
+                    "--candidate",
+                    str(swift_cand),
+                    "--baseline",
+                    str(baseline_path),
+                    "--fail-on-regression",
+                ]
+            )
+            self.assertEqual(swift_code, 1, "simulated Swift regression must exit 1")
+
+    def test_baseline_manifest_covers_all_swift_bench_scenarios_and_rich_fixture(self) -> None:
+        import re
+
+        repo_root = Path(__file__).resolve().parents[2]
+        baseline = json.loads(
+            (repo_root / "contracts" / "perf" / "baseline.json").read_text(encoding="utf-8")
+        )
+        excluded = [x.lower() for x in baseline["fixture"].get("excluded_constructs", [])]
+        self.assertNotIn("tables", excluded)
+        self.assertNotIn("nested lists", excluded)
+
+        bench_swift = (
+            repo_root / "app" / "MarkDevBench" / "MarkDevBench.swift"
+        ).read_text(encoding="utf-8")
+        scenarios = set(re.findall(r'results\["([a-z0-9_]+)"\]', bench_swift))
+        self.assertEqual(len(scenarios), 11, f"expected 11 MarkDevBench scenarios, got {scenarios}")
+        pinned = set(baseline.get("swift_release_scenarios", {}).keys())
+        self.assertEqual(
+            scenarios - pinned,
+            set(),
+            f"missing Swift baseline entries in contracts/perf/baseline.json: {scenarios - pinned}",
+        )
 
 
 if __name__ == "__main__":

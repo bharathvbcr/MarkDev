@@ -56,14 +56,17 @@ jobs:
             git archive origin/perf-data | tar -x -C build/perf-data
             perf_dir="--perf-data-dir build/perf-data"
           fi
+          status=0
           python3 tools/perf/trend_store.py compare \
             --candidate "build/perf/rust-${{ matrix.runner }}.json" \
             $perf_dir \
             --baseline contracts/perf/baseline.json \
             --window 10 \
             --markdown-out "build/perf/rust-${{ matrix.runner }}-summary.md" \
-            --json-out "build/perf/rust-${{ matrix.runner }}-compare.json"
+            --json-out "build/perf/rust-${{ matrix.runner }}-compare.json" \
+            --fail-on-regression || status=$?
           cat "build/perf/rust-${{ matrix.runner }}-summary.md" >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
       - name: Upload Rust benchmark and Criterion artifacts
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -121,14 +124,17 @@ jobs:
             git archive origin/perf-data | tar -x -C build/perf-data
             perf_dir="--perf-data-dir build/perf-data"
           fi
+          status=0
           python3 tools/perf/trend_store.py compare \
             --candidate build/perf/swift-xcode-27.json \
             $perf_dir \
             --baseline contracts/perf/baseline.json \
             --window 10 \
             --markdown-out build/perf/swift-xcode-27-summary.md \
-            --json-out build/perf/swift-xcode-27-compare.json
+            --json-out build/perf/swift-xcode-27-compare.json \
+            --fail-on-regression || status=$?
           cat build/perf/swift-xcode-27-summary.md >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
       - name: Upload Release Swift benchmark artifacts
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
