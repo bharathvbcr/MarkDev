@@ -173,11 +173,14 @@ fn strip_heading_anchors(html: &str) -> String {
             }
         }
         const ANCHOR_PREFIX: &str = "<a class=\"anchor\" href=\"#";
-        const ANCHOR_SUFFIX: &str = "\">#</a>";
+        const ANCHOR_END: &str = "\">#</a>";
         if html[i..].starts_with(ANCHOR_PREFIX) {
-            if let Some(end) = html[i + ANCHOR_PREFIX.len()..].find(ANCHOR_SUFFIX) {
-                i = i + ANCHOR_PREFIX.len() + end + ANCHOR_SUFFIX.len();
-                continue;
+            if let Some(end) = html[i + ANCHOR_PREFIX.len()..].find(ANCHOR_END) {
+                let candidate = &html[i + ANCHOR_PREFIX.len()..i + ANCHOR_PREFIX.len() + end];
+                if candidate.contains("\" aria-label=\"") {
+                    i = i + ANCHOR_PREFIX.len() + end + ANCHOR_END.len();
+                    continue;
+                }
             }
         }
         let ch = html[i..].chars().next().unwrap();
@@ -193,7 +196,8 @@ fn strip_lazy_image_loading(html: &str) -> String {
 
 /// Normalizes MarkDev's accessible `<pre tabindex="0">` code blocks back to raw
 /// CommonMark `<pre>` (including the list-item newline emitted before native
-/// `Tag::CodeBlock` events).
+/// `Tag::CodeBlock` events). The emitter and the shared `a11y`
+/// post-processor both mark `<pre>` keyboard-scrollable; this undoes either.
 fn strip_focusable_pre(html: &str) -> String {
     html.replace("<li><pre tabindex=\"0\">", "<li>\n<pre>")
         .replace("<pre tabindex=\"0\">", "<pre>")

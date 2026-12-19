@@ -32,6 +32,7 @@ use markdev_md::parse::{
 };
 pub use markdev_md::SyntaxExtensions;
 
+pub mod a11y;
 #[cfg(feature = "mermaid")]
 pub mod mermaid;
 pub mod palette;
@@ -475,8 +476,8 @@ struct Body {
     referenced_assets: BTreeSet<PathBuf>,
 }
 
-/// Renders `source` into `output`: the one body pipeline both entry points
-/// share.
+/// Renders `source` into `output`: the one body pipeline all entry points
+/// share, followed by the shared WCAG 2.2 accessibility post-processor.
 fn write_body(
     output: &mut BoundedHTMLWriter,
     source: &str,
@@ -490,10 +491,15 @@ fn write_body(
         export.asset_base.map(Path::to_path_buf),
         &mut context,
     );
-    html::write_html_io(&mut *output, &mut events).map_err(|_| output.error())?;
+    let remaining = output.remaining();
+    let initial_capacity = source.len().saturating_add(4 * 1024).min(remaining);
+    let mut raw = BoundedHTMLWriter::new(remaining, initial_capacity);
+    html::write_html_io(&mut raw, &mut events).map_err(|_| raw.error())?;
     let headings = std::mem::take(&mut events.outline);
     let frontmatter = events.frontmatter.take();
     drop(events);
+    let raw_html = String::from_utf8(raw.into_bytes()).expect("HTML writer emitted invalid UTF-8");
+    a11y::normalize_html(&raw_html, &mut *output).map_err(|_| output.error())?;
     Ok(Body {
         headings,
         frontmatter,
@@ -1018,13 +1024,13 @@ fn math_html(latex: &str, display: bool) -> String {
     };
     let tabindex = if display { " tabindex=\"0\"" } else { "" };
     let aria_label = math_aria_label_attr(latex);
+    let escaped_latex = escape_html(latex);
     match render_math(latex, display) {
-        Some(mathml) => {
-            format!("<span class=\"{class}\"{tabindex}{aria_label}>{mathml}</span>")
-        }
+        Some(mathml) => format!(
+            "<span class=\"{class}\"{tabindex}{aria_label} data-latex=\"{escaped_latex}\">{mathml}</span>"
+        ),
         None => format!(
-            "<span class=\"{class} math-source\"{tabindex}{aria_label}>{}</span>",
-            escape_html(latex)
+            "<span class=\"{class} math-source\"{tabindex}{aria_label} data-latex=\"{escaped_latex}\">{escaped_latex}</span>"
         ),
     }
 }
@@ -2164,8 +2170,9 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                 match render_math(&latex, true) {
                     Some(mathml) => {
                         let aria_label = math_aria_label_attr(&latex);
+                        let escaped_latex = escape_html(&latex);
                         self.html(format!(
-                            "<p class=\"math math-display\" tabindex=\"0\"{aria_label}>{mathml}</p>\n"
+                            "<p class=\"math math-display\" tabindex=\"0\"{aria_label} data-latex=\"{escaped_latex}\">{mathml}</p>\n"
                         ))
                     }
                     None => {
@@ -3240,14 +3247,14 @@ fn callout_icon(kind: CalloutKind) -> String {
 }
 
 /// A hard allocation boundary around pulldown-cmark's streaming renderer.
-struct BoundedHTMLWriter {
+pub(crate) struct BoundedHTMLWriter {
     bytes: Vec<u8>,
     maximum: usize,
     attempted: usize,
 }
 
 impl BoundedHTMLWriter {
-    fn new(maximum: usize, initial_capacity: usize) -> Self {
+    pub(crate) fn new(maximum: usize, initial_capacity: usize) -> Self {
         Self {
             bytes: Vec::with_capacity(initial_capacity.min(maximum)),
             maximum,
@@ -3255,14 +3262,18 @@ impl BoundedHTMLWriter {
         }
     }
 
-    fn error(&self) -> HTMLExportError {
+    pub(crate) fn remaining(&self) -> usize {
+        self.maximum.saturating_sub(self.bytes.len())
+    }
+
+    pub(crate) fn error(&self) -> HTMLExportError {
         HTMLExportError::OutputTooLarge {
             actual: self.attempted.max(self.maximum.saturating_add(1)),
             maximum: self.maximum,
         }
     }
 
-    fn into_bytes(self) -> Vec<u8> {
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
         self.bytes
     }
 }
@@ -3728,6 +3739,7 @@ main > :first-child { margin-top: 0; }
 h1:hover .anchor, h2:hover .anchor, h3:hover .anchor, h4:hover .anchor, h5:hover .anchor, h6:hover .anchor, .anchor:focus, .anchor:focus-visible { opacity: 1; }
 p, ul, ol, dl, table, pre, blockquote, figure { margin: 0 0 1em; }
 a { color: var(--link); text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: .15em; }
+:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
 a:focus-visible, summary:focus-visible, input:focus-visible, button:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; border-radius: 3px; }
 strong { font-weight: 650; }
 mark { background: var(--mark); color: inherit; padding: 0 .15em; border-radius: 3px; }
@@ -3844,7 +3856,7 @@ li:has(> input[type="checkbox"]:checked, > label > input[type="checkbox"]:checke
 .block-id { scroll-margin-top: 1rem; }
 .table-wrap { overflow-x: auto; max-width: 100%; margin: 0 0 1em; }
 .table-wrap > table { margin: 0; }
-table { border-collapse: collapse; font-variant-numeric: tabular-nums; }
+table { width: max-content; border-collapse: collapse; font-variant-numeric: tabular-nums; }
 th, td { padding: .45rem .8rem; border: 1px solid var(--border); text-align: start; vertical-align: top; }
 th { font-weight: 650; background: var(--subtle); }
 tbody tr:nth-child(even) { background: color-mix(in srgb, var(--subtle) 60%, transparent); }
@@ -3875,6 +3887,7 @@ const DOCUMENT_PRINT_RULES_CSS: &str = r#"  body { max-width: none; padding: 0; 
   .mermaid-source { display: none; }
   .svg-viewer { background: var(--bg); }
   .table-wrap { overflow: visible; }
+  table { width: 100%; }
   a[href^="http"]::after { content: " (" attr(href) ")"; font-size: .85em; color: var(--muted); overflow-wrap: anywhere; }
   pre { white-space: pre-wrap; }
   pre, blockquote, table, img, figure { break-inside: avoid; }

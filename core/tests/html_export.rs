@@ -610,11 +610,11 @@ fn dollar_math_is_typeset_as_mathml() {
     let html = render_document("Euler: $e^{i\\pi}+1=0$\n\n$$\\int_0^1 x^2\\,dx$$", "Math").unwrap();
     let body = main_of(&html);
     assert!(body.contains(
-        "<span class=\"math math-inline\" aria-label=\"e^{i\\pi}+1=0\"><math display=\"inline\">"
+        "<span class=\"math math-inline\" aria-label=\"e^{i\\pi}+1=0\" data-latex=\"e^{i\\pi}+1=0\" role=\"math\"><math display=\"inline\">"
     ));
     assert!(body.contains("<mi>π</mi>"));
     assert!(body.contains(
-        "<span class=\"math math-display\" tabindex=\"0\" aria-label=\"\\int_0^1 x^2\\,dx\"><math display=\"block\">"
+        "<span class=\"math math-display\" tabindex=\"0\" aria-label=\"\\int_0^1 x^2\\,dx\" data-latex=\"\\int_0^1 x^2\\,dx\" role=\"math\"><math display=\"block\">"
     ));
     assert!(body.contains("∫"));
     assert!(!body.contains("math-source"));
@@ -650,7 +650,7 @@ fn currency_is_prose_and_unknown_commands_fall_back_to_source() {
     let body = main_of(&html);
     assert!(body.contains("It costs $5 and $10 today."));
     assert!(body.contains(
-        "<span class=\"math math-inline math-source\" aria-label=\"\\notacommand{x}\">\\notacommand{x}</span>"
+        "<span class=\"math math-inline math-source\" aria-label=\"\\notacommand{x}\" data-latex=\"\\notacommand{x}\" role=\"math\">\\notacommand{x}</span>"
     ));
     assert!(!body.contains("merror"));
 }
@@ -690,10 +690,12 @@ fn without_mathml_formulas_stay_as_source() {
     let html = render_document("$x^2$ and \\(y\\)", "Plain").unwrap();
     let body = main_of(&html);
     assert!(!body.contains("<math"));
-    assert!(
-        body.contains("<span class=\"math math-inline math-source\" aria-label=\"x^2\">x^2</span>")
-    );
-    assert!(body.contains("<span class=\"math math-inline math-source\" aria-label=\"y\">y</span>"));
+    assert!(body.contains(
+        "<span class=\"math math-inline math-source\" aria-label=\"x^2\" data-latex=\"x^2\" role=\"math\">x^2</span>"
+    ));
+    assert!(body.contains(
+        "<span class=\"math math-inline math-source\" aria-label=\"y\" data-latex=\"y\" role=\"math\">y</span>"
+    ));
 }
 
 // MARK: - Link bases
@@ -1423,7 +1425,7 @@ a^2 + b^2 = c^2
     );
     #[cfg(feature = "mathml")]
     assert!(html
-        .contains("<p class=\"math math-display\" tabindex=\"0\" aria-label=\"a^2 + b^2 = c^2\">"));
+        .contains("<p class=\"math math-display\" tabindex=\"0\" aria-label=\"a^2 + b^2 = c^2\" data-latex="));
 
     // Footnotes emit accessible labels and back-links.
     assert!(html.contains(

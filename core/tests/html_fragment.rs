@@ -450,6 +450,7 @@ fn block_structure_nests() {
         table.contains("<td style=\"text-align: left\"><code>x</code></td>"),
         "{table}"
     );
+    assert!(table.contains("</table></div>"), "{table}");
 }
 
 /// Found by `every_document_renders_safe_balanced_html`: pulldown-latex wrote

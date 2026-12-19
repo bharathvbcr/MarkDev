@@ -817,7 +817,7 @@ fn assemble_site_page(
     out.push_str("</style>\n</head>\n<body class=\"markdev-site\" data-site-root=\"");
     out.push_str(&escape_html_text(&root_prefix));
     out.push_str("\">\n");
-    out.push_str("<a class=\"skip-link\" href=\"#main-content\">Skip to main content</a>\n");
+    out.push_str("<a class=\"site-skip-link\" href=\"#main-content\">Skip to main content</a>\n");
 
     if options.navigation || options.search {
         out.push_str("<header class=\"site-header\">\n<a class=\"site-brand\" href=\"");
@@ -828,7 +828,7 @@ fn assemble_site_page(
         if options.search {
             out.push_str(
                 "<div class=\"site-search\">\n\
-<input id=\"markdev-search-input\" type=\"search\" role=\"combobox\" aria-autocomplete=\"list\" aria-controls=\"markdev-search-results\" aria-expanded=\"false\" placeholder=\"Search vault…\" aria-label=\"Search vault\" autocomplete=\"off\">\n\
+<input id=\"markdev-search-input\" type=\"search\" placeholder=\"Search vault…\" aria-label=\"Search vault\" autocomplete=\"off\" role=\"combobox\" aria-autocomplete=\"list\" aria-controls=\"markdev-search-results\" aria-expanded=\"false\" aria-activedescendant=\"\">\n\
 <div id=\"markdev-search-status\" class=\"sr-only\" role=\"status\" aria-live=\"polite\" aria-atomic=\"true\"></div>\n\
 <div id=\"markdev-search-results\" class=\"site-search-results\" role=\"listbox\" aria-label=\"Search results\" hidden></div>\n\
 </div>\n",
@@ -883,7 +883,7 @@ fn assemble_site_page(
     }
 
     out.push_str("</body>\n</html>\n");
-    out
+    crate::a11y::normalize_html_bounded(&out, crate::MAX_OUTPUT_BYTES).unwrap_or(out)
 }
 
 fn build_nav_tree(notes: &[RenderedNote]) -> NavFolder {
@@ -1417,12 +1417,13 @@ fn escape_markdown(text: &str) -> String {
 }
 
 const SITE_CHROME_CSS: &str = r#"body.markdev-site { max-width: none; margin: 0; padding: 0; min-height: 100vh; display: flex; flex-direction: column; }
-.skip-link { position: absolute; left: -9999px; top: auto; width: 1px; height: 1px; overflow: hidden; }
-.skip-link:focus, .skip-link:focus-visible { position: fixed; left: .75rem; top: .75rem; width: auto; height: auto; overflow: visible; z-index: 100; padding: .5rem .9rem; border-radius: 7px; background: var(--bg); color: var(--link); border: 2px solid var(--link); font-weight: 600; text-decoration: none; box-shadow: 0 4px 16px rgba(0, 0, 0, .18); }
+.site-skip-link { position: absolute; left: -9999px; top: auto; width: 1px; height: 1px; overflow: hidden; }
+.site-skip-link:focus, .site-skip-link:focus-visible { position: fixed; left: 1rem; top: .75rem; width: auto; height: auto; overflow: visible; z-index: 100; padding: .5rem .9rem; border-radius: 7px; background: var(--bg); color: var(--link); border: 2px solid var(--link); font-weight: 600; text-decoration: none; box-shadow: 0 4px 16px rgba(0, 0, 0, .18); outline: 2px solid var(--link); outline-offset: 2px; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 .site-header { position: sticky; top: 0; z-index: 20; display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: .7rem 1.25rem; background: var(--bg); border-bottom: 1px solid var(--border); }
 .site-brand { font-weight: 650; font-size: 1rem; color: var(--text); text-decoration: none; white-space: nowrap; }
 .site-brand:hover { color: var(--link); }
+.site-brand:focus-visible, .site-nav-link:focus-visible, .site-nav-folder > summary:focus-visible, .site-search input:focus-visible, .site-search-item:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
 .site-search { position: relative; width: min(280px, 50vw); }
 .site-search input { width: 100%; padding: .38rem .7rem; border: 1px solid var(--border); border-radius: 7px; background: var(--subtle); color: var(--text); font: inherit; font-size: .88rem; }
 .site-search input:focus { outline: 2px solid var(--link); outline-offset: -1px; background: var(--bg); }
@@ -1468,8 +1469,11 @@ const SITE_CHROME_CSS: &str = r#"body.markdev-site { max-width: none; margin: 0;
   .site-nav-link.active { outline: 2px solid Highlight; outline-offset: -2px; }
   .site-search input:focus, .site-nav-link:focus-visible, .site-brand:focus-visible, .site-search-item:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
 }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; animation: none !important; scroll-behavior: auto !important; }
+}
 @media print {
-  .skip-link, .site-header, .site-nav, .site-search { display: none !important; }
+  .site-skip-link, .site-header, .site-nav, .site-search { display: none !important; }
   .site-main { padding: 0; }
   .site-article, .site-backlinks { max-width: none; }
 }
@@ -1483,34 +1487,39 @@ const SITE_SEARCH_JS: &str = r#"(function () {
   var root = document.body.getAttribute("data-site-root") || "";
   var index = Array.isArray(window.__MARKDEV_SEARCH_INDEX__) ? window.__MARKDEV_SEARCH_INDEX__ : null;
   var loading = false;
+  var options = [];
   var activeIndex = -1;
-  var resultNodes = [];
 
   function announce(message) {
-    if (status) { status.textContent = message; }
+    if (status) {
+      status.textContent = message;
+    }
   }
 
   function setActive(nextIndex) {
-    for (var i = 0; i < resultNodes.length; i++) {
-      resultNodes[i].setAttribute("aria-selected", i === nextIndex ? "true" : "false");
+    for (var i = 0; i < options.length; i++) {
+      options[i].setAttribute("aria-selected", "false");
     }
-    if (nextIndex >= 0 && nextIndex < resultNodes.length) {
+    if (nextIndex >= 0 && nextIndex < options.length) {
       activeIndex = nextIndex;
-      input.setAttribute("aria-activedescendant", resultNodes[nextIndex].id);
-      if (typeof resultNodes[nextIndex].scrollIntoView === "function") {
-        resultNodes[nextIndex].scrollIntoView({ block: "nearest" });
+      var activeEl = options[activeIndex];
+      activeEl.setAttribute("aria-selected", "true");
+      input.setAttribute("aria-activedescendant", activeEl.id);
+      if (typeof activeEl.scrollIntoView === "function") {
+        activeEl.scrollIntoView({ block: "nearest" });
       }
     } else {
       activeIndex = -1;
-      input.removeAttribute("aria-activedescendant");
+      input.setAttribute("aria-activedescendant", "");
     }
   }
 
-  function setExpanded(expanded) {
-    panel.hidden = !expanded;
-    input.setAttribute("aria-expanded", expanded ? "true" : "false");
-    if (!expanded) {
-      setActive(-1);
+  function closePanel(clearStatus) {
+    panel.hidden = true;
+    input.setAttribute("aria-expanded", "false");
+    setActive(-1);
+    if (clearStatus) {
+      announce("");
     }
   }
 
@@ -1541,14 +1550,10 @@ const SITE_SEARCH_JS: &str = r#"(function () {
 
   function renderResults(query, items) {
     while (panel.firstChild) panel.removeChild(panel.firstChild);
-    resultNodes = [];
+    options = [];
     setActive(-1);
     var trimmed = query.trim();
-    if (!trimmed) {
-      setExpanded(false);
-      announce("");
-      return;
-    }
+    if (!trimmed) { closePanel(true); return; }
     var terms = trimmed.toLowerCase().split(/\s+/).filter(Boolean);
     var scored = [];
     for (var i = 0; i < items.length; i++) {
@@ -1561,7 +1566,8 @@ const SITE_SEARCH_JS: &str = r#"(function () {
       empty.className = "site-search-empty";
       empty.textContent = "No matching notes";
       panel.appendChild(empty);
-      setExpanded(true);
+      panel.hidden = false;
+      input.setAttribute("aria-expanded", "true");
       announce("No matching notes");
       return;
     }
@@ -1592,8 +1598,10 @@ const SITE_SEARCH_JS: &str = r#"(function () {
       }
       resultNodes.push(a);
       panel.appendChild(a);
+      options.push(a);
     }
-    setExpanded(true);
+    panel.hidden = false;
+    input.setAttribute("aria-expanded", "true");
     if (scored.length === 1) {
       announce("1 matching note");
     } else if (scored.length > limit) {
@@ -1605,39 +1613,38 @@ const SITE_SEARCH_JS: &str = r#"(function () {
 
   input.addEventListener("input", function () {
     var q = input.value;
-    if (!q.trim()) {
-      setExpanded(false);
-      announce("");
-      return;
-    }
+    if (!q.trim()) { closePanel(true); return; }
     ensureIndex(function (items) { renderResults(q, items); });
   });
 
   document.addEventListener("click", function (ev) {
     if (!panel.contains(ev.target) && ev.target !== input) {
-      setExpanded(false);
+      closePanel(false);
     }
   });
 
   input.addEventListener("keydown", function (ev) {
     if (ev.key === "ArrowDown") {
-      if (!panel.hidden && resultNodes.length > 0) {
+      if (!panel.hidden && options.length > 0) {
         ev.preventDefault();
-        setActive(activeIndex < resultNodes.length - 1 ? activeIndex + 1 : 0);
+        setActive((activeIndex + 1) % options.length);
       }
     } else if (ev.key === "ArrowUp") {
-      if (!panel.hidden && resultNodes.length > 0) {
+      if (!panel.hidden && options.length > 0) {
         ev.preventDefault();
-        setActive(activeIndex > 0 ? activeIndex - 1 : resultNodes.length - 1);
+        setActive(activeIndex <= 0 ? options.length - 1 : activeIndex - 1);
       }
     } else if (ev.key === "Enter") {
-      if (!panel.hidden && activeIndex >= 0 && resultNodes[activeIndex]) {
+      if (!panel.hidden && activeIndex >= 0 && activeIndex < options.length) {
         ev.preventDefault();
-        resultNodes[activeIndex].click();
+        options[activeIndex].click();
       }
     } else if (ev.key === "Escape") {
-      setExpanded(false);
-      announce("");
+      if (!panel.hidden) {
+        ev.preventDefault();
+      }
+      closePanel(true);
+      input.blur();
     }
   });
 })();

@@ -962,7 +962,7 @@ fn static_site_pages_emit_skip_link_focus_styles_and_accessible_search() {
 
     let home = read(&out.join("Home.html"));
     let skip_pos = home
-        .find("<a class=\"skip-link\" href=\"#main-content\">Skip to main content</a>")
+        .find("<a class=\"site-skip-link\" href=\"#main-content\">Skip to main content</a>")
         .expect("skip link must be present");
     let header_pos = home
         .find("<header class=\"site-header\">")
@@ -974,10 +974,10 @@ fn static_site_pages_emit_skip_link_focus_styles_and_accessible_search() {
     assert!(home.contains("<main id=\"main-content\" class=\"site-main\" tabindex=\"-1\">"));
 
     // Focus styles and print hiding for skip link.
-    assert!(home.contains(".skip-link:focus, .skip-link:focus-visible"));
+    assert!(home.contains(".site-skip-link:focus, .site-skip-link:focus-visible"));
     assert!(home.contains(".site-brand:focus-visible"));
     assert!(home.contains(
-        ".skip-link, .site-header, .site-nav, .site-search { display: none !important; }"
+        ".site-skip-link, .site-header, .site-nav, .site-search { display: none !important; }"
     ));
 
     // Search combobox, listbox, and polite live status region.
