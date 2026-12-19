@@ -244,7 +244,16 @@ struct WorkspaceCommands: Commands {
                 modifiers: [.option, .command])
             Divider()
             actionButton(
+                "Focus Next Interactive Element", action: .focusNextInteractiveElement,
+                key: .downArrow, modifiers: [.option, .command])
+            actionButton(
+                "Focus Previous Interactive Element", action: .focusPreviousInteractiveElement,
+                key: .upArrow, modifiers: [.option, .command])
+            actionButton(
                 "Toggle Task", action: .toggleTask, key: "t", modifiers: [.control, .command])
+            actionButton(
+                "Run Block Action", action: .runBlockAction,
+                key: .return, modifiers: [.control, .command])
             actionButton(
                 "Toggle Callout Fold", action: .toggleCalloutFold, key: "f",
                 modifiers: [.control, .command])

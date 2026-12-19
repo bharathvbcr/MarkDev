@@ -45,14 +45,33 @@ public enum BlockControlLayout {
     /// chip is a panel's own margin rather than anything else's target.
     public static let hitPadding: CGFloat = 4
 
-    /// Scaled chip width for a given zoom factor.
-    public static func width(scale: CGFloat) -> CGFloat {
-        (width * min(max(scale, 0.6), 3.0)).rounded()
+    /// Clamps a zoom scale factor to the supported editor range.
+    public static func clampedScale(_ scale: CGFloat) -> CGFloat {
+        min(max(scale, 0.6), 3.0)
     }
 
-    /// Scaled chip height for a given zoom factor.
+    public static func width(scale: CGFloat) -> CGFloat {
+        (width * clampedScale(scale)).rounded()
+    }
+
     public static func height(scale: CGFloat) -> CGFloat {
-        (height * min(max(scale, 0.6), 3.0)).rounded()
+        (height * clampedScale(scale)).rounded()
+    }
+
+    public static func radius(scale: CGFloat) -> CGFloat {
+        (radius * clampedScale(scale)).rounded()
+    }
+
+    public static func toggleHorizontalPadding(scale: CGFloat) -> CGFloat {
+        (toggleHorizontalPadding * clampedScale(scale)).rounded()
+    }
+
+    public static func inset(scale: CGFloat) -> CGFloat {
+        (inset * clampedScale(scale)).rounded()
+    }
+
+    public static func hitPadding(scale: CGFloat) -> CGFloat {
+        (hitPadding * clampedScale(scale)).rounded()
     }
 
     /// The copy chip, in the strip a code panel reserves above its first line.
@@ -62,12 +81,15 @@ public enum BlockControlLayout {
     /// answer depends on how long the language happens to be, and `javascript`
     /// would have run into the chip.
     public static func copyRect(
-        inPanel panel: CGRect, stripHeight: CGFloat, scale: CGFloat = 1.0
+        inPanel panel: CGRect,
+        stripHeight: CGFloat,
+        scale: CGFloat = 1.0
     ) -> CGRect {
         let chipWidth = width(scale: scale)
         let chipHeight = height(scale: scale)
+        let chipInset = inset(scale: scale)
         return CGRect(
-            x: panel.maxX - inset - chipWidth,
+            x: panel.maxX - chipInset - chipWidth,
             y: panel.minY + max(0, (stripHeight - chipHeight) / 2),
             width: chipWidth,
             height: chipHeight)
@@ -90,13 +112,16 @@ public enum BlockControlLayout {
     /// edge, which is where the reader has already learnt to look for the copy
     /// chip on every code panel above it.
     public static func zoomRect(
-        forContent content: CGRect, inPanel panel: CGRect, scale: CGFloat = 1.0
+        forContent content: CGRect,
+        inPanel panel: CGRect,
+        scale: CGFloat = 1.0
     ) -> CGRect {
         let chipWidth = width(scale: scale)
         let chipHeight = height(scale: scale)
+        let chipInset = inset(scale: scale)
         return CGRect(
-            x: max(panel.minX, panel.maxX - inset - chipWidth),
-            y: content.minY + inset,
+            x: max(panel.minX, panel.maxX - chipInset - chipWidth),
+            y: content.minY + chipInset,
             width: chipWidth,
             height: chipHeight)
     }
@@ -104,13 +129,16 @@ public enum BlockControlLayout {
     /// The `Show source` disclosure chip tucked into the top-trailing corner
     /// of a collapsed failure banner.
     public static func sourceToggleRect(
-        inFailurePanel panel: CGRect, width: CGFloat, scale: CGFloat = 1.0
+        inFailurePanel panel: CGRect,
+        width: CGFloat,
+        scale: CGFloat = 1.0
     ) -> CGRect {
         let chipHeight = height(scale: scale)
-        let chipWidth = min(max(width, 0), max(panel.width - inset * 2, 0))
+        let chipInset = inset(scale: scale)
+        let chipWidth = min(max(width, 0), max(panel.width - chipInset * 2, 0))
         return CGRect(
-            x: max(panel.minX + inset, panel.maxX - inset - chipWidth),
-            y: panel.minY + inset,
+            x: max(panel.minX + chipInset, panel.maxX - chipInset - chipWidth),
+            y: panel.minY + chipInset,
             width: chipWidth,
             height: chipHeight)
     }
@@ -125,20 +153,22 @@ public enum BlockControlLayout {
         scale: CGFloat = 1.0
     ) -> CGRect {
         let chipHeight = height(scale: scale)
+        let chipInset = inset(scale: scale)
         let trailingEdge = hasCopyChip
-            ? copyRect(inPanel: panel, stripHeight: stripHeight, scale: scale).minX - inset
-            : panel.maxX - inset
-        let available = max(trailingEdge - (panel.minX + inset), 0)
+            ? copyRect(inPanel: panel, stripHeight: stripHeight, scale: scale).minX - chipInset
+            : panel.maxX - chipInset
+        let available = max(trailingEdge - (panel.minX + chipInset), 0)
         let chipWidth = min(max(width, 0), available)
         return CGRect(
-            x: max(panel.minX + inset, trailingEdge - chipWidth),
+            x: max(panel.minX + chipInset, trailingEdge - chipWidth),
             y: panel.minY + max(0, (stripHeight - chipHeight) / 2),
             width: chipWidth,
             height: chipHeight)
     }
 
     /// The area a click on `rect` counts as landing in.
-    public static func hitArea(of rect: CGRect) -> CGRect {
-        rect.insetBy(dx: -hitPadding, dy: -hitPadding)
+    public static func hitArea(of rect: CGRect, scale: CGFloat = 1.0) -> CGRect {
+        let padding = hitPadding(scale: scale)
+        return rect.insetBy(dx: -padding, dy: -padding)
     }
 }

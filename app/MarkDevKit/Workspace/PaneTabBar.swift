@@ -293,20 +293,14 @@ private struct TabChip: View {
                             .accessibilityLabel("Unsaved changes")
                     }
                 }
-                .padding(.leading, GlassTheme.Spacing.snug)
-                .padding(.trailing, showClose ? 0 : GlassTheme.Spacing.snug)
-                .padding(.vertical, 5)
                 .contentShape(.capsule)
             }
             .buttonStyle(.plain)
+            .focusable()
             .focused($isFocused)
-            .focusEffectDisabled()
-            // One accessible element: activation selects, the named action closes
-            // — which is how a keyboard or screen-reader reader reaches a
-            // background tab's close that the pointer-only ✕ used to hide.
             .accessibilityLabel("\(document.title), tab \(position) of \(tabCount)")
             .accessibilityHint(isCurrent ? "Current tab" : "Activates this tab")
-            .accessibilityAddTraits(isCurrent ? [.isSelected] : [])
+            .accessibilityAddTraits(isCurrent ? [.isButton, .isSelected] : [.isButton])
             .accessibilityAction(named: "Close Tab") { onClose() }
 
             if showClose {
@@ -322,16 +316,16 @@ private struct TabChip: View {
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(.secondary)
-                .padding(.trailing, GlassTheme.Spacing.tight)
                 // Faded rather than absent when idle: an absent control is
                 // absent from the accessibility tree too, which left every
                 // background tab unclosable by anything but the pointer.
                 .opacity(isHovering || isCurrent || isFocused ? 1 : 0)
                 .transition(.scale.combined(with: .opacity))
                 .accessibilityLabel("Close \(document.title)")
-                .accessibilityHidden(true)
             }
         }
+        .padding(.horizontal, GlassTheme.Spacing.snug)
+        .padding(.vertical, 5)
         .glassChromeSurface(
             in: Capsule(),
             tint: isCurrent ? .accentColor.opacity(0.28) : nil,
@@ -340,7 +334,8 @@ private struct TabChip: View {
         .overlay {
             if isFocused {
                 Capsule()
-                    .strokeBorder(Color.accentColor, lineWidth: 2)
+                    .stroke(Color.accentColor, lineWidth: 2)
+                    .padding(-1)
             }
         }
         .foregroundStyle(isCurrent ? Color.primary : Color.secondary)

@@ -398,14 +398,14 @@ final class AccessibilityAndKeyboardTests: XCTestCase {
         XCTAssertEqual(GraphKeyboardNavigation.initialSelection(in: graph, current: "missing.md"), "a.md")
 
         // Next cycles forward and wraps.
-        XCTAssertEqual(GraphKeyboardNavigation.next(after: nil, in: graph), "a.md")
-        XCTAssertEqual(GraphKeyboardNavigation.next(after: "a.md", in: graph), "b.md")
-        XCTAssertEqual(GraphKeyboardNavigation.next(after: "c.md", in: graph), "a.md")
+        XCTAssertEqual(GraphKeyboardNavigator.step(in: graph.nodes, current: nil, delta: 1), "a.md")
+        XCTAssertEqual(GraphKeyboardNavigator.step(in: graph.nodes, current: "a.md", delta: 1), "b.md")
+        XCTAssertEqual(GraphKeyboardNavigator.step(in: graph.nodes, current: "c.md", delta: 1), "a.md")
 
         // Previous cycles backward and wraps.
-        XCTAssertEqual(GraphKeyboardNavigation.previous(before: nil, in: graph), "c.md")
-        XCTAssertEqual(GraphKeyboardNavigation.previous(before: "a.md", in: graph), "c.md")
-        XCTAssertEqual(GraphKeyboardNavigation.previous(before: "b.md", in: graph), "a.md")
+        XCTAssertEqual(GraphKeyboardNavigator.step(in: graph.nodes, current: nil, delta: -1), "c.md")
+        XCTAssertEqual(GraphKeyboardNavigator.step(in: graph.nodes, current: "a.md", delta: -1), "c.md")
+        XCTAssertEqual(GraphKeyboardNavigator.step(in: graph.nodes, current: "b.md", delta: -1), "a.md")
 
         // Activation prefers selected, falls back to current.
         XCTAssertEqual(
@@ -419,16 +419,16 @@ final class AccessibilityAndKeyboardTests: XCTestCase {
 
         // Empty graph returns nil everywhere.
         XCTAssertNil(GraphKeyboardNavigation.initialSelection(in: .empty, current: "a.md"))
-        XCTAssertNil(GraphKeyboardNavigation.next(after: "a.md", in: .empty))
-        XCTAssertNil(GraphKeyboardNavigation.previous(before: "a.md", in: .empty))
+        XCTAssertNil(GraphKeyboardNavigator.step(in: VaultGraph.empty.nodes, current: "a.md", delta: 1))
+        XCTAssertNil(GraphKeyboardNavigator.step(in: VaultGraph.empty.nodes, current: "a.md", delta: -1))
         XCTAssertNil(GraphKeyboardNavigation.activationTarget(selected: "a.md", current: nil, in: .empty))
     }
 
     // MARK: - Zoom scaling (WCAG 2.2 SC 1.4.4)
 
     func testBlockDecorationPaletteAndMetricsScaleAt200PercentZoom() {
-        let base = BlockDecorationPalette(theme: .standard, zoomFactor: 1.0)
-        let zoomed = BlockDecorationPalette(theme: .standard, zoomFactor: 2.0)
+        let base = BlockDecorationPalette(theme: EditorTheme.standard.scaled(by: 1.0))
+        let zoomed = BlockDecorationPalette(theme: EditorTheme.standard.scaled(by: 2.0))
 
         XCTAssertEqual(CTFontGetSize(zoomed.labelFont), CTFontGetSize(base.labelFont) * 2.0, accuracy: 0.5)
         XCTAssertEqual(CTFontGetSize(zoomed.failureFont), CTFontGetSize(base.failureFont) * 2.0, accuracy: 0.5)

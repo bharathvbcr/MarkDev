@@ -3617,10 +3617,25 @@ struct WorkspaceView: View {
                 title: "Actual Size", symbol: "1.magnifyingglass",
                 kind: .action(.resetZoom), shortcut: "⌘0"),
             Command(
+                title: "Focus Next Interactive Element",
+                subtitle: "Jump focus to the next task, callout, link, or block control",
+                symbol: "arrow.down.square",
+                kind: .action(.focusNextInteractiveElement), shortcut: "⌥⌘↓"),
+            Command(
+                title: "Focus Previous Interactive Element",
+                subtitle: "Jump focus to the previous task, callout, link, or block control",
+                symbol: "arrow.up.square",
+                kind: .action(.focusPreviousInteractiveElement), shortcut: "⌥⌘↑"),
+            Command(
                 title: "Toggle Task",
-                subtitle: "Check or uncheck the task item on the current line",
+                subtitle: "Toggle the focused task checkbox or the task on the current line",
                 symbol: "checkmark.square",
                 kind: .action(.toggleTask), shortcut: "⌃⌘T"),
+            Command(
+                title: "Run Block Action",
+                subtitle: "Activate the focused control or run the current block's action",
+                symbol: "play.rectangle",
+                kind: .action(.runBlockAction), shortcut: "⌃⌘↩"),
             Command(
                 title: "Toggle Callout Fold",
                 subtitle: "Collapse or expand the foldable callout at the caret",
@@ -3813,7 +3828,8 @@ struct WorkspaceView: View {
             // while it is the first responder.
             switch action {
             case .format, .toggleTask, .toggleCalloutFold, .copyCodeBlock,
-                .zoomRenderedBlock, .toggleFailedBlockSource:
+                .zoomRenderedBlock, .toggleFailedBlockSource,
+                .focusNextInteractiveElement, .focusPreviousInteractiveElement, .runBlockAction:
                 moveKeyboard(to: workspace.focusedPane)
             default:
                 break
@@ -3876,11 +3892,17 @@ struct WorkspaceView: View {
         case .closePane: closePane(workspace.focusedPane)
         case .focusNextPane: workspace.focusPane(offset: 1)
         case .focusPreviousPane: workspace.focusPane(offset: -1)
+        case .focusNextInteractiveElement:
+            _ = editorSurfaces.surface(in: workspace.focusedPane)?.focusNextInteractiveElement()
+        case .focusPreviousInteractiveElement:
+            _ = editorSurfaces.surface(in: workspace.focusedPane)?.focusPreviousInteractiveElement()
+        case .runBlockAction:
+            _ = editorSurfaces.surface(in: workspace.focusedPane)?.runBlockActionAtCaretOrFocus()
         case .setMode(let editorMode): setMode(editorMode, for: workspace.focusedPane)
         case .format(let formatAction):
             editorSurfaces.surface(in: workspace.focusedPane)?.applyFormat(formatAction)
         case .toggleTask:
-            _ = editorSurfaces.surface(in: workspace.focusedPane)?.toggleTaskAtCaret()
+            _ = editorSurfaces.surface(in: workspace.focusedPane)?.toggleTaskAtCaretOrFocus()
         case .toggleCalloutFold:
             _ = editorSurfaces.surface(in: workspace.focusedPane)?.toggleCalloutFoldAtCaret()
         case .copyCodeBlock:

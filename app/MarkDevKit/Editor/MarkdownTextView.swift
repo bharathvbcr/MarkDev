@@ -120,7 +120,50 @@ public final class MarkdownTextView: ScrollingTextView {
             // reading it here safe.
             renderedBlocks = RenderedBlocks(
                 document: parsed, text: textStorage?.string as NSString?)
+            invalidateAccessibilityIndex()
         }
+    }
+
+    /// Keyboard focus manager for interactive elements indexed in
+    /// ``accessibilityIndex``.
+    public let focusManager = DocumentFocusManager()
+
+    private var cachedAccessibilityIndex: DocumentAccessibilityIndex = .empty
+    private var accessibilityIndexDirty = true
+    private var cachedAccessibilityElements: [DocumentAccessibilityElement]?
+
+    private var isQuickLookSurface: Bool {
+        #if MARKDEV_QUICKLOOK
+        return true
+        #else
+        return false
+        #endif
+    }
+
+    /// The semantic accessibility index for the current document state.
+    /// Rebuilt lazily on demand after parse or restyle changes so typing
+    /// latency in large Markdown files does not regress.
+    public var accessibilityIndex: DocumentAccessibilityIndex {
+        if accessibilityIndexDirty {
+            cachedAccessibilityIndex = DocumentAccessibilityIndex(
+                document: parsed,
+                rendered: renderedBlocks,
+                text: textStorage?.string as NSString?,
+                mode: mode,
+                hidden: hiddenRanges,
+                toggledCallouts: toggledCallouts,
+                toggledFailedBlocks: toggledFailedBlocks,
+                isQuickLook: isQuickLookSurface)
+            accessibilityIndexDirty = false
+            cachedAccessibilityElements = nil
+            focusManager.reconcile(with: cachedAccessibilityIndex)
+        }
+        return cachedAccessibilityIndex
+    }
+
+    private func invalidateAccessibilityIndex() {
+        accessibilityIndexDirty = true
+        cachedAccessibilityElements = nil
     }
 
     /// The parse's tables, in document order.
@@ -255,15 +298,6 @@ public final class MarkdownTextView: ScrollingTextView {
         zoomFactor = 1.0
     }
     #endif
-
-    /// The effective zoom factor for decoration and layout scaling.
-    var currentZoomFactor: CGFloat {
-        #if MARKDEV_QUICKLOOK
-        return 1.0
-        #else
-        return min(max(zoomFactor, 0.6), 3.0)
-        #endif
-    }
 
     /// Directory the document lives in, for resolving relative image paths.
     ///
@@ -1349,6 +1383,7 @@ public final class MarkdownTextView: ScrollingTextView {
 
         if isInPlainTextFallback {
             hiddenRanges = .none
+            invalidateAccessibilityIndex()
             // Scoped like every other restyle: entering or leaving fallback
             // passes `nil`, a keystroke inside it passes its own lines.
             let full = NSRange(location: 0, length: storage.length)
@@ -1384,6 +1419,7 @@ public final class MarkdownTextView: ScrollingTextView {
             rendered: renderedBlocks, text: storage.string as NSString,
             calloutToggles: toggledCallouts,
             failedBlockToggles: toggledFailedBlocks)
+        invalidateAccessibilityIndex()
         // The styler grows the scope to whole lines and reports what it
         // actually wrote. Every layer below is scoped to *that*, not to
         // `scope`: the styler opens by clearing the range it settled on, so a
@@ -1393,8 +1429,7 @@ public final class MarkdownTextView: ScrollingTextView {
         // tree-sitter colours this way and kept them lost, and a proofreading
         // underline a line above an edit went the same way.
         let written = MarkdownStyler.apply(
-            document: parsed, hidden: hiddenRanges, to: storage, theme: theme, scope: scope,
-            zoomFactor: currentZoomFactor)
+            document: parsed, hidden: hiddenRanges, to: storage, theme: theme, scope: scope)
         let touched = scope == nil ? nil : written
         applyInlineMathTypesetting(in: storage, scope: touched)
         lastInlineMathWidth = renderContext.width
@@ -1908,6 +1943,9 @@ public final class MarkdownTextView: ScrollingTextView {
     #else
     /// Ticks a checkbox when one is clicked, before the caret moves.
     public override func mouseDown(with event: NSEvent) {
+        if focusManager.isActive {
+            clearInteractiveFocus()
+        }
         let point = convert(event.locationInWindow, from: nil)
         // Before anything else, and before the caret moves: a chip is drawn on
         // top of the block, so a click that lands on one was meant for it.
@@ -2037,9 +2075,8 @@ public final class MarkdownTextView: ScrollingTextView {
 
         let textStart =
             textContainerInset.width + (textContainer?.lineFragmentPadding ?? 0) + indent
-        return point.x < textStart
-            && point.x >= textStart
-                - MarkdownLayoutFragment.Metrics.checkboxGutter(scale: currentZoomFactor)
+        let gutter = MarkdownLayoutFragment.Metrics.checkboxGutter(scale: theme.scaleFactor)
+        return point.x < textStart && point.x >= textStart - gutter
     }
 
     public override func becomeFirstResponder() -> Bool {
@@ -2054,8 +2091,35 @@ public final class MarkdownTextView: ScrollingTextView {
 
     public override func resignFirstResponder() -> Bool {
         let resigned = super.resignFirstResponder()
-        if resigned { restyle() }
+        if resigned {
+            if focusManager.isActive {
+                clearInteractiveFocus()
+            }
+            restyle()
+        }
         return resigned
+    }
+
+    public override func keyDown(with event: NSEvent) {
+        guard focusManager.isActive else {
+            super.keyDown(with: event)
+            return
+        }
+        switch event.keyCode {
+        case 53:  // Escape
+            clearInteractiveFocus()
+        case 36, 76, 49:  // Return, Keypad Enter, Space
+            _ = activateFocusedInteractiveElement()
+        case 48:  // Tab
+            if event.modifierFlags.contains(.shift) {
+                _ = focusPreviousInteractiveElement()
+            } else {
+                _ = focusNextInteractiveElement()
+            }
+        default:
+            clearInteractiveFocus()
+            super.keyDown(with: event)
+        }
     }
 
     /// Maps every visible point of a rendered replacement back into the
@@ -2447,12 +2511,11 @@ extension MarkdownTextView: @preconcurrency NSTextLayoutManagerDelegate {
     /// white page. Only the vivid colours survive that, which is why a callout
     /// would still show while a code panel silently would not.
     func makePalette() -> BlockDecorationPalette {
-        let scale = currentZoomFactor
         var palette: BlockDecorationPalette?
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            palette = BlockDecorationPalette(theme: theme, zoomFactor: scale)
+            palette = BlockDecorationPalette(theme: theme)
         }
-        return palette ?? BlockDecorationPalette(theme: theme, zoomFactor: scale)
+        return palette ?? BlockDecorationPalette(theme: theme)
     }
 
     /// Recaptures the palette when the system flips between light and dark.
@@ -2923,6 +2986,25 @@ extension MarkdownTextView {
 
     }
 
+    /// Whether the layout manager still lays this fragment out for its own text.
+    private func isInCurrentLayout(_ fragment: MarkdownLayoutFragment) -> Bool {
+        guard let manager = textLayoutManager,
+            let location = fragment.textElement?.elementRange?.location
+        else { return false }
+        return manager.textLayoutFragment(for: location) === fragment
+    }
+
+    /// A fragment's element range, in the offsets the parse is expressed in.
+    private func characterRange(of fragment: NSTextLayoutFragment) -> NSRange? {
+        guard let manager = textLayoutManager,
+            let element = fragment.textElement?.elementRange
+        else { return nil }
+        let start = manager.offset(from: manager.documentRange.location, to: element.location)
+        let end = manager.offset(from: manager.documentRange.location, to: element.endLocation)
+        guard start >= 0, end >= start else { return nil }
+        return NSRange(location: start, length: end - start)
+    }
+
     /// Runs the chip at `point`, and reports whether there was one.
     ///
     /// Split out of `mouseDown` so the whole path — hit test, action,
@@ -3387,6 +3469,25 @@ extension MarkdownTextView {
         return true
     }
     #endif
+
+    // MARK: - Accessibility & Focus Ring
+
+    /// Exposes the shared ``DocumentAccessibilityIndex`` tree as live
+    /// `NSAccessibilityElement` children across Live Preview, Reading Mode,
+    /// Peek, and Quick Look.
+    public override func accessibilityChildren() -> [Any]? {
+        let base = super.accessibilityChildren() ?? []
+        let indexed = accessibilityIndexElements()
+        guard !indexed.isEmpty else { return base.isEmpty ? nil : base }
+        return base + indexed
+    }
+
+    /// Draws a high-contrast, zoom-aware focus ring over the currently focused
+    /// interactive document element when keyboard element focus is active.
+    public override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        drawInteractiveFocusRing(in: dirtyRect)
+    }
 }
 
 extension MarkdownTextView {
@@ -3794,66 +3895,9 @@ extension MarkdownTextView {
     #endif
 }
 
-// MARK: - Accessibility
-
-/// Interactive accessibility proxy representing a drawn layout fragment element
-/// (task checkbox, block control chip, diagram, formula, image, or table).
-final class MarkdownAccessibilityElement: NSAccessibilityElement, @unchecked Sendable {
-    private let pressHandler: (@MainActor @Sendable (MarkdownAccessibilityElement) -> Bool)?
-
-    init(
-        role: NSAccessibility.Role,
-        parent: AnyObject,
-        frame: CGRect,
-        label: String,
-        value: Any? = nil,
-        pressHandler: (@MainActor @Sendable (MarkdownAccessibilityElement) -> Bool)? = nil
-    ) {
-        self.pressHandler = pressHandler
-        super.init()
-        setAccessibilityRole(role)
-        setAccessibilityRoleDescription(NSAccessibility.roleDescription(for: role, subrole: nil))
-        setAccessibilityParent(parent)
-        setAccessibilityFrame(frame)
-        setAccessibilityLabel(label)
-        if let value {
-            setAccessibilityValue(value)
-        }
-        if pressHandler == nil, role == .checkBox {
-            setAccessibilityEnabled(false)
-        } else {
-            setAccessibilityEnabled(true)
-        }
-    }
-
-    override func accessibilityPerformPress() -> Bool {
-        guard let pressHandler else { return false }
-        return MainActor.assumeIsolated {
-            pressHandler(self)
-        }
-    }
-}
+// MARK: - Document Accessibility Bridge & Keyboard Focus
 
 extension MarkdownTextView {
-    /// Whether the layout manager still lays this fragment out for its own text.
-    func isInCurrentLayout(_ fragment: MarkdownLayoutFragment) -> Bool {
-        guard let manager = textLayoutManager,
-            let location = fragment.textElement?.elementRange?.location
-        else { return false }
-        return manager.textLayoutFragment(for: location) === fragment
-    }
-
-    /// A fragment's element range, in the offsets the parse is expressed in.
-    func characterRange(of fragment: NSTextLayoutFragment) -> NSRange? {
-        guard let manager = textLayoutManager,
-            let element = fragment.textElement?.elementRange
-        else { return nil }
-        let start = manager.offset(from: manager.documentRange.location, to: element.location)
-        let end = manager.offset(from: manager.documentRange.location, to: element.endLocation)
-        guard start >= 0, end >= start else { return nil }
-        return NSRange(location: start, length: end - start)
-    }
-
     /// Coalesces `.layoutChanged` accessibility notifications to avoid flooding
     /// the main thread during typing, zooming, or scrolling.
     func scheduleAccessibilityLayoutNotification() {
@@ -3866,247 +3910,320 @@ extension MarkdownTextView {
         }
     }
 
-    public override func accessibilityChildren() -> [Any]? {
-        var children: [Any] = super.accessibilityChildren() ?? []
-        guard let manager = textLayoutManager else { return children }
-
-        var activeFragments: [(fragment: MarkdownLayoutFragment, range: NSRange)] = []
-        manager.enumerateTextLayoutFragments(from: manager.documentRange.location, options: []) {
-            fragment in
-            guard let fragment = fragment as? MarkdownLayoutFragment,
-                self.isInCurrentLayout(fragment),
-                let range = self.characterRange(of: fragment)
-            else { return true }
-            activeFragments.append((fragment, range))
-            return true
+    /// Returns cached `DocumentAccessibilityElement` wrappers for the current
+    /// ``accessibilityIndex``.
+    func accessibilityIndexElements() -> [DocumentAccessibilityElement] {
+        let index = accessibilityIndex
+        if let cached = cachedAccessibilityElements {
+            return cached
         }
-        activeFragments.sort { $0.range.location < $1.range.location }
-
-        for (fragment, range) in activeFragments {
-            children.append(contentsOf: accessibilityElements(for: fragment, at: range))
+        let elements = index.nodes.map { node in
+            DocumentAccessibilityElement(node: node, textView: self, parent: self)
         }
-        return children
-    }
-
-    private func accessibilityElements(
-        for fragment: MarkdownLayoutFragment, at range: NSRange
-    ) -> [NSAccessibilityElement] {
-        var elements: [NSAccessibilityElement] = []
-
-        // 1. Task checkbox
-        if let checked = fragment.decoration.taskChecked {
-            let localRect =
-                fragment.checkboxRect
-                ?? fragment.gutterRect
-                ?? CGRect(origin: .zero, size: fragment.layoutFragmentFrame.size)
-            let frame = accessibilityScreenRect(for: localRect, in: fragment)
-            let label = taskAccessibilityLabel(for: range)
-            #if MARKDEV_QUICKLOOK
-            let handler: (@MainActor @Sendable (MarkdownAccessibilityElement) -> Bool)? = nil
-            #else
-            let handler: (@MainActor @Sendable (MarkdownAccessibilityElement) -> Bool)? = {
-                [weak self] proxy in
-                guard let self, self.isEditable else { return false }
-                guard let marker = self.parsed.spans.first(where: { span in
-                    span.kind == .taskMarker && NSIntersectionRange(range, span.range).length > 0
-                }) else { return false }
-                guard self.toggleTask(at: marker.range.location) else { return false }
-                let nowChecked = self.isTaskMarkerChecked(at: marker.range.location)
-                proxy.setAccessibilityValue(NSNumber(value: nowChecked ? 1 : 0))
-                NSAccessibility.post(element: proxy, notification: .valueChanged)
-                return true
-            }
-            #endif
-            elements.append(
-                MarkdownAccessibilityElement(
-                    role: .checkBox,
-                    parent: self,
-                    frame: frame,
-                    label: label,
-                    value: NSNumber(value: checked ? 1 : 0),
-                    pressHandler: handler))
-        }
-
-        // 2. Rendered block (diagrams, math, images, note embeds, HTML tables/flows)
-        if let rendered = fragment.decoration.rendered,
-            let role = fragment.accessibilityRole()
-        {
-            if case .htmlFlow(let flow) = rendered.kind, let rows = flow.rows, !rows.isEmpty {
-                elements.append(
-                    makeHTMLTableAccessibilityElement(
-                        flow: flow, rows: rows, fragment: fragment))
-            } else {
-                let localRect =
-                    fragment.renderedContentRect
-                    ?? fragment.failurePanelRect
-                    ?? fragment.decorationRect
-                let frame = accessibilityScreenRect(for: localRect, in: fragment)
-                let label =
-                    fragment.failureText
-                    ?? fragment.accessibilityLabel()
-                    ?? "Rendered block"
-                elements.append(
-                    MarkdownAccessibilityElement(
-                        role: role,
-                        parent: self,
-                        frame: frame,
-                        label: label))
-            }
-        }
-
-        // 3. Block control chips (copy, zoom, show/hide source)
-        #if !MARKDEV_QUICKLOOK
-        for (control, rect) in fragment.controlRects {
-            let frame = accessibilityScreenRect(for: rect, in: fragment)
-            let label = accessibilityLabel(for: control, on: fragment)
-            let handler: @MainActor @Sendable (MarkdownAccessibilityElement) -> Bool = {
-                [weak self, weak fragment] _ in
-                guard let self, let fragment, self.isInCurrentLayout(fragment) else {
-                    return false
-                }
-                let currentRange = self.characterRange(of: fragment) ?? range
-                self.perform(control, on: fragment, at: currentRange)
-                return true
-            }
-            elements.append(
-                MarkdownAccessibilityElement(
-                    role: .button,
-                    parent: self,
-                    frame: frame,
-                    label: label,
-                    pressHandler: handler))
-        }
-        #endif
-
+        cachedAccessibilityElements = elements
         return elements
     }
 
-    private func makeHTMLTableAccessibilityElement(
-        flow: HTMLFlow,
-        rows: [[HTMLFlow]],
-        fragment: MarkdownLayoutFragment
-    ) -> NSAccessibilityElement {
-        let contentOffset = CGPoint(
-            x: MarkdownLayoutFragment.Metrics.blockPadding,
-            y: fragment.contentTop)
-        let tableWidth = max(
-            fragment.decorationRect.width - MarkdownLayoutFragment.Metrics.blockPadding * 2, 1)
-        let tableHeight = max(fragment.htmlFlow?.height ?? fragment.contentHeight, 1)
-        let tableLocalRect = CGRect(
-            x: contentOffset.x, y: contentOffset.y, width: tableWidth, height: tableHeight)
-        let tableFrame = accessibilityScreenRect(for: tableLocalRect, in: fragment)
-        let summary = flow.plainText
-        let tableElement = MarkdownAccessibilityElement(
-            role: .table,
-            parent: self,
-            frame: tableFrame,
-            label: summary.isEmpty ? "HTML table" : summary)
+    /// Resolves the view-coordinate rectangle of `node` lazily through
+    /// `NSTextLayoutManager` without forcing full-document layout.
+    public func accessibilityViewRect(for node: DocumentAccessibilityIndex.Node) -> CGRect? {
+        guard let manager = textLayoutManager else { return nil }
+        let documentLength = textStorage?.length ?? 0
+        let clampedOffset = min(max(node.range.location, 0), documentLength)
+        guard let location = manager.location(
+            manager.documentRange.location, offsetBy: clampedOffset),
+            let fragment = manager.textLayoutFragment(for: location) as? MarkdownLayoutFragment
+        else { return nil }
 
-        var rowElements: [NSAccessibilityElement] = []
-        if let layout = fragment.htmlFlow, !layout.tableRows.isEmpty {
-            for (rowIndex, row) in layout.tableRows.enumerated() {
-                let rowLocal = row.rect.offsetBy(dx: contentOffset.x, dy: contentOffset.y)
-                let rowFrame = accessibilityScreenRect(for: rowLocal, in: fragment)
-                let rowText = row.cells.map(\.text).filter { !$0.isEmpty }.joined(separator: " ")
-                let rowElement = MarkdownAccessibilityElement(
-                    role: .row,
-                    parent: tableElement,
-                    frame: rowFrame,
-                    label: rowText.isEmpty ? "Row \(rowIndex + 1)" : rowText)
-                var cellElements: [NSAccessibilityElement] = []
-                for (cellIndex, cell) in row.cells.enumerated() {
-                    let cellLocal = cell.rect.offsetBy(dx: contentOffset.x, dy: contentOffset.y)
-                    let cellFrame = accessibilityScreenRect(for: cellLocal, in: fragment)
-                    let cellElement = MarkdownAccessibilityElement(
-                        role: .cell,
-                        parent: rowElement,
-                        frame: cellFrame,
-                        label: cell.text.isEmpty ? "Cell \(cellIndex + 1)" : cell.text,
-                        value: cell.text)
-                    cellElements.append(cellElement)
-                }
-                rowElement.setAccessibilityChildren(cellElements)
-                rowElements.append(rowElement)
-            }
-        } else {
-            for (rowIndex, row) in rows.enumerated() {
-                let rowText = row.map(\.plainText).filter { !$0.isEmpty }.joined(separator: " ")
-                let rowElement = MarkdownAccessibilityElement(
-                    role: .row,
-                    parent: tableElement,
-                    frame: tableFrame,
-                    label: rowText.isEmpty ? "Row \(rowIndex + 1)" : rowText)
-                let cellElements: [NSAccessibilityElement] = row.enumerated().map { index, cell in
-                    let cellText = cell.plainText
-                    return MarkdownAccessibilityElement(
-                        role: .cell,
-                        parent: rowElement,
-                        frame: tableFrame,
-                        label: cellText.isEmpty ? "Cell \(index + 1)" : cellText,
-                        value: cellText)
-                }
-                rowElement.setAccessibilityChildren(cellElements)
-                rowElements.append(rowElement)
-            }
-        }
-
-        tableElement.setAccessibilityChildren(rowElements)
-        tableElement.setAccessibilityRows(rowElements)
-        return tableElement
-    }
-
-    private func accessibilityScreenRect(
-        for localRect: CGRect, in fragment: MarkdownLayoutFragment
-    ) -> CGRect {
         let origin = textContainerOrigin
         let frame = fragment.layoutFragmentFrame
-        let viewRect = localRect.offsetBy(dx: frame.minX + origin.x, dy: frame.minY + origin.y)
-        if window != nil {
-            return NSAccessibility.screenRect(fromView: self, rect: viewRect)
+        let fragmentOffsetX = frame.minX + origin.x
+        let fragmentOffsetY = frame.minY + origin.y
+
+        switch node.kind {
+        case .task:
+            if let box = fragment.checkboxRect {
+                return box.offsetBy(dx: fragmentOffsetX, dy: fragmentOffsetY)
+            }
+            return frame.offsetBy(dx: origin.x, dy: origin.y)
+
+        case .blockControl(let control, _):
+            if let rect = fragment.controlRects.first(where: { $0.control == control })?.rect {
+                return rect.offsetBy(dx: fragmentOffsetX, dy: fragmentOffsetY)
+            }
+            return frame.offsetBy(dx: origin.x, dy: origin.y)
+
+        case .htmlTableRow(let rowIndex):
+            if let rows = fragment.htmlFlow?.tableRows, rows.indices.contains(rowIndex) {
+                return rows[rowIndex].rect.offsetBy(
+                    dx: fragmentOffsetX + MarkdownLayoutFragment.Metrics.blockPadding,
+                    dy: fragmentOffsetY + fragment.contentTop)
+            }
+            return frame.offsetBy(dx: origin.x, dy: origin.y)
+
+        case .htmlTableCell(let rowIndex, let columnIndex, _):
+            if let rows = fragment.htmlFlow?.tableRows,
+                rows.indices.contains(rowIndex),
+                rows[rowIndex].cells.indices.contains(columnIndex)
+            {
+                return rows[rowIndex].cells[columnIndex].offsetBy(
+                    dx: fragmentOffsetX + MarkdownLayoutFragment.Metrics.blockPadding,
+                    dy: fragmentOffsetY + fragment.contentTop)
+            }
+            return frame.offsetBy(dx: origin.x, dy: origin.y)
+
+        case .htmlLink(let href, let linkIndex):
+            if let links = fragment.htmlFlow?.links {
+                let target: HTMLFlowLayout.LinkTarget?
+                if links.indices.contains(linkIndex) {
+                    target = links[linkIndex]
+                } else {
+                    target = links.first { $0.href == href }
+                }
+                if let target {
+                    return target.rect.offsetBy(
+                        dx: fragmentOffsetX + MarkdownLayoutFragment.Metrics.blockPadding,
+                        dy: fragmentOffsetY + fragment.contentTop)
+                }
+            }
+            return frame.offsetBy(dx: origin.x, dy: origin.y)
+
+        case .diagram, .math, .image:
+            if let contentRect = fragment.renderedContentRect {
+                return contentRect.offsetBy(dx: fragmentOffsetX, dy: fragmentOffsetY)
+            }
+            return frame.offsetBy(dx: origin.x, dy: origin.y)
+
+        case .callout, .codeBlock, .noteEmbed, .htmlTable, .htmlFlow:
+            let decoration = fragment.decorationRect
+            if !decoration.isEmpty {
+                return decoration.offsetBy(dx: fragmentOffsetX, dy: fragmentOffsetY)
+            }
+            return frame.offsetBy(dx: origin.x, dy: origin.y)
         }
-        return viewRect
     }
 
-    private func taskAccessibilityLabel(for range: NSRange) -> String {
-        guard let text = textStorage?.string as NSString?, range.location < text.length else {
-            return "Task checkbox"
+    /// Resolves `node`'s frame in screen coordinates when mounted in a window,
+    /// or view coordinates when exercised headlessly in tests.
+    func accessibilityScreenFrame(for node: DocumentAccessibilityIndex.Node) -> NSRect {
+        guard let viewRect = accessibilityViewRect(for: node) else { return .zero }
+        guard window != nil else { return viewRect }
+        return NSAccessibility.screenRect(forView: self, rect: viewRect)
+    }
+
+    /// Moves keyboard focus to the next interactive document element.
+    @discardableResult
+    public func focusNextInteractiveElement() -> DocumentAccessibilityIndex.Node? {
+        let index = accessibilityIndex
+        let node = focusManager.focusNext(in: index, fromOffset: selectedRange().location)
+        handleInteractiveFocusChange(to: node)
+        return node
+    }
+
+    /// Moves keyboard focus to the previous interactive document element.
+    @discardableResult
+    public func focusPreviousInteractiveElement() -> DocumentAccessibilityIndex.Node? {
+        let index = accessibilityIndex
+        let node = focusManager.focusPrevious(in: index, fromOffset: selectedRange().location)
+        handleInteractiveFocusChange(to: node)
+        return node
+    }
+
+    /// Focuses a specific interactive node by identifier.
+    public func focusInteractiveNode(id: DocumentAccessibilityIndex.NodeID) {
+        let index = accessibilityIndex
+        let node = focusManager.focus(id: id, in: index)
+        handleInteractiveFocusChange(to: node)
+    }
+
+    /// Exits interactive element focus mode and removes the focus ring.
+    public func clearInteractiveFocus() {
+        guard focusManager.isActive else { return }
+        focusManager.clearFocus()
+        needsDisplay = true
+    }
+
+    /// Activates the currently focused interactive document element.
+    @discardableResult
+    public func activateFocusedInteractiveElement() -> Bool {
+        guard let node = focusManager.focusedNode(in: accessibilityIndex) else { return false }
+        return performAccessibilityAction(for: node)
+    }
+
+    /// Executes the semantic action for `node`, respecting read-only and
+    /// `#if MARKDEV_QUICKLOOK` compile-time guards.
+    @discardableResult
+    public func performAccessibilityAction(for node: DocumentAccessibilityIndex.Node) -> Bool {
+        #if MARKDEV_QUICKLOOK
+        return false
+        #else
+        guard node.isActionable else { return false }
+        switch node.kind {
+        case .task:
+            guard mode != .reading else { return false }
+            return toggleTask(at: node.range.location)
+
+        case .callout(_, _, let foldable, _):
+            guard foldable, mode != .source else { return false }
+            toggleCalloutFold(startingAt: node.range.location)
+            let isNowFolded = parsed.blocks.first {
+                $0.kind == .callout && $0.range.location == node.range.location
+            }.map { isCalloutFolded($0) } ?? false
+            NSAccessibility.post(
+                element: self,
+                notification: .announcementRequested,
+                userInfo: [
+                    NSAccessibility.NotificationUserInfoKey.announcement:
+                        isNowFolded ? "Collapsed" : "Expanded",
+                    NSAccessibility.NotificationUserInfoKey.priority:
+                        NSAccessibilityPriorityLevel.high.rawValue,
+                ])
+            return true
+
+        case .blockControl(let control, let blockRange):
+            switch control {
+            case .copy:
+                guard copyCode(in: blockRange) else { return false }
+                if let manager = textLayoutManager,
+                    let loc = manager.location(
+                        manager.documentRange.location,
+                        offsetBy: min(max(blockRange.location, 0), textStorage?.length ?? 0)),
+                    let fragment = manager.textLayoutFragment(for: loc) as? MarkdownLayoutFragment
+                {
+                    confirmCopy(on: fragment, at: blockRange)
+                }
+                NSAccessibility.post(
+                    element: self,
+                    notification: .announcementRequested,
+                    userInfo: [
+                        NSAccessibility.NotificationUserInfoKey.announcement: "Copied code",
+                        NSAccessibility.NotificationUserInfoKey.priority:
+                            NSAccessibilityPriorityLevel.high.rawValue,
+                    ])
+                return true
+
+            case .zoom:
+                guard let entry = renderedBlocks.entry(overlapping: blockRange) else { return false }
+                presentZoomViewer(for: entry.content)
+                return true
+
+            case .toggleSource:
+                guard let entry = renderedBlocks.entry(overlapping: blockRange) else { return false }
+                toggleFailedBlockSource(startingAt: entry.range.location)
+                return true
+            }
+
+        case .htmlLink(let href, _):
+            guard let url = HTMLFlowLink.openableURL(href) else { return false }
+            NSWorkspace.shared.open(url)
+            return true
+
+        default:
+            return false
         }
-        let clamped = NSIntersectionRange(range, NSRange(location: 0, length: text.length))
-        guard clamped.length > 0 else { return "Task checkbox" }
-        var line = text.substring(with: clamped).trimmingCharacters(in: .whitespacesAndNewlines)
-        if let bracketEnd = line.range(of: "]") {
-            line = String(line[bracketEnd.upperBound...]).trimmingCharacters(in: .whitespaces)
-        }
-        return line.isEmpty ? "Task checkbox" : "Task: \(line)"
+        #endif
     }
 
     #if !MARKDEV_QUICKLOOK
-    private func isTaskMarkerChecked(at location: Int) -> Bool {
-        guard let text = textStorage?.string as NSString?,
-            let marker = parsed.spans.first(where: { span in
-                span.kind == .taskMarker && NSLocationInRange(location, span.range)
-            }),
-            marker.range.location + marker.range.length <= text.length
-        else { return false }
-        let raw = text.substring(with: marker.range)
-        let status = raw.dropFirst().dropLast().trimmingCharacters(in: .whitespaces)
-        return !status.isEmpty
+    /// Toggles the focused task checkbox, or the task checkbox on the caret's line.
+    @discardableResult
+    public func toggleTaskAtCaretOrFocus() -> Bool {
+        guard mode != .reading else { return false }
+        if let focused = focusManager.focusedNode(in: accessibilityIndex),
+            case .task = focused.kind
+        {
+            return toggleTask(at: focused.range.location)
+        }
+        return toggleTaskAtCaret()
     }
 
-    private func accessibilityLabel(
-        for control: BlockControl, on fragment: MarkdownLayoutFragment
-    ) -> String {
-        switch control {
-        case .copy:
-            return fragment.copyConfirmed ? "Copied code" : "Copy code"
-        case .zoom:
-            if let subject = fragment.accessibilityLabel(), !subject.isEmpty {
-                return "Zoom \(subject)"
-            }
-            return "Zoom rendered block"
-        case .toggleSource:
-            return fragment.sourceToggleTitle
+    /// Runs the primary action on the focused interactive element, or on the
+    /// interactive block/task containing the caret.
+    @discardableResult
+    public func runBlockActionAtCaretOrFocus() -> Bool {
+        if focusManager.isActive {
+            return activateFocusedInteractiveElement()
         }
+        let caret = selectedRange().location
+        let index = accessibilityIndex
+        if let taskNode = index.interactiveNodes.first(where: { node in
+            guard case .task = node.kind,
+                let line = lineRange(containing: caret)
+            else { return false }
+            return NSIntersectionRange(node.range, line).length > 0
+        }) {
+            return performAccessibilityAction(for: taskNode)
+        }
+        if let matching = index.interactiveNodes.first(where: { node in
+            NSLocationInRange(caret, node.range)
+                || (node.range.length > 0 && caret == NSMaxRange(node.range))
+        }) {
+            return performAccessibilityAction(for: matching)
+        }
+        return false
     }
     #endif
+
+    private func handleInteractiveFocusChange(to node: DocumentAccessibilityIndex.Node?) {
+        if let node {
+            scrollRangeToVisible(node.range)
+            if let element = findAccessibilityElement(id: node.id, in: accessibilityIndexElements()) {
+                NSAccessibility.post(element: element, notification: .focusedUIElementChanged)
+            } else {
+                NSAccessibility.post(element: self, notification: .focusedUIElementChanged)
+            }
+        }
+        needsDisplay = true
+    }
+
+    private func findAccessibilityElement(
+        id: DocumentAccessibilityIndex.NodeID,
+        in elements: [DocumentAccessibilityElement]
+    ) -> DocumentAccessibilityElement? {
+        for element in elements {
+            if element.node.id == id { return element }
+            if let children = element.accessibilityChildren() as? [DocumentAccessibilityElement],
+                let found = findAccessibilityElement(id: id, in: children)
+            {
+                return found
+            }
+        }
+        return nil
+    }
+
+    private func drawInteractiveFocusRing(in dirtyRect: NSRect) {
+        guard focusManager.isActive,
+            let node = focusManager.focusedNode(in: accessibilityIndex),
+            let rect = accessibilityViewRect(for: node),
+            !rect.isEmpty
+        else { return }
+
+        let scale = BlockControlLayout.clampedScale(theme.scaleFactor)
+        let lineWidth = max(2.0, (2.0 * scale).rounded())
+        let outset = max(3.0, (3.0 * scale).rounded())
+        let cornerRadius = max(4.0, (4.0 * scale).rounded())
+        let ringRect = rect.insetBy(dx: -outset, dy: -outset)
+        guard dirtyRect.intersects(ringRect.insetBy(dx: -lineWidth, dy: -lineWidth)) else {
+            return
+        }
+
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+
+        let halo = NSBezierPath(
+            roundedRect: ringRect.insetBy(dx: -1, dy: -1),
+            xRadius: cornerRadius + 1,
+            yRadius: cornerRadius + 1)
+        NSColor.keyboardFocusIndicatorColor.withAlphaComponent(0.32).setStroke()
+        halo.lineWidth = lineWidth + 2
+        halo.stroke()
+
+        let ring = NSBezierPath(
+            roundedRect: ringRect,
+            xRadius: cornerRadius,
+            yRadius: cornerRadius)
+        NSColor.keyboardFocusIndicatorColor.setStroke()
+        ring.lineWidth = lineWidth
+        ring.stroke()
+    }
 }

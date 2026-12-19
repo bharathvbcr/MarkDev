@@ -47,17 +47,11 @@ struct HTMLFlowLayout: @unchecked Sendable {
         }
     }
 
-    /// Accessible cell geometry recorded during table layout, in the same
-    /// space as ``pieces`` (top-left origin, y down).
-    struct TableCellGeometry: Equatable, Sendable {
-        var rect: CGRect
-        var text: String
-    }
-
-    /// Accessible row geometry recorded during table layout.
+    /// Geometry of one rendered HTML table row and its cells, in layout-local
+    /// coordinates (top-left origin, y down).
     struct TableRowGeometry: Equatable, Sendable {
         var rect: CGRect
-        var cells: [TableCellGeometry]
+        var cells: [CGRect]
     }
 
     let pieces: [Piece]
@@ -70,22 +64,8 @@ struct HTMLFlowLayout: @unchecked Sendable {
     /// The scheme filter lives in ``HTMLFlowLink`` at the click, so a
     /// `javascript:` rect is still found and then refused.
     let links: [LinkTarget]
-    /// Row and cell rectangles for HTML tables, empty for non-table flows.
+    /// Row and cell rectangles for an HTML table layout; empty for non-tables.
     let tableRows: [TableRowGeometry]
-
-    init(
-        pieces: [Piece],
-        height: CGFloat,
-        primaryImage: RenderedContent?,
-        links: [LinkTarget],
-        tableRows: [TableRowGeometry] = []
-    ) {
-        self.pieces = pieces
-        self.height = height
-        self.primaryImage = primaryImage
-        self.links = links
-        self.tableRows = tableRows
-    }
 
     /// The href under `point`, in this layout's own space. The later target
     /// wins when two overlap, which is the one painted on top.
@@ -202,7 +182,8 @@ struct HTMLFlowLayout: @unchecked Sendable {
             pieces: pieces,
             height: max(ceil(y), 0),
             primaryImage: imageCount == 1 ? primary : nil,
-            links: links)
+            links: links,
+            tableRows: [])
     }
 
     @MainActor
@@ -215,7 +196,7 @@ struct HTMLFlowLayout: @unchecked Sendable {
     ) -> HTMLFlowLayout {
         let columns = columnCount(of: rows)
         guard columns > 0 else {
-            return HTMLFlowLayout(pieces: [], height: 0, primaryImage: nil, links: [])
+            return HTMLFlowLayout(pieces: [], height: 0, primaryImage: nil, links: [], tableRows: [])
         }
         let gap = Metrics.imageGap
         let gaps = gap * CGFloat(max(columns - 1, 0))
@@ -224,7 +205,7 @@ struct HTMLFlowLayout: @unchecked Sendable {
             budget: max(column - gaps, 1))
         var pieces: [Piece] = []
         var links: [LinkTarget] = []
-        var tableRows: [TableRowGeometry] = []
+        var rowGeometries: [TableRowGeometry] = []
         var y: CGFloat = 0
         var imageCount = 0
         var primary: RenderedContent?
@@ -235,7 +216,6 @@ struct HTMLFlowLayout: @unchecked Sendable {
                 var layout: HTMLFlowLayout
                 var x: CGFloat
                 var width: CGFloat
-                var text: String
                 var alignment: HTMLFlow.VerticalAlignment
             }
             var placed: [PlacedCell] = []
@@ -252,10 +232,7 @@ struct HTMLFlowLayout: @unchecked Sendable {
                     theme: theme, ink: ink)
                 placed.append(
                     PlacedCell(
-                        layout: layout,
-                        x: x,
-                        width: max(spanned, 1),
-                        text: cell.plainText,
+                        layout: layout, x: x, width: max(spanned, 1),
                         alignment: cell.verticalAlignment))
                 rowHeight = max(rowHeight, layout.height)
                 imageCount += cell.images.count
@@ -263,26 +240,20 @@ struct HTMLFlowLayout: @unchecked Sendable {
                 x += spanned + gap
                 columnIndex += span
             }
-            var cellGeometries: [TableCellGeometry] = []
+            var cellRects: [CGRect] = []
+            cellRects.reserveCapacity(placed.count)
             for cell in placed {
                 let dy = y + verticalOffset(
                     cellHeight: cell.layout.height, rowHeight: rowHeight,
                     alignment: cell.alignment)
                 pieces.append(contentsOf: cell.layout.pieces.map { $0.offset(dx: cell.x, dy: dy) })
                 links.append(contentsOf: cell.layout.links.map { $0.offset(dx: cell.x, dy: dy) })
-                cellGeometries.append(
-                    TableCellGeometry(
-                        rect: CGRect(
-                            x: cell.x,
-                            y: y,
-                            width: cell.width,
-                            height: max(rowHeight, 1)),
-                        text: cell.text))
+                cellRects.append(CGRect(x: cell.x, y: y, width: cell.width, height: max(rowHeight, 1)))
             }
-            tableRows.append(
+            rowGeometries.append(
                 TableRowGeometry(
                     rect: CGRect(x: 0, y: y, width: column, height: max(rowHeight, 1)),
-                    cells: cellGeometries))
+                    cells: cellRects))
             y += rowHeight
         }
         return HTMLFlowLayout(
@@ -290,7 +261,7 @@ struct HTMLFlowLayout: @unchecked Sendable {
             height: max(ceil(y), 0),
             primaryImage: imageCount == 1 ? primary : nil,
             links: links,
-            tableRows: tableRows)
+            tableRows: rowGeometries)
     }
 
     /// Slack below a cell that is shorter than its row. Absent `valign` is

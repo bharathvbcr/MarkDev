@@ -39,23 +39,23 @@ struct BlockDecorationPalette: Sendable {
     let callouts: [CGColor]
     let highlightFill: CGColor
     let tagFill: CGColor
-    /// Zoom scaling factor captured from the text view (1.0 at actual size).
-    let zoomFactor: CGFloat
+    /// Zoom scale factor captured from the theme (1.0 at 100%).
+    let scale: CGFloat
 
     @MainActor
-    init(theme: EditorTheme, zoomFactor: CGFloat = 1.0) {
-        let scale = min(max(zoomFactor, 0.6), 3.0)
-        self.zoomFactor = scale
+    init(theme: EditorTheme) {
+        let zoom = BlockControlLayout.clampedScale(theme.scaleFactor)
+        scale = zoom
         codeBackground = theme.codeBackground.cgColor
         codeBorder = theme.codeBorder.cgColor
         tableHeader = theme.tableHeaderBackground.cgColor
         tableBorder = theme.tableBorder.cgColor
         quoteColor = theme.quoteColor.cgColor
         secondaryColor = theme.secondaryColor.cgColor
-        let labelSize = (9 * scale).rounded()
+        let labelSize = max((9 * zoom).rounded(), 7)
         labelFont = CTFontCreateUIFontForLanguage(.smallSystem, labelSize, nil)
             ?? CTFontCreateWithName("Helvetica" as CFString, labelSize, nil)
-        let failureSize = (11 * scale).rounded()
+        let failureSize = max((11 * zoom).rounded(), 8)
         failureFont = CTFontCreateUIFontForLanguage(.smallSystem, failureSize, nil)
             ?? CTFontCreateWithName("Helvetica" as CFString, failureSize, nil)
         listMarkerFont = CTFontCreateUIFontForLanguage(
@@ -236,6 +236,9 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
     /// exactly how bullets ended up drawn in light ink on a dark page.
     private var palette: BlockDecorationPalette? { paletteStore?.current }
 
+    /// Current zoom scale factor for decoration geometry.
+    var decorationScale: CGFloat { palette?.scale ?? 1.0 }
+
     /// Content standing in for the block's text, resolved by the delegate.
     ///
     /// Rendering runs on the main actor — it typesets, lays out graphs, and
@@ -376,9 +379,6 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
         }
     }
 
-    /// Current zoom scale from the shared palette store.
-    var zoomScale: CGFloat { palette?.zoomFactor ?? 1.0 }
-
     /// Height of the strip above a panel's first line.
     ///
     /// Bought by whatever is drawn in it — a label, a control, or both — and
@@ -389,14 +389,14 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
     /// through a fence no longer reflows the page around it.
     private var topStrip: CGFloat {
         blockLabel == nil && !offersCopy && !offersSourceToggle
-            ? 0 : Metrics.labelHeight(scale: zoomScale)
+            ? 0 : Metrics.labelHeight(scale: decorationScale)
     }
 
     /// Vertical band the strip's contents are centred in — the strip itself
     /// plus the padding beneath it, which is empty until the block's first line
     /// of text.
     private var stripBand: CGFloat {
-        Metrics.labelHeight(scale: zoomScale) + Metrics.blockPadding
+        Metrics.labelHeight(scale: decorationScale) + Metrics.blockPadding
     }
 
     override var bottomMargin: CGFloat {
@@ -453,8 +453,8 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
         let inset: CGFloat
         switch (decoration.taskChecked, listMarker) {
         case (.some, _):
-            gutter = Metrics.checkboxGutter(scale: zoomScale)
-            inset = Metrics.checkboxInset
+            gutter = Metrics.checkboxGutter(scale: decorationScale)
+            inset = Metrics.checkboxInset(scale: decorationScale)
         case (nil, .some):
             gutter = Metrics.listMarkerGutter
             inset = 0
@@ -469,6 +469,25 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
         return CGRect(x: x, y: 0, width: gutter, height: max(layoutFragmentFrame.height, 1))
     }
 
+    /// The drawn checkbox rectangle in fragment-local coordinates, if this
+    /// fragment represents a task item.
+    var checkboxRect: CGRect? {
+        guard decoration.taskChecked != nil else { return nil }
+        let scale = decorationScale
+        let side = Metrics.checkboxSide(scale: scale)
+        let x = Self.checkboxX(
+            textIndent: textIndent,
+            indentCarriedByFragment: indentCarriedByFragment,
+            gutter: Metrics.checkboxGutter(scale: scale),
+            inset: Metrics.checkboxInset(scale: scale))
+        guard x.isFinite else { return nil }
+        return CGRect(
+            x: x,
+            y: (layoutFragmentFrame.height - side) / 2,
+            width: side,
+            height: side)
+    }
+
     /// The chips this fragment draws, with the rects they occupy in the space
     /// `draw(at:in:)` works in.
     ///
@@ -476,7 +495,7 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
     /// both read it, so a chip cannot be painted in one place and clicked in
     /// another — which is a control that looks like nothing at all.
     var controlRects: [(control: BlockControl, rect: CGRect)] {
-        let scale = zoomScale
+        let scale = decorationScale
         var found: [(BlockControl, CGRect)] = []
         if offersCopy {
             found.append((
@@ -516,8 +535,9 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
     /// The control a click at `point` — in fragment-local coordinates — lands
     /// on, if any.
     func control(at point: CGPoint) -> BlockControl? {
+        let scale = decorationScale
         for (control, rect) in controlRects
-        where BlockControlLayout.hitArea(of: rect).contains(point) {
+        where BlockControlLayout.hitArea(of: rect, scale: scale).contains(point) {
             return control
         }
         return nil
@@ -966,8 +986,7 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
         }
         // Centred in the strip the label's own height bought.
         let top = rect.minY
-            + (Metrics.labelHeight(scale: zoomScale) + Metrics.blockPadding
-                - measured.ascent - measured.descent) / 2
+            + (stripBand - measured.ascent - measured.descent) / 2
 
         context.saveGState()
         defer { context.restoreGState() }
@@ -1018,14 +1037,17 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
     /// would otherwise be painted over by its own block's control.
     private func drawControls(in context: CGContext, at point: CGPoint) {
         guard let palette else { return }
+        let scale = palette.scale
+        let cornerRadius = BlockControlLayout.radius(scale: scale)
+        let glyphInset = Metrics.controlGlyphInset(scale: scale)
         for (control, rect) in controlRects {
             let placed = rect.offsetBy(dx: point.x, dy: point.y)
             guard placed.width > 0, placed.height > 0 else { continue }
 
             context.saveGState()
             let path = CGPath(
-                roundedRect: placed, cornerWidth: BlockControlLayout.radius,
-                cornerHeight: BlockControlLayout.radius, transform: nil)
+                roundedRect: placed, cornerWidth: cornerRadius,
+                cornerHeight: cornerRadius, transform: nil)
             context.addPath(path)
             context.setFillColor(
                 hoveredControl == control ? palette.controlHighlight : palette.controlBackground)
@@ -1034,15 +1056,15 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
             context.addPath(
                 CGPath(
                     roundedRect: placed.insetBy(dx: 0.5, dy: 0.5),
-                    cornerWidth: BlockControlLayout.radius,
-                    cornerHeight: BlockControlLayout.radius, transform: nil))
+                    cornerWidth: cornerRadius,
+                    cornerHeight: cornerRadius, transform: nil))
             context.setStrokeColor(palette.controlBorder)
             context.setLineWidth(1)
             context.strokePath()
 
             // The glyph is drawn in a square inside the chip, so both controls
             // are the same weight however wide their chip is.
-            let side = min(placed.height - Metrics.controlGlyphInset * 2, placed.width)
+            let side = min(placed.height - glyphInset * 2, placed.width)
             let glyph = CGRect(
                 x: placed.midX - side / 2, y: placed.midY - side / 2,
                 width: side, height: side)
@@ -1465,7 +1487,7 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
         } else {
             textWidth = 64
         }
-        return ceil(textWidth) + BlockControlLayout.toggleHorizontalPadding * 2
+        return ceil(textWidth) + BlockControlLayout.toggleHorizontalPadding(scale: decorationScale) * 2
     }
 
     /// The full diagnostic text shown in a failure banner.
@@ -1495,7 +1517,7 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
             font: font,
             panelWidth: panelWidth,
             reservedChipWidth: reservedChipWidth,
-            scale: zoomScale)
+            scale: decorationScale)
     }
 
     /// Fragment-local rectangle of the failure banner panel, if this fragment
@@ -1556,6 +1578,7 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
         let clampedPanelWidth = max(panelWidth, 80)
         let horizontalInset = Metrics.panelInset
         let verticalInset = Metrics.blockPadding
+        let chipInset = BlockControlLayout.inset(scale: scale)
         let chipHeight = BlockControlLayout.height(scale: scale)
 
         let textOrigin: CGPoint
@@ -1570,7 +1593,7 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
                 textWidth = max(clampedPanelWidth - horizontalInset * 2, 40)
                 textOrigin = CGPoint(
                     x: horizontalInset,
-                    y: BlockControlLayout.inset + chipHeight + Metrics.blockPadding)
+                    y: chipInset + chipHeight + Metrics.blockPadding)
             }
         } else {
             textWidth = max(clampedPanelWidth - horizontalInset * 2, 40)
@@ -1597,7 +1620,7 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
         }
 
         let chipFloor: CGFloat = reservedChipWidth > 0
-            ? BlockControlLayout.inset * 2 + chipHeight
+            ? chipInset * 2 + chipHeight
             : 0
         let panelHeight = max(
             textOrigin.y + textHeight + verticalInset,
@@ -1682,24 +1705,6 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
     /// it did. ``checkboxX(textIndent:indentCarriedByFragment:gutter:inset:)``
     /// takes back out whatever the fragment's own origin contributed, so both
     /// land in one column.
-    /// Fragment-local rectangle of the task checkbox, if this fragment draws one.
-    var checkboxRect: CGRect? {
-        guard decoration.taskChecked != nil else { return nil }
-        let scale = zoomScale
-        let side = Metrics.checkboxSide(scale: scale)
-        let x = Self.checkboxX(
-            textIndent: textIndent,
-            indentCarriedByFragment: indentCarriedByFragment,
-            gutter: Metrics.checkboxGutter(scale: scale),
-            inset: Metrics.checkboxInset)
-        guard x.isFinite else { return nil }
-        return CGRect(
-            x: x,
-            y: (layoutFragmentFrame.height - side) / 2,
-            width: side,
-            height: side)
-    }
-
     private func drawCheckbox(checked: Bool, in context: CGContext, at point: CGPoint) {
         guard let palette, let localRect = checkboxRect else { return }
         let side = localRect.width
@@ -1902,23 +1907,28 @@ extension MarkdownLayoutFragment {
         static let checkboxGutter: CGFloat = 21
         /// Strip a block label occupies above the block's first line.
         static let labelHeight: CGFloat = 11
-
-        /// Scaled checkbox side length for a given zoom factor.
-        static func checkboxSide(scale: CGFloat) -> CGFloat {
-            (checkboxSide * min(max(scale, 0.6), 3.0)).rounded()
-        }
-
-        /// Scaled checkbox gutter width for a given zoom factor.
-        static func checkboxGutter(scale: CGFloat) -> CGFloat {
-            (checkboxGutter * min(max(scale, 0.6), 3.0)).rounded()
-        }
-
-        /// Scaled block label strip height for a given zoom factor.
-        static func labelHeight(scale: CGFloat) -> CGFloat {
-            (labelHeight * min(max(scale, 0.6), 3.0)).rounded()
-        }
         /// Space between a chip's edge and the glyph inside it.
         static let controlGlyphInset: CGFloat = 3
+
+        static func checkboxSide(scale: CGFloat) -> CGFloat {
+            (checkboxSide * BlockControlLayout.clampedScale(scale)).rounded()
+        }
+
+        static func checkboxInset(scale: CGFloat) -> CGFloat {
+            (checkboxInset * BlockControlLayout.clampedScale(scale)).rounded()
+        }
+
+        static func checkboxGutter(scale: CGFloat) -> CGFloat {
+            (checkboxGutter * BlockControlLayout.clampedScale(scale)).rounded()
+        }
+
+        static func labelHeight(scale: CGFloat) -> CGFloat {
+            (labelHeight * BlockControlLayout.clampedScale(scale)).rounded()
+        }
+
+        static func controlGlyphInset(scale: CGFloat) -> CGFloat {
+            (controlGlyphInset * BlockControlLayout.clampedScale(scale)).rounded()
+        }
         /// Gutter a list bullet or number is set in, ending just before the
         /// item's text. Narrower than the 16pt a list item is indented by, so
         /// it always fits inside the indent the styler already reserves.

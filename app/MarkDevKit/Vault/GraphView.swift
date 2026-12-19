@@ -72,33 +72,15 @@ public struct GraphView: View {
                         in: graph, current: current)
                 }
             }
-            .onKeyPress(keys: [.rightArrow, .downArrow]) { _ in
-                guard !graph.isEmpty else { return .ignored }
-                selected = GraphKeyboardNavigation.next(after: selected, in: graph)
-                return .handled
-            }
-            .onKeyPress(keys: [.leftArrow, .upArrow]) { _ in
-                guard !graph.isEmpty else { return .ignored }
-                selected = GraphKeyboardNavigation.previous(before: selected, in: graph)
-                return .handled
-            }
-            .onKeyPress(keys: [.return, .space]) { _ in
-                guard let target = GraphKeyboardNavigation.activationTarget(
-                    selected: selected, current: current, in: graph)
-                else { return .ignored }
-                selected = target
-                onOpen(target)
-                return .handled
-            }
-            .onKeyPress(.escape) {
-                guard selected != nil else { return .ignored }
-                selected = nil
-                return .handled
+            .onKeyPress(keys: [.rightArrow, .downArrow, .leftArrow, .upArrow, .return, .space, .escape]) { press in
+                handleKeyPress(press.key)
             }
             .overlay {
                 if isCanvasFocused {
                     RoundedRectangle(cornerRadius: 6)
-                        .strokeBorder(Color.accentColor.opacity(0.7), lineWidth: 2)
+                        .stroke(Color.accentColor.opacity(0.7), lineWidth: 2)
+                        .padding(1)
+                        .allowsHitTesting(false)
                 }
             }
             .accessibilityLabel(accessibilitySummary)
@@ -171,6 +153,14 @@ public struct GraphView: View {
                     x: point.x - radius, y: point.y - radius,
                     width: radius * 2, height: radius * 2))
             context.fill(circle, with: .color(nodeColor(node, dimmed: dim)))
+            let isFocusedNode = isCanvasFocused && node.path == selected
+            if isFocusedNode {
+                let ring = Path(
+                    ellipseIn: CGRect(
+                        x: point.x - radius - 4, y: point.y - radius - 4,
+                        width: (radius + 4) * 2, height: (radius + 4) * 2))
+                context.stroke(ring, with: .color(.accentColor), lineWidth: 2.5)
+            }
             if isHighlighted {
                 context.stroke(circle, with: .color(.primary), lineWidth: 2)
             }
@@ -274,12 +264,69 @@ public struct GraphView: View {
         return "\(notes) of \(graph.totalNotes), \(links)"
     }
 
+    private func handleKeyPress(_ key: KeyEquivalent) -> KeyPress.Result {
+        switch key {
+        case .rightArrow, .downArrow:
+            guard let next = GraphKeyboardNavigator.step(
+                in: accessibleNodes,
+                current: selected,
+                delta: 1
+            ) else { return .ignored }
+            selected = next
+            return .handled
+        case .leftArrow, .upArrow:
+            guard let previous = GraphKeyboardNavigator.step(
+                in: accessibleNodes,
+                current: selected,
+                delta: -1
+            ) else { return .ignored }
+            selected = previous
+            return .handled
+        case .return, .space:
+            guard let target = GraphKeyboardNavigation.activationTarget(
+                selected: selected, current: current, in: graph)
+                ?? accessibleNodes.first?.path
+            else {
+                return .ignored
+            }
+            selected = target
+            onOpen(target)
+            return .handled
+        case .escape:
+            guard selected != nil else { return .ignored }
+            selected = nil
+            return .handled
+        default:
+            return .ignored
+        }
+    }
 }
 
-/// Pure keyboard navigation state transitions for ``GraphView``.
+/// Deterministic keyboard stepping helper for ``GraphView`` node traversal.
+public enum GraphKeyboardNavigator {
+    /// Steps forward (`delta > 0`) or backward (`delta < 0`) through `nodes`,
+    /// wrapping around at the ends. When `current` is nil or absent, stepping
+    /// forward picks the first node and stepping backward picks the last node.
+    public static func step(
+        in nodes: [VaultGraphNode],
+        current: String?,
+        delta: Int
+    ) -> String? {
+        guard !nodes.isEmpty, delta != 0 else { return nil }
+        if let current, let index = nodes.firstIndex(where: { $0.path == current }) {
+            let count = nodes.count
+            let next = ((index + delta) % count + count) % count
+            return nodes[next].path
+        }
+        return delta > 0 ? nodes.first?.path : nodes.last?.path
+    }
+}
+
+/// Where keyboard focus lands in ``GraphView`` and what Return or Space opens.
 ///
-/// Factored out from SwiftUI key-event closures so cycling, wrap-around,
-/// activation, and clearing can be verified directly in unit tests.
+/// Arrow-key stepping is ``GraphKeyboardNavigator``'s; these are the two
+/// transitions around it, factored out of the SwiftUI closures so they can be
+/// verified directly in unit tests.
 public enum GraphKeyboardNavigation {
     /// Picks the node to highlight when the graph canvas first receives focus.
     public static func initialSelection(in graph: VaultGraph, current: String?) -> String? {
@@ -287,29 +334,6 @@ public enum GraphKeyboardNavigation {
             return current
         }
         return graph.nodes.first?.path
-    }
-
-    /// Moves selection to the next node in document order, wrapping to the first.
-    public static func next(after selected: String?, in graph: VaultGraph) -> String? {
-        guard !graph.nodes.isEmpty else { return nil }
-        guard let selected,
-            let index = graph.nodes.firstIndex(where: { $0.path == selected })
-        else {
-            return graph.nodes.first?.path
-        }
-        return graph.nodes[(index + 1) % graph.nodes.count].path
-    }
-
-    /// Moves selection to the previous node in document order, wrapping to the last.
-    public static func previous(before selected: String?, in graph: VaultGraph) -> String? {
-        guard !graph.nodes.isEmpty else { return nil }
-        guard let selected,
-            let index = graph.nodes.firstIndex(where: { $0.path == selected })
-        else {
-            return graph.nodes.last?.path
-        }
-        let previousIndex = (index - 1 + graph.nodes.count) % graph.nodes.count
-        return graph.nodes[previousIndex].path
     }
 
     /// The node path Return or Space should open.
