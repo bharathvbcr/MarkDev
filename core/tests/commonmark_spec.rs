@@ -12,6 +12,8 @@
 //! manifest can never silently rot.
 
 use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
 
 use markdev::html::{render_fragment, DialectPolicy, ExportOptions, FileAccess, SyntaxExtensions};
 use markdev::md::model::{BlockKind, SpanKind};
@@ -203,6 +205,102 @@ fn strip_focusable_pre(html: &str) -> String {
         .replace("<pre tabindex=\"0\">", "<pre>")
 }
 
+/// Decodes minimal HTML attribute entities used in CommonMark `href` values
+/// so `url_policy::classify_url` inspects the real destination string.
+fn decode_attr_entities(val: &str) -> String {
+    val.replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+}
+
+/// Applies MarkDev's canonical `url_policy::classify_url` to every `<a href="...">`
+/// in CommonMark's expected HTML, neutralizing disallowed or empty destinations
+/// to `href="#"` while leaving every surrounding tag, attribute, and text intact.
+fn normalize_expected_url_policy(exp_html: &str) -> String {
+    // The spec runs render with `FileAccess::None`, so expected links follow
+    // the same export policy: `file:` is refused there like any disallowed URL.
+    let link_policy = markdev::html::ExportSecurityPolicy::from_export_options(
+        &commonmark_options(),
+        false,
+    );
+    let mut out = String::with_capacity(exp_html.len());
+    let mut rest = exp_html;
+    while let Some(pos) = rest.find("<a href=\"") {
+        out.push_str(&rest[..pos + 9]);
+        let after = &rest[pos + 9..];
+        let Some(end_quote) = after.find('"') else {
+            out.push_str(after);
+            return out;
+        };
+        let raw_href = &after[..end_quote];
+        let decoded = decode_attr_entities(raw_href);
+        if link_policy.allows_link(&decoded) {
+            out.push_str(raw_href);
+        } else {
+            out.push('#');
+        }
+        out.push('"');
+        rest = &after[end_quote + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Escapes raw HTML characters (`&`, `<`, `>`) as MarkDev's closed-CSP text
+/// renderer does (after `normalize_text_quotes` normalizes `&quot;` in text).
+fn escape_raw_html_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Deterministically transforms CommonMark's expected HTML by escaping only the
+/// raw HTML tokens (`Event::Html` / `Event::InlineHtml`) present in `markdown`,
+/// preserving all surrounding Markdown-generated tags, attributes, and text for
+/// exact equality comparison.
+fn normalize_expected_raw_html(markdown: &str, exp_html: &str) -> String {
+    use pulldown_cmark::{Event, Options, Parser};
+
+    let mut tokens: Vec<String> = Vec::new();
+    for event in Parser::new_ext(markdown, Options::empty()) {
+        if let Event::Html(raw) | Event::InlineHtml(raw) = event {
+            tokens.push(raw.into_string());
+        }
+    }
+
+    let mut out = String::with_capacity(exp_html.len() + 64);
+    let mut cursor = 0usize;
+    for token in &tokens {
+        if token.is_empty() {
+            continue;
+        }
+        let Some(rel) = exp_html[cursor..].find(token.as_str()) else {
+            // Leave remainder untouched so the exact equality assertion surfaces
+            // any mismatch immediately.
+            break;
+        };
+        out.push_str(&exp_html[cursor..cursor + rel]);
+        // `pulldown_cmark::html` emits a newline after `<li>` before block-level
+        // `Event::Html`, but not before `Event::Text`. Because MarkDev converts
+        // `Event::Html` into `Event::Text`, that single newline is absent.
+        if out.ends_with("<li>\n") && token.starts_with('<') && token.ends_with('\n') {
+            out.pop();
+        }
+        out.push_str(&escape_raw_html_text(token));
+        cursor += rel + token.len();
+    }
+    out.push_str(&exp_html[cursor..]);
+    out
+}
+
 #[test]
 fn commonmark_0_31_2_corpus_all_652_examples() {
     let examples = load_spec();
@@ -211,6 +309,8 @@ fn commonmark_0_31_2_corpus_all_652_examples() {
 
     let mut unexpected_diffs = Vec::new();
     let mut stale_deviations = Vec::new();
+    let mut direct_pass = 0usize;
+    let mut policy_dev_count = 0usize;
 
     for ex in &examples {
         // 1. Validate `markdev-md` parses every example cleanly with valid UTF-16 ranges.
@@ -273,6 +373,8 @@ fn commonmark_0_31_2_corpus_all_652_examples() {
                         "ex {} [{}]:\n  MD : {:?}\n  EXP: {:?}\n  GOT: {:?}",
                         ex.example, ex.section, ex.markdown, ex.html, got
                     ));
+                } else {
+                    direct_pass += 1;
                 }
             }
             Some(policy) => {
@@ -283,6 +385,7 @@ fn commonmark_0_31_2_corpus_all_652_examples() {
                     ));
                     continue;
                 }
+                policy_dev_count += 1;
                 match policy {
                     PolicyDeviation::HeadingAnchorLinks => {
                         let stripped = strip_heading_anchors(&norm_got);
@@ -303,18 +406,22 @@ fn commonmark_0_31_2_corpus_all_652_examples() {
                         }
                     }
                     PolicyDeviation::UrlPolicyFiltered => {
-                        if !got.contains("href=\"#\"") {
+                        let expected = normalize_expected_url_policy(&norm_exp);
+                        let stripped = strip_lazy_image_loading(&strip_heading_anchors(&norm_got));
+                        if stripped != expected {
                             unexpected_diffs.push(format!(
-                                "ex {} [{}] (UrlPolicyFiltered) did not neutralize URL to href=\"#\":\n  EXP: {:?}\n  GOT: {:?}",
-                                ex.example, ex.section, ex.html, got
+                                "ex {} [{}] (UrlPolicyFiltered) diverges from exact normalized HTML:\n  EXP: {:?}\n  GOT: {:?}",
+                                ex.example, ex.section, expected, stripped
                             ));
                         }
                     }
                     PolicyDeviation::RawHtmlEscaped => {
-                        if !got.contains("&lt;") {
+                        let expected = normalize_expected_raw_html(&ex.markdown, &norm_exp);
+                        let stripped = strip_lazy_image_loading(&strip_heading_anchors(&norm_got));
+                        if stripped != expected {
                             unexpected_diffs.push(format!(
-                                "ex {} [{}] (RawHtmlEscaped) did not escape raw HTML:\n  EXP: {:?}\n  GOT: {:?}",
-                                ex.example, ex.section, ex.html, got
+                                "ex {} [{}] (RawHtmlEscaped) diverges from exact normalized HTML:\n  EXP: {:?}\n  GOT: {:?}",
+                                ex.example, ex.section, expected, stripped
                             ));
                         }
                     }
@@ -335,6 +442,20 @@ fn commonmark_0_31_2_corpus_all_652_examples() {
         unexpected_diffs.len(),
         unexpected_diffs.join("\n")
     );
+    assert_eq!(direct_pass + policy_dev_count, examples.len());
+
+    if let Ok(dir) = std::env::var("MARKDEV_SPEC_RESULTS_DIR") {
+        let dir_path = PathBuf::from(dir);
+        let _ = fs::create_dir_all(&dir_path);
+        let summary = format!(
+            "{{\n  \"spec\": \"commonmark-0.31.2\",\n  \"total\": {},\n  \"pass\": {},\n  \"policy_deviation\": {},\n  \"xfail\": 0\n}}\n",
+            examples.len(),
+            direct_pass,
+            policy_dev_count
+        );
+        fs::write(dir_path.join("commonmark-0.31.2.json"), summary)
+            .expect("writing CommonMark 0.31.2 spec summary JSON must succeed");
+    }
 }
 
 #[test]
@@ -452,6 +573,19 @@ fn commonmark_has_zero_extension_leaks() {
         .spans
         .iter()
         .any(|s| s.kind == SpanKind::InlineMath as u16));
+
+    // GFM §6.9: bare URLs and email addresses must stay plain text in pure CommonMark.
+    let bare = "Visit www.example.com, https://example.org/docs, or team@example.com.\n";
+    let bare_html = render_fragment(bare, &opts).unwrap().html;
+    assert_eq!(
+        bare_html,
+        "<p>Visit www.example.com, https://example.org/docs, or team@example.com.</p>\n"
+    );
+    let parsed_bare = parse_checked_with_extensions(bare, SyntaxExtensions::commonmark()).unwrap();
+    assert!(!parsed_bare
+        .spans
+        .iter()
+        .any(|s| s.kind == SpanKind::Link as u16));
 }
 
 /// `strict_gfm()` renders footnotes and YAML frontmatter, as GitHub does: a

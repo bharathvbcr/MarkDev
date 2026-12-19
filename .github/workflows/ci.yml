@@ -42,6 +42,8 @@ jobs:
           python3 tools/theme/generate_palette.py --check
           python3 -m unittest discover -s tools/theme -p 'test_*.py' -v
       - name: Rust, performance, and release checks
+        env:
+          MARKDEV_SPEC_RESULTS_DIR: ${{ github.workspace }}/build/perf/spec-results
         run: just ci-core
       - name: Collect Rust Criterion and conformance snapshot
         run: |
@@ -49,6 +51,7 @@ jobs:
           python3 tools/perf/trend_store.py collect-rust \
             --criterion-dir core/target/criterion \
             --conformance-dir contracts/conformance \
+            --spec-results-dir build/perf/spec-results \
             --runner "${{ matrix.runner }}" \
             --commit "${{ github.sha }}" \
             --output "build/perf/rust-${{ matrix.runner }}.json"

@@ -1240,7 +1240,7 @@ fn ffi_configured_renders_honor_the_dialect_policy_and_refuse_unknown_bits() {
     assert!(obsidian.contains("<mark>hi</mark>"), "{obsidian}");
 
     assert!(
-        render(r#"{"dialect_policy":{"mode":"explicit","extensions":262144}}"#).is_none(),
+        render(r#"{"dialect_policy":{"mode":"explicit","extensions":524288}}"#).is_none(),
         "unknown extension bits must be refused, not truncated"
     );
     assert!(
