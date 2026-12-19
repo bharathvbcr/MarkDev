@@ -238,10 +238,12 @@ pub(crate) fn compact_lower(destination: &str) -> String {
 }
 
 /// The scheme of a [`compact_lower`]ed destination: what precedes the first
-/// `:`, when that comes before any `/`, `\`, `?` or `#`.
+/// `:`, when that comes before any `/`, `?` or `#`. A `\` does not end it:
+/// `\javascript:x` names an unknown scheme rather than a relative path, and
+/// backslash network paths are refused before the scheme is read.
 pub(crate) fn scheme_of(lower: &str) -> Option<&str> {
     lower.find(':').and_then(|colon| {
-        let boundary = lower.find(['/', '\\', '?', '#']).unwrap_or(usize::MAX);
+        let boundary = lower.find(['/', '?', '#']).unwrap_or(usize::MAX);
         (colon < boundary).then_some(&lower[..colon])
     })
 }
@@ -392,6 +394,36 @@ mod tests {
     fn rejects_oversized_url() {
         let huge = format!("https://example.com/{}", "a".repeat(MAX_URL_BYTES));
         assert_eq!(classify_url(&huge), UrlPolicyClass::Disallowed);
+    }
+
+    #[test]
+    fn a_backslash_before_the_colon_does_not_turn_a_scheme_into_a_path() {
+        // What precedes the first `:` is still a scheme when a `\` comes
+        // first. Origin/main refused these, and the exported-HTML property
+        // test reads `href="%5Cjavascript:"` as an unknown scheme.
+        for destination in [
+            r"\javascript:alert(1)",
+            r"\JaVaScRiPt:alert(1)",
+            r" \tjava\script:alert(1)",
+            r"\data:text/html,x",
+            r"dir\sub:x",
+        ] {
+            assert_eq!(
+                classify_url(destination),
+                UrlPolicyClass::Disallowed,
+                "{destination:?}"
+            );
+        }
+        // Backslash-separated `file:` authorities are still read as hosts.
+        assert_eq!(
+            classify_url(r"file://evil.example\share\x.md"),
+            UrlPolicyClass::Disallowed
+        );
+        assert_eq!(
+            classify_url("file://localhost/tmp/a.md"),
+            UrlPolicyClass::FileUrl
+        );
+        assert_eq!(classify_url(r"notes\a.md"), UrlPolicyClass::DocumentPath);
     }
 
     #[test]
