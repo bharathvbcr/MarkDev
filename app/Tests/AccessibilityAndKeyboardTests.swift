@@ -194,7 +194,7 @@ final class AccessibilityAndKeyboardTests: XCTestCase {
         view.setSelectedRange(NSRange(location: 0, length: 0))
         ensureLayout(view)
 
-        let buttons = accessibilityProxies(in: view).filter {
+        let buttons = allAccessibilityElements(in: view).filter {
             $0.accessibilityRole() == .button
         }
         let toggle = try XCTUnwrap(
@@ -204,7 +204,7 @@ final class AccessibilityAndKeyboardTests: XCTestCase {
         XCTAssertTrue(toggle.accessibilityPerformPress())
         ensureLayout(view)
 
-        let updatedButtons = accessibilityProxies(in: view).filter {
+        let updatedButtons = allAccessibilityElements(in: view).filter {
             $0.accessibilityRole() == .button
         }
         XCTAssertTrue(
