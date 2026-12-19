@@ -114,12 +114,15 @@ def render_performance_budgets_table(baseline: dict) -> str:
 def render_performance_fixture_description(baseline: dict) -> str:
     fixture = baseline["fixture"]
     constructs = _oxford_join(fixture["constructs"])
-    excluded = _oxford_join(fixture["excluded_constructs"])
-    return (
+    excluded_items = fixture.get("excluded_constructs", [])
+    base = (
         f"The Rust parser benchmark parses a synthetic {fixture['lines']:,}-line Markdown document "
-        f"(`{fixture['name']}`) containing {constructs} "
-        f"(it intentionally omits {excluded}, which are covered by dedicated fixtures)."
+        f"(`{fixture['name']}`) containing {constructs}"
     )
+    if excluded_items:
+        excluded = _oxford_join(excluded_items)
+        return f"{base} (it intentionally omits {excluded}, which are covered by dedicated fixtures)."
+    return f"{base}."
 
 
 def render_readme_performance_table(baseline: dict) -> str:

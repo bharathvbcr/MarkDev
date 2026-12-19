@@ -246,6 +246,7 @@ final class EditorPerformanceTests: XCTestCase {
         let source = Self.largeDocument(lines: 10_000)
         let view = MarkdownTextView.make()
         view.setMarkdown(source)
+        view.flushPendingParse()
         view.setSelectedRange(NSRange(location: 0, length: 0))
 
         // Fastest rather than median, for both halves of the subtraction:
@@ -302,6 +303,7 @@ final class EditorPerformanceTests: XCTestCase {
         let first = measureColdest {
             view = MarkdownTextView.make()
             view.setMarkdown(source)
+            view.flushPendingParse()
             view.setSelectedRange(NSRange(location: 0, length: 0))
         } _: {
             view.insertText("x", replacementRange: view.selectedRange())
@@ -398,6 +400,7 @@ final class EditorPerformanceTests: XCTestCase {
             let view = MarkdownTextView.make()
             view.frame = NSRect(x: 0, y: 0, width: 700, height: 900)
             view.setMarkdown(Self.tableDocument(lines: lines))
+            view.flushPendingParse()
             view.setSelectedRange(NSRange(location: 0, length: 0))
 
             return measureFastest(iterations: 8) {
@@ -478,6 +481,7 @@ final class EditorPerformanceTests: XCTestCase {
         // above is what shows how narrow that win is.
         let view = MarkdownTextView.make()
         view.setMarkdown(Self.proseDocument(lines: 10_000))
+        view.flushPendingParse()
 
         let text = view.markdown as NSString
         let anchor = text.range(of: "numbered 300 ")
@@ -549,6 +553,7 @@ final class EditorPerformanceTests: XCTestCase {
             let view = MarkdownTextView.make()
             view.mode = .source
             view.setMarkdown(source)
+            view.flushPendingParse()
             view.setSelectedRange(NSRange(location: 0, length: 0))
 
             // Both terms best-of-N so the subtraction stays like-for-like,
@@ -596,10 +601,12 @@ final class EditorPerformanceTests: XCTestCase {
         let view = MarkdownTextView.make()
         view.mode = .source
         view.setMarkdown(Self.largeDocument(lines: 10_000))
+        view.flushPendingParse()
         view.setSelectedRange(NSRange(location: 0, length: 0))
         let length = (view.markdown as NSString).length
 
         view.insertText("x", replacementRange: view.selectedRange())
+        view.flushPendingParse()
 
         let scope = try XCTUnwrap(
             view.lastRestyleScope,
@@ -617,6 +624,7 @@ final class EditorPerformanceTests: XCTestCase {
         // that keeps arrow keys cheap.
         let view = MarkdownTextView.make()
         view.setMarkdown(Self.largeDocument(lines: 10_000))
+        view.flushPendingParse()
         view.setSelectedRange(NSRange(location: 0, length: 0))
 
         let caret = measureBest(iterations: 9) {

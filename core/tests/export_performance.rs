@@ -36,6 +36,7 @@ struct PerfBaselines {
 struct BenchmarkBudget {
     baseline_ms: f64,
     release_budget_ms: f64,
+    release_p95_budget_ms: f64,
     debug_budget_ms: f64,
 }
 
@@ -51,19 +52,20 @@ fn baselines() -> &'static PerfBaselines {
 /// contend for CPU cores and distort wall-clock samples.
 static BENCH_LOCK: Mutex<()> = Mutex::new(());
 
-/// The fastest and slowest of a set of timed runs, in milliseconds.
+/// Summary statistics of a set of timed runs, in milliseconds.
 #[derive(Debug, Clone, Copy)]
 struct Timing {
     fastest: f64,
+    median: f64,
+    p95: f64,
     worst: f64,
 }
 
 /// Times `iterations` runs of `body` after one warm-up.
 ///
-/// Gates assert `fastest`: contention is one-directional — a second build
-/// saturating the cores can only make a sample slower — so the fastest run is
-/// the closest estimate of what the code costs. `worst` is printed alongside
-/// it, because a wide spread on a quiet machine is a finding, not noise.
+/// Release gates assert both `median` and `p95` across the 7 release samples so
+/// regressions in typical latency or tail latency fail CI instead of hiding
+/// behind a single lucky fast sample.
 fn time_millis(iterations: usize, mut body: impl FnMut()) -> Timing {
     let _guard = BENCH_LOCK
         .lock()
@@ -78,9 +80,20 @@ fn time_millis(iterations: usize, mut body: impl FnMut()) -> Timing {
         samples.push(start.elapsed().as_secs_f64() * 1000.0);
     }
     samples.sort_by(|a, b| a.partial_cmp(b).expect("no NaN timings"));
+    let len = samples.len();
+    let median = if len % 2 == 1 {
+        samples[len / 2]
+    } else {
+        (samples[len / 2 - 1] + samples[len / 2]) / 2.0
+    };
+    let p95_idx = ((len as f64 * 0.95).ceil() as usize)
+        .saturating_sub(1)
+        .min(len - 1);
     Timing {
         fastest: samples[0],
-        worst: samples[samples.len() - 1],
+        median,
+        p95: samples[p95_idx],
+        worst: samples[len - 1],
     }
 }
 
@@ -97,27 +110,42 @@ fn assert_stage_budget(name: &str, body: impl FnMut()) -> f64 {
         .benchmarks
         .get(name)
         .unwrap_or_else(|| panic!("missing baseline entry {name:?} in perf_baselines.json"));
-    let Timing { fastest, worst } = time_millis(sample_count(), body);
-    let ceiling = if cfg!(debug_assertions) {
-        budget.debug_budget_ms
+    let Timing {
+        fastest,
+        median,
+        p95,
+        worst,
+    } = time_millis(sample_count(), body);
+    if cfg!(debug_assertions) {
+        let ceiling = budget.debug_budget_ms;
+        println!(
+            "[export-perf] {name}: median {median:.3}ms, p95 {p95:.3}ms, fastest {fastest:.3}ms, worst {worst:.3}ms (baseline: {:.3}ms, debug ceiling: {ceiling:.1}ms)",
+            budget.baseline_ms
+        );
+        assert!(
+            median < ceiling,
+            "{name} median {median:.3}ms (p95 {p95:.3}ms, fastest {fastest:.3}ms, worst {worst:.3}ms) exceeded debug budget of {ceiling:.1}ms (baseline {:.3}ms)",
+            budget.baseline_ms
+        );
     } else {
-        budget.release_budget_ms
-    };
-    println!(
-        "[export-perf] {name}: fastest {fastest:.3}ms, worst {worst:.3}ms (baseline: {:.3}ms, ceiling: {ceiling:.1}ms)",
-        budget.baseline_ms
-    );
-    assert!(
-        fastest < ceiling,
-        "{name} took {fastest:.3}ms at its fastest (worst {worst:.3}ms), exceeding {} budget of {ceiling:.1}ms (baseline {:.3}ms)",
-        if cfg!(debug_assertions) {
-            "debug"
-        } else {
-            "release"
-        },
-        budget.baseline_ms
-    );
-    fastest
+        let median_ceiling = budget.release_budget_ms;
+        let p95_ceiling = budget.release_p95_budget_ms;
+        println!(
+            "[export-perf] {name}: median {median:.3}ms, p95 {p95:.3}ms, fastest {fastest:.3}ms, worst {worst:.3}ms (baseline: {:.3}ms, median ceiling: {median_ceiling:.1}ms, p95 ceiling: {p95_ceiling:.1}ms)",
+            budget.baseline_ms
+        );
+        assert!(
+            median < median_ceiling,
+            "{name} median {median:.3}ms (p95 {p95:.3}ms, fastest {fastest:.3}ms, worst {worst:.3}ms) exceeded release median budget of {median_ceiling:.1}ms (baseline {:.3}ms)",
+            budget.baseline_ms
+        );
+        assert!(
+            p95 < p95_ceiling,
+            "{name} p95 {p95:.3}ms (median {median:.3}ms, fastest {fastest:.3}ms, worst {worst:.3}ms) exceeded release p95 budget of {p95_ceiling:.1}ms (baseline {:.3}ms)",
+            budget.baseline_ms
+        );
+    }
+    median
 }
 
 fn mixed_document(lines: usize) -> String {
@@ -134,7 +162,14 @@ fn mixed_document(lines: usize) -> String {
         ));
         out.push(String::new());
         out.push(format!("- [ ] task {i}"));
+        out.push(format!("  - nested detail {i} with **emphasis**"));
+        out.push(format!("    - third-level note {i} and `inline_{i}`"));
         out.push(format!("- item with [a link](https://example.com/{i})"));
+        out.push(String::new());
+        out.push("| Metric | Value | Notes |".to_string());
+        out.push("| --- | :---: | ---: |".to_string());
+        out.push(format!("| row {i} | `{i}` | **ok** |"));
+        out.push(format!("| next {i} | *item* | {} |", i + 1));
         out.push(String::new());
         out.push("```rust".to_string());
         out.push(format!("fn item_{i}(n: usize) -> usize {{ n + {i} }}"));
@@ -421,12 +456,16 @@ fn html_export_10k_mixed_document_and_fragment_within_budget() {
         let html = render_document(&source, "Mixed 10k").expect("mixed document export");
         assert!(html.contains("<span class=\"hl-"));
         assert!(html.contains("<math"));
+        assert!(html.contains("<table>"));
+        assert!(html.contains("<ul>"));
     });
 
     assert_stage_budget("html_render_fragment_10k_mixed", || {
         let fragment = render_fragment(&source, &options).expect("mixed fragment export");
         assert!(!fragment.headings.is_empty());
         assert!(fragment.html.contains("<span class=\"hl-"));
+        assert!(fragment.html.contains("<table>"));
+        assert!(fragment.html.contains("<ul>"));
     });
 }
 
@@ -608,4 +647,31 @@ fn gate_figure_is_the_fastest_sample() {
         timing.fastest
     );
     assert!(timing.worst >= 40.0, "worst sample lost: {timing:?}");
+}
+
+#[test]
+fn timing_computes_median_and_p95_across_seven_samples() {
+    // Warm-up (0ms) + 7 timed samples: sorted [2, 5, 8, 12, 16, 20, 45].
+    let delays = [0u64, 45, 2, 16, 8, 20, 5, 12];
+    let mut call = 0usize;
+    let timing = time_millis(7, || {
+        std::thread::sleep(std::time::Duration::from_millis(delays[call]));
+        call += 1;
+    });
+    assert!(
+        timing.fastest < 10.0,
+        "unexpected fastest sample: {timing:?}"
+    );
+    assert!(
+        timing.median >= 11.0 && timing.median < 25.0,
+        "median should reflect middle sample (~12ms), got {timing:?}"
+    );
+    assert!(
+        timing.p95 >= 44.0,
+        "p95 over 7 samples should capture tail sample (~45ms), got {timing:?}"
+    );
+    assert!(
+        timing.worst >= timing.p95,
+        "worst must be >= p95: {timing:?}"
+    );
 }

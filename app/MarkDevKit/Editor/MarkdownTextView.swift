@@ -344,6 +344,9 @@ public final class MarkdownTextView: ScrollingTextView {
         resolvedSyntaxExtensions = dialectPolicy.resolve(vaultRoot: vaultRoot)
         let target = resolvedSyntaxExtensions
         guard target != document.extensions else { return }
+        #if !MARKDEV_QUICKLOOK
+        cancelPendingParse()
+        #endif
         let current = markdown
         guard document.rebuild(from: current, extensions: target) else { return }
         parsed = document.parsed
@@ -536,6 +539,88 @@ public final class MarkdownTextView: ScrollingTextView {
 
     /// Holds the parse across edits so unchanged structure is not reparsed.
     private var document = IncrementalDocument(text: "")
+
+    #if !MARKDEV_QUICKLOOK
+    /// Documents at or above this UTF-8 byte size offload heavy full rebuilds
+    /// and structural reparses off `@MainActor` so large 10k-line notes open
+    /// and respond without stalling the UI thread.
+    public static let asyncReparseByteThreshold = 64 * 1024
+
+    /// Monotonic generation counter incremented on every document replacement
+    /// or reparse request so stale background parse results are discarded when
+    /// newer edits arrive.
+    private var parseGeneration: UInt64 = 0
+
+    /// The currently running background parse task, if any.
+    private var activeParseTask: Task<Void, Never>?
+
+    /// Snapshot of an in-flight async parse so ``flushPendingParse()`` can
+    /// settle deterministically for synchronous tests and benchmarks.
+    private enum PendingParseRequest {
+        case setMarkdown(text: String, extensions: MarkdownSyntaxExtensions)
+        case reparseEdit(edit: TextEdit, text: String, previous: ParsedDocument, wasFallback: Bool)
+        case reparseWhole(
+            text: String,
+            extensions: MarkdownSyntaxExtensions,
+            previous: ParsedDocument,
+            wasFallback: Bool)
+    }
+
+    private var pendingParseRequest: PendingParseRequest?
+
+    private func cancelPendingParse(bumpGeneration: Bool = true) {
+        if bumpGeneration {
+            parseGeneration &+= 1
+        }
+        activeParseTask?.cancel()
+        activeParseTask = nil
+        pendingParseRequest = nil
+    }
+
+    /// Synchronously completes any in-flight background parse so synchronous
+    /// unit tests and `MarkDevBench` can observe settled parse/restyle state
+    /// deterministically.
+    public func flushPendingParse() {
+        guard let pending = pendingParseRequest else { return }
+        cancelPendingParse()
+        switch pending {
+        case .setMarkdown(let text, let targetExtensions):
+            let rebuilt = document.rebuild(from: text, extensions: targetExtensions)
+            finishAsyncSetMarkdown(rebuilt: rebuilt, snapshot: document.snapshot)
+        case .reparseEdit(let edit, let text, let previous, let wasFallback):
+            let outcome = document.apply(
+                range: edit.replacedRange, replacement: edit.replacement, fullText: text)
+            finishReparse(
+                outcome: outcome,
+                parsedDocument: document.parsed,
+                previous: previous,
+                wasFallback: wasFallback,
+                edit: edit)
+        case .reparseWhole(let text, let targetExtensions, let previous, let wasFallback):
+            let rebuilt = document.rebuild(from: text, extensions: targetExtensions)
+            let snapshot = document.snapshot
+            let outcome: IncrementalDocument.ApplyOutcome
+            if rebuilt {
+                outcome = .reparsed
+            } else {
+                let error = snapshot.lastError ?? .invalidInput
+                document.clear()
+                outcome = .rejected(error)
+            }
+            finishReparse(
+                outcome: outcome,
+                parsedDocument: snapshot.parsed,
+                previous: previous,
+                wasFallback: wasFallback,
+                edit: nil)
+        }
+    }
+
+    /// Suspends until the currently scheduled off-`@MainActor` parse completes.
+    public func waitForPendingParse() async {
+        await activeParseTask?.value
+    }
+    #endif
 
     #if !MARKDEV_QUICKLOOK
     /// Set while ``setMarkdown(_:)`` swaps the whole document, so the change
@@ -1051,6 +1136,55 @@ public final class MarkdownTextView: ScrollingTextView {
             return false
         }
 
+        #if !MARKDEV_QUICKLOOK
+        cancelPendingParse()
+        let shouldParseAsync =
+            allowsPlainTextFallback && byteCount >= Self.asyncReparseByteThreshold
+        if shouldParseAsync {
+            lastRefusal = nil
+            fallbackRecovery?.cancel()
+            fallbackRecovery = nil
+            invalidateAssetIngestion()
+            pendingAssetInsertion = nil
+            isReplacingDocument = true
+            defer { isReplacingDocument = false }
+            announcedEdit = nil
+            awaitingAnnouncedStorageChange = false
+            announcedUTF8ByteCount = nil
+            acceptedUTF8ByteCount = byteCount
+            unparsedChange = nil
+            storage.setAttributedString(NSAttributedString(string: markdown))
+            if !storedIssues.isEmpty {
+                storedIssues = .none
+                onIssues?(storedIssues)
+            }
+            clearCopyConfirmation()
+            contentPrefetcher.cancel(owner: contentPrefetchOwner)
+            warmedGeometry = nil
+            warmedContents = []
+            setFallbackError(nil)
+            parsed = .empty
+            toggledFailedBlocks.removeAll()
+            refreshRevealedBlocks()
+
+            let generation = parseGeneration
+            let targetExtensions = resolvedSyntaxExtensions
+            let doc = document
+            pendingParseRequest = .setMarkdown(text: markdown, extensions: targetExtensions)
+            activeParseTask = Task { @MainActor [weak self] in
+                let (rebuilt, snapshot) = await doc.rebuildAsync(
+                    from: markdown, extensions: targetExtensions)
+                guard let self, !Task.isCancelled, self.parseGeneration == generation else {
+                    return
+                }
+                self.activeParseTask = nil
+                self.pendingParseRequest = nil
+                self.finishAsyncSetMarkdown(rebuilt: rebuilt, snapshot: snapshot)
+            }
+            return true
+        }
+        #endif
+
         let rebuilt = document.rebuild(from: markdown, extensions: resolvedSyntaxExtensions)
         let parseFailure: ParseError?
         if rebuilt {
@@ -1130,6 +1264,32 @@ public final class MarkdownTextView: ScrollingTextView {
         return true
     }
 
+    #if !MARKDEV_QUICKLOOK
+    private func finishAsyncSetMarkdown(
+        rebuilt: Bool,
+        snapshot: IncrementalDocument.Snapshot
+    ) {
+        if rebuilt {
+            setFallbackError(nil)
+            parsed = snapshot.parsed
+            toggledFailedBlocks.removeAll()
+            refreshRevealedBlocks()
+            restyle()
+            prefetchRenderedContent()
+            onParse?(parsed)
+        } else {
+            let error = snapshot.lastError ?? .invalidInput
+            document.clear()
+            setFallbackError(error)
+            parsed = .empty
+            toggledFailedBlocks.removeAll()
+            refreshRevealedBlocks()
+            restyle()
+            onParse?(parsed)
+        }
+    }
+    #endif
+
     /// The current document text.
     public var markdown: String {
         // Reads storage, not a rendering of it — collapsed syntax is still
@@ -1149,11 +1309,7 @@ public final class MarkdownTextView: ScrollingTextView {
         unparsedChange = nil
         let previous = parsed
         let wasFallback = isInPlainTextFallback
-        let delta = edit?.delta ?? 0
-        let editedRange = edit?.range
         let text = markdown
-        var onlyOffsetsMoved = false
-        var rejectionError: ParseError?
 
         // Typing while the document is still past a parser limit. The
         // incremental handle is gone, so asking the core again is a full
@@ -1168,24 +1324,166 @@ public final class MarkdownTextView: ScrollingTextView {
         fallbackRecovery?.cancel()
         fallbackRecovery = nil
 
+        let hadPendingAsyncParse = activeParseTask != nil
+        cancelPendingParse()
+
         if let edit {
-            switch document.apply(
-                range: edit.replacedRange, replacement: edit.replacement, fullText: text)
+            let isLargeDocument = acceptedUTF8ByteCount >= Self.asyncReparseByteThreshold
+            if isLargeDocument
+                && (hadPendingAsyncParse || !isLikelyInertProseEdit(edit, in: text as NSString))
             {
-            case .shifted:
-                onlyOffsetsMoved = true
-            case .reparsed:
-                onlyOffsetsMoved = false
-            case .rejected(let error):
-                rejectionError = error
+                let generation = parseGeneration
+                let doc = document
+                pendingParseRequest = .reparseEdit(
+                    edit: edit, text: text, previous: previous, wasFallback: wasFallback)
+                activeParseTask = Task { @MainActor [weak self] in
+                    let (outcome, snapshot) = await doc.applyAsync(
+                        range: edit.replacedRange,
+                        replacement: edit.replacement,
+                        fullText: text)
+                    guard let self, !Task.isCancelled, self.parseGeneration == generation else {
+                        return
+                    }
+                    self.activeParseTask = nil
+                    self.pendingParseRequest = nil
+                    self.finishReparse(
+                        outcome: outcome,
+                        parsedDocument: snapshot.parsed,
+                        previous: previous,
+                        wasFallback: wasFallback,
+                        edit: edit)
+                }
+                return
             }
-        } else if !document.rebuild(from: text, extensions: resolvedSyntaxExtensions) {
-            let error = document.lastError ?? .invalidInput
-            document.clear()
-            rejectionError = error
+
+            let outcome = document.apply(
+                range: edit.replacedRange, replacement: edit.replacement, fullText: text)
+            finishReparse(
+                outcome: outcome,
+                parsedDocument: document.parsed,
+                previous: previous,
+                wasFallback: wasFallback,
+                edit: edit)
+            return
         }
 
-        if let rejectionError {
+        if acceptedUTF8ByteCount >= Self.asyncReparseByteThreshold {
+            let generation = parseGeneration
+            let targetExtensions = resolvedSyntaxExtensions
+            let doc = document
+            pendingParseRequest = .reparseWhole(
+                text: text,
+                extensions: targetExtensions,
+                previous: previous,
+                wasFallback: wasFallback)
+            activeParseTask = Task { @MainActor [weak self] in
+                let (rebuilt, snapshot) = await doc.rebuildAsync(
+                    from: text, extensions: targetExtensions)
+                guard let self, !Task.isCancelled, self.parseGeneration == generation else {
+                    return
+                }
+                self.activeParseTask = nil
+                self.pendingParseRequest = nil
+                let outcome: IncrementalDocument.ApplyOutcome
+                if rebuilt {
+                    outcome = .reparsed
+                } else {
+                    let error = snapshot.lastError ?? .invalidInput
+                    self.document.clear()
+                    outcome = .rejected(error)
+                }
+                self.finishReparse(
+                    outcome: outcome,
+                    parsedDocument: snapshot.parsed,
+                    previous: previous,
+                    wasFallback: wasFallback,
+                    edit: nil)
+            }
+            return
+        }
+
+        let outcome: IncrementalDocument.ApplyOutcome
+        if document.rebuild(from: text, extensions: resolvedSyntaxExtensions) {
+            outcome = .reparsed
+        } else {
+            let error = document.lastError ?? .invalidInput
+            document.clear()
+            outcome = .rejected(error)
+        }
+        finishReparse(
+            outcome: outcome,
+            parsedDocument: document.parsed,
+            previous: previous,
+            wasFallback: wasFallback,
+            edit: nil)
+    }
+
+    /// Cheap O(log B) pre-check matching the Rust core's `.shifted` fast path:
+    /// pure inert insertions clear of the first 4 columns inside a plain
+    /// paragraph stay synchronous with zero async overhead.
+    private func isLikelyInertProseEdit(_ edit: TextEdit, in text: NSString) -> Bool {
+        guard edit.replacedRange.length == 0,
+            !edit.replacement.isEmpty,
+            !parsed.blocks.isEmpty
+        else { return false }
+
+        for byte in edit.replacement.utf8 {
+            switch byte {
+            case 0x00, 0x0A, 0x0D, // NUL, LF, CR
+                0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, // ! " # $ % & '
+                0x28, 0x29, 0x2A, 0x2B, 0x2D, 0x2E, 0x2F, // ( ) * + - . /
+                0x3A, 0x3C, 0x3D, 0x3E, 0x40, // : < = > @
+                0x5B, 0x5C, 0x5D, 0x5E, 0x5F, 0x60, // [ \ ] ^ _ `
+                0x7C, 0x7E: // | ~
+                return false
+            default:
+                continue
+            }
+        }
+
+        let loc = edit.range.location
+        guard loc >= 4, loc <= text.length else { return false }
+        for offset in 1...4 {
+            let unit = text.character(at: loc - offset)
+            if unit == 0x0A || unit == 0x0D {
+                return false
+            }
+        }
+
+        let target = edit.replacedRange.location
+        var low = 0
+        var high = parsed.blocks.count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if NSMaxRange(parsed.blocks[mid].range) <= target {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        guard low < parsed.blocks.count else { return false }
+        let block = parsed.blocks[low]
+        return block.kind == .paragraph
+            && block.range.location < target
+            && NSMaxRange(block.range) > target
+    }
+
+    private func finishReparse(
+        outcome: IncrementalDocument.ApplyOutcome,
+        parsedDocument: ParsedDocument,
+        previous: ParsedDocument,
+        wasFallback: Bool,
+        edit: TextEdit?
+    ) {
+        let delta = edit?.delta ?? 0
+        let editedRange = edit?.range
+        let onlyOffsetsMoved: Bool
+        switch outcome {
+        case .shifted:
+            onlyOffsetsMoved = true
+        case .reparsed:
+            onlyOffsetsMoved = false
+        case .rejected(let rejectionError):
             setFallbackError(rejectionError)
             guard !wasFallback else {
                 // Still past a limit: the buffer is already plain text, and
@@ -1201,7 +1499,7 @@ public final class MarkdownTextView: ScrollingTextView {
         }
 
         setFallbackError(nil)
-        parsed = document.parsed
+        parsed = parsedDocument
         if let editedRange, delta != 0, !toggledFailedBlocks.isEmpty {
             let replacedEnd = editedRange.location + editedRange.length - delta
             toggledFailedBlocks = Set(
@@ -2352,6 +2650,7 @@ public final class MarkdownTextView: ScrollingTextView {
     /// never has to, because the turn happens before the next frame.
     var hasSettledAfterTextChanges: Bool {
         unparsedChange == nil && !isCatchUpScheduled && fallbackRecovery == nil
+            && activeParseTask == nil
     }
 
     /// Whether ``storedIssues`` changed during the in-flight edit and the
@@ -2417,7 +2716,8 @@ public final class MarkdownTextView: ScrollingTextView {
     /// reparse, how many needed one, and how often the two text copies had to
     /// be resynchronised.
     public var parseStatistics: (shifted: Int, full: Int, resyncs: Int) {
-        (document.shiftedEdits, document.fullReparses, document.resyncs)
+        let stats = document.snapshot
+        return (stats.shiftedEdits, stats.fullReparses, stats.resyncs)
     }
     #endif
 

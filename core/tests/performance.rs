@@ -32,7 +32,14 @@ fn large_document(lines: usize) -> String {
         ));
         out.push(String::new());
         out.push(format!("- [ ] task {i}"));
+        out.push(format!("  - nested detail {i} with **emphasis**"));
+        out.push(format!("    - third-level note {i} and `inline_{i}`"));
         out.push(format!("- item with [a link](https://example.com/{i})"));
+        out.push(String::new());
+        out.push("| Metric | Value | Notes |".to_string());
+        out.push("| --- | :---: | ---: |".to_string());
+        out.push(format!("| row {i} | `{i}` | **ok** |"));
+        out.push(format!("| next {i} | *item* | {} |", i + 1));
         out.push(String::new());
         out.push("```swift".to_string());
         out.push(format!("let value{i} = {i};"));

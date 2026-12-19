@@ -484,13 +484,22 @@ fn performance_doc_and_readme_managed_blocks_match_baseline_manifest() {
         "docs/performance.md budgets table drifted from contracts/perf/baseline.json — run `just sync-docs`"
     );
 
-    let expected_fixture_desc = format!(
-        "The Rust parser benchmark parses a synthetic {}-line Markdown document (`{}`) containing {} (it intentionally omits {}, which are covered by dedicated fixtures).",
-        format_with_commas(baseline.fixture.lines),
-        baseline.fixture.name,
-        oxford_join(&baseline.fixture.constructs),
-        oxford_join(&baseline.fixture.excluded_constructs),
-    );
+    let expected_fixture_desc = if baseline.fixture.excluded_constructs.is_empty() {
+        format!(
+            "The Rust parser benchmark parses a synthetic {}-line Markdown document (`{}`) containing {}.",
+            format_with_commas(baseline.fixture.lines),
+            baseline.fixture.name,
+            oxford_join(&baseline.fixture.constructs),
+        )
+    } else {
+        format!(
+            "The Rust parser benchmark parses a synthetic {}-line Markdown document (`{}`) containing {} (it intentionally omits {}, which are covered by dedicated fixtures).",
+            format_with_commas(baseline.fixture.lines),
+            baseline.fixture.name,
+            oxford_join(&baseline.fixture.constructs),
+            oxford_join(&baseline.fixture.excluded_constructs),
+        )
+    };
     assert_eq!(
         extract_managed_block(&perf_doc, "performance-fixture-description"),
         expected_fixture_desc,
