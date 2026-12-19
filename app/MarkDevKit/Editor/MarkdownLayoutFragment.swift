@@ -65,10 +65,37 @@ struct BlockDecorationPalette: Sendable {
         controlHighlight = theme.controlHighlight.cgColor
         controlBorder = theme.controlBorder.cgColor
         accent = theme.accentColor.cgColor
-        checkmark = NSColor.white.cgColor
+        checkmark = Self.contrastingCheckmark(against: accent)
         callouts = CalloutKind.allCases.map { theme.calloutAccent($0).cgColor }
         highlightFill = theme.highlightBackground.cgColor
         tagFill = theme.tagBackground.cgColor
+    }
+
+    /// Selects pure white or black ink for checkbox ticks and custom task status
+    /// glyphs so the glyph always meets WCAG 2.2 SC 1.4.3 (>= 4.5:1) against
+    /// `background` across all macOS accent colours and appearances.
+    private static func contrastingCheckmark(against background: CGColor) -> CGColor {
+        let sRGB = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard
+            let converted = background.converted(to: sRGB, intent: .defaultIntent, options: nil),
+            let components = converted.components,
+            components.count >= 3
+        else {
+            return CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)
+        }
+        func linearize(_ channel: CGFloat) -> Double {
+            let value = min(max(Double(channel), 0), 1)
+            return value <= 0.03928 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
+        }
+        let luminance =
+            0.2126 * linearize(components[0])
+            + 0.7152 * linearize(components[1])
+            + 0.0722 * linearize(components[2])
+        let contrastWithWhite = (1.0 + 0.05) / (luminance + 0.05)
+        let contrastWithBlack = (luminance + 0.05) / 0.05
+        return contrastWithWhite >= contrastWithBlack
+            ? CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)
+            : CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
     }
 
     func calloutAccent(_ kind: CalloutKind) -> CGColor {
@@ -651,7 +678,8 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
             // offset that depends on how long the language happens to be —
             // `javascript` would have run into the chip.
             drawBlockLabel(
-                in: context, at: point, colour: palette?.secondaryColor.copy(alpha: 0.75),
+                in: context, at: point,
+                colour: palette.map { Self.readableSecondaryInk($0.secondaryColor) },
                 alignment: .leading)
         case .callout(let kind, let edge):
             let accent = palette?.calloutAccent(kind)
@@ -868,12 +896,20 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
     /// A fragment repaints often — hover ticks, copy confirmations, scroll
     /// damage — and every pass used to build an attributed string, a Core
     /// Text line, and its metrics again. Colour is deliberately absent from
-    /// the key: the cached line carries none, and ``CTLineDraw`` falls back
-    /// to the context's fill colour, so one line serves every tint the
-    /// palette can produce. It lives on the fragment and dies with it, so
-    /// nothing here needs a bound of its own. Draw-time only; layout metrics
-    /// never consult it.
+    /// the key: the cached line sets `kCTForegroundColorFromContextAttributeName`,
+    /// so ``CTLineDraw`` reads the context's fill colour and one line serves
+    /// every tint the palette can produce. It lives on the fragment and dies
+    /// with it, so nothing here needs a bound of its own. Draw-time only;
+    /// layout metrics never consult it.
     var measuredLines: [LineKey: MeasuredLine] = [:]
+
+    /// Secondary ink with at least 0.75 opacity so small Core Text glyphs
+    /// (code block labels, list markers, and source-toggle chip labels) meet
+    /// WCAG 2.2 SC 1.4.3 (>= 4.5:1) while preserving higher Increase Contrast
+    /// opacities.
+    private static func readableSecondaryInk(_ secondary: CGColor) -> CGColor {
+        secondary.alpha >= 0.75 ? secondary : (secondary.copy(alpha: 0.75) ?? secondary)
+    }
 
     /// The line for `text`, measuring it on first use.
     private func measuredLine(text: String, font: CTFont, kern: Double) -> MeasuredLine {
@@ -884,7 +920,10 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
             kern: kern)
         if let cached = measuredLines[key] { return cached }
 
-        var attributes: [CFString: Any] = [kCTFontAttributeName: font]
+        var attributes: [CFString: Any] = [
+            kCTFontAttributeName: font,
+            kCTForegroundColorFromContextAttributeName: kCFBooleanTrue as CFBoolean,
+        ]
         if kern != 0 { attributes[kCTKernAttributeName] = kern as CFNumber }
         guard
             let attributed = CFAttributedStringCreate(
@@ -963,7 +1002,7 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
 
         context.saveGState()
         defer { context.restoreGState() }
-        context.setFillColor(palette.secondaryColor)
+        context.setFillColor(Self.readableSecondaryInk(palette.secondaryColor))
         context.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
         context.textPosition = CGPoint(x: right - measured.width, y: baseline)
         CTLineDraw(measured.line, context)
@@ -1023,7 +1062,7 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
             case .toggleSource:
                 let measured = measuredLine(
                     text: sourceToggleTitle, font: palette.labelFont, kern: 0)
-                context.setFillColor(palette.secondaryColor)
+                context.setFillColor(Self.readableSecondaryInk(palette.secondaryColor))
                 context.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
                 context.textPosition = CGPoint(
                     x: placed.midX - measured.width / 2,
