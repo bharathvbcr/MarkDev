@@ -411,7 +411,7 @@
   .demo-controls button[aria-pressed="true"] {
     background: var(--surface);
     color: var(--accent);
-    border-color: var(--control-border);
+    border-color: var(--accent);
     box-shadow: 0 1px 3px rgb(0 0 0 / 10%);
   }
   .note-content {
@@ -1656,7 +1656,7 @@
       --ink: CanvasText;
       --muted: CanvasText;
       --line: CanvasText;
-      --control-border: ButtonText;
+      --control-border: ButtonBorder;
       --accent: LinkText;
       --accent-fill: ButtonFace;
       --accent-hover: Highlight;
@@ -1671,7 +1671,7 @@
     .button.primary {
       background: ButtonFace;
       color: ButtonText;
-      border: 2px solid ButtonText;
+      border: 2px solid ButtonBorder;
     }
     .button.primary:hover {
       background: Highlight;
@@ -1679,7 +1679,7 @@
       border-color: Highlight;
     }
     .demo-controls {
-      border: 1px solid ButtonText;
+      border: 1px solid ButtonBorder;
     }
     .demo-controls button {
       color: ButtonText;
