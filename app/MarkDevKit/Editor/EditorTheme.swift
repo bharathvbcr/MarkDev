@@ -383,9 +383,12 @@ public struct EditorTheme {
         tagColor.withAlphaComponent(0.16)
     }
 
-    /// The tick inside a checked checkbox. Dynamically selects dark or light
-    /// ink from the resolved `accentColor` luminance so checkmarks exceed 3:1
-    /// even on light system accents such as macOS Yellow.
+    /// The tick inside a checked checkbox, and the ink of custom task status
+    /// glyphs drawn on the accent. Picks whichever of black or white contrasts
+    /// more with the resolved `accentColor`, which keeps the glyph at or above
+    /// 4.5:1 for every accent: a fixed luminance cut-off above the crossover
+    /// (about 0.179) left mid-luminance accents such as the default blue on
+    /// white ink at roughly 4:1.
     public var checkmarkColor: NSColor {
         let accent = accentColor
         return NSColor(name: NSColor.Name("checkmarkInk")) { appearance in
@@ -403,7 +406,9 @@ public struct EditorTheme {
                 0.2126 * linear(resolved.redComponent)
                 + 0.7152 * linear(resolved.greenComponent)
                 + 0.0722 * linear(resolved.blueComponent)
-            return luminance > 0.28 ? .black : .white
+            let contrastWithWhite = 1.05 / (luminance + 0.05)
+            let contrastWithBlack = (luminance + 0.05) / 0.05
+            return contrastWithBlack > contrastWithWhite ? .black : .white
         }
     }
 
