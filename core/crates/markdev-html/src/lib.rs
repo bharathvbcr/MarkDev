@@ -21,7 +21,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
 use pulldown_cmark::{
-    html, BlockQuoteKind, CodeBlockKind, CowStr, Event, LinkType, Parser, Tag, TagEnd,
+    html, Alignment, BlockQuoteKind, CodeBlockKind, CowStr, Event, LinkType, Parser, Tag, TagEnd,
 };
 
 use markdev_md::model::{BlockKind, CalloutKind, SpanKind, Utf16Mapper, CALLOUT_FOLD_COLLAPSED};
@@ -996,6 +996,18 @@ fn attributes_are_safe(attributes: &str) -> bool {
     true
 }
 
+/// Formats an HTML-escaped `aria-label` attribute from LaTeX source, collapsing
+/// runs of whitespace into single spaces. Returns an empty string if the source
+/// has no visible characters.
+fn math_aria_label_attr(latex: &str) -> String {
+    let normalized: String = latex.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        String::new()
+    } else {
+        format!(" aria-label=\"{}\"", escape_html(&normalized))
+    }
+}
+
 /// A formula for the page: MathML when it typesets, else its source.
 fn math_html(latex: &str, display: bool) -> String {
     let class = if display {
@@ -1003,10 +1015,14 @@ fn math_html(latex: &str, display: bool) -> String {
     } else {
         "math math-inline"
     };
+    let tabindex = if display { " tabindex=\"0\"" } else { "" };
+    let aria_label = math_aria_label_attr(latex);
     match render_math(latex, display) {
-        Some(mathml) => format!("<span class=\"{class}\">{mathml}</span>"),
+        Some(mathml) => {
+            format!("<span class=\"{class}\"{tabindex}{aria_label}>{mathml}</span>")
+        }
         None => format!(
-            "<span class=\"{class} math-source\">{}</span>",
+            "<span class=\"{class} math-source\"{tabindex}{aria_label}>{}</span>",
             escape_html(latex)
         ),
     }
@@ -1568,7 +1584,7 @@ fn render_highlighted_code(language: &str, code: &str) -> Option<String> {
     }
 
     let mut out = String::with_capacity(code.len().saturating_mul(2) + 64);
-    out.push_str("<pre><code class=\"language-");
+    out.push_str("<pre tabindex=\"0\"><code class=\"language-");
     escape_html_into(language, &mut out);
     out.push_str("\">");
 
@@ -1611,6 +1627,13 @@ enum Quote {
     Callout { foldable: bool },
 }
 
+/// Active table column alignments and header state while streaming table events.
+struct TableState {
+    alignments: Vec<Alignment>,
+    in_head: bool,
+    cell_index: usize,
+}
+
 /// Streams parser events through sanitization, heading anchors, and the
 /// Obsidian dialect.
 ///
@@ -1634,8 +1657,16 @@ struct ExportEvents<'a, 'c> {
     /// The events of a highlight in progress, held for [`place_marks`].
     mark: Option<Vec<Event<'a>>>,
     slugs: HashMap<String, usize>,
-    heading_anchor: Option<String>,
+    /// `(slug, plain_heading_text)` for the heading currently being emitted.
+    heading_anchor: Option<(String, String)>,
     quotes: Vec<Quote>,
+    tables: Vec<TableState>,
+    /// Assigned display numbers for footnotes in order of appearance.
+    footnote_numbers: HashMap<String, usize>,
+    /// Count of references emitted per footnote label (to keep `fnref-*` IDs unique).
+    footnote_ref_counts: HashMap<String, usize>,
+    /// Stack of currently open footnote definition labels for emitting back-links.
+    active_footnotes: Vec<String>,
     /// Source bytes whose events are dropped: a callout's `[!type] Title`
     /// line, or the `[/] ` of a custom task.
     skip: Option<Range<usize>>,
@@ -1669,11 +1700,44 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
             slugs: HashMap::new(),
             heading_anchor: None,
             quotes: Vec::new(),
+            tables: Vec::new(),
+            footnote_numbers: HashMap::new(),
+            footnote_ref_counts: HashMap::new(),
+            active_footnotes: Vec::new(),
             skip: None,
             outline: Vec::new(),
             frontmatter: None,
             in_link: 0,
         }
+    }
+
+    fn footnote_number(&mut self, name: &str) -> usize {
+        if let Some(&num) = self.footnote_numbers.get(name) {
+            return num;
+        }
+        let next = self.footnote_numbers.len() + 1;
+        self.footnote_numbers.insert(name.to_owned(), next);
+        next
+    }
+
+    fn emit_plain_code_block(&mut self, language: Option<&str>, body: Vec<Event<'a>>) {
+        let lang = language
+            .and_then(|info| info.trim().split([' ', '\t', ',']).next())
+            .unwrap_or("");
+        if lang.is_empty() {
+            self.html("<pre tabindex=\"0\"><code>".to_owned());
+        } else {
+            self.html(format!(
+                "<pre tabindex=\"0\"><code class=\"language-{}\">",
+                escape_html(lang)
+            ));
+        }
+        for event in body {
+            if !matches!(event, Event::End(TagEnd::CodeBlock)) {
+                self.pending.push_back(event);
+            }
+        }
+        self.html("</code></pre>\n".to_owned());
     }
 
     fn pull(&mut self) -> Option<(Event<'a>, Range<usize>)> {
@@ -1777,12 +1841,13 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                 // Heading attributes are not enabled, so the parser never
                 // supplies an id; derive one so in-page links resolve.
                 let slug = self.unique_slug(name);
+                let heading_text = name.trim().to_owned();
                 self.outline.push(FragmentHeading {
                     level: level as u8,
-                    text: name.trim().to_owned(),
+                    text: heading_text.clone(),
                     id: slug.clone(),
                 });
-                self.heading_anchor = Some(slug.clone());
+                self.heading_anchor = Some((slug.clone(), heading_text));
                 for item in body.into_iter().rev() {
                     self.replay.push_front(item);
                 }
@@ -1794,14 +1859,107 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                 }));
             }
             Event::End(TagEnd::Heading(level)) => {
-                if let Some(slug) = self.heading_anchor.take() {
+                if let Some((slug, heading_text)) = self.heading_anchor.take() {
                     // Slugs are built from alphanumerics, `-` and `_` only,
-                    // so they need no escaping inside the attribute.
+                    // so they need no escaping inside the attribute; heading
+                    // text is untrusted Markdown and must be escaped.
+                    let label = if heading_text.is_empty() {
+                        "Link to this section".to_owned()
+                    } else {
+                        format!("Link to section: {}", escape_html(&heading_text))
+                    };
                     self.html(format!(
-                        "<a class=\"anchor\" href=\"#{slug}\" aria-label=\"Link to this section\">#</a>"
+                        "<a class=\"anchor\" href=\"#{slug}\" aria-label=\"{label}\">#</a>"
                     ));
                 }
                 self.pending.push_back(Event::End(TagEnd::Heading(level)));
+            }
+            Event::Start(Tag::Table(alignments)) => {
+                self.tables.push(TableState {
+                    alignments: alignments.clone(),
+                    in_head: false,
+                    cell_index: 0,
+                });
+                self.html("<div class=\"table-wrap\" tabindex=\"0\">\n".to_owned());
+                self.pending.push_back(Event::Start(Tag::Table(alignments)));
+            }
+            Event::End(TagEnd::Table) => {
+                self.tables.pop();
+                self.pending.push_back(Event::End(TagEnd::Table));
+                self.html("</div>\n".to_owned());
+            }
+            Event::Start(Tag::TableHead) => {
+                if let Some(table) = self.tables.last_mut() {
+                    table.in_head = true;
+                    table.cell_index = 0;
+                }
+                self.pending.push_back(Event::Start(Tag::TableHead));
+            }
+            Event::End(TagEnd::TableHead) => {
+                if let Some(table) = self.tables.last_mut() {
+                    table.in_head = false;
+                }
+                self.pending.push_back(Event::End(TagEnd::TableHead));
+            }
+            Event::Start(Tag::TableCell) => {
+                if let Some(table) = self.tables.last_mut().filter(|t| t.in_head) {
+                    let alignment = table
+                        .alignments
+                        .get(table.cell_index)
+                        .copied()
+                        .unwrap_or(Alignment::None);
+                    table.cell_index += 1;
+                    let open = match alignment {
+                        Alignment::None => "<th scope=\"col\">",
+                        Alignment::Left => "<th scope=\"col\" style=\"text-align: left\">",
+                        Alignment::Center => "<th scope=\"col\" style=\"text-align: center\">",
+                        Alignment::Right => "<th scope=\"col\" style=\"text-align: right\">",
+                    };
+                    self.html(open.to_owned());
+                } else {
+                    self.pending.push_back(Event::Start(Tag::TableCell));
+                }
+            }
+            Event::End(TagEnd::TableCell) => {
+                if self.tables.last().is_some_and(|t| t.in_head) {
+                    self.html("</th>".to_owned());
+                } else {
+                    self.pending.push_back(Event::End(TagEnd::TableCell));
+                }
+            }
+            Event::FootnoteReference(name) => {
+                let num = self.footnote_number(&name);
+                let count = self
+                    .footnote_ref_counts
+                    .entry(name.to_string())
+                    .or_insert(0);
+                *count += 1;
+                let escaped_name = escape_html(&name);
+                let ref_id = if *count == 1 {
+                    format!("fnref-{escaped_name}")
+                } else {
+                    format!("fnref-{escaped_name}-{count}")
+                };
+                self.html(format!(
+                    "<sup class=\"footnote-reference\" id=\"{ref_id}\"><a href=\"#{escaped_name}\" aria-label=\"Footnote {escaped_name}\">{num}</a></sup>"
+                ));
+            }
+            Event::Start(Tag::FootnoteDefinition(name)) => {
+                let num = self.footnote_number(&name);
+                let escaped_name = escape_html(&name);
+                self.active_footnotes.push(name.into_string());
+                self.html(format!(
+                    "<div class=\"footnote-definition\" id=\"{escaped_name}\"><sup class=\"footnote-definition-label\">{num}</sup>"
+                ));
+            }
+            Event::End(TagEnd::FootnoteDefinition) => {
+                if let Some(name) = self.active_footnotes.pop() {
+                    let escaped_name = escape_html(&name);
+                    self.html(format!(
+                        "<a class=\"footnote-backref\" href=\"#fnref-{escaped_name}\" aria-label=\"Back to footnote {escaped_name} reference\">↩</a>"
+                    ));
+                }
+                self.html("</div>\n".to_owned());
             }
             Event::Start(Tag::BlockQuote(kind)) => {
                 if self
@@ -2003,13 +2161,13 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                 }
                 match render_math(&latex, true) {
                     Some(mathml) => {
-                        self.html(format!("<p class=\"math math-display\">{mathml}</p>\n"))
+                        let aria_label = math_aria_label_attr(&latex);
+                        self.html(format!(
+                            "<p class=\"math math-display\" tabindex=\"0\"{aria_label}>{mathml}</p>\n"
+                        ))
                     }
                     None => {
-                        self.pending.push_back(Event::Start(Tag::CodeBlock(
-                            CodeBlockKind::Fenced(language),
-                        )));
-                        self.pending.extend(body);
+                        self.emit_plain_code_block(Some(&language), body);
                     }
                 }
             }
@@ -2049,12 +2207,20 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                 match render_highlighted_code(lang, &code) {
                     Some(markup) => self.html(markup),
                     None => {
-                        self.pending.push_back(Event::Start(Tag::CodeBlock(
-                            CodeBlockKind::Fenced(language),
-                        )));
-                        self.pending.extend(body);
+                        self.emit_plain_code_block(Some(&language), body);
                     }
                 }
+            }
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Indented)) => {
+                let mut body: Vec<Event<'a>> = Vec::new();
+                while let Some((event, _)) = self.pull() {
+                    let end = matches!(event, Event::End(TagEnd::CodeBlock));
+                    body.push(event);
+                    if end {
+                        break;
+                    }
+                }
+                self.emit_plain_code_block(None, body);
             }
             Event::Start(Tag::MetadataBlock(kind)) => {
                 // The writer prints nothing inside a metadata block; keep its
@@ -2820,6 +2986,12 @@ fn is_block_markup(markup: &str) -> bool {
         "<label",
         "</label",
         "<input",
+        "<th",
+        "</th",
+        "<pre",
+        "</code></pre>",
+        "<figure",
+        "</figure",
     ]
     .iter()
     .any(|prefix| markup.starts_with(prefix))
@@ -3486,7 +3658,7 @@ pub(crate) fn document_middle() -> &'static str {
         css.push_str("</title>\n<style>\n:root {\n  color-scheme: light dark;\n  ");
         palette::ThemePalette::LIGHT.write_css_vars(&mut css);
         css.push_str(
-            "\n  font: 17px/1.65 -apple-system, BlinkMacSystemFont, \"Segoe UI\", \"Helvetica Neue\", Helvetica, Arial, sans-serif;\n  \
+            "\n  font: 1.0625rem/1.65 -apple-system, BlinkMacSystemFont, \"Segoe UI\", \"Helvetica Neue\", Helvetica, Arial, sans-serif;\n  \
              -webkit-text-size-adjust: 100%; text-size-adjust: 100%;\n}\n\
              @media screen and (prefers-color-scheme: dark) {\n  :root {\n    ",
         );
@@ -3555,10 +3727,10 @@ h2 { font-size: 1.5em; padding-bottom: .3em; border-bottom: 1px solid var(--bord
 h3 { font-size: 1.25em; } h4 { font-size: 1em; } h5 { font-size: .9em; } h6 { font-size: .85em; color: var(--muted); }
 main > :first-child { margin-top: 0; }
 .anchor { margin-inline-start: .35em; color: var(--muted); text-decoration: none; font-weight: 400; opacity: 0; transition: opacity .15s; }
-h1:hover .anchor, h2:hover .anchor, h3:hover .anchor, h4:hover .anchor, h5:hover .anchor, h6:hover .anchor, .anchor:focus { opacity: 1; }
+h1:hover .anchor, h2:hover .anchor, h3:hover .anchor, h4:hover .anchor, h5:hover .anchor, h6:hover .anchor, .anchor:focus, .anchor:focus-visible { opacity: 1; }
 p, ul, ol, dl, table, pre, blockquote, figure { margin: 0 0 1em; }
-a { color: var(--link); text-decoration: underline; text-underline-offset: .15em; }
-a:focus-visible, summary:focus-visible, input:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; border-radius: 2px; }
+a { color: var(--link); text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: .15em; }
+a:focus-visible, summary:focus-visible, input:focus-visible, button:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; border-radius: 3px; }
 strong { font-weight: 650; }
 mark { background: var(--mark); color: inherit; padding: 0 .15em; border-radius: 3px; }
 del { color: var(--muted); }
@@ -3672,7 +3844,9 @@ main p:empty { display: none; }
 li:has(> input[type="checkbox"]:checked, > label > input[type="checkbox"]:checked, > p > input[type="checkbox"]:checked, > p > label > input[type="checkbox"]:checked) { color: var(--muted); text-decoration: line-through; }
 li:has(> input[type="checkbox"]:checked, > label > input[type="checkbox"]:checked, > p > input[type="checkbox"]:checked, > p > label > input[type="checkbox"]:checked) li { color: var(--text); text-decoration: none; }
 .block-id { scroll-margin-top: 1rem; }
-table { display: block; width: max-content; max-width: 100%; overflow-x: auto; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.table-wrap { overflow-x: auto; max-width: 100%; margin: 0 0 1em; }
+.table-wrap > table { margin: 0; }
+table { border-collapse: collapse; font-variant-numeric: tabular-nums; }
 th, td { padding: .45rem .8rem; border: 1px solid var(--border); text-align: start; vertical-align: top; }
 th { font-weight: 650; background: var(--subtle); }
 tbody tr:nth-child(even) { background: color-mix(in srgb, var(--subtle) 60%, transparent); }
@@ -3681,23 +3855,28 @@ img[src$=".svg"], img[src^="data:image/svg+xml"] { border-radius: 0; }
 .svg-viewer img { display: block; max-width: 100%; height: auto; }
 sup { line-height: 0; }
 .footnote-reference a { text-decoration: none; }
-.footnote-definition { display: flex; align-items: baseline; gap: .5em; margin-top: .5em; font-size: .9em; color: var(--muted); }
+.footnote-definition { display: flex; flex-wrap: wrap; align-items: baseline; gap: .5em; margin-top: .5em; font-size: .9em; color: var(--muted); }
 .footnote-definition:first-of-type { margin-top: 2.5em; padding-top: 1em; border-top: 1px solid var(--border); }
 .footnote-definition p { margin: 0; }
 .footnote-definition-label { font-weight: 650; }
+.footnote-backref { text-decoration: none; margin-inline-start: .25em; }
 :target { scroll-margin-top: 1rem; }
 .footnote-definition:target, h1:target, h2:target, h3:target, h4:target { background: var(--mark); }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition-duration: 0.001ms !important; animation-duration: 0.001ms !important; scroll-behavior: auto !important; }
+}
 @media (max-width: 600px) {
-  :root { font-size: 16px; }
+  :root { font-size: 1rem; }
   body { padding: 1.5rem 1rem 3rem; }
   pre { margin-inline: -1rem; border-radius: 0; border-inline: 0; }
 }
 "#;
 
 const DOCUMENT_PRINT_RULES_CSS: &str = r#"  body { max-width: none; padding: 0; }
-  .anchor { display: none; }
+  .anchor, .footnote-backref { display: none; }
   .mermaid-source { display: none; }
   .svg-viewer { background: var(--bg); }
+  .table-wrap { overflow: visible; }
   a[href^="http"]::after { content: " (" attr(href) ")"; font-size: .85em; color: var(--muted); overflow-wrap: anywhere; }
   pre { white-space: pre-wrap; }
   pre, blockquote, table, img, figure { break-inside: avoid; }
@@ -3801,7 +3980,7 @@ mod highlight_tests {
         assert!(
             fragment
                 .html
-                .contains("<pre><code class=\"language-rust\">"),
+                .contains("<pre tabindex=\"0\"><code class=\"language-rust\">"),
             "{}",
             fragment.html
         );
@@ -3834,7 +4013,7 @@ mod highlight_tests {
         let empty = render_fragment("```\nplain <text>\n```\n", &ExportOptions::default()).unwrap();
         assert!(empty
             .html
-            .contains("<pre><code>plain &lt;text&gt;\n</code></pre>"));
+            .contains("<pre tabindex=\"0\"><code>plain &lt;text&gt;\n</code></pre>"));
         assert!(!empty.html.contains("hl-"));
     }
 

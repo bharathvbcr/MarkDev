@@ -941,3 +941,64 @@ fn ffi_configured_site_export_and_preview_honor_the_dialect_policy() {
         "no .obsidian here: {detected}"
     );
 }
+
+#[test]
+fn static_site_pages_emit_skip_link_focus_styles_and_accessible_search() {
+    let vault = Scratch::new("site-a11y");
+    vault.write("Home.md", b"# Home\n\nWelcome to [[Notes]].\n");
+    vault.write("Notes.md", b"# Notes\n\n| A | B |\n|---|---|\n| 1 | 2 |\n");
+    let out = vault.0.join("_site");
+
+    let options = SiteExportOptions {
+        navigation: true,
+        search: true,
+        backlinks: true,
+        ..Default::default()
+    };
+    let report = export_site(&vault.0, &out, &options).expect("site export should succeed");
+    assert_eq!(report.pages, 2);
+
+    let home = read(&out.join("Home.html"));
+    let skip_pos = home
+        .find("<a class=\"skip-link\" href=\"#main-content\">Skip to main content</a>")
+        .expect("skip link must be present");
+    let header_pos = home
+        .find("<header class=\"site-header\">")
+        .expect("site header must be present");
+    assert!(
+        skip_pos < header_pos,
+        "skip link must appear before <header class=\"site-header\">"
+    );
+    assert!(home.contains("<main id=\"main-content\" class=\"site-main\" tabindex=\"-1\">"));
+
+    // Focus styles and print hiding for skip link.
+    assert!(home.contains(".skip-link:focus, .skip-link:focus-visible"));
+    assert!(home.contains(".site-brand:focus-visible"));
+    assert!(home.contains(
+        ".skip-link, .site-header, .site-nav, .site-search { display: none !important; }"
+    ));
+
+    // Search combobox, listbox, and polite live status region.
+    assert!(home.contains("id=\"markdev-search-input\""));
+    assert!(home.contains("role=\"combobox\""));
+    assert!(home.contains("aria-controls=\"markdev-search-results\""));
+    assert!(home.contains("aria-expanded=\"false\""));
+    assert!(home.contains(
+        "<div id=\"markdev-search-status\" class=\"sr-only\" role=\"status\" aria-live=\"polite\" aria-atomic=\"true\"></div>"
+    ));
+    assert!(home.contains(
+        "<div id=\"markdev-search-results\" class=\"site-search-results\" role=\"listbox\" aria-label=\"Search results\" hidden></div>"
+    ));
+
+    // Search script supports ArrowDown, ArrowUp, Enter, Escape, aria-activedescendant, and status updates.
+    let search_js = read(&out.join("search.js"));
+    assert!(search_js.contains("markdev-search-status"));
+    assert!(search_js.contains("aria-expanded"));
+    assert!(search_js.contains("aria-activedescendant"));
+    assert!(search_js.contains("aria-selected"));
+    assert!(search_js.contains("role\", \"option\""));
+    assert!(search_js.contains("ArrowDown"));
+    assert!(search_js.contains("ArrowUp"));
+    assert!(search_js.contains("Enter"));
+    assert!(search_js.contains("Escape"));
+}

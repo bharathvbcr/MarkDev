@@ -173,7 +173,7 @@ fn strip_heading_anchors(html: &str) -> String {
             }
         }
         const ANCHOR_PREFIX: &str = "<a class=\"anchor\" href=\"#";
-        const ANCHOR_SUFFIX: &str = "\" aria-label=\"Link to this section\">#</a>";
+        const ANCHOR_SUFFIX: &str = "\">#</a>";
         if html[i..].starts_with(ANCHOR_PREFIX) {
             if let Some(end) = html[i + ANCHOR_PREFIX.len()..].find(ANCHOR_SUFFIX) {
                 i = i + ANCHOR_PREFIX.len() + end + ANCHOR_SUFFIX.len();
@@ -189,6 +189,14 @@ fn strip_heading_anchors(html: &str) -> String {
 
 fn strip_lazy_image_loading(html: &str) -> String {
     html.replace(" loading=\"lazy\" />", " />")
+}
+
+/// Normalizes MarkDev's accessible `<pre tabindex="0">` code blocks back to raw
+/// CommonMark `<pre>` (including the list-item newline emitted before native
+/// `Tag::CodeBlock` events).
+fn strip_focusable_pre(html: &str) -> String {
+    html.replace("<li><pre tabindex=\"0\">", "<li>\n<pre>")
+        .replace("<pre tabindex=\"0\">", "<pre>")
 }
 
 #[test]
@@ -252,7 +260,7 @@ fn commonmark_0_31_2_corpus_all_652_examples() {
             .html;
 
         let norm_exp = normalize_text_quotes(&ex.html);
-        let norm_got = normalize_text_quotes(&got);
+        let norm_got = strip_focusable_pre(&normalize_text_quotes(&got));
 
         match manifest.get(&ex.example).copied() {
             None => {
