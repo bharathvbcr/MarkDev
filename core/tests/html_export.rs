@@ -1494,3 +1494,81 @@ fn footnote_reference_ids_are_unique_and_backlinks_carry_their_role() {
         "{html}"
     );
 }
+
+#[test]
+fn file_access_confinement_blocks_file_urls_and_csp_file_sources() {
+    use markdev::html::{render_fragment, FileAccess};
+
+    let md = r"[Passwd](file:///etc/passwd) [Localhost](file://localhost/etc/hosts) ![Pic](file:///etc/passwd) ![Backslash](/\evil.com/tracker.png) [UNC](\\\\evil.com/share) [Mixed](\\/evil.com/x)";
+
+    for confined in [FileAccess::None, FileAccess::Vault] {
+        let opts = ExportOptions {
+            file_access: confined,
+            remote_media: false,
+            ..Default::default()
+        };
+        let doc = render_document_with_options(md, "Confined", &opts).expect("confined doc");
+        assert!(
+            !doc.contains("file:///etc/passwd"),
+            "file: URL must be rewritten under {confined:?}: {doc}"
+        );
+        assert!(
+            !doc.contains("file://localhost/etc/hosts"),
+            "file://localhost URL must be rewritten under {confined:?}: {doc}"
+        );
+        assert!(
+            !doc.contains("evil.com"),
+            "backslash network-path URLs must be rewritten to # without data-withheld-src: {doc}"
+        );
+        assert!(
+            !doc.contains("data-withheld-src"),
+            "disallowed backslash URLs must not be treated as withheld remote media: {doc}"
+        );
+        assert!(
+            doc.contains("img-src 'self' data:; media-src 'self' data:;"),
+            "confined CSP must omit file: from img-src/media-src: {doc}"
+        );
+        assert!(
+            !doc.contains("file:"),
+            "no file: source should remain: {doc}"
+        );
+
+        let frag = render_fragment(md, &opts).expect("confined fragment");
+        assert!(!frag.html.contains("file:///etc/passwd"));
+        assert!(!frag.html.contains("file://localhost/etc/hosts"));
+        assert!(!frag.html.contains("evil.com"));
+
+        let remote_opts = ExportOptions {
+            file_access: confined,
+            remote_media: true,
+            ..Default::default()
+        };
+        let remote_doc =
+            render_document_with_options(md, "Confined Remote", &remote_opts).expect("remote doc");
+        assert!(
+            remote_doc.contains(
+                "img-src 'self' data: https: http:; media-src 'self' data: https: http:;"
+            ),
+            "confined remote CSP must omit file:: {remote_doc}"
+        );
+        assert!(!remote_doc.contains("file:"));
+        assert!(!remote_doc.contains("evil.com"));
+    }
+
+    let unrestricted = render_document_with_options(
+        md,
+        "Unrestricted",
+        &ExportOptions {
+            file_access: FileAccess::Unrestricted,
+            remote_media: false,
+            ..Default::default()
+        },
+    )
+    .expect("unrestricted doc");
+    assert!(unrestricted.contains("href=\"file:///etc/passwd\""));
+    assert!(unrestricted.contains("img-src 'self' data: file:; media-src 'self' data: file:;"));
+    assert!(
+        !unrestricted.contains("evil.com"),
+        "backslash network-path URLs remain blocked even under Unrestricted: {unrestricted}"
+    );
+}

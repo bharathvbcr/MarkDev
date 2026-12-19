@@ -279,7 +279,7 @@ fn site_export_wraps_linked_svgs_in_csp_protected_html_pages() {
         wrapper.contains(
             "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src 'self' data:; media-src 'self' data:; style-src 'unsafe-inline'; font-src data:; object-src 'none'; base-uri 'none'; form-action 'none'\">"
         ),
-        "wrapper must include full document CSP meta tag without file: {wrapper}"
+        "wrapper must include confined vault CSP meta tag without file:: {wrapper}"
     );
     assert!(
         wrapper.contains("<img src=\"data:image/svg+xml;base64,"),
@@ -397,6 +397,7 @@ fn site_export_preserves_index_md_bundles_assets_and_emits_nav_backlinks_search_
     assert!(index_html.contains("img-src 'self' data: https: http:;"));
     assert!(index_html.contains("media-src 'self' data: https: http:;"));
     assert!(!index_html.contains("img-src 'self' data: file:"));
+    assert!(!index_html.contains("file:"));
     assert!(index_html.contains("referrerpolicy=\"no-referrer\""));
     // 3. CSP allows only 'self' scripts, never 'unsafe-inline'
     assert!(index_html.contains("script-src 'self'; connect-src 'self';"));
@@ -1003,4 +1004,39 @@ fn static_site_pages_emit_skip_link_focus_styles_and_accessible_search() {
     assert!(search_js.contains("ArrowUp"));
     assert!(search_js.contains("Enter"));
     assert!(search_js.contains("Escape"));
+}
+
+#[test]
+fn vault_site_export_blocks_file_urls_backslash_paths_and_omits_file_from_csp() {
+    let scratch = Scratch::new("site-url-policy");
+    let vault = Scratch::new("vault-url-policy");
+    vault.write(
+        "Home.md",
+        br"# Home
+
+[Secret](file:///etc/passwd) ![Leak](file:///etc/passwd) ![Tracker](/\evil.com/tracker.png) [UNC](\\\\evil.com/share) [Mixed](\\/evil.com/x)
+",
+    );
+
+    let out = scratch.0.join("site");
+    let report = export_site(&vault.0, &out, &SiteExportOptions::default()).unwrap();
+    assert_eq!(report.pages, 1);
+
+    let home = read(&out.join("Home.html"));
+    assert!(
+        home.contains("img-src 'self' data:; media-src 'self' data:;"),
+        "vault site CSP must omit file:: {home}"
+    );
+    assert!(
+        !home.contains("file:"),
+        "vault site must not emit file: URLs or CSP: {home}"
+    );
+    assert!(
+        !home.contains("evil.com"),
+        "vault site must rewrite backslash network-path URLs to #: {home}"
+    );
+    assert!(
+        !home.contains("data-withheld-src"),
+        "disallowed backslash URLs must not emit data-withheld-src: {home}"
+    );
 }

@@ -139,6 +139,11 @@ final class LinkClickTests: XCTestCase {
             #"/\evil.com/x"#,
             #"\/evil.com/x"#,
             " \t/\\\nevil.com/x",
+            "file://evil.example\\share\\note.md",
+            "file:\\\\evil.example\\share\\note.md",
+            "\\\\evil.com/x",
+            "/\\evil.com/x",
+            "\\/evil.com/x",
         ] {
             if let url = URL(string: raw) {
                 XCTAssertEqual(LinkClick.classify(url), .blocked, "expected blocked for \(raw)")

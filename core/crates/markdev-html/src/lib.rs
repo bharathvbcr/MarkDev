@@ -44,7 +44,7 @@ pub use svg::{
     sanitize_svg, sanitize_svg_checked, SanitizedSvg, SvgError, MAX_SVG_ATTRIBUTES, MAX_SVG_BYTES,
     MAX_SVG_DEPTH, MAX_SVG_ELEMENTS,
 };
-pub use url_policy::{classify_url, UrlPolicyClass, MAX_URL_BYTES};
+pub use url_policy::{classify_url, ExportSecurityPolicy, UrlPolicyClass, MAX_URL_BYTES};
 
 /// Rendering is linear but necessarily allocates output proportional to the
 /// document. Refuse pathological inputs before duplicating them across the
@@ -350,8 +350,8 @@ pub fn render_document_with_options(
         .min(MAX_OUTPUT_BYTES);
     let mut output = BoundedHTMLWriter::new(MAX_OUTPUT_BYTES, initial_capacity);
     // Single-file HTML exports always remain script-free (`site_search = false`).
-    let allow_file_urls = export.file_access == FileAccess::Unrestricted;
-    let prefix = build_document_prefix(export.remote_media, false, allow_file_urls, export.theme);
+    let policy = ExportSecurityPolicy::from_export_options(export, false);
+    let prefix = build_document_prefix(policy, export.theme);
     output
         .write_all(prefix.as_bytes())
         .map_err(|_| output.error())?;
@@ -1056,7 +1056,7 @@ struct ExportContext {
     /// `None` there means no root was given or it cannot be resolved, and
     /// then nothing is read.
     vault_canonical: Option<PathBuf>,
-    remote_media: bool,
+    policy: ExportSecurityPolicy,
     extensions: SyntaxExtensions,
     copy_assets: bool,
     linked_notes: BTreeSet<PathBuf>,
@@ -1185,7 +1185,7 @@ impl ExportContext {
             file_urls,
             access: export.file_access,
             vault_canonical,
-            remote_media: export.remote_media,
+            policy: ExportSecurityPolicy::from_export_options(export, false),
             extensions,
             copy_assets: export.copy_assets,
             linked_notes: BTreeSet::new(),
@@ -2117,8 +2117,12 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                 let dest_url = if matches!(link_type, LinkType::WikiLink { .. }) {
                     CowStr::Boxed(self.wikilink_href(&dest_url).into_boxed_str())
                 } else {
-                    let allow_file_urls = self.context.access == FileAccess::Unrestricted;
-                    let safe = sanitize_destination(dest_url, true, allow_file_urls, link_type);
+                    let safe = sanitize_destination(
+                        dest_url,
+                        self.context.policy,
+                        DestinationKind::Link,
+                        link_type,
+                    );
                     match self.rebase_relative(&safe) {
                         Some(rebased) => CowStr::Boxed(rebased.into_boxed_str()),
                         None => safe,
@@ -2619,11 +2623,10 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
         } else {
             alt_text
         };
-        let allow_file_urls = self.context.access == FileAccess::Unrestricted;
         let safe = sanitize_destination(
             CowStr::Borrowed(destination),
-            self.context.remote_media,
-            allow_file_urls,
+            self.context.policy,
+            DestinationKind::Embed,
             link_type,
         );
         let found = match (&self.base, safe.as_ref()) {
@@ -2684,7 +2687,7 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
         };
         // Withheld by `remote_media`, not refused for its scheme: say so, and
         // keep the address as inert data for the embedder to report.
-        let withheld = if !self.context.remote_media && is_remote(destination) {
+        let withheld = if self.context.policy.should_withhold_embed(destination) {
             format!(" data-withheld-src=\"{}\"", escape_html(destination))
         } else {
             String::new()
@@ -2715,14 +2718,11 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
             .unwrap_or(href);
         // A remote picture is a request on the reader's behalf; it need not
         // also tell the server which note asked for it.
-        let lower = src.to_ascii_lowercase();
-        let referrer =
-            if lower.starts_with("http:") || lower.starts_with("https:") || lower.starts_with("//")
-            {
-                " referrerpolicy=\"no-referrer\""
-            } else {
-                ""
-            };
+        let referrer = if ExportSecurityPolicy::is_remote(&src) {
+            " referrerpolicy=\"no-referrer\""
+        } else {
+            ""
+        };
         format!(
             "<img src=\"{src}\"{withheld} alt=\"{}\"{title_attr}{size_attrs} loading=\"lazy\"{referrer} />",
             escape_html(alt_text)
@@ -3312,31 +3312,31 @@ pub fn slugify(text: &str) -> String {
     slug
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DestinationKind {
+    Link,
+    Embed,
+}
+
 fn sanitize_destination<'a>(
     destination: CowStr<'a>,
-    allow_remote: bool,
-    allow_file_urls: bool,
+    policy: ExportSecurityPolicy,
+    kind: DestinationKind,
     link_type: LinkType,
 ) -> CowStr<'a> {
     if link_type == LinkType::Email {
         return destination;
     }
 
-    if url_policy::classify_url(&destination).allowed_in_html(allow_remote, allow_file_urls) {
+    let allowed = match kind {
+        DestinationKind::Link => policy.allows_link(&destination),
+        DestinationKind::Embed => policy.allows_embed(&destination),
+    };
+    if allowed {
         destination
     } else {
         CowStr::Borrowed("#")
     }
-}
-
-/// Whether `destination` is a network address — `http(s):` or a
-/// protocol-relative `//host` — read the way [`sanitize_destination`] reads
-/// it, so the two can never disagree about what `remote_media` withheld.
-fn is_remote(destination: &str) -> bool {
-    matches!(
-        url_policy::classify_url(destination),
-        url_policy::UrlPolicyClass::ExternalHttp | url_policy::UrlPolicyClass::ProtocolRelative
-    )
 }
 
 /// Copies local pictures into the export as `data:` URIs.
@@ -3411,7 +3411,11 @@ fn local_image_path(destination: &str, base: &Path) -> Option<PathBuf> {
         return None;
     }
     let decoded = percent_decode(trimmed)?;
-    if decoded.starts_with("//") || decoded.ends_with('/') || decoded.contains('\0') {
+    if decoded.starts_with("//")
+        || url_policy::has_backslash_network_prefix(&decoded)
+        || decoded.ends_with('/')
+        || decoded.contains('\0')
+    {
         return None;
     }
     let lower = decoded.to_ascii_lowercase();
@@ -3545,42 +3549,13 @@ fn is_copyable_site_asset_ext(ext: &str) -> bool {
     )
 }
 
-/// Builds the Content-Security-Policy header value for an exported HTML page.
-///
-/// Single-file HTML exports always pass `site_search = false` and stay strictly
-/// script-free. When `site_search` is enabled for a vault website, scripts are
-/// restricted to `'self'` (never `'unsafe-inline'` or remote script origins).
-/// `file:` is included in `img-src` and `media-src` only when `allow_file_urls`
-/// is `true` (unrestricted single-file exports).
-pub(crate) fn build_csp(remote_media: bool, site_search: bool, allow_file_urls: bool) -> String {
-    let media_sources = match (allow_file_urls, remote_media) {
-        (true, true) => "'self' data: file: https: http:",
-        (true, false) => "'self' data: file:",
-        (false, true) => "'self' data: https: http:",
-        (false, false) => "'self' data:",
-    };
-    let script_directives = if site_search {
-        " script-src 'self'; connect-src 'self';"
-    } else {
-        ""
-    };
-    format!(
-        "default-src 'none';{script_directives} img-src {media_sources}; media-src {media_sources}; style-src 'unsafe-inline'; font-src data:; object-src 'none'; base-uri 'none'; form-action 'none'"
-    )
-}
-
-pub(crate) fn build_document_prefix(
-    remote_media: bool,
-    site_search: bool,
-    allow_file_urls: bool,
-    theme: ExportTheme,
-) -> String {
+pub(crate) fn build_document_prefix(policy: ExportSecurityPolicy, theme: ExportTheme) -> String {
     let color_scheme = match theme {
         ExportTheme::Auto => "light dark",
         ExportTheme::Light => "light",
         ExportTheme::Dark => "dark",
     };
-    let csp = build_csp(remote_media, site_search, allow_file_urls);
+    let csp = policy.build_csp();
     format!(
         "<!doctype html>\n\
 <html lang=\"en\">\n\
@@ -3914,7 +3889,10 @@ pub(crate) fn render_svg_wrapper_page(title: &str, sanitized_svg_bytes: &[u8]) -
     uri.push_str("data:image/svg+xml;base64,");
     base64_encode_into(sanitized_svg_bytes, &mut uri);
 
-    let prefix = build_document_prefix(false, false, false, ExportTheme::Auto);
+    let prefix = build_document_prefix(
+        ExportSecurityPolicy::new(FileAccess::Vault, false, false),
+        ExportTheme::Auto,
+    );
     let escaped_title = escape_html(title);
     let middle = document_middle();
     let mut out = String::with_capacity(
@@ -3941,10 +3919,21 @@ pub(crate) fn render_svg_wrapper_page(title: &str, sanitized_svg_bytes: &[u8]) -
 #[cfg(test)]
 mod tests {
     use super::{
-        build_csp, render_document_with_options, render_fragment, BoundedHTMLWriter, ExportOptions,
-        FileAccess,
+        render_document_with_options, render_fragment, BoundedHTMLWriter, ExportOptions,
+        ExportSecurityPolicy, FileAccess,
     };
     use std::io::Write;
+
+    /// The CSP for the export a caller describes in flags: `file:` follows
+    /// unrestricted file access, exactly as [`ExportSecurityPolicy`] decides it.
+    fn build_csp(remote_media: bool, site_search: bool, allow_file_urls: bool) -> String {
+        let access = if allow_file_urls {
+            FileAccess::Unrestricted
+        } else {
+            FileAccess::Vault
+        };
+        ExportSecurityPolicy::new(access, remote_media, site_search).build_csp()
+    }
 
     #[test]
     fn bounded_writer_refuses_before_allocating_the_first_excess_byte() {

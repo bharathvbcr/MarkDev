@@ -56,6 +56,25 @@ pub enum SvgError {
     TooManyAttributes,
     TooDeep,
     OutputTooLarge,
+    /// Disallowed element, attribute, entity, comment, PI, or active scheme
+    /// encountered under [`SvgSanitizeProfile::StrictInlineDiagram`].
+    UnsafeContent,
+}
+
+/// Sanitization profile controlling the allowlist and failure semantics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SvgSanitizeProfile {
+    /// Standalone SVG sanitization for `data:image/svg+xml` embedding and FFI:
+    /// emits `<?xml ...?>`, permits gradients/filters/same-document `#id` refs,
+    /// and strips unsafe constructs while reporting `stripped_unsafe`.
+    Standard,
+    /// Strict inline-diagram profile for Mermaid SVG output embedded directly
+    /// into HTML: restricts elements to static geometry and text primitives,
+    /// disallows `href`/`xlink:href`/`src`/`style`/`url(...)`, comments,
+    /// processing instructions, CDATA, DOCTYPE, and active schemes, omits the
+    /// `<?xml ...?>` declaration, and fails closed with [`SvgError::UnsafeContent`]
+    /// if any disallowed construct is encountered.
+    StrictInlineDiagram,
 }
 
 /// Sanitizes `bytes` under the default [`MAX_SVG_BYTES`] ceiling.
@@ -66,6 +85,16 @@ pub fn sanitize_svg(bytes: &[u8]) -> Result<SanitizedSvg, SvgError> {
 /// Sanitizes `bytes`, enforcing `max_bytes.min(MAX_SVG_BYTES)` before any
 /// decoding or XML allocation occurs.
 pub fn sanitize_svg_checked(bytes: &[u8], max_bytes: usize) -> Result<SanitizedSvg, SvgError> {
+    sanitize_svg_with_profile(bytes, max_bytes, SvgSanitizeProfile::Standard)
+}
+
+/// Sanitizes `bytes` under the requested [`SvgSanitizeProfile`], enforcing
+/// `max_bytes.min(MAX_SVG_BYTES)` before any decoding or XML allocation occurs.
+pub fn sanitize_svg_with_profile(
+    bytes: &[u8],
+    max_bytes: usize,
+    profile: SvgSanitizeProfile,
+) -> Result<SanitizedSvg, SvgError> {
     let effective_max = max_bytes.min(MAX_SVG_BYTES);
     if bytes.is_empty() || bytes.len() > effective_max {
         return Err(if bytes.is_empty() {
@@ -80,9 +109,16 @@ pub fn sanitize_svg_checked(bytes: &[u8], max_bytes: usize) -> Result<SanitizedS
         return Err(SvgError::MalformedXml);
     }
 
-    let max_output = effective_max.saturating_mul(2).max(4096);
-    let mut sanitizer = Sanitizer::new(&text, max_output);
-    sanitizer.run()
+    let max_output = match profile {
+        SvgSanitizeProfile::Standard => effective_max.saturating_mul(2).max(4096),
+        SvgSanitizeProfile::StrictInlineDiagram => effective_max,
+    };
+    let mut sanitizer = Sanitizer::new(&text, max_output, profile);
+    let result = sanitizer.run()?;
+    if profile == SvgSanitizeProfile::StrictInlineDiagram && result.stripped_unsafe {
+        return Err(SvgError::UnsafeContent);
+    }
+    Ok(result)
 }
 
 /// Decodes UTF-8 (with optional BOM) or UTF-16LE/BE, rejecting UTF-32 and
@@ -147,6 +183,7 @@ struct Sanitizer<'a> {
     pos: usize,
     out: String,
     max_output: usize,
+    profile: SvgSanitizeProfile,
     elements: usize,
     attributes: usize,
     stack: Vec<OpenElement>,
@@ -155,20 +192,31 @@ struct Sanitizer<'a> {
 }
 
 impl<'a> Sanitizer<'a> {
-    fn new(src: &'a str, max_output: usize) -> Self {
-        let mut out = String::with_capacity(src.len().min(max_output) + XML_DECLARATION.len());
-        out.push_str(XML_DECLARATION);
+    fn new(src: &'a str, max_output: usize, profile: SvgSanitizeProfile) -> Self {
+        let extra = match profile {
+            SvgSanitizeProfile::Standard => XML_DECLARATION.len(),
+            SvgSanitizeProfile::StrictInlineDiagram => 0,
+        };
+        let mut out = String::with_capacity(src.len().min(max_output).saturating_add(extra));
+        if profile == SvgSanitizeProfile::Standard {
+            out.push_str(XML_DECLARATION);
+        }
         Self {
             src,
             pos: 0,
             out,
             max_output,
+            profile,
             elements: 0,
             attributes: 0,
             stack: Vec::new(),
             saw_root: false,
             stripped_unsafe: false,
         }
+    }
+
+    fn is_strict_diagram(&self) -> bool {
+        self.profile == SvgSanitizeProfile::StrictInlineDiagram
     }
 
     fn remaining(&self) -> &'a str {
@@ -299,11 +347,14 @@ impl<'a> Sanitizer<'a> {
             return Err(SvgError::MalformedXml);
         }
         self.pos += end + 3;
+        if self.is_strict_diagram() {
+            self.stripped_unsafe = true;
+        }
         Ok(())
     }
 
     /// Skips `<?target ...?>`. Returns `true` if it was a valid prolog `<?xml ...?>`
-    /// declaration (which does not set `stripped_unsafe`).
+    /// declaration (which does not set `stripped_unsafe` under [`SvgSanitizeProfile::Standard`]).
     fn skip_pi(&mut self, allow_xml_decl: bool) -> Result<bool, SvgError> {
         debug_assert!(self.remaining().starts_with("<?"));
         self.pos += 2;
@@ -318,7 +369,7 @@ impl<'a> Sanitizer<'a> {
         }
         self.pos += end + 2;
 
-        if allow_xml_decl && target == "xml" {
+        if !self.is_strict_diagram() && allow_xml_decl && target == "xml" {
             Ok(true)
         } else {
             self.stripped_unsafe = true;
@@ -370,7 +421,7 @@ impl<'a> Sanitizer<'a> {
         let content = &self.remaining()[..end];
         self.pos += end + 3;
 
-        if contains_css_import(content) {
+        if self.is_strict_diagram() || contains_css_import(content) {
             self.stripped_unsafe = true;
             return Ok(());
         }
@@ -522,8 +573,11 @@ impl<'a> Sanitizer<'a> {
             }
         }
 
-        let canonical_tag = if parent_skipped || foreign_ns {
+        let strict = self.is_strict_diagram();
+        let canonical_tag = if parent_skipped || foreign_ns || (strict && prefix.is_some()) {
             None
+        } else if strict {
+            strict_inline_diagram_element(local_name)
         } else {
             allowlisted_element(local_name)
         };
@@ -557,10 +611,16 @@ impl<'a> Sanitizer<'a> {
             if raw_attr_name == "xmlns" {
                 if is_root && trimmed == SVG_NAMESPACE {
                     has_svg_xmlns = true;
+                } else if strict {
+                    self.stripped_unsafe = true;
                 }
                 continue;
             }
             if raw_attr_name.starts_with("xmlns:") {
+                if strict {
+                    self.stripped_unsafe = true;
+                    continue;
+                }
                 if trimmed == XLINK_NAMESPACE && raw_attr_name == "xmlns:xlink" {
                     // Emitted automatically on root if xlink:href is used, or preserved on root.
                     continue;
@@ -580,18 +640,22 @@ impl<'a> Sanitizer<'a> {
                 continue;
             }
             if attr_local_lower == "base" {
-                if !trimmed.is_empty() {
+                if strict || !trimmed.is_empty() {
                     self.stripped_unsafe = true;
                 }
                 continue;
             }
             if attr_local_lower == "style" {
-                if !trimmed.is_empty() {
+                if strict || !trimmed.is_empty() {
                     self.stripped_unsafe = true;
                 }
                 continue;
             }
             if attr_local_lower == "href" || attr_local_lower == "src" {
+                if strict {
+                    self.stripped_unsafe = true;
+                    continue;
+                }
                 if trimmed.is_empty() {
                     continue;
                 }
@@ -604,6 +668,19 @@ impl<'a> Sanitizer<'a> {
                     emitted_attrs.push(("xlink:href".to_owned(), trimmed.to_owned()));
                 } else if attr_local_lower == "href" {
                     emitted_attrs.push(("href".to_owned(), trimmed.to_owned()));
+                } else {
+                    self.stripped_unsafe = true;
+                }
+                continue;
+            }
+
+            if strict {
+                if !strict_diagram_attr_value_is_safe(&decoded_val) {
+                    self.stripped_unsafe = true;
+                    continue;
+                }
+                if let Some(canonical_attr) = strict_inline_diagram_attribute(&raw_attr_name) {
+                    emitted_attrs.push((canonical_attr.to_owned(), decoded_val));
                 } else {
                     self.stripped_unsafe = true;
                 }
@@ -910,6 +987,110 @@ fn find_ignore_ascii_case(haystack: &str, needle: &str) -> Option<usize> {
 
 fn allows_text_children(tag: &str) -> bool {
     matches!(tag, "text" | "tspan" | "textPath" | "title" | "desc")
+}
+
+/// Static geometry and text primitives permitted under
+/// [`SvgSanitizeProfile::StrictInlineDiagram`].
+fn strict_inline_diagram_element(local: &str) -> Option<&'static str> {
+    match local {
+        "svg" => Some("svg"),
+        "g" => Some("g"),
+        "rect" => Some("rect"),
+        "circle" => Some("circle"),
+        "ellipse" => Some("ellipse"),
+        "line" => Some("line"),
+        "polyline" => Some("polyline"),
+        "polygon" => Some("polygon"),
+        "path" => Some("path"),
+        "text" => Some("text"),
+        "tspan" => Some("tspan"),
+        "title" => Some("title"),
+        "desc" => Some("desc"),
+        _ => None,
+    }
+}
+
+/// Inert attributes permitted under [`SvgSanitizeProfile::StrictInlineDiagram`].
+///
+/// `style`, `href`, `xlink:href`, `src`, `xml:*`, and `on*` are deliberately excluded.
+fn strict_inline_diagram_attribute(raw_name: &str) -> Option<&'static str> {
+    if raw_name.contains(':') {
+        return None;
+    }
+    match raw_name.to_ascii_lowercase().as_str() {
+        "viewbox" => Some("viewBox"),
+        "width" => Some("width"),
+        "height" => Some("height"),
+        "role" => Some("role"),
+        "aria-label" => Some("aria-label"),
+        "class" => Some("class"),
+        "x" => Some("x"),
+        "y" => Some("y"),
+        "x1" => Some("x1"),
+        "y1" => Some("y1"),
+        "x2" => Some("x2"),
+        "y2" => Some("y2"),
+        "cx" => Some("cx"),
+        "cy" => Some("cy"),
+        "r" => Some("r"),
+        "rx" => Some("rx"),
+        "ry" => Some("ry"),
+        "d" => Some("d"),
+        "points" => Some("points"),
+        "fill" => Some("fill"),
+        "fill-opacity" => Some("fill-opacity"),
+        "stroke" => Some("stroke"),
+        "stroke-width" => Some("stroke-width"),
+        "stroke-dasharray" => Some("stroke-dasharray"),
+        "stroke-linecap" => Some("stroke-linecap"),
+        "stroke-linejoin" => Some("stroke-linejoin"),
+        "stroke-opacity" => Some("stroke-opacity"),
+        "opacity" => Some("opacity"),
+        "font-family" => Some("font-family"),
+        "font-size" => Some("font-size"),
+        "font-weight" => Some("font-weight"),
+        "font-style" => Some("font-style"),
+        "text-anchor" => Some("text-anchor"),
+        "dominant-baseline" => Some("dominant-baseline"),
+        "dx" => Some("dx"),
+        "dy" => Some("dy"),
+        "transform" => Some("transform"),
+        _ => None,
+    }
+}
+
+/// Validates an entity-decoded attribute value under
+/// [`SvgSanitizeProfile::StrictInlineDiagram`], rejecting active schemes,
+/// `url(...)` references (including fragment URLs), CSS expressions, and
+/// dangerous punctuation.
+fn strict_diagram_attr_value_is_safe(decoded: &str) -> bool {
+    // A control character has no business in a generated diagram's attribute,
+    // and a browser drops it from a URL before reading the scheme.
+    if decoded.contains(['<', '>', '\\', '@', '`'])
+        || decoded.chars().any(|ch| ch.is_ascii_control())
+    {
+        return false;
+    }
+    let has_forbidden = |s: &str| {
+        s.contains("javascript:")
+            || s.contains("vbscript:")
+            || s.contains("data:")
+            || s.contains("http:")
+            || s.contains("https:")
+            || s.contains("file:")
+            || s.contains("url(")
+            || s.contains("expression(")
+            || s.contains("@import")
+    };
+    let lower = decoded.to_ascii_lowercase();
+    if has_forbidden(&lower) {
+        return false;
+    }
+    let compact: String = lower
+        .chars()
+        .filter(|ch| !ch.is_ascii_control() && !ch.is_ascii_whitespace())
+        .collect();
+    !has_forbidden(&compact)
 }
 
 /// Allowlist of static, non-active SVG elements. Returns canonical SVG case.
@@ -1295,5 +1476,43 @@ mod tests {
             sanitize_svg(b"<html><svg></svg></html>"),
             Err(SvgError::NotSvgRoot)
         );
+    }
+
+    #[test]
+    fn strict_inline_diagram_profile_emits_canonical_inline_svg_and_fails_closed() {
+        let clean = br#"<svg xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Flow" viewBox="0 0 200 100" class="mermaid-svg"><rect x="10" y="10" width="80" height="40" rx="6" class="md-node" /><text x="50" y="34" text-anchor="middle" class="md-label">A &amp; B</text></svg>"#;
+        let sanitized =
+            sanitize_svg_with_profile(clean, 64 * 1024, SvgSanitizeProfile::StrictInlineDiagram)
+                .expect("clean diagram must pass");
+        assert!(!sanitized.stripped_unsafe);
+        let out = std::str::from_utf8(&sanitized.bytes).unwrap();
+        assert!(
+            !out.starts_with("<?xml"),
+            "inline SVG must omit XML declaration: {out}"
+        );
+        assert!(out.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\""));
+        assert!(out.contains(
+            "<rect x=\"10\" y=\"10\" width=\"80\" height=\"40\" rx=\"6\" class=\"md-node\"/>"
+        ));
+        assert!(out.contains(
+            "<text x=\"50\" y=\"34\" text-anchor=\"middle\" class=\"md-label\">A &amp; B</text>"
+        ));
+
+        for hostile in [
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><rect fill="&#117;rl(https://evil.invalid/p.png)" x="0" y="0" width="10" height="10"/></svg>"#.as_slice(),
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><rect fill="url(#local)" x="0" y="0" width="10" height="10"/></svg>"#.as_slice(),
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><text x="0" y="10">&unknown;hi</text></svg>"#.as_slice(),
+            br##"<svg xmlns="http://www.w3.org/2000/svg"><use href="#local"/></svg>"##.as_slice(),
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><rect style="fill:red" x="0" y="0" width="10" height="10"/></svg>"#.as_slice(),
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><!-- comment --></svg>"#.as_slice(),
+            br#"<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"></svg>"#.as_slice(),
+        ] {
+            assert_eq!(
+                sanitize_svg_with_profile(hostile, 64 * 1024, SvgSanitizeProfile::StrictInlineDiagram),
+                Err(SvgError::UnsafeContent),
+                "must fail closed for: {}",
+                String::from_utf8_lossy(hostile)
+            );
+        }
     }
 }
