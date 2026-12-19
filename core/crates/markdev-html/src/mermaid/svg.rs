@@ -441,23 +441,48 @@ impl SvgBuilder {
     }
 }
 
+use crate::palette::{Rgba, ThemePalette};
+
 struct StandalonePalette {
-    canvas: &'static str,
-    node_bg: &'static str,
-    node_stroke: &'static str,
-    accent_stroke: &'static str,
-    muted_stroke: &'static str,
-    border: &'static str,
-    subtle: &'static str,
-    text: &'static str,
-    muted: &'static str,
-    edge: &'static str,
-    edge_accent: &'static str,
-    note_bg: &'static str,
-    gantt_bg: &'static str,
-    gantt_done: &'static str,
-    gantt_active: &'static str,
-    gantt_crit: &'static str,
+    canvas: Rgba,
+    node_bg: Rgba,
+    node_stroke: Rgba,
+    accent_stroke: Rgba,
+    muted_stroke: Rgba,
+    border: Rgba,
+    subtle: Rgba,
+    text: Rgba,
+    muted: Rgba,
+    edge: Rgba,
+    edge_accent: Rgba,
+    note_bg: Rgba,
+    gantt_bg: Rgba,
+    gantt_done: Rgba,
+    gantt_active: Rgba,
+    gantt_crit: Rgba,
+}
+
+impl StandalonePalette {
+    const fn from_theme(theme: &ThemePalette) -> Self {
+        Self {
+            canvas: theme.md_canvas,
+            node_bg: theme.md_node_bg,
+            node_stroke: theme.md_node_stroke,
+            accent_stroke: theme.md_accent_stroke,
+            muted_stroke: theme.md_muted_stroke,
+            border: theme.border,
+            subtle: theme.subtle,
+            text: theme.text,
+            muted: theme.muted,
+            edge: theme.md_edge,
+            edge_accent: theme.md_edge_accent,
+            note_bg: theme.md_note_bg,
+            gantt_bg: theme.md_gantt_bg,
+            gantt_done: theme.md_gantt_done,
+            gantt_active: theme.md_gantt_active,
+            gantt_crit: theme.md_gantt_crit,
+        }
+    }
 }
 
 /// Injects inert, allowlisted SVG presentation attributes (`fill`, `stroke`,
@@ -466,45 +491,11 @@ struct StandalonePalette {
 /// light or dark diagrams without requiring an external CSS stylesheet or
 /// disallowed `<style>` tags.
 pub fn apply_standalone_theme(svg: &str, dark: bool) -> String {
-    let p = if dark {
-        StandalonePalette {
-            canvas: "#18181b",
-            node_bg: "#27272a",
-            node_stroke: "#38bdf8",
-            accent_stroke: "#34d399",
-            muted_stroke: "#52525b",
-            border: "#3f3f46",
-            subtle: "#202024",
-            text: "#f4f4f5",
-            muted: "#a1a1aa",
-            edge: "#38bdf8",
-            edge_accent: "#34d399",
-            note_bg: "#2e2a1f",
-            gantt_bg: "#202024",
-            gantt_done: "#34d399",
-            gantt_active: "#38bdf8",
-            gantt_crit: "#f87171",
-        }
+    let p = StandalonePalette::from_theme(if dark {
+        &ThemePalette::DARK
     } else {
-        StandalonePalette {
-            canvas: "#fafbfc",
-            node_bg: "#ffffff",
-            node_stroke: "#0969da",
-            accent_stroke: "#0a8f8c",
-            muted_stroke: "#8c959f",
-            border: "#d0d7de",
-            subtle: "#f3f4f6",
-            text: "#1f2328",
-            muted: "#59636e",
-            edge: "#0969da",
-            edge_accent: "#1a7f37",
-            note_bg: "#fff8c5",
-            gantt_bg: "#f6f8fa",
-            gantt_done: "#1a7f37",
-            gantt_active: "#0969da",
-            gantt_crit: "#cf222e",
-        }
-    };
+        &ThemePalette::LIGHT
+    });
 
     let sans = "-apple-system, Helvetica, Arial, sans-serif";
     let mono = "Menlo, Consolas, monospace";
@@ -805,6 +796,28 @@ mod tests {
                 "themed SVG (dark={dark}) must pass sanitizer: {themed}"
             );
             assert!(themed.contains("fill=\"#"));
+        }
+    }
+
+    #[test]
+    fn standalone_palette_matches_typed_theme_palettes() {
+        let mut svg = SvgBuilder::new(200.0, 100.0, "PaletteSync");
+        svg.rect(10.0, 10.0, 80.0, 40.0, 5.0, "md-node md-node-muted");
+        svg.line(10.0, 30.0, 90.0, 30.0, "md-node-divider");
+        svg.text(50.0, 30.0, "Node", "middle", "md-label");
+        let raw = svg.finish();
+
+        for (dark, theme) in [(false, &ThemePalette::LIGHT), (true, &ThemePalette::DARK)] {
+            let themed = apply_standalone_theme(&raw, dark);
+            assert!(themed.contains(&format!(r#"fill="{}""#, theme.md_canvas)));
+            assert!(themed.contains(&format!(r#"fill="{}""#, theme.md_node_bg)));
+            assert!(themed.contains(&format!(r#"stroke="{}""#, theme.md_muted_stroke)));
+            assert!(themed.contains(&format!(r#"stroke="{}""#, theme.border)));
+            assert!(themed.contains(&format!(r#"fill="{}""#, theme.text)));
+            assert!(
+                !themed.contains("<style"),
+                "standalone SVG must not emit <style> tags for macOS NSImage compatibility"
+            );
         }
     }
 }

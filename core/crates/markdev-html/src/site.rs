@@ -17,10 +17,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    build_document_prefix, build_theme_and_print_css, encode_path_component, escape_html_text,
-    render_site_body, render_svg_wrapper_page, svg, svg_wrapper_output_path, DialectPolicy,
-    ExportOptions, ExportTheme, FileAccess, LinkBase, SiteLayout, SyntaxExtensions,
-    DOCUMENT_MIDDLE, MAX_SOURCE_BYTES,
+    build_document_prefix, build_theme_and_print_css, document_middle, encode_path_component,
+    escape_html_text, render_site_body, render_svg_wrapper_page, svg, svg_wrapper_output_path,
+    DialectPolicy, ExportOptions, ExportTheme, FileAccess, LinkBase, SiteLayout, SyntaxExtensions,
+    MAX_SOURCE_BYTES,
 };
 
 /// Most notes one site export renders.
@@ -803,7 +803,7 @@ fn assemble_site_page(
     let mut out = String::with_capacity(body_html.len() + 8192);
     out.push_str(&prefix);
     out.push_str(&full_title);
-    out.push_str(DOCUMENT_MIDDLE);
+    out.push_str(document_middle());
     out.push_str("<style>\n");
     out.push_str(SITE_CHROME_CSS);
     if !extra_css.is_empty() {
@@ -1427,7 +1427,8 @@ const SITE_CHROME_CSS: &str = r#"body.markdev-site { max-width: none; margin: 0;
 .site-nav { width: 250px; flex: none; padding: 1rem .85rem; border-right: 1px solid var(--border); background: var(--subtle); overflow-y: auto; font-size: .9rem; }
 .site-nav-link { display: block; padding: .28rem .55rem; border-radius: 6px; color: var(--text); text-decoration: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .site-nav-link:hover { background: color-mix(in srgb, var(--link) 10%, transparent); text-decoration: none; }
-.site-nav-link.active { color: var(--link); font-weight: 650; background: color-mix(in srgb, var(--link) 12%, transparent); }
+.site-nav-link:focus-visible { outline: 2px solid var(--link); outline-offset: -2px; }
+.site-nav-link.active { color: var(--link); font-weight: 650; background: color-mix(in srgb, var(--link) 12%, transparent); border-inline-start: 2px solid var(--link); }
 .site-nav-folder { margin-top: .35rem; }
 .site-nav-folder > summary { cursor: pointer; padding: .25rem .4rem; font-weight: 600; color: var(--muted); font-size: .82rem; letter-spacing: .01em; user-select: none; }
 .site-nav-children { padding-left: .75rem; border-left: 1px solid var(--border); margin-left: .5rem; }
