@@ -121,6 +121,16 @@ public enum CommandAction: Sendable, Equatable {
     case setMode(EditorMode)
     /// Apply a Markdown formatting transformation to the focused editor.
     case format(MarkdownFormatAction)
+    /// Toggles the task checkbox on the caret's line.
+    case toggleTask
+    /// Folds or unfolds the foldable callout at the caret.
+    case toggleCalloutFold
+    /// Copies the code block containing the caret to the pasteboard.
+    case copyCodeBlock
+    /// Opens the rendered block at the caret in the zoom viewer.
+    case zoomRenderedBlock
+    /// Toggles a failed rendered block at the caret between its banner and source.
+    case toggleFailedBlockSource
     /// Open the inline writing panel on the selection.
     case writingTools
     /// Proofread the whole document and underline what it finds.
@@ -274,8 +284,10 @@ public struct CommandAvailability: Equatable, Sendable {
             return hasEditorSurface
         case .printDocument:
             return hasDocument && hasEditorSurface
-        case .format:
+        case .format, .toggleTask:
             return hasDocument && hasEditorSurface && isEditorEditable
+        case .toggleCalloutFold, .copyCodeBlock, .zoomRenderedBlock, .toggleFailedBlockSource:
+            return hasDocument && hasEditorSurface
         }
     }
 }

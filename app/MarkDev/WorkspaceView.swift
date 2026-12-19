@@ -3617,6 +3617,31 @@ struct WorkspaceView: View {
                 title: "Actual Size", symbol: "1.magnifyingglass",
                 kind: .action(.resetZoom), shortcut: "⌘0"),
             Command(
+                title: "Toggle Task",
+                subtitle: "Check or uncheck the task item on the current line",
+                symbol: "checkmark.square",
+                kind: .action(.toggleTask), shortcut: "⌃⌘T"),
+            Command(
+                title: "Toggle Callout Fold",
+                subtitle: "Collapse or expand the foldable callout at the caret",
+                symbol: "chevron.down.square",
+                kind: .action(.toggleCalloutFold), shortcut: "⌃⌘F"),
+            Command(
+                title: "Copy Code Block",
+                subtitle: "Copy the active code block to the clipboard",
+                symbol: "doc.on.doc",
+                kind: .action(.copyCodeBlock), shortcut: "⌃⌘C"),
+            Command(
+                title: "Zoom Rendered Block",
+                subtitle: "Open the diagram, formula, or image at the caret in the zoom viewer",
+                symbol: "arrow.up.left.and.arrow.down.right",
+                kind: .action(.zoomRenderedBlock), shortcut: "⌃⌘Z"),
+            Command(
+                title: "Toggle Failed Block Source",
+                subtitle: "Switch a failed diagram or formula between its banner and source",
+                symbol: "chevron.left.forwardslash.chevron.right",
+                kind: .action(.toggleFailedBlockSource), shortcut: "⌃⌘S"),
+            Command(
                 title: "Export and Publish…",
                 subtitle: "Configure and preview PDF, HTML, or Vault Website exports",
                 symbol: "square.and.arrow.up.on.square",
@@ -3786,8 +3811,12 @@ struct WorkspaceView: View {
             // and the palette's own field holds the keyboard while it is
             // chosen. Hand the keyboard back first: the editor only formats
             // while it is the first responder.
-            if case .format = action {
+            switch action {
+            case .format, .toggleTask, .toggleCalloutFold, .copyCodeBlock,
+                .zoomRenderedBlock, .toggleFailedBlockSource:
                 moveKeyboard(to: workspace.focusedPane)
+            default:
+                break
             }
             run(action)
         }
@@ -3850,6 +3879,16 @@ struct WorkspaceView: View {
         case .setMode(let editorMode): setMode(editorMode, for: workspace.focusedPane)
         case .format(let formatAction):
             editorSurfaces.surface(in: workspace.focusedPane)?.applyFormat(formatAction)
+        case .toggleTask:
+            _ = editorSurfaces.surface(in: workspace.focusedPane)?.toggleTaskAtCaret()
+        case .toggleCalloutFold:
+            _ = editorSurfaces.surface(in: workspace.focusedPane)?.toggleCalloutFoldAtCaret()
+        case .copyCodeBlock:
+            _ = editorSurfaces.surface(in: workspace.focusedPane)?.copyActiveCodeBlock()
+        case .zoomRenderedBlock:
+            _ = editorSurfaces.surface(in: workspace.focusedPane)?.zoomActiveRenderedBlock()
+        case .toggleFailedBlockSource:
+            _ = editorSurfaces.surface(in: workspace.focusedPane)?.toggleFailedBlockSourceAtCaret()
         case .writingTools: writingTools.inline.open()
         case .proofreadDocument: runProofreading()
         case .clearProofreading: writingTools.document.clearIssues()

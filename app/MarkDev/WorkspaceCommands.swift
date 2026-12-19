@@ -243,6 +243,21 @@ struct WorkspaceCommands: Commands {
                 "Focus Previous Pane", action: .focusPreviousPane, key: .leftArrow,
                 modifiers: [.option, .command])
             Divider()
+            actionButton(
+                "Toggle Task", action: .toggleTask, key: "t", modifiers: [.control, .command])
+            actionButton(
+                "Toggle Callout Fold", action: .toggleCalloutFold, key: "f",
+                modifiers: [.control, .command])
+            actionButton(
+                "Copy Code Block", action: .copyCodeBlock, key: "c",
+                modifiers: [.control, .command])
+            actionButton(
+                "Zoom Rendered Block", action: .zoomRenderedBlock, key: "z",
+                modifiers: [.control, .command])
+            actionButton(
+                "Toggle Failed Block Source", action: .toggleFailedBlockSource, key: "s",
+                modifiers: [.control, .command])
+            Divider()
             // ⌘1–9 made visible. These replace the hidden shortcut buttons
             // that used to live in each pane: same keys, now something a
             // reader can find, and greyed rather than absent past the last

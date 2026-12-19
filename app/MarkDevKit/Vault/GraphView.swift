@@ -24,6 +24,7 @@ public struct GraphView: View {
 
     @State private var hovered: String?
     @State private var selected: String?
+    @FocusState private var isCanvasFocused: Bool
     @Environment(\.colorScheme) private var colorScheme
 
     public init(
@@ -52,6 +53,7 @@ public struct GraphView: View {
                 }
             }
             .onTapGesture { point in
+                isCanvasFocused = true
                 // A click on empty canvas clears the selection rather than
                 // opening whichever note is least far away.
                 guard let node = graph.node(nearest: point, in: size) else {
@@ -60,6 +62,44 @@ public struct GraphView: View {
                 }
                 selected = node.path
                 onOpen(node.path)
+            }
+            .focusable()
+            .focused($isCanvasFocused)
+            .focusEffectDisabled()
+            .onChange(of: isCanvasFocused) { _, focused in
+                if focused, selected == nil {
+                    selected = GraphKeyboardNavigation.initialSelection(
+                        in: graph, current: current)
+                }
+            }
+            .onKeyPress(keys: [.rightArrow, .downArrow]) { _ in
+                guard !graph.isEmpty else { return .ignored }
+                selected = GraphKeyboardNavigation.next(after: selected, in: graph)
+                return .handled
+            }
+            .onKeyPress(keys: [.leftArrow, .upArrow]) { _ in
+                guard !graph.isEmpty else { return .ignored }
+                selected = GraphKeyboardNavigation.previous(before: selected, in: graph)
+                return .handled
+            }
+            .onKeyPress(keys: [.return, .space]) { _ in
+                guard let target = GraphKeyboardNavigation.activationTarget(
+                    selected: selected, current: current, in: graph)
+                else { return .ignored }
+                selected = target
+                onOpen(target)
+                return .handled
+            }
+            .onKeyPress(.escape) {
+                guard selected != nil else { return .ignored }
+                selected = nil
+                return .handled
+            }
+            .overlay {
+                if isCanvasFocused {
+                    RoundedRectangle(cornerRadius: 6)
+                        .strokeBorder(Color.accentColor.opacity(0.7), lineWidth: 2)
+                }
             }
             .accessibilityLabel(accessibilitySummary)
             // The nodes themselves, spoken and activatable. A picture with a
@@ -133,6 +173,14 @@ public struct GraphView: View {
             context.fill(circle, with: .color(nodeColor(node, dimmed: dim)))
             if isHighlighted {
                 context.stroke(circle, with: .color(.primary), lineWidth: 2)
+            }
+            if isCanvasFocused, node.path == (selected ?? current) {
+                let focusRadius = radius + 4
+                let focusRing = Path(
+                    ellipseIn: CGRect(
+                        x: point.x - focusRadius, y: point.y - focusRadius,
+                        width: focusRadius * 2, height: focusRadius * 2))
+                context.stroke(focusRing, with: .color(.accentColor), lineWidth: 2.5)
             }
 
             // Labels only where they can be read. Drawing every name in a
@@ -226,6 +274,56 @@ public struct GraphView: View {
         return "\(notes) of \(graph.totalNotes), \(links)"
     }
 
+}
+
+/// Pure keyboard navigation state transitions for ``GraphView``.
+///
+/// Factored out from SwiftUI key-event closures so cycling, wrap-around,
+/// activation, and clearing can be verified directly in unit tests.
+public enum GraphKeyboardNavigation {
+    /// Picks the node to highlight when the graph canvas first receives focus.
+    public static func initialSelection(in graph: VaultGraph, current: String?) -> String? {
+        if let current, graph.nodes.contains(where: { $0.path == current }) {
+            return current
+        }
+        return graph.nodes.first?.path
+    }
+
+    /// Moves selection to the next node in document order, wrapping to the first.
+    public static func next(after selected: String?, in graph: VaultGraph) -> String? {
+        guard !graph.nodes.isEmpty else { return nil }
+        guard let selected,
+            let index = graph.nodes.firstIndex(where: { $0.path == selected })
+        else {
+            return graph.nodes.first?.path
+        }
+        return graph.nodes[(index + 1) % graph.nodes.count].path
+    }
+
+    /// Moves selection to the previous node in document order, wrapping to the last.
+    public static func previous(before selected: String?, in graph: VaultGraph) -> String? {
+        guard !graph.nodes.isEmpty else { return nil }
+        guard let selected,
+            let index = graph.nodes.firstIndex(where: { $0.path == selected })
+        else {
+            return graph.nodes.last?.path
+        }
+        let previousIndex = (index - 1 + graph.nodes.count) % graph.nodes.count
+        return graph.nodes[previousIndex].path
+    }
+
+    /// The node path Return or Space should open.
+    public static func activationTarget(
+        selected: String?, current: String?, in graph: VaultGraph
+    ) -> String? {
+        if let selected, graph.nodes.contains(where: { $0.path == selected }) {
+            return selected
+        }
+        if let current, graph.nodes.contains(where: { $0.path == current }) {
+            return current
+        }
+        return nil
+    }
 }
 
 /// The canvas's synthetic accessibility children.
