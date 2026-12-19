@@ -191,8 +191,18 @@ pub fn render_mermaid_standalone_svg(
     source: &str,
     dark: bool,
 ) -> Result<(DiagramKind, String), MermaidError> {
+    render_mermaid_standalone_svg_with_contrast(source, dark, false)
+}
+
+/// Variant of [`render_mermaid_standalone_svg`] that selects a high-contrast
+/// standalone palette when `high_contrast` is `true`.
+pub fn render_mermaid_standalone_svg_with_contrast(
+    source: &str,
+    dark: bool,
+    high_contrast: bool,
+) -> Result<(DiagramKind, String), MermaidError> {
     let (kind, svg) = render_mermaid_svg(source)?;
-    let themed = svg::apply_standalone_theme(&svg, dark);
+    let themed = svg::apply_standalone_theme_with_contrast(&svg, dark, high_contrast);
     let sanitized = sanitizer::sanitize_svg(&themed, MAX_SVG_BYTES)
         .ok_or(MermaidError::SanitizationRejected)?;
     Ok((kind, sanitized))
@@ -448,5 +458,25 @@ mod tests {
                 "{bad}: {html}"
             );
         }
+    }
+
+    #[test]
+    fn standalone_svg_high_contrast_uses_distinct_palettes() {
+        let src = "flowchart LR\n  A[Start] --> B[End]";
+        let (_, light_std) = render_mermaid_standalone_svg_with_contrast(src, false, false)
+            .expect("standard light SVG");
+        let (_, light_hc) = render_mermaid_standalone_svg_with_contrast(src, false, true)
+            .expect("high-contrast light SVG");
+        let (_, dark_std) = render_mermaid_standalone_svg_with_contrast(src, true, false)
+            .expect("standard dark SVG");
+        let (_, dark_hc) = render_mermaid_standalone_svg_with_contrast(src, true, true)
+            .expect("high-contrast dark SVG");
+
+        assert_ne!(light_std, light_hc);
+        assert_ne!(dark_std, dark_hc);
+        assert!(light_hc.contains("fill=\"#ffffff\""));
+        assert!(light_hc.contains("#000000"));
+        assert!(dark_hc.contains("fill=\"#000000\""));
+        assert!(dark_hc.contains("#ffffff"));
     }
 }

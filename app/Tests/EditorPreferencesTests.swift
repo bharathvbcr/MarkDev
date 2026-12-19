@@ -59,10 +59,30 @@ final class EditorPreferencesTests: XCTestCase {
         let original = application.appearance
         defer { application.appearance = original }
 
-        EditorPreferences.Appearance.dark.apply(to: application)
+        EditorPreferences.Appearance.dark.apply(to: application, highContrast: false)
         XCTAssertEqual(application.appearance?.name, .darkAqua)
 
-        EditorPreferences.Appearance.system.apply(to: application)
+        EditorPreferences.Appearance.system.apply(to: application, highContrast: false)
         XCTAssertNil(application.appearance)
+    }
+
+    func testAppearancePreservesHighContrastVariantsWhenIncreaseContrastIsActive() {
+        XCTAssertNil(EditorPreferences.Appearance.system.nsAppearanceName(highContrast: true))
+        XCTAssertEqual(
+            EditorPreferences.Appearance.light.nsAppearanceName(highContrast: true),
+            .accessibilityHighContrastAqua)
+        XCTAssertEqual(
+            EditorPreferences.Appearance.dark.nsAppearanceName(highContrast: true),
+            .accessibilityHighContrastDarkAqua)
+
+        let application = NSApplication.shared
+        let original = application.appearance
+        defer { application.appearance = original }
+
+        EditorPreferences.Appearance.light.apply(to: application, highContrast: true)
+        XCTAssertEqual(application.appearance?.name, .accessibilityHighContrastAqua)
+
+        EditorPreferences.Appearance.dark.apply(to: application, highContrast: true)
+        XCTAssertEqual(application.appearance?.name, .accessibilityHighContrastDarkAqua)
     }
 }

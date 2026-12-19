@@ -491,11 +491,59 @@ impl StandalonePalette {
 /// light or dark diagrams without requiring an external CSS stylesheet or
 /// disallowed `<style>` tags.
 pub fn apply_standalone_theme(svg: &str, dark: bool) -> String {
-    let p = StandalonePalette::from_theme(if dark {
-        &ThemePalette::DARK
-    } else {
-        &ThemePalette::LIGHT
-    });
+    apply_standalone_theme_with_contrast(svg, dark, false)
+}
+
+/// Standalone palettes for high-contrast appearances. The standard palettes
+/// derive from [`ThemePalette`]; these push text and canvas to pure black and
+/// white, which the shared high-contrast export palettes stop just short of.
+const STANDALONE_HIGH_CONTRAST_DARK: StandalonePalette = StandalonePalette {
+    canvas: Rgba::rgb(0x00, 0x00, 0x00),
+    node_bg: Rgba::rgb(0x12, 0x12, 0x16),
+    node_stroke: Rgba::rgb(0x70, 0xd6, 0xff),
+    accent_stroke: Rgba::rgb(0x6e, 0xe7, 0xb7),
+    muted_stroke: Rgba::rgb(0xa1, 0xa1, 0xaa),
+    border: Rgba::rgb(0xd4, 0xd4, 0xd8),
+    subtle: Rgba::rgb(0x18, 0x18, 0x1c),
+    text: Rgba::rgb(0xff, 0xff, 0xff),
+    muted: Rgba::rgb(0xe4, 0xe4, 0xe7),
+    edge: Rgba::rgb(0x70, 0xd6, 0xff),
+    edge_accent: Rgba::rgb(0x6e, 0xe7, 0xb7),
+    note_bg: Rgba::rgb(0x2e, 0x28, 0x00),
+    gantt_bg: Rgba::rgb(0x12, 0x12, 0x16),
+    gantt_done: Rgba::rgb(0x6e, 0xe7, 0xb7),
+    gantt_active: Rgba::rgb(0x70, 0xd6, 0xff),
+    gantt_crit: Rgba::rgb(0xff, 0x8a, 0x8a),
+};
+
+const STANDALONE_HIGH_CONTRAST_LIGHT: StandalonePalette = StandalonePalette {
+    canvas: Rgba::rgb(0xff, 0xff, 0xff),
+    node_bg: Rgba::rgb(0xff, 0xff, 0xff),
+    node_stroke: Rgba::rgb(0x00, 0x40, 0xa8),
+    accent_stroke: Rgba::rgb(0x00, 0x5a, 0x32),
+    muted_stroke: Rgba::rgb(0x40, 0x40, 0x40),
+    border: Rgba::rgb(0x26, 0x26, 0x26),
+    subtle: Rgba::rgb(0xf2, 0xf4, 0xf7),
+    text: Rgba::rgb(0x00, 0x00, 0x00),
+    muted: Rgba::rgb(0x26, 0x26, 0x26),
+    edge: Rgba::rgb(0x00, 0x40, 0xa8),
+    edge_accent: Rgba::rgb(0x00, 0x5a, 0x32),
+    note_bg: Rgba::rgb(0xff, 0xf3, 0xb0),
+    gantt_bg: Rgba::rgb(0xff, 0xff, 0xff),
+    gantt_done: Rgba::rgb(0x00, 0x5a, 0x32),
+    gantt_active: Rgba::rgb(0x00, 0x40, 0xa8),
+    gantt_crit: Rgba::rgb(0xa8, 0x00, 0x00),
+};
+
+/// Variant of [`apply_standalone_theme`] that also selects high-contrast
+/// light or dark palettes when `high_contrast` is `true`.
+pub fn apply_standalone_theme_with_contrast(svg: &str, dark: bool, high_contrast: bool) -> String {
+    let p = match (dark, high_contrast) {
+        (true, true) => STANDALONE_HIGH_CONTRAST_DARK,
+        (false, true) => STANDALONE_HIGH_CONTRAST_LIGHT,
+        (true, false) => StandalonePalette::from_theme(&ThemePalette::DARK),
+        (false, false) => StandalonePalette::from_theme(&ThemePalette::LIGHT),
+    };
 
     let sans = "-apple-system, Helvetica, Arial, sans-serif";
     let mono = "Menlo, Consolas, monospace";

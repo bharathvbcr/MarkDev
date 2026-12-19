@@ -252,6 +252,42 @@ fn ffi_mermaid_render_handles_gantt_dark_light_unsupported_and_errors_safely() {
         assert!(!err_ptr.is_null());
         assert!(err_len > 0);
         md_mermaid_free(handle);
+
+        // High-contrast FFI entry point produces distinct sanitized SVGs for light and dark.
+        let flow = b"flowchart LR\n  A[Start] --> B[End]";
+        for dark in [false, true] {
+            let std_handle = markdev::ffi::md_mermaid_render_with_contrast(
+                flow.as_ptr(),
+                flow.len(),
+                dark,
+                false,
+            );
+            let hc_handle = markdev::ffi::md_mermaid_render_with_contrast(
+                flow.as_ptr(),
+                flow.len(),
+                dark,
+                true,
+            );
+            assert!(!std_handle.is_null());
+            assert!(!hc_handle.is_null());
+
+            let mut std_len = 0usize;
+            let std_ptr = md_mermaid_svg_bytes(std_handle, &mut std_len);
+            let mut hc_len = 0usize;
+            let hc_ptr = md_mermaid_svg_bytes(hc_handle, &mut hc_len);
+            assert!(!std_ptr.is_null() && std_len > 0);
+            assert!(!hc_ptr.is_null() && hc_len > 0);
+
+            let std_svg =
+                std::str::from_utf8(std::slice::from_raw_parts(std_ptr, std_len)).unwrap();
+            let hc_svg = std::str::from_utf8(std::slice::from_raw_parts(hc_ptr, hc_len)).unwrap();
+            assert_ne!(std_svg, hc_svg);
+            assert!(hc_svg.starts_with("<svg "));
+            assert!(hc_svg.ends_with("</svg>"));
+
+            md_mermaid_free(std_handle);
+            md_mermaid_free(hc_handle);
+        }
     }
 }
 

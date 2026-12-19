@@ -46,16 +46,25 @@ public enum EditorPreferences {
         public var id: String { rawValue }
 
         public var nsAppearanceName: NSAppearance.Name? {
+            nsAppearanceName(
+                highContrast: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast)
+        }
+
+        public func nsAppearanceName(highContrast: Bool) -> NSAppearance.Name? {
             switch self {
             case .system: nil
-            case .light: .aqua
-            case .dark: .darkAqua
+            case .light: highContrast ? .accessibilityHighContrastAqua : .aqua
+            case .dark: highContrast ? .accessibilityHighContrastDarkAqua : .darkAqua
             }
         }
 
         @MainActor
-        public func apply(to application: NSApplication = .shared) {
-            application.appearance = nsAppearanceName.flatMap(NSAppearance.init(named:))
+        public func apply(
+            to application: NSApplication = .shared,
+            highContrast: Bool = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        ) {
+            application.appearance = nsAppearanceName(highContrast: highContrast)
+                .flatMap(NSAppearance.init(named:))
         }
     }
 

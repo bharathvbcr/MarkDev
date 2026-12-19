@@ -97,7 +97,8 @@ struct HTMLFlowLayout: @unchecked Sendable {
         columnWidth: CGFloat,
         directory: URL?,
         theme: EditorTheme,
-        ink: NSColor
+        ink: NSColor,
+        appearance: NSAppearance? = nil
     ) -> HTMLFlowLayout {
         let column = max(columnWidth, 1)
         let bodyFont = flow.headingLevel.map { theme.headingFont(level: $0) } ?? theme.bodyFont
@@ -112,14 +113,22 @@ struct HTMLFlowLayout: @unchecked Sendable {
         let monoFont = theme.monoFont
         let badgeFont = CTFontCreateUIFontForLanguage(.smallSystem, 11, nil)
             ?? CTFontCreateWithName("Helvetica" as CFString, 11, nil)
-        let inkColor = ink.cgColor
-        let linkColor = theme.linkColor.cgColor
-        let badgeFill = theme.secondaryColor.withAlphaComponent(0.14).cgColor
-        let badgeInk = theme.secondaryColor.cgColor
+        let effective = appearance ?? NSAppearance.currentDrawing()
+        var inkColor = ink.cgColor
+        var linkColor = theme.linkColor.cgColor
+        var badgeFill = theme.secondaryColor.withAlphaComponent(0.14).cgColor
+        var badgeInk = theme.secondaryColor.cgColor
+        effective.performAsCurrentDrawingAppearance {
+            inkColor = ink.cgColor
+            linkColor = theme.linkColor.cgColor
+            badgeFill = theme.secondaryColor.withAlphaComponent(0.14).cgColor
+            badgeInk = theme.secondaryColor.cgColor
+        }
 
         if let rows = flow.rows {
             return layoutTable(
-                rows, column: column, directory: directory, theme: theme, ink: ink)
+                rows, column: column, directory: directory, theme: theme, ink: ink,
+                appearance: appearance)
         }
 
         var pieces: [Piece] = []
@@ -192,7 +201,8 @@ struct HTMLFlowLayout: @unchecked Sendable {
         column: CGFloat,
         directory: URL?,
         theme: EditorTheme,
-        ink: NSColor
+        ink: NSColor,
+        appearance: NSAppearance? = nil
     ) -> HTMLFlowLayout {
         let columns = columnCount(of: rows)
         guard columns > 0 else {
@@ -229,7 +239,7 @@ struct HTMLFlowLayout: @unchecked Sendable {
                     + gap * CGFloat(max(span - 1, 0))
                 let layout = make(
                     flow: cell, columnWidth: max(spanned, 1), directory: directory,
-                    theme: theme, ink: ink)
+                    theme: theme, ink: ink, appearance: appearance)
                 placed.append(
                     PlacedCell(
                         layout: layout, x: x, width: max(spanned, 1),
