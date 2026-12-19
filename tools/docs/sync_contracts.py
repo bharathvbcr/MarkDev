@@ -81,6 +81,23 @@ def render_markdown_support_table(mermaid_ledger: dict) -> str:
     return "\n".join(lines)
 
 
+def render_website_mermaid_feature(mermaid_ledger: dict) -> str:
+    diagrams = mermaid_ledger["diagrams"]
+    html_labels = [d["label"] for d in diagrams if d["html_export"] == "supported"]
+    native_only_labels = [
+        d["label"]
+        for d in diagrams
+        if d["native_editor"] == "supported" and d["html_export"] != "supported"
+    ]
+    base = (
+        f"Math, Mermaid diagrams ({_oxford_join(html_labels)}), tables, and local images "
+        "render natively and export as zero-JavaScript inline SVG"
+    )
+    if native_only_labels:
+        return f"<p>{base}; {_oxford_join(native_only_labels)} render in native preview only.</p>"
+    return f"<p>{base}.</p>"
+
+
 def render_performance_budgets_table(baseline: dict) -> str:
     lines = [
         "| Subsystem | Measurement Target | Enforced Gate | Enforced In | Historical Local Sample |",
@@ -154,6 +171,10 @@ def sync_all(check: bool = False) -> int:
         (
             REPO_ROOT / "README.md",
             [("readme-performance-table", render_readme_performance_table(baseline))],
+        ),
+        (
+            REPO_ROOT / "website/index.html",
+            [("website-mermaid-feature", render_website_mermaid_feature(mermaid_ledger))],
         ),
     ]
 

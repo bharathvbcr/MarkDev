@@ -1293,11 +1293,13 @@ public final class RichContentRenderer {
     /// a fallback for diagram types outside the six canonical Rust kinds (such
     /// as `xychart-beta`).
     ///
-    /// A Rust *failure* also falls back. The Rust frontend refuses sources the
-    /// older engine draws — any `click` line, an `%%{init}%%` naming an icon
-    /// or URL — and a note that rendered before must not become an error
-    /// banner. Rust's reason is shown only when `BeautifulMermaid` fails too,
-    /// because it is the more specific of the two.
+    /// A Rust *failure* also falls back. The Rust frontend strips `click`
+    /// lines and `%%{init}%%` directives directly so those diagrams render
+    /// through the shared Rust engine; `BeautifulMermaid` remains as a
+    /// fallback for unsupported diagram types (such as `xychart-beta`) and
+    /// genuine parse failures. Rust's reason is shown only when
+    /// `BeautifulMermaid` fails too, because it is the more specific of the
+    /// two.
     fileprivate nonisolated static func produceDiagram(
         _ source: String,
         maxWidth: CGFloat,

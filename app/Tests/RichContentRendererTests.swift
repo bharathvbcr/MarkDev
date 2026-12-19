@@ -579,25 +579,34 @@ final class RichContentRendererTests: XCTestCase {
         }
     }
 
-    func testAFlowchartTheRustEngineRefusesStillRendersThroughTheFallback() {
-        // The Rust frontend refuses any flowchart carrying a `click` line, and
-        // that refusal used to reach the reader as an error banner — on a note
-        // that rendered before the Rust engine existed. Its failure must fall
-        // back to BeautifulMermaid, exactly as an unsupported type does.
+    func testFlowchartWithClickAndRemoteInitRendersDirectlyThroughRustAsInertSVG() throws {
+        // The Rust frontend strips `click` lines and `%%{init}%%` directives
+        // cleanly so native preview and HTML export render the same sanitized
+        // static SVG without falling back to BeautifulMermaid.
         let source = """
+            %%{init: {'themeURL': 'https://evil.example/theme.css'}}%%
             flowchart TD
               A[Start] --> B[End]
-              click A callback
+              click A "javascript:alert(1)"
             """
-        guard case .failure = RustMermaidRenderer.render(source, dark: true) else {
-            return XCTFail("the Rust engine is expected to refuse a click line; this test needs a source it refuses")
+        guard case .svg(let svgData) = RustMermaidRenderer.render(source, dark: true) else {
+            return XCTFail("the Rust engine should render click and remote init diagrams directly as SVG")
         }
+        let svg = try XCTUnwrap(String(data: svgData, encoding: .utf8))
+        let lower = svg.lowercased()
+        XCTAssertTrue(svg.hasPrefix("<svg "))
+        XCTAssertFalse(lower.contains("<script"))
+        XCTAssertFalse(lower.contains("<a "))
+        XCTAssertFalse(lower.contains("javascript:"))
+        XCTAssertFalse(lower.contains("onclick"))
+        XCTAssertFalse(lower.contains("evil.example"))
+
         switch makeRenderer().diagram(source, maxWidth: 400, dark: true) {
         case .success(let content):
             XCTAssertGreaterThan(content.size.width, 0)
             XCTAssertGreaterThan(content.size.height, 0)
         case .failure(let failure):
-            XCTFail("a flowchart with a click line should render: \(failure.reason)")
+            XCTFail("a flowchart with click and init directives should render: \(failure.reason)")
         }
     }
 
