@@ -613,7 +613,18 @@ public final class DocumentAccessibilityElement: NSAccessibilityElement {
         }
     }
 
+    /// The node as the owning view's index has it now.
+    ///
+    /// Pressing a task checkbox or a foldable callout rebuilds the index, but
+    /// the element VoiceOver is focused on survives the press; it must report
+    /// the new state rather than the snapshot it was created with. Node ids
+    /// are range-anchored, so the toggled node keeps its id.
+    private var currentNode: DocumentAccessibilityIndex.Node {
+        textView?.accessibilityIndex.node(for: node.id) ?? node
+    }
+
     public override func accessibilityValue() -> Any? {
+        let node = currentNode
         switch node.kind {
         case .task(let checked, _):
             return NSNumber(value: checked ? 1 : 0)

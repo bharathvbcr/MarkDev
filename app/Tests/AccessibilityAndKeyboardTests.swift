@@ -55,6 +55,21 @@ final class AccessibilityAndKeyboardTests: XCTestCase {
         (view.accessibilityChildren() ?? []).compactMap { $0 as? NSAccessibilityElement }
     }
 
+    /// Every element in the tree, depth first. Block controls (Copy, Zoom,
+    /// Show source) are children of their block's element in the shared
+    /// accessibility index, not siblings of it.
+    private func allAccessibilityElements(in view: MarkdownTextView) -> [NSAccessibilityElement] {
+        var result: [NSAccessibilityElement] = []
+        func walk(_ elements: [NSAccessibilityElement]) {
+            for element in elements {
+                result.append(element)
+                walk((element.accessibilityChildren() ?? []).compactMap { $0 as? NSAccessibilityElement })
+            }
+        }
+        walk(accessibilityProxies(in: view))
+        return result
+    }
+
     private func fragments(in view: MarkdownTextView) -> [MarkdownLayoutFragment] {
         guard let manager = view.textLayoutManager else { return [] }
         var result: [MarkdownLayoutFragment] = []
@@ -127,7 +142,7 @@ final class AccessibilityAndKeyboardTests: XCTestCase {
         view.setSelectedRange(NSRange(location: 0, length: 0))
         ensureLayout(view)
 
-        let buttons = accessibilityProxies(in: view).filter {
+        let buttons = allAccessibilityElements(in: view).filter {
             $0.accessibilityRole() == .button
         }
         let copyButton = try XCTUnwrap(
