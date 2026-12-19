@@ -450,7 +450,7 @@ fn block_structure_nests() {
         table.contains("<td style=\"text-align: left\"><code>x</code></td>"),
         "{table}"
     );
-    assert!(table.contains("</table></div>"), "{table}");
+    assert!(table.contains("</table>\n</div>"), "{table}");
 }
 
 /// Found by `every_document_renders_safe_balanced_html`: pulldown-latex wrote
@@ -1285,9 +1285,13 @@ Ref[^1] and again[^1].
     );
 
     // Repeated footnote references get unique fnref IDs and definition gets a back-link.
-    assert!(out.contains("id=\"fnref-1\"><a href=\"#1\" aria-label=\"Footnote 1\">1</a>"));
-    assert!(out.contains("id=\"fnref-1-2\"><a href=\"#1\" aria-label=\"Footnote 1\">1</a>"));
     assert!(out.contains(
-        "<a class=\"footnote-backref\" href=\"#fnref-1\" aria-label=\"Back to footnote 1 reference\">↩</a>"
+        "<a href=\"#1\" id=\"fnref-1\" role=\"doc-noteref\" aria-label=\"Footnote 1\">1</a>"
+    ));
+    assert!(out.contains(
+        "<a href=\"#1\" id=\"fnref-1-2\" role=\"doc-noteref\" aria-label=\"Footnote 1\">1</a>"
+    ));
+    assert!(out.contains(
+        "<a class=\"footnote-backref\" href=\"#fnref-1\" role=\"doc-backlink\" aria-label=\"Back to footnote 1 reference\">↩</a>"
     ));
 }

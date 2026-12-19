@@ -1424,15 +1424,16 @@ a^2 + b^2 = c^2
             )
     );
     #[cfg(feature = "mathml")]
-    assert!(html
-        .contains("<p class=\"math math-display\" tabindex=\"0\" aria-label=\"a^2 + b^2 = c^2\" data-latex="));
+    assert!(html.contains(
+        "<p class=\"math math-display\" tabindex=\"0\" aria-label=\"a^2 + b^2 = c^2\" data-latex="
+    ));
 
     // Footnotes emit accessible labels and back-links.
     assert!(html.contains(
-        "<sup class=\"footnote-reference\" id=\"fnref-alpha\"><a href=\"#alpha\" aria-label=\"Footnote alpha\">1</a></sup>"
+        "<sup class=\"footnote-reference\"><a href=\"#alpha\" id=\"fnref-alpha\" role=\"doc-noteref\" aria-label=\"Footnote alpha\">1</a></sup>"
     ));
     assert!(html.contains(
-        "<a class=\"footnote-backref\" href=\"#fnref-alpha\" aria-label=\"Back to footnote alpha reference\">↩</a>"
+        "<a class=\"footnote-backref\" href=\"#fnref-alpha\" role=\"doc-backlink\" aria-label=\"Back to footnote alpha reference\">↩</a>"
     ));
 }
 
@@ -1473,4 +1474,23 @@ fn high_contrast_and_forced_colors_focus_rings_cover_every_focusable_export_elem
         .expect("prefers-contrast focus rules");
     assert!(contrast_rules.contains("[tabindex]:focus-visible"));
     assert!(contrast_rules.contains("button:focus-visible"));
+}
+
+#[test]
+fn footnote_reference_ids_are_unique_and_backlinks_carry_their_role() {
+    // The emitter (#56) and the shared a11y post-processor (#61) both label
+    // footnotes. Each reference id must exist once, on the link the backref
+    // returns to, and the backref keeps its DPUB-ARIA role, whichever of the
+    // two wrote it.
+    let html = render_document("A[^n] and again[^n].\n\n[^n]: Note.\n", "Notes").expect("render");
+    assert_eq!(html.matches("id=\"fnref-n\"").count(), 1, "{html}");
+    assert_eq!(html.matches("id=\"fnref-n-2\"").count(), 1, "{html}");
+    assert!(
+        html.contains("<a href=\"#n\" id=\"fnref-n\" role=\"doc-noteref\""),
+        "{html}"
+    );
+    assert!(
+        html.contains("<a class=\"footnote-backref\" href=\"#fnref-n\" role=\"doc-backlink\""),
+        "{html}"
+    );
 }

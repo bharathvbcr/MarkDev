@@ -1948,7 +1948,7 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                     format!("fnref-{escaped_name}-{count}")
                 };
                 self.html(format!(
-                    "<sup class=\"footnote-reference\" id=\"{ref_id}\"><a href=\"#{escaped_name}\" aria-label=\"Footnote {escaped_name}\">{num}</a></sup>"
+                    "<sup class=\"footnote-reference\"><a href=\"#{escaped_name}\" id=\"{ref_id}\" role=\"doc-noteref\" aria-label=\"Footnote {escaped_name}\">{num}</a></sup>"
                 ));
             }
             Event::Start(Tag::FootnoteDefinition(name)) => {
@@ -1963,7 +1963,7 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                 if let Some(name) = self.active_footnotes.pop() {
                     let escaped_name = escape_html(&name);
                     self.html(format!(
-                        "<a class=\"footnote-backref\" href=\"#fnref-{escaped_name}\" aria-label=\"Back to footnote {escaped_name} reference\">↩</a>"
+                        "<a class=\"footnote-backref\" href=\"#fnref-{escaped_name}\" role=\"doc-backlink\" aria-label=\"Back to footnote {escaped_name} reference\">↩</a>"
                     ));
                 }
                 self.html("</div>\n".to_owned());
