@@ -4008,7 +4008,7 @@ extension MarkdownTextView {
     func accessibilityScreenFrame(for node: DocumentAccessibilityIndex.Node) -> NSRect {
         guard let viewRect = accessibilityViewRect(for: node) else { return .zero }
         guard window != nil else { return viewRect }
-        return NSAccessibility.screenRect(forView: self, rect: viewRect)
+        return NSAccessibility.screenRect(fromView: self, rect: viewRect)
     }
 
     /// Moves keyboard focus to the next interactive document element.
