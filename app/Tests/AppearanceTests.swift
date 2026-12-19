@@ -772,7 +772,7 @@ final class AppearanceTests: XCTestCase {
     ) -> CGRect {
         fragmentRect.offsetBy(
             dx: fragment.layoutFragmentFrame.minX + view.textContainerOrigin.x,
-            y: fragment.layoutFragmentFrame.minY + view.textContainerOrigin.y)
+            dy: fragment.layoutFragmentFrame.minY + view.textContainerOrigin.y)
     }
 
     private func sampleRGBA(
