@@ -962,6 +962,15 @@ pub const MERMAID_KIND_ER: u8 = 5;
 /// `md_mermaid_kind` result: Gantt chart.
 pub const MERMAID_KIND_GANTT: u8 = 6;
 
+/// `md_mermaid_render_with_appearance` argument: standard light appearance.
+pub const MERMAID_APPEARANCE_LIGHT: u8 = 0;
+/// `md_mermaid_render_with_appearance` argument: standard dark appearance.
+pub const MERMAID_APPEARANCE_DARK: u8 = 1;
+/// `md_mermaid_render_with_appearance` argument: high-contrast light appearance.
+pub const MERMAID_APPEARANCE_HIGH_CONTRAST_LIGHT: u8 = 2;
+/// `md_mermaid_render_with_appearance` argument: high-contrast dark appearance.
+pub const MERMAID_APPEARANCE_HIGH_CONTRAST_DARK: u8 = 3;
+
 /// Opaque handle owning a rendered, allowlist-sanitized standalone Mermaid SVG
 /// (or a UTF-8 diagnostic error message when rendering failed).
 pub struct MermaidHandle {
@@ -973,6 +982,32 @@ pub struct MermaidHandle {
 
 /// Renders UTF-8 Mermaid source into a standalone themed, allowlist-sanitized
 /// SVG suitable for native hosts without external HTML/CSS stylesheets.
+///
+/// Equivalent to [`md_mermaid_render_with_appearance`] with
+/// [`MERMAID_APPEARANCE_LIGHT`] or [`MERMAID_APPEARANCE_DARK`].
+///
+/// # Safety
+///
+/// A non-null `source` must point to at least `source_len` readable bytes.
+/// Null is accepted only when `source_len` is zero.
+#[no_mangle]
+pub unsafe extern "C" fn md_mermaid_render(
+    source: *const u8,
+    source_len: usize,
+    dark: bool,
+) -> *mut MermaidHandle {
+    let appearance = if dark {
+        MERMAID_APPEARANCE_DARK
+    } else {
+        MERMAID_APPEARANCE_LIGHT
+    };
+    md_mermaid_render_with_appearance(source, source_len, appearance)
+}
+
+/// Renders UTF-8 Mermaid source into a standalone themed, allowlist-sanitized
+/// SVG for a four-state appearance (`MERMAID_APPEARANCE_*`).
+///
+/// Unknown appearance codes fall back safely to [`MERMAID_APPEARANCE_LIGHT`].
 ///
 /// Returns null only on invalid pointer/length pairs or invalid UTF-8.
 /// Parse errors, budget overflows, disallowed directives, and unsupported
@@ -987,16 +1022,69 @@ pub struct MermaidHandle {
 /// A non-null `source` must point to at least `source_len` readable bytes.
 /// Null is accepted only when `source_len` is zero.
 #[no_mangle]
-pub unsafe extern "C" fn md_mermaid_render(
+pub unsafe extern "C" fn md_mermaid_render_with_appearance(
     source: *const u8,
     source_len: usize,
-    dark: bool,
+    appearance: u8,
 ) -> *mut MermaidHandle {
-    md_mermaid_render_with_contrast(source, source_len, dark, false)
+    let Some(source_str) = read_utf8(source, source_len) else {
+        return ptr::null_mut();
+    };
+
+    #[cfg(feature = "mermaid")]
+    let handle = {
+        let mode = crate::html::mermaid::MermaidAppearance::from_u8(appearance)
+            .unwrap_or(crate::html::mermaid::MermaidAppearance::Light);
+        match crate::html::mermaid::render_mermaid_standalone_svg(source_str, mode) {
+            Ok((kind, svg)) => {
+                let kind_code = match kind {
+                    crate::html::mermaid::DiagramKind::Flowchart => MERMAID_KIND_FLOWCHART,
+                    crate::html::mermaid::DiagramKind::Sequence => MERMAID_KIND_SEQUENCE,
+                    crate::html::mermaid::DiagramKind::Class => MERMAID_KIND_CLASS,
+                    crate::html::mermaid::DiagramKind::State => MERMAID_KIND_STATE,
+                    crate::html::mermaid::DiagramKind::Er => MERMAID_KIND_ER,
+                    crate::html::mermaid::DiagramKind::Gantt => MERMAID_KIND_GANTT,
+                };
+                MermaidHandle {
+                    svg: svg.into_bytes().into_boxed_slice(),
+                    error: Box::new([]),
+                    kind: kind_code,
+                    unsupported: false,
+                }
+            }
+            Err(err) => {
+                let unsupported = matches!(
+                    err,
+                    crate::html::mermaid::MermaidError::UnsupportedDiagram(_)
+                );
+                MermaidHandle {
+                    svg: Box::new([]),
+                    error: err.to_string().into_bytes().into_boxed_slice(),
+                    kind: MERMAID_KIND_NONE,
+                    unsupported,
+                }
+            }
+        }
+    };
+
+    #[cfg(not(feature = "mermaid"))]
+    let handle = {
+        let _ = (source_str, appearance);
+        MermaidHandle {
+            svg: Box::new([]),
+            error: b"mermaid feature disabled".to_vec().into_boxed_slice(),
+            kind: MERMAID_KIND_NONE,
+            unsupported: true,
+        }
+    };
+
+    Box::into_raw(Box::new(handle))
 }
 
 /// Variant of [`md_mermaid_render`] that selects high-contrast standalone
-/// SVG palettes when `high_contrast` is `true`.
+/// SVG palettes when `high_contrast` is `true`. Equivalent to
+/// [`md_mermaid_render_with_appearance`] with the matching
+/// `MERMAID_APPEARANCE_*` code.
 ///
 /// # Safety
 ///
@@ -1009,58 +1097,13 @@ pub unsafe extern "C" fn md_mermaid_render_with_contrast(
     dark: bool,
     high_contrast: bool,
 ) -> *mut MermaidHandle {
-    let Some(source_str) = read_utf8(source, source_len) else {
-        return ptr::null_mut();
+    let appearance = match (dark, high_contrast) {
+        (false, false) => MERMAID_APPEARANCE_LIGHT,
+        (true, false) => MERMAID_APPEARANCE_DARK,
+        (false, true) => MERMAID_APPEARANCE_HIGH_CONTRAST_LIGHT,
+        (true, true) => MERMAID_APPEARANCE_HIGH_CONTRAST_DARK,
     };
-
-    #[cfg(feature = "mermaid")]
-    let handle = match crate::html::mermaid::render_mermaid_standalone_svg_with_contrast(
-        source_str,
-        dark,
-        high_contrast,
-    ) {
-        Ok((kind, svg)) => {
-            let kind_code = match kind {
-                crate::html::mermaid::DiagramKind::Flowchart => MERMAID_KIND_FLOWCHART,
-                crate::html::mermaid::DiagramKind::Sequence => MERMAID_KIND_SEQUENCE,
-                crate::html::mermaid::DiagramKind::Class => MERMAID_KIND_CLASS,
-                crate::html::mermaid::DiagramKind::State => MERMAID_KIND_STATE,
-                crate::html::mermaid::DiagramKind::Er => MERMAID_KIND_ER,
-                crate::html::mermaid::DiagramKind::Gantt => MERMAID_KIND_GANTT,
-            };
-            MermaidHandle {
-                svg: svg.into_bytes().into_boxed_slice(),
-                error: Box::new([]),
-                kind: kind_code,
-                unsupported: false,
-            }
-        }
-        Err(err) => {
-            let unsupported = matches!(
-                err,
-                crate::html::mermaid::MermaidError::UnsupportedDiagram(_)
-            );
-            MermaidHandle {
-                svg: Box::new([]),
-                error: err.to_string().into_bytes().into_boxed_slice(),
-                kind: MERMAID_KIND_NONE,
-                unsupported,
-            }
-        }
-    };
-
-    #[cfg(not(feature = "mermaid"))]
-    let handle = {
-        let _ = (source_str, dark, high_contrast);
-        MermaidHandle {
-            svg: Box::new([]),
-            error: b"mermaid feature disabled".to_vec().into_boxed_slice(),
-            kind: MERMAID_KIND_NONE,
-            unsupported: true,
-        }
-    };
-
-    Box::into_raw(Box::new(handle))
+    md_mermaid_render_with_appearance(source, source_len, appearance)
 }
 
 /// Borrows the sanitized UTF-8 SVG bytes until [`md_mermaid_free`] is called.

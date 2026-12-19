@@ -484,7 +484,8 @@ public final class RichContentRenderer {
             return noteEmbed(
                 request.block.source, title: title, relativeTo: request.directory,
                 maxWidth: request.context.width, textColor: request.context.textColor,
-                dark: request.context.dark, highContrast: request.context.highContrast)
+                dark: request.context.dark,
+                highContrast: request.context.highContrast)
         }
     }
 
@@ -537,7 +538,7 @@ public final class RichContentRenderer {
         let excerpt = Self.noteExcerpt(text, anchor: anchor)
         guard
             let content = Self.drawNoteCard(
-                title: title, body: excerpt, width: width, textColor: textColor,
+                title: title, body: excerpt, width: width,
                 dark: dark, highContrast: highContrast)
         else {
             return .failure(RenderFailure(reason: "\(page) could not be drawn"))
@@ -660,47 +661,30 @@ public final class RichContentRenderer {
 
     /// Draws an embed card at twice its point size, so the text stays sharp.
     private static func drawNoteCard(
-        title: String, body: String, width: CGFloat, textColor: NSColor,
-        dark: Bool, highContrast: Bool
+        title: String, body: String, width: CGFloat, dark: Bool, highContrast: Bool
     ) -> RenderedContent? {
+        let appearance = SemanticPalette.Appearance(dark: dark, highContrast: highContrast)
+        let backgroundColor = SemanticPalette.Tokens.noteCardBackground.color(for: appearance)
+        let borderColor = SemanticPalette.Tokens.noteCardBorder.color(for: appearance)
+        let accentBarColor = SemanticPalette.Tokens.noteCardAccentBar.color(for: appearance)
+        let headingColor = SemanticPalette.Tokens.noteCardHeading.color(for: appearance)
+        let bodyColor = SemanticPalette.Tokens.noteCardBody.color(for: appearance)
+
         let padding: CGFloat = 12
         let bar: CGFloat = 3
-        let appearanceName: NSAppearance.Name = switch (dark, highContrast) {
-        case (true, true): .accessibilityHighContrastDarkAqua
-        case (true, false): .darkAqua
-        case (false, true): .accessibilityHighContrastAqua
-        case (false, false): .aqua
-        }
-        let theme = EditorTheme.standard
-        var cardFill = theme.noteCardBackground
-        var cardBorder = theme.noteCardBorder
-        var cardAccent = theme.noteCardAccent
-        if let appearance = NSAppearance(named: appearanceName) {
-            appearance.performAsCurrentDrawingAppearance {
-                if let resolved = theme.noteCardBackground.usingColorSpace(.sRGB) {
-                    cardFill = resolved
-                }
-                if let resolved = theme.noteCardBorder.usingColorSpace(.sRGB) {
-                    cardBorder = resolved
-                }
-                if let resolved = theme.noteCardAccent.usingColorSpace(.sRGB) {
-                    cardAccent = resolved
-                }
-            }
-        }
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = 2
         let heading = NSAttributedString(
             string: "↪ " + title,
             attributes: [
                 .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
-                .foregroundColor: textColor.withAlphaComponent(0.85),
+                .foregroundColor: headingColor,
             ])
         let text = NSAttributedString(
             string: body.isEmpty ? "Nothing to show." : body,
             attributes: [
                 .font: NSFont.systemFont(ofSize: 12.5),
-                .foregroundColor: textColor,
+                .foregroundColor: bodyColor,
                 .paragraphStyle: paragraph,
             ])
         let inner = max(width - padding * 2 - bar, 40)
@@ -715,12 +699,12 @@ public final class RichContentRenderer {
         let size = CGSize(width: width, height: padding * 2 + headingHeight + 6 + textHeight)
         let image = NSImage(size: size, flipped: true) { rect in
             let cardPath = NSBezierPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), xRadius: 6, yRadius: 6)
-            cardFill.setFill()
+            backgroundColor.setFill()
             cardPath.fill()
-            cardBorder.setStroke()
+            borderColor.setStroke()
             cardPath.lineWidth = 1
             cardPath.stroke()
-            cardAccent.setFill()
+            accentBarColor.setFill()
             NSRect(x: 0, y: 0, width: bar, height: rect.height).fill()
             heading.draw(
                 with: NSRect(x: bar + padding, y: padding, width: inner, height: headingHeight),
@@ -1523,7 +1507,8 @@ public final class RichContentRenderer {
                     height: Self.pendingDiagramHeight))
             let ticket = enqueue(key: key, placeholder: placeholder) {
                 Self.produceDiagram(
-                    source, maxWidth: maxWidth, dark: dark, highContrast: highContrast, scale: scale)
+                    source, maxWidth: maxWidth, dark: dark, highContrast: highContrast, scale: scale
+                )
             } adopt: { produced in
                 self.storeProduced(produced.result, for: key)
             }

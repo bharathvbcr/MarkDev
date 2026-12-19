@@ -304,7 +304,7 @@ private struct GlassChromeSurfaceModifier<S: InsettableShape>: ViewModifier {
                 }
                 .overlay(
                     shape
-                        .strokeBorder(Color.primary.opacity(0.16), lineWidth: 0.5)
+                        .strokeBorder(Color(nsColor: SemanticPalette.chromeOpaqueBorder), lineWidth: 0.5)
                         .allowsHitTesting(false)
                 )
         } else if #available(macOS 26.0, *) {
@@ -321,7 +321,7 @@ private struct GlassChromeSurfaceModifier<S: InsettableShape>: ViewModifier {
                 }
                 .overlay(
                     shape
-                        .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5)
+                        .strokeBorder(Color(nsColor: SemanticPalette.chromeMaterialBorder), lineWidth: 0.5)
                         .allowsHitTesting(false)
                 )
         }

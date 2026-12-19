@@ -45,17 +45,19 @@ public enum EditorPreferences {
 
         public var id: String { rawValue }
 
-        public var nsAppearanceName: NSAppearance.Name? {
-            nsAppearanceName(
-                highContrast: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast)
-        }
-
+        /// Resolves the AppKit appearance name while preserving macOS Increase
+        /// Contrast when `highContrast` is enabled.
         public func nsAppearanceName(highContrast: Bool) -> NSAppearance.Name? {
             switch self {
             case .system: nil
             case .light: highContrast ? .accessibilityHighContrastAqua : .aqua
             case .dark: highContrast ? .accessibilityHighContrastDarkAqua : .darkAqua
             }
+        }
+
+        public var nsAppearanceName: NSAppearance.Name? {
+            nsAppearanceName(
+                highContrast: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast)
         }
 
         @MainActor

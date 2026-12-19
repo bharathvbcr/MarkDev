@@ -2963,16 +2963,18 @@ extension MarkdownTextView {
         let raw = CodeBlockSource.copyText(of: block, in: parsed, text: text)
         let format: FrontmatterFormat = block.data == 1 ? .toml : .yaml
         let entries = FrontmatterLayout.parse(raw, format: format)
-        var frontmatter: FrontmatterLayout?
+        var resolvedKeyColor = theme.secondaryColor.cgColor
+        var resolvedValueColor = resolvedInk.cgColor
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            frontmatter = FrontmatterLayout.make(
-                entries: entries,
-                availableWidth: tableWidth,
-                theme: theme,
-                keyColor: theme.secondaryColor.cgColor,
-                valueColor: resolvedInk.cgColor)
+            resolvedKeyColor = theme.secondaryColor.cgColor
+            resolvedValueColor = resolvedInk.cgColor
         }
-        fragment.frontmatter = frontmatter
+        fragment.frontmatter = FrontmatterLayout.make(
+            entries: entries,
+            availableWidth: tableWidth,
+            theme: theme,
+            keyColor: resolvedKeyColor,
+            valueColor: resolvedValueColor)
     }
 
     /// Re-solves the grid of every table row already laid out.
@@ -4079,21 +4081,13 @@ extension MarkdownTextView {
     /// The width, appearance, backing scale, and ink content is rendered against.
     public var renderContext: RenderContext {
         let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-        let match = effectiveAppearance.bestMatch(from: [
-            .accessibilityHighContrastAqua,
-            .accessibilityHighContrastDarkAqua,
-            .aqua,
-            .darkAqua,
-        ])
-        let dark = match == .darkAqua || match == .accessibilityHighContrastDarkAqua
-        let highContrast = match == .accessibilityHighContrastAqua
-            || match == .accessibilityHighContrastDarkAqua
+        let appearance = SemanticPalette.Appearance(nsAppearance: effectiveAppearance)
         return RenderContext(
             // The column the content has to fit, minus the panel's own padding,
             // quantised — see `renderWidth(for:)`.
             width: Self.renderWidth(for: bounds.width - theme.insets.width * 2 - 32),
-            dark: dark,
-            highContrast: highContrast,
+            dark: appearance.isDark,
+            highContrast: appearance.isHighContrast,
             mathFontSize: theme.bodyFont.pointSize * 1.25,
             textColor: resolvedInk,
             scale: scale)

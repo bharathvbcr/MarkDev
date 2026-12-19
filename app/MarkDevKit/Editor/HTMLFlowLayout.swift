@@ -116,12 +116,12 @@ struct HTMLFlowLayout: @unchecked Sendable {
         let effective = appearance ?? NSAppearance.currentDrawing()
         var inkColor = ink.cgColor
         var linkColor = theme.linkColor.cgColor
-        var badgeFill = theme.secondaryColor.withAlphaComponent(0.14).cgColor
+        var badgeFill = theme.htmlBadgeFill.cgColor
         var badgeInk = theme.secondaryColor.cgColor
         effective.performAsCurrentDrawingAppearance {
             inkColor = ink.cgColor
             linkColor = theme.linkColor.cgColor
-            badgeFill = theme.secondaryColor.withAlphaComponent(0.14).cgColor
+            badgeFill = theme.htmlBadgeFill.cgColor
             badgeInk = theme.secondaryColor.cgColor
         }
 

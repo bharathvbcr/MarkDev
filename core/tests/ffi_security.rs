@@ -192,7 +192,10 @@ proptest! {
 fn ffi_mermaid_render_handles_gantt_dark_light_unsupported_and_errors_safely() {
     use markdev::ffi::{
         md_mermaid_error_bytes, md_mermaid_free, md_mermaid_is_unsupported, md_mermaid_kind,
-        md_mermaid_render, md_mermaid_svg_bytes, MERMAID_KIND_GANTT, MERMAID_KIND_NONE,
+        md_mermaid_render, md_mermaid_render_with_appearance, md_mermaid_svg_bytes,
+        MERMAID_APPEARANCE_DARK, MERMAID_APPEARANCE_HIGH_CONTRAST_DARK,
+        MERMAID_APPEARANCE_HIGH_CONTRAST_LIGHT, MERMAID_APPEARANCE_LIGHT, MERMAID_KIND_GANTT,
+        MERMAID_KIND_NONE,
     };
 
     unsafe {
@@ -200,6 +203,12 @@ fn ffi_mermaid_render_handles_gantt_dark_light_unsupported_and_errors_safely() {
         assert!(md_mermaid_render(ptr::null(), 4, false).is_null());
         let bad_utf8 = [0xFFu8, 0xFE, 0xFD];
         assert!(md_mermaid_render(bad_utf8.as_ptr(), bad_utf8.len(), false).is_null());
+        assert!(md_mermaid_render_with_appearance(
+            ptr::null(),
+            4,
+            MERMAID_APPEARANCE_HIGH_CONTRAST_DARK
+        )
+        .is_null());
 
         // Null handle accessors are safe no-ops.
         let mut count = 99usize;
@@ -211,10 +220,15 @@ fn ffi_mermaid_render_handles_gantt_dark_light_unsupported_and_errors_safely() {
         assert!(!md_mermaid_is_unsupported(ptr::null()));
         md_mermaid_free(ptr::null_mut());
 
-        // Valid Gantt renders cleanly in both light and dark modes with inline theme attrs.
+        // Valid Gantt renders cleanly across all four appearances with inline theme attrs.
         let gantt = b"gantt\n  title Release\n  dateFormat YYYY-MM-DD\n  section S\n  Task :a1, 2024-01-01, 30d";
-        for dark in [false, true] {
-            let handle = md_mermaid_render(gantt.as_ptr(), gantt.len(), dark);
+        for appearance in [
+            MERMAID_APPEARANCE_LIGHT,
+            MERMAID_APPEARANCE_DARK,
+            MERMAID_APPEARANCE_HIGH_CONTRAST_LIGHT,
+            MERMAID_APPEARANCE_HIGH_CONTRAST_DARK,
+        ] {
+            let handle = md_mermaid_render_with_appearance(gantt.as_ptr(), gantt.len(), appearance);
             assert!(!handle.is_null());
             assert_eq!(md_mermaid_kind(handle), MERMAID_KIND_GANTT);
             assert!(!md_mermaid_is_unsupported(handle));
@@ -232,6 +246,14 @@ fn ffi_mermaid_render_handles_gantt_dark_light_unsupported_and_errors_safely() {
             let mut err_len = 99usize;
             assert!(md_mermaid_error_bytes(handle, &mut err_len).is_null());
             assert_eq!(err_len, 0);
+            md_mermaid_free(handle);
+        }
+
+        // Legacy md_mermaid_render wrapper continues to work for light and dark.
+        for dark in [false, true] {
+            let handle = md_mermaid_render(gantt.as_ptr(), gantt.len(), dark);
+            assert!(!handle.is_null());
+            assert_eq!(md_mermaid_kind(handle), MERMAID_KIND_GANTT);
             md_mermaid_free(handle);
         }
 

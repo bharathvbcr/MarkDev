@@ -49,9 +49,17 @@ final class EditorPreferencesTests: XCTestCase {
     }
 
     func testAppearanceValuesMapToTheExpectedApplicationAppearance() {
-        XCTAssertNil(EditorPreferences.Appearance.system.nsAppearanceName)
-        XCTAssertEqual(EditorPreferences.Appearance.light.nsAppearanceName, .aqua)
-        XCTAssertEqual(EditorPreferences.Appearance.dark.nsAppearanceName, .darkAqua)
+        XCTAssertNil(EditorPreferences.Appearance.system.nsAppearanceName(highContrast: false))
+        XCTAssertEqual(EditorPreferences.Appearance.light.nsAppearanceName(highContrast: false), .aqua)
+        XCTAssertEqual(EditorPreferences.Appearance.dark.nsAppearanceName(highContrast: false), .darkAqua)
+
+        XCTAssertNil(EditorPreferences.Appearance.system.nsAppearanceName(highContrast: true))
+        XCTAssertEqual(
+            EditorPreferences.Appearance.light.nsAppearanceName(highContrast: true),
+            .accessibilityHighContrastAqua)
+        XCTAssertEqual(
+            EditorPreferences.Appearance.dark.nsAppearanceName(highContrast: true),
+            .accessibilityHighContrastDarkAqua)
     }
 
     func testAppearanceAppliesToTheApplicationAndSystemClearsTheOverride() {
@@ -63,6 +71,15 @@ final class EditorPreferencesTests: XCTestCase {
         XCTAssertEqual(application.appearance?.name, .darkAqua)
 
         EditorPreferences.Appearance.system.apply(to: application, highContrast: false)
+        XCTAssertNil(application.appearance)
+
+        EditorPreferences.Appearance.dark.apply(to: application, highContrast: true)
+        XCTAssertEqual(application.appearance?.name, .accessibilityHighContrastDarkAqua)
+
+        EditorPreferences.Appearance.light.apply(to: application, highContrast: true)
+        XCTAssertEqual(application.appearance?.name, .accessibilityHighContrastAqua)
+
+        EditorPreferences.Appearance.system.apply(to: application, highContrast: true)
         XCTAssertNil(application.appearance)
     }
 

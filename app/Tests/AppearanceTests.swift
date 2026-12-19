@@ -671,10 +671,10 @@ final class AppearanceTests: XCTestCase {
         }
     }
 
-    /// WCAG relative luminance.
+    /// WCAG relative luminance (WCAG 2.2 sRGB linearization threshold 0.04045).
     private func luminance(_ c: RGBA) -> Double {
         func linear(_ v: Double) -> Double {
-            v <= 0.03928 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)
+            v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)
         }
         return 0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
     }
@@ -684,27 +684,38 @@ final class AppearanceTests: XCTestCase {
         return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
     }
 
-    /// The language label must read on its own code panel in either
-    /// appearance — WCAG's non-text floor of 3:1.
-    ///
-    /// Measured against the shipped values: `secondary × 0.75` lands near
-    /// 8:1 in both appearances, and these pins exist so a future restyle
-    /// cannot quietly take the smallest text the editor draws below the
-    /// floor.
-    func testCodeLabelReadsOnItsOwnPanel() throws {
-        // macOS window backgrounds; the editor draws no background of its own.
-        let darkPage = RGBA(CGColor(red: 0.118, green: 0.118, blue: 0.118, alpha: 1))
-        let lightPage = RGBA(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+    private var allFourAppearances: [(NSAppearance.Name, SemanticPalette.Appearance, RGBA)] {
+        [
+            (.aqua, .light, RGBA(SemanticPalette.Tokens.page.color(for: .light).cgColor)),
+            (.darkAqua, .dark, RGBA(SemanticPalette.Tokens.page.color(for: .dark).cgColor)),
+            (
+                .accessibilityHighContrastAqua,
+                .highContrastLight,
+                RGBA(SemanticPalette.Tokens.page.color(for: .highContrastLight).cgColor)
+            ),
+            (
+                .accessibilityHighContrastDarkAqua,
+                .highContrastDark,
+                RGBA(SemanticPalette.Tokens.page.color(for: .highContrastDark).cgColor)
+            ),
+        ]
+    }
 
-        // The real constants, never strings spelled out by hand:
-        // `NSAppearance.aqua.rawValue` is "NSAppearanceNameAqua", and
-        // `NSAppearance(named:)` answers nil for the short spelling — which
-        // would silently leave this test reading whatever snapshot was
-        // current when the view was built.
-        for (appearanceName, isDark, background) in [
-            (NSAppearance.Name.aqua, false, lightPage),
-            (NSAppearance.Name.darkAqua, true, darkPage),
-        ] {
+    /// Resolves a dynamic `NSColor` against a specific `NSAppearance` without
+    /// relying on ambient process appearance.
+    private func resolveColor(_ color: NSColor, in appearanceName: NSAppearance.Name) throws -> RGBA {
+        let appearance = try XCTUnwrap(NSAppearance(named: appearanceName))
+        var resolved = color.cgColor
+        appearance.performAsCurrentDrawingAppearance {
+            resolved = color.cgColor
+        }
+        return RGBA(resolved)
+    }
+
+    /// The language label must read on its own code panel in all four
+    /// appearances — WCAG's non-text floor of 3:1.
+    func testCodeLabelReadsOnItsOwnPanel() throws {
+        for (appearanceName, mode, background) in allFourAppearances {
             let view = makeView("```sh\nx\n```\n", appearance: appearanceName)
             // Effective-appearance propagation for a windowless view lands
             // on a later runloop pass; every reader of the store pumps first.
@@ -721,26 +732,20 @@ final class AppearanceTests: XCTestCase {
 
             // And it adapts: dimmed decoration ink must sit on the page's own
             // side of grey — lighter than a dark page, darker than a light one.
-            let strokeOverPage = RGBA(palette.secondaryColor)
-                .copyAlpha(0.55).over(background)
+            let strokeOverPage = RGBA(palette.checkboxUncheckedBorder).over(background)
             XCTAssertEqual(
-                strokeOverPage.luminanceIsDark, !isDark,
+                strokeOverPage.luminanceIsDark, !mode.isDark,
                 "\(appearanceName.rawValue): decoration ink resolved on the wrong side")
         }
     }
 
-    /// An unticked checkbox must keep an edge against the page.
+    /// An unticked checkbox must keep an edge against the page across all four
+    /// appearances.
     func testUntickedCheckboxKeepsAnEdge() throws {
-        let darkPage = RGBA(CGColor(red: 0.118, green: 0.118, blue: 0.118, alpha: 1))
-        let lightPage = RGBA(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
-
-        for (appearanceName, background) in [
-            (NSAppearance.Name.aqua, lightPage), (NSAppearance.Name.darkAqua, darkPage),
-        ] {
+        for (appearanceName, _, background) in allFourAppearances {
             let view = makeView("- [ ] open\n", appearance: appearanceName)
             RunLoop.main.run(until: Date().addingTimeInterval(0.02))
-            let stroke = RGBA(view.paletteStore.current.secondaryColor)
-                .copyAlpha(0.55).over(background)
+            let stroke = RGBA(view.paletteStore.current.checkboxUncheckedBorder).over(background)
             let ratio = contrastRatio(stroke, background)
             XCTAssertGreaterThanOrEqual(
                 ratio, 4.5,
@@ -1252,6 +1257,139 @@ final class AppearanceTests: XCTestCase {
             "high-contrast Mermaid request must not collide with standard cache entry")
         _ = renderer.render(hcReq)
         XCTAssertTrue(renderer.isCached(hcReq))
+    }
+
+    /// Runtime `NSAppearance` resolution of generated Swift tokens must satisfy
+    /// WCAG 2.2 SC 1.4.3 (>= 4.5:1 for text) and SC 1.4.11 (>= 3.0:1 for UI
+    /// boundaries and rules) across `.aqua`, `.darkAqua`,
+    /// `.accessibilityHighContrastAqua`, and `.accessibilityHighContrastDarkAqua`.
+    func testSemanticPaletteMeetsWCAGFloorsAcrossAllFourAppearances() throws {
+        let theme = EditorTheme.standard
+
+        for (appearanceName, mode, page) in allFourAppearances {
+            let codePanel = try resolveColor(theme.codeBackground, in: appearanceName).over(page)
+            let tagPanel = try resolveColor(theme.tagBackground, in: appearanceName).over(page)
+            let highlightPanel = try resolveColor(theme.highlightBackground, in: appearanceName)
+                .over(page)
+            let controlPanel = try resolveColor(theme.controlBackground, in: appearanceName)
+                .over(page)
+
+            // Editor text tokens (>= 4.5:1)
+            let textPairs: [(String, NSColor, RGBA)] = [
+                ("textColor", theme.textColor, page),
+                ("secondaryColor", theme.secondaryColor, page),
+                ("quoteColor", theme.quoteColor, page),
+                ("markerColor", theme.markerColor, page),
+                ("linkColor", theme.linkColor, page),
+                ("codeColor", theme.codeColor, codePanel),
+                ("tagColor", theme.tagColor, tagPanel),
+                ("textOnHighlight", theme.textColor, highlightPanel),
+            ]
+            for (label, color, backdrop) in textPairs {
+                let fg = try resolveColor(color, in: appearanceName).over(backdrop)
+                let ratio = contrastRatio(fg, backdrop)
+                XCTAssertGreaterThanOrEqual(
+                    ratio, 4.5,
+                    "\(appearanceName.rawValue) \(label): \(String(format: "%.2f", ratio)):1 < 4.5:1")
+            }
+
+            // All 11 syntax highlight kinds on code panel (>= 4.5:1)
+            for kind in HighlightKind.allCases {
+                let fg = try resolveColor(theme.color(for: kind), in: appearanceName).over(codePanel)
+                let ratio = contrastRatio(fg, codePanel)
+                XCTAssertGreaterThanOrEqual(
+                    ratio, 4.5,
+                    "\(appearanceName.rawValue) syntax.\(kind): \(String(format: "%.2f", ratio)):1 < 4.5:1")
+            }
+
+            // All 14 callout accents on their callout panel (>= 4.5:1)
+            for kind in CalloutKind.allCases {
+                let panel = try resolveColor(theme.calloutBackground(kind), in: appearanceName)
+                    .over(page)
+                let fg = try resolveColor(theme.calloutAccent(kind), in: appearanceName).over(panel)
+                let ratio = contrastRatio(fg, panel)
+                XCTAssertGreaterThanOrEqual(
+                    ratio, 4.5,
+                    "\(appearanceName.rawValue) callout.\(kind): \(String(format: "%.2f", ratio)):1 < 4.5:1")
+            }
+
+            // UI borders, rules, and chrome fallback borders (>= 3.0:1)
+            let borderPairs: [(String, NSColor, RGBA)] = [
+                ("codeBorder", theme.codeBorder, page),
+                ("tableBorder", theme.tableBorder, page),
+                ("controlBorder", theme.controlBorder, page),
+                ("controlBorderOnChip", theme.controlBorder, controlPanel),
+                ("ruleColor", theme.ruleColor, page),
+                ("chromeOpaqueBorder", SemanticPalette.chromeOpaqueBorder, page),
+            ]
+            for (label, color, backdrop) in borderPairs {
+                let fg = try resolveColor(color, in: appearanceName).over(backdrop)
+                let ratio = contrastRatio(fg, backdrop)
+                XCTAssertGreaterThanOrEqual(
+                    ratio, 3.0,
+                    "\(appearanceName.rawValue) \(label): \(String(format: "%.2f", ratio)):1 < 3.0:1")
+            }
+
+            // Note card tokens resolved for each appearance
+            let noteBg = RGBA(SemanticPalette.Tokens.noteCardBackground.color(for: mode).cgColor)
+                .over(page)
+            let noteHeading = RGBA(SemanticPalette.Tokens.noteCardHeading.color(for: mode).cgColor)
+                .over(noteBg)
+            let noteBody = RGBA(SemanticPalette.Tokens.noteCardBody.color(for: mode).cgColor)
+                .over(noteBg)
+            let noteBorder = RGBA(SemanticPalette.Tokens.noteCardBorder.color(for: mode).cgColor)
+                .over(page)
+            let noteBar = RGBA(SemanticPalette.Tokens.noteCardAccentBar.color(for: mode).cgColor)
+                .over(noteBg)
+
+            XCTAssertGreaterThanOrEqual(contrastRatio(noteHeading, noteBg), 4.5)
+            XCTAssertGreaterThanOrEqual(contrastRatio(noteBody, noteBg), 4.5)
+            XCTAssertGreaterThanOrEqual(contrastRatio(noteBorder, page), 3.0)
+            XCTAssertGreaterThanOrEqual(contrastRatio(noteBar, noteBg), 3.0)
+        }
+    }
+
+    /// Checkmark ink adapts dynamically to bright user accents (such as macOS
+    /// Yellow accent) as well as dark accents, always achieving >= 4.5:1.
+    func testCheckmarkAdaptsToYellowAndDarkAccentsAcrossAllAppearances() throws {
+        let yellowAccent = NSColor(srgbRed: 1.0, green: 0.84, blue: 0.04, alpha: 1.0)
+        let darkBlueAccent = NSColor(srgbRed: 0.04, green: 0.34, blue: 0.76, alpha: 1.0)
+
+        for (appearanceName, _, _) in allFourAppearances {
+            let yellowCheck = try resolveColor(
+                EditorTheme.checkmarkColor(for: yellowAccent), in: appearanceName)
+            let yellowRatio = contrastRatio(yellowCheck, RGBA(yellowAccent.cgColor))
+            XCTAssertTrue(
+                yellowCheck.luminanceIsDark,
+                "\(appearanceName.rawValue): checkmark on Yellow accent must choose dark ink")
+            XCTAssertGreaterThanOrEqual(
+                yellowRatio, 4.5,
+                "\(appearanceName.rawValue): checkmark on Yellow accent ratio \(String(format: "%.2f", yellowRatio)):1 < 4.5:1")
+
+            let blueCheck = try resolveColor(
+                EditorTheme.checkmarkColor(for: darkBlueAccent), in: appearanceName)
+            let blueRatio = contrastRatio(blueCheck, RGBA(darkBlueAccent.cgColor))
+            XCTAssertFalse(
+                blueCheck.luminanceIsDark,
+                "\(appearanceName.rawValue): checkmark on dark blue accent must choose light ink")
+            XCTAssertGreaterThanOrEqual(
+                blueRatio, 4.5,
+                "\(appearanceName.rawValue): checkmark on dark blue accent ratio \(String(format: "%.2f", blueRatio)):1 < 4.5:1")
+        }
+    }
+
+    /// `renderContext` propagates both `dark` and `highContrast` from the
+    /// view's `effectiveAppearance`.
+    func testRenderContextPropagatesHighContrastAcrossAllFourAppearances() {
+        for (appearanceName, expected, _) in allFourAppearances {
+            let view = makeView("Hello\n", appearance: appearanceName)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            let ctx = view.renderContext
+            XCTAssertEqual(ctx.dark, expected.isDark, "\(appearanceName.rawValue) dark mismatch")
+            XCTAssertEqual(
+                ctx.highContrast, expected.isHighContrast,
+                "\(appearanceName.rawValue) highContrast mismatch")
+        }
     }
 }
 

@@ -441,108 +441,22 @@ impl SvgBuilder {
     }
 }
 
-use crate::palette::{Rgba, ThemePalette};
-
-struct StandalonePalette {
-    canvas: Rgba,
-    node_bg: Rgba,
-    node_stroke: Rgba,
-    accent_stroke: Rgba,
-    muted_stroke: Rgba,
-    border: Rgba,
-    subtle: Rgba,
-    text: Rgba,
-    muted: Rgba,
-    edge: Rgba,
-    edge_accent: Rgba,
-    note_bg: Rgba,
-    gantt_bg: Rgba,
-    gantt_done: Rgba,
-    gantt_active: Rgba,
-    gantt_crit: Rgba,
-}
-
-impl StandalonePalette {
-    const fn from_theme(theme: &ThemePalette) -> Self {
-        Self {
-            canvas: theme.md_canvas,
-            node_bg: theme.md_node_bg,
-            node_stroke: theme.md_node_stroke,
-            accent_stroke: theme.md_accent_stroke,
-            muted_stroke: theme.md_muted_stroke,
-            border: theme.border,
-            subtle: theme.subtle,
-            text: theme.text,
-            muted: theme.muted,
-            edge: theme.md_edge,
-            edge_accent: theme.md_edge_accent,
-            note_bg: theme.md_note_bg,
-            gantt_bg: theme.md_gantt_bg,
-            gantt_done: theme.md_gantt_done,
-            gantt_active: theme.md_gantt_active,
-            gantt_crit: theme.md_gantt_crit,
-        }
-    }
-}
+use super::palette_generated::{
+    StandalonePalette, DARK, HIGH_CONTRAST_DARK, HIGH_CONTRAST_LIGHT, LIGHT,
+};
+use super::MermaidAppearance;
 
 /// Injects inert, allowlisted SVG presentation attributes (`fill`, `stroke`,
 /// `font-family`, `font-size`, etc.) derived from `class="..."` so standalone
 /// SVG consumers (such as macOS `NSImage` over C FFI) render properly themed
-/// light or dark diagrams without requiring an external CSS stylesheet or
-/// disallowed `<style>` tags.
-pub fn apply_standalone_theme(svg: &str, dark: bool) -> String {
-    apply_standalone_theme_with_contrast(svg, dark, false)
-}
-
-/// Standalone palettes for high-contrast appearances. The standard palettes
-/// derive from [`ThemePalette`]; these push text and canvas to pure black and
-/// white, which the shared high-contrast export palettes stop just short of.
-const STANDALONE_HIGH_CONTRAST_DARK: StandalonePalette = StandalonePalette {
-    canvas: Rgba::rgb(0x00, 0x00, 0x00),
-    node_bg: Rgba::rgb(0x12, 0x12, 0x16),
-    node_stroke: Rgba::rgb(0x70, 0xd6, 0xff),
-    accent_stroke: Rgba::rgb(0x6e, 0xe7, 0xb7),
-    muted_stroke: Rgba::rgb(0xa1, 0xa1, 0xaa),
-    border: Rgba::rgb(0xd4, 0xd4, 0xd8),
-    subtle: Rgba::rgb(0x18, 0x18, 0x1c),
-    text: Rgba::rgb(0xff, 0xff, 0xff),
-    muted: Rgba::rgb(0xe4, 0xe4, 0xe7),
-    edge: Rgba::rgb(0x70, 0xd6, 0xff),
-    edge_accent: Rgba::rgb(0x6e, 0xe7, 0xb7),
-    note_bg: Rgba::rgb(0x2e, 0x28, 0x00),
-    gantt_bg: Rgba::rgb(0x12, 0x12, 0x16),
-    gantt_done: Rgba::rgb(0x6e, 0xe7, 0xb7),
-    gantt_active: Rgba::rgb(0x70, 0xd6, 0xff),
-    gantt_crit: Rgba::rgb(0xff, 0x8a, 0x8a),
-};
-
-const STANDALONE_HIGH_CONTRAST_LIGHT: StandalonePalette = StandalonePalette {
-    canvas: Rgba::rgb(0xff, 0xff, 0xff),
-    node_bg: Rgba::rgb(0xff, 0xff, 0xff),
-    node_stroke: Rgba::rgb(0x00, 0x40, 0xa8),
-    accent_stroke: Rgba::rgb(0x00, 0x5a, 0x32),
-    muted_stroke: Rgba::rgb(0x40, 0x40, 0x40),
-    border: Rgba::rgb(0x26, 0x26, 0x26),
-    subtle: Rgba::rgb(0xf2, 0xf4, 0xf7),
-    text: Rgba::rgb(0x00, 0x00, 0x00),
-    muted: Rgba::rgb(0x26, 0x26, 0x26),
-    edge: Rgba::rgb(0x00, 0x40, 0xa8),
-    edge_accent: Rgba::rgb(0x00, 0x5a, 0x32),
-    note_bg: Rgba::rgb(0xff, 0xf3, 0xb0),
-    gantt_bg: Rgba::rgb(0xff, 0xff, 0xff),
-    gantt_done: Rgba::rgb(0x00, 0x5a, 0x32),
-    gantt_active: Rgba::rgb(0x00, 0x40, 0xa8),
-    gantt_crit: Rgba::rgb(0xa8, 0x00, 0x00),
-};
-
-/// Variant of [`apply_standalone_theme`] that also selects high-contrast
-/// light or dark palettes when `high_contrast` is `true`.
-pub fn apply_standalone_theme_with_contrast(svg: &str, dark: bool, high_contrast: bool) -> String {
-    let p = match (dark, high_contrast) {
-        (true, true) => STANDALONE_HIGH_CONTRAST_DARK,
-        (false, true) => STANDALONE_HIGH_CONTRAST_LIGHT,
-        (true, false) => StandalonePalette::from_theme(&ThemePalette::DARK),
-        (false, false) => StandalonePalette::from_theme(&ThemePalette::LIGHT),
+/// light, dark, or high-contrast diagrams without requiring an external CSS
+/// stylesheet or disallowed `<style>` tags.
+pub fn apply_standalone_theme(svg: &str, appearance: MermaidAppearance) -> String {
+    let p = match appearance {
+        MermaidAppearance::Light => LIGHT,
+        MermaidAppearance::Dark => DARK,
+        MermaidAppearance::HighContrastLight => HIGH_CONTRAST_LIGHT,
+        MermaidAppearance::HighContrastDark => HIGH_CONTRAST_DARK,
     };
 
     let sans = "-apple-system, Helvetica, Arial, sans-serif";
@@ -837,13 +751,27 @@ mod tests {
         svg.text(50.0, 30.0, "Hello", "middle", "md-label");
         let raw = svg.finish();
 
-        for dark in [false, true] {
-            let themed = apply_standalone_theme(&raw, dark);
+        for (appearance, expected_canvas) in [
+            (MermaidAppearance::Light, LIGHT.canvas),
+            (MermaidAppearance::Dark, DARK.canvas),
+            (
+                MermaidAppearance::HighContrastLight,
+                HIGH_CONTRAST_LIGHT.canvas,
+            ),
+            (
+                MermaidAppearance::HighContrastDark,
+                HIGH_CONTRAST_DARK.canvas,
+            ),
+        ] {
+            let themed = apply_standalone_theme(&raw, appearance);
             assert!(
                 sanitize_svg(&themed, 64 * 1024).is_some(),
-                "themed SVG (dark={dark}) must pass sanitizer: {themed}"
+                "themed SVG (appearance={appearance:?}) must pass sanitizer: {themed}"
             );
-            assert!(themed.contains("fill=\"#"));
+            assert!(
+                themed.contains(&format!("fill=\"{expected_canvas}\"")),
+                "themed SVG (appearance={appearance:?}) must use generated canvas {expected_canvas}: {themed}"
+            );
         }
     }
 
@@ -855,11 +783,17 @@ mod tests {
         svg.text(50.0, 30.0, "Node", "middle", "md-label");
         let raw = svg.finish();
 
-        for (dark, theme) in [(false, &ThemePalette::LIGHT), (true, &ThemePalette::DARK)] {
-            let themed = apply_standalone_theme(&raw, dark);
-            assert!(themed.contains(&format!(r#"fill="{}""#, theme.md_canvas)));
-            assert!(themed.contains(&format!(r#"fill="{}""#, theme.md_node_bg)));
-            assert!(themed.contains(&format!(r#"stroke="{}""#, theme.md_muted_stroke)));
+        // The standalone colours come from the typed palettes generated from
+        // contracts/theme/semantic_palette.json (PR #62), which replaced the
+        // export `ThemePalette` as their source.
+        for (appearance, theme) in [
+            (MermaidAppearance::Light, &LIGHT),
+            (MermaidAppearance::Dark, &DARK),
+        ] {
+            let themed = apply_standalone_theme(&raw, appearance);
+            assert!(themed.contains(&format!(r#"fill="{}""#, theme.canvas)));
+            assert!(themed.contains(&format!(r#"fill="{}""#, theme.node_bg)));
+            assert!(themed.contains(&format!(r#"stroke="{}""#, theme.muted_stroke)));
             assert!(themed.contains(&format!(r#"stroke="{}""#, theme.border)));
             assert!(themed.contains(&format!(r#"fill="{}""#, theme.text)));
             assert!(

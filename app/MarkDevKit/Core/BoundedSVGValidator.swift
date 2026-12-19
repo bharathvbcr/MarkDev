@@ -112,16 +112,19 @@ enum RustMermaidRenderResult {
 /// pure-Rust Mermaid IR and allowlist-sanitized standalone SVG renderer.
 enum RustMermaidRenderer {
     static func render(
-        _ source: String, dark: Bool, highContrast: Bool = false
+        _ source: String,
+        dark: Bool,
+        highContrast: Bool = false
     ) -> RustMermaidRenderResult {
         #if canImport(CMarkDev)
+            let appearance = SemanticPalette.Appearance(dark: dark, highContrast: highContrast).rawValue
             let utf8 = Data(source.utf8)
             let handle = utf8.withUnsafeBytes { rawBuffer in
                 if utf8.isEmpty {
-                    return md_mermaid_render_with_contrast(nil, 0, dark, highContrast)
+                    return md_mermaid_render_with_appearance(nil, 0, appearance)
                 }
                 return rawBuffer.bindMemory(to: UInt8.self).baseAddress.flatMap { base in
-                    md_mermaid_render_with_contrast(base, UInt(utf8.count), dark, highContrast)
+                    md_mermaid_render_with_appearance(base, UInt(utf8.count), appearance)
                 }
             }
             guard let handle else {

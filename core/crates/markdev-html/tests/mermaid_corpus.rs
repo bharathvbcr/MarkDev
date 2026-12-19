@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 
 use markdev_html::mermaid::{
     render_mermaid_block, render_mermaid_standalone_svg, render_mermaid_svg, DiagramKind,
-    MermaidError,
+    MermaidAppearance, MermaidError,
 };
 
 fn fixtures_dir() -> PathBuf {
@@ -101,16 +101,18 @@ fn corpus_matches_deterministic_golden_svgs() {
             "fixture `{stem}` contains javascript:"
         );
 
-        // Standalone themed renders (light & dark) must also succeed and pass sanitizer.
-        for dark in [false, true] {
-            let (s_kind, standalone) = render_mermaid_standalone_svg(&source, dark)
-                .unwrap_or_else(|e| panic!("standalone render `{stem}` (dark={dark}) failed: {e}"));
+        // Standalone themed renders (all 4 appearances) must also succeed and pass sanitizer.
+        for appearance in MermaidAppearance::all() {
+            let (s_kind, standalone) = render_mermaid_standalone_svg(&source, appearance)
+                .unwrap_or_else(|e| {
+                    panic!("standalone render `{stem}` (appearance={appearance:?}) failed: {e}")
+                });
             assert_eq!(s_kind, expected_kind);
             assert!(standalone.starts_with("<svg "));
             assert!(standalone.ends_with("</svg>"));
             assert!(
                 standalone.contains("fill=") || standalone.contains("stroke="),
-                "standalone SVG for `{stem}` (dark={dark}) must carry inline theme attributes"
+                "standalone SVG for `{stem}` (appearance={appearance:?}) must carry inline theme attributes"
             );
         }
 

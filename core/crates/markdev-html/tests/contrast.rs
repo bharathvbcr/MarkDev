@@ -556,6 +556,7 @@ fn svg_wrapper_page_uses_explicit_contrast_safe_viewer_surface() {
 #[test]
 fn standalone_mermaid_svg_palettes_meet_wcag_aa_without_style_tags() {
     use markdev_html::mermaid::svg::apply_standalone_theme;
+    use markdev_html::mermaid::MermaidAppearance;
 
     let sample_svg = concat!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="320" height="200">"#,
@@ -595,7 +596,7 @@ fn standalone_mermaid_svg_palettes_meet_wcag_aa_without_style_tags() {
         ("Standalone SVG Light", false),
         ("Standalone SVG Dark", true),
     ] {
-        let themed = apply_standalone_theme(sample_svg, dark);
+        let themed = apply_standalone_theme(sample_svg, MermaidAppearance::from_flags(dark, false));
         assert!(
             !themed.to_ascii_lowercase().contains("<style"),
             "{label}: standalone SVG must remain free of <style> tags for NSImage FFI safety"
