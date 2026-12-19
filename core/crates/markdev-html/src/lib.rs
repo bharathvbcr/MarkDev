@@ -2489,7 +2489,12 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                 .parse::<usize>()
                 .ok()
                 .and_then(|index| self.math.get(index));
-            push_rich(&rest[..open], &mut pieces, effective_ext);
+            push_rich(
+                &rest[..open],
+                &mut pieces,
+                effective_ext,
+                self.context.policy,
+            );
             match token {
                 Some(token) => pieces.push(Event::Html(CowStr::Boxed(
                     math_html(&token.latex, token.display).into_boxed_str(),
@@ -2500,7 +2505,7 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
             }
             rest = &after[close + MATH_CLOSE.len_utf8()..];
         }
-        push_rich(rest, &mut pieces, effective_ext);
+        push_rich(rest, &mut pieces, effective_ext, self.context.policy);
         if let Some(id) = block_id {
             // Ids are `[A-Za-z0-9-]`, safe inside the attribute as written.
             pieces.push(Event::Html(CowStr::Boxed(
@@ -3077,12 +3082,17 @@ fn is_block_markup(markup: &str) -> bool {
 
 /// Text with highlight placeholders, GFM §6.9 bare autolinks, and `#tags`
 /// turned into markup.
-fn push_rich<'a>(body: &str, pieces: &mut Vec<Event<'a>>, extensions: SyntaxExtensions) {
+fn push_rich<'a>(
+    body: &str,
+    pieces: &mut Vec<Event<'a>>,
+    extensions: SyntaxExtensions,
+    policy: ExportSecurityPolicy,
+) {
     let highlights = extensions.contains(SyntaxExtensions::HIGHLIGHTS);
     let autolinks = extensions.contains(SyntaxExtensions::GFM_AUTOLINKS);
     let tags = extensions.contains(SyntaxExtensions::TAGS);
     if !highlights {
-        push_maybe_autolinked_and_tagged(body, pieces, autolinks, tags);
+        push_maybe_autolinked_and_tagged(body, pieces, autolinks, tags, policy);
         return;
     }
     let mut at = 0;
@@ -3092,11 +3102,11 @@ fn push_rich<'a>(body: &str, pieces: &mut Vec<Event<'a>>, extensions: SyntaxExte
             MARK_CLOSE => MARK_END_TAG,
             _ => continue,
         };
-        push_maybe_autolinked_and_tagged(&body[at..index], pieces, autolinks, tags);
+        push_maybe_autolinked_and_tagged(&body[at..index], pieces, autolinks, tags, policy);
         pieces.push(Event::Html(CowStr::Borrowed(markup)));
         at = index + character.len_utf8();
     }
-    push_maybe_autolinked_and_tagged(&body[at..], pieces, autolinks, tags);
+    push_maybe_autolinked_and_tagged(&body[at..], pieces, autolinks, tags, policy);
 }
 
 fn push_maybe_autolinked_and_tagged<'a>(
@@ -3104,6 +3114,7 @@ fn push_maybe_autolinked_and_tagged<'a>(
     pieces: &mut Vec<Event<'a>>,
     autolinks: bool,
     tags: bool,
+    policy: ExportSecurityPolicy,
 ) {
     if text.is_empty() {
         return;
@@ -3123,12 +3134,13 @@ fn push_maybe_autolinked_and_tagged<'a>(
             push_maybe_tagged(&text[at..m.range.start], pieces, tags);
         }
         // Route every synthesized destination through `sanitize_destination`
-        // (and thus `url_policy::classify_url`). Use `LinkType::Autolink` so
-        // `pulldown-cmark` does not double-prefix `mailto:` and every scheme
-        // is verified by `url_policy`.
+        // and the export's link policy, exactly as a written link is. Use
+        // `LinkType::Autolink` so `pulldown-cmark` does not double-prefix
+        // `mailto:` and every scheme is verified by `url_policy`.
         let safe_dest = sanitize_destination(
             CowStr::Boxed(m.url.into_boxed_str()),
-            true,
+            policy,
+            DestinationKind::Link,
             LinkType::Autolink,
         );
         pieces.push(Event::Start(Tag::Link {

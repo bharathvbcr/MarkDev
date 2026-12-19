@@ -220,10 +220,8 @@ fn decode_attr_entities(val: &str) -> String {
 fn normalize_expected_url_policy(exp_html: &str) -> String {
     // The spec runs render with `FileAccess::None`, so expected links follow
     // the same export policy: `file:` is refused there like any disallowed URL.
-    let link_policy = markdev::html::ExportSecurityPolicy::from_export_options(
-        &commonmark_options(),
-        false,
-    );
+    let link_policy =
+        markdev::html::ExportSecurityPolicy::from_export_options(&commonmark_options(), false);
     let mut out = String::with_capacity(exp_html.len());
     let mut rest = exp_html;
     while let Some(pos) = rest.find("<a href=\"") {

@@ -204,12 +204,17 @@ fn strip_heading_anchors(html: &str) -> String {
                 continue;
             }
         }
+        // The anchor's label names its heading ("Link to section: Foo"), so
+        // match any `aria-label` rather than one fixed string.
         const ANCHOR_PREFIX: &str = "<a class=\"anchor\" href=\"#";
-        const ANCHOR_SUFFIX: &str = "\" aria-label=\"Link to this section\">#</a>";
+        const ANCHOR_END: &str = "\">#</a>";
         if html[i..].starts_with(ANCHOR_PREFIX) {
-            if let Some(end) = html[i + ANCHOR_PREFIX.len()..].find(ANCHOR_SUFFIX) {
-                i = i + ANCHOR_PREFIX.len() + end + ANCHOR_SUFFIX.len();
-                continue;
+            if let Some(end) = html[i + ANCHOR_PREFIX.len()..].find(ANCHOR_END) {
+                let candidate = &html[i + ANCHOR_PREFIX.len()..i + ANCHOR_PREFIX.len() + end];
+                if candidate.contains("\" aria-label=\"") {
+                    i = i + ANCHOR_PREFIX.len() + end + ANCHOR_END.len();
+                    continue;
+                }
             }
         }
         let ch = html[i..].chars().next().unwrap();
@@ -223,6 +228,15 @@ fn strip_lazy_image_loading(html: &str) -> String {
     html.replace(" loading=\"lazy\" />", " />")
 }
 
+/// Normalizes MarkDev's accessible `<pre tabindex="0">` code blocks back to raw
+/// GFM `<pre>` (including the list-item newline emitted before native
+/// `Tag::CodeBlock` events). The emitter and the shared `a11y`
+/// post-processor both mark `<pre>` keyboard-scrollable; this undoes either.
+fn strip_focusable_pre(html: &str) -> String {
+    html.replace("<li><pre tabindex=\"0\">", "<li>\n<pre>")
+        .replace("<pre tabindex=\"0\">", "<pre>")
+}
+
 fn decode_attr_entities(val: &str) -> String {
     val.replace("&amp;", "&")
         .replace("&quot;", "\"")
@@ -231,6 +245,10 @@ fn decode_attr_entities(val: &str) -> String {
 }
 
 fn normalize_expected_url_policy(exp_html: &str) -> String {
+    // The spec renders with `FileAccess::None`, so expected links follow the
+    // same export policy: `file:` is refused there like any disallowed URL.
+    let link_policy =
+        markdev::html::ExportSecurityPolicy::from_export_options(&strict_gfm_options(), false);
     let mut out = String::with_capacity(exp_html.len());
     let mut rest = exp_html;
     while let Some(pos) = rest.find("<a href=\"") {
@@ -258,7 +276,7 @@ fn normalize_expected_url_policy(exp_html: &str) -> String {
         }
 
         out.push_str(&rest[..pos + 9]);
-        if markdev::html::classify_url(&decoded).allowed_in_html(true) {
+        if link_policy.allows_link(&decoded) {
             out.push_str(raw_href);
         } else {
             out.push('#');
@@ -340,7 +358,15 @@ fn normalize_expected_raw_html(markdown: &str, exp_html: &str) -> String {
 /// inter-tag newlines, and empty `<tbody></tbody>`) to GFM 0.29 canonical form
 /// so table structure, cell contents, and column alignments are compared exactly.
 fn normalize_table_html(html: &str) -> String {
+    // MarkDev wraps each table in a keyboard-scrollable `.table-wrap` and
+    // scopes header cells to their column; GFM's reference HTML has neither.
     let s = html
+        .replace(
+            "<div class=\"table-wrap\" tabindex=\"0\">\n<table>",
+            "<table>",
+        )
+        .replace("</table>\n</div>", "</table>")
+        .replace("<th scope=\"col\"", "<th")
         .replace(" style=\"text-align: left\"", " align=\"left\"")
         .replace(" style=\"text-align: center\"", " align=\"center\"")
         .replace(" style=\"text-align: right\"", " align=\"right\"")
@@ -474,7 +500,7 @@ fn gfm_0_29_corpus_all_672_examples() {
             .html;
 
         let norm_exp = normalize_text_quotes(&ex.html);
-        let norm_got = normalize_text_quotes(&got);
+        let norm_got = strip_focusable_pre(&normalize_text_quotes(&got));
 
         match manifest.get(&ex.example).copied() {
             None => {
