@@ -3698,7 +3698,7 @@ pub(crate) fn document_middle() -> &'static str {
 /// Component rules for `prefers-contrast: more`; the tokens are the
 /// high-contrast palettes above.
 const DOCUMENT_HIGH_CONTRAST_RULES_CSS: &str = "@media (prefers-contrast: more) {
-  a:focus-visible, summary:focus-visible, input:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+  a:focus-visible, summary:focus-visible, input:focus-visible, button:focus-visible, [tabindex]:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
   .callout, .tag, pre, .mermaid-diagram, th, td { border-width: 1.5px; }
 }
 ";
@@ -3706,7 +3706,7 @@ const DOCUMENT_HIGH_CONTRAST_RULES_CSS: &str = "@media (prefers-contrast: more) 
 /// Component rules inside `@media (forced-colors: active)`, after its system
 /// colour tokens.
 const DOCUMENT_FORCED_COLORS_RULES_CSS: &str = "  mark { color: MarkText; }
-  a:focus-visible, summary:focus-visible, input:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+  a:focus-visible, summary:focus-visible, input:focus-visible, button:focus-visible, [tabindex]:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
   .callout, .tag, .site-nav-link.active, .svg-viewer { border: 1px solid ButtonBorder; }
   .callout { border-color: CanvasText; border-inline-start: 4px solid Highlight; }
   .tag { border-color: CanvasText; }

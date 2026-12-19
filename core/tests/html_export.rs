@@ -1442,3 +1442,33 @@ fn mermaid_export_canvas_and_source_blocks_are_keyboard_focusable() {
     assert!(html.contains("<div class=\"mermaid-canvas\" tabindex=\"0\">"));
     assert!(html.contains("<pre tabindex=\"0\"><code class=\"language-mermaid\">"));
 }
+
+#[test]
+fn high_contrast_and_forced_colors_focus_rings_cover_every_focusable_export_element() {
+    // Code blocks, table wraps and display math are focusable through
+    // `tabindex="0"`; the base focus rule covers them, so the overrides that
+    // repaint focus rings for `prefers-contrast` and `forced-colors` must too,
+    // or those elements keep a ring in a colour the mode has replaced.
+    let html = render_document("```rust\nfn f() {}\n```\n", "Focus").expect("render");
+    let forced = &html[html
+        .find("@media (forced-colors: active)")
+        .expect("forced-colors block")..];
+    let forced = &forced[..forced
+        .find("@media print")
+        .expect("print after forced-colors")];
+    assert!(
+        forced.contains("[tabindex]:focus-visible, ")
+            || forced.contains("[tabindex]:focus-visible {")
+    );
+    assert!(forced.contains("button:focus-visible"));
+    let contrast_rules = html
+        .match_indices("@media (prefers-contrast: more)")
+        .map(|(i, _)| {
+            let block = &html[i..];
+            &block[..block.find("\n}\n").expect("block end")]
+        })
+        .find(|block| block.contains("outline: 2px solid currentColor"))
+        .expect("prefers-contrast focus rules");
+    assert!(contrast_rules.contains("[tabindex]:focus-visible"));
+    assert!(contrast_rules.contains("button:focus-visible"));
+}
