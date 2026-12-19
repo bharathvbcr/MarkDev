@@ -882,6 +882,11 @@ public enum MarkdownStyler {
 
             case .link:
                 guard let target = document.target(for: span), !target.isEmpty else { continue }
+                // The Rust policy reads the destination as written, before any
+                // encoding below can disguise it; a refused link gets no
+                // `.link` attribute, so there is nothing to click, open from
+                // the context menu, or follow with the keyboard.
+                guard URLPolicy.classify(target) != .disallowed else { continue }
                 let url: URL?
                 if let direct = URL(string: target), direct.scheme != nil {
                     url = direct

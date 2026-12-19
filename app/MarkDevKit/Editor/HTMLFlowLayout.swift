@@ -848,7 +848,14 @@ struct HTMLTableColumns {
 /// a scheme-less path is a vault link and belongs to the document follower,
 /// which an HTML fragment does not have.
 enum HTMLFlowLink {
+    /// The URL to hand NSWorkspace for an inline HTML `href`, or nil. The Rust
+    /// policy reads `href` as written and must call it external; the parsed
+    /// URL must then also carry one of the four schemes this panel opens.
     static func openableURL(_ href: String) -> URL? {
+        switch URLPolicy.classify(href) {
+        case .externalHttp, .externalAction: break
+        default: return nil
+        }
         let trimmed = href.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let url = URL(string: trimmed) else { return nil }
         switch url.scheme?.lowercased() {
