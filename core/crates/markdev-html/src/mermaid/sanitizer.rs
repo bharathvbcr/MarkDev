@@ -113,6 +113,25 @@ mod tests {
     }
 
     #[test]
+    fn rejects_unterminated_entities_and_control_characters_on_their_own() {
+        // Each payload is refused for one reason only: no scheme, `url(` or
+        // markup survives decoding, so the entity or control check is what
+        // has to catch it.
+        let payloads = [
+            r##"<svg xmlns="http://www.w3.org/2000/svg"><rect fill="&#117rl(#a)"/></svg>"##,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><text aria-label="a &b">ok</text></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><text aria-label="a&amp&lt;">ok</text></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><text aria-label="a&#x9;b">ok</text></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><text aria-label="a&#10;b">ok</text></svg>"#,
+        ];
+        let accepted: Vec<&str> = payloads
+            .into_iter()
+            .filter(|payload| sanitize_svg(payload, LIMIT).is_some())
+            .collect();
+        assert!(accepted.is_empty(), "must reject: {accepted:#?}");
+    }
+
+    #[test]
     fn rejects_unbalanced_tags_and_oversized_output() {
         assert_eq!(
             sanitize_svg(

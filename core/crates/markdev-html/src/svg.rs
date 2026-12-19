@@ -675,7 +675,9 @@ impl<'a> Sanitizer<'a> {
             }
 
             if strict {
-                if !strict_diagram_attr_value_is_safe(&decoded_val) {
+                if has_unterminated_entity(&raw_attr_value)
+                    || !strict_diagram_attr_value_is_safe(&decoded_val)
+                {
                     self.stripped_unsafe = true;
                     continue;
                 }
@@ -1057,6 +1059,26 @@ fn strict_inline_diagram_attribute(raw_name: &str) -> Option<&'static str> {
         "transform" => Some("transform"),
         _ => None,
     }
+}
+
+/// Whether a raw attribute value holds an `&` that no `;` closes, or one
+/// whose reference runs into another `&` (`&#117rl(`, `a &b`, `a&amp&lt;`).
+/// [`decode_entities`] passes such an `&` through literally, but an HTML
+/// parser decodes `&#117rl(` to `url(` without the `;`, so the value checked
+/// would not be the value the browser reads.
+fn has_unterminated_entity(raw: &str) -> bool {
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        let after = &rest[amp + 1..];
+        let Some(semi) = after.find(';') else {
+            return true;
+        };
+        if after[..semi].contains('&') {
+            return true;
+        }
+        rest = &after[semi + 1..];
+    }
+    false
 }
 
 /// Validates an entity-decoded attribute value under
