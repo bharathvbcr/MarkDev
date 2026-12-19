@@ -70,6 +70,25 @@ class CheckSiteAccessibilityTests(unittest.TestCase):
         check_site.check_css_accessibility(VALID_CSS, errors)
         self.assertEqual(errors, [])
 
+    def test_valid_css_inside_cascade_layers_passes(self):
+        layered = "@layer tokens, components;\n@layer tokens {\n" + VALID_CSS + "\n}\n"
+        errors = []
+        check_site.check_css_accessibility(layered, errors)
+        self.assertEqual(errors, [])
+
+    def test_checks_still_apply_inside_cascade_layers(self):
+        bad_css = VALID_CSS.replace("--accent: #0058b0;", "--accent: #0066cc;", 1)
+        layered = "@layer tokens, components;\n@layer tokens {\n" + bad_css + "\n}\n"
+        errors = []
+        check_site.check_css_accessibility(layered, errors)
+        self.assertIn("[light] --accent on --selection", "\n".join(errors))
+
+    def test_layer_statement_does_not_swallow_the_next_block(self):
+        css = "@layer tokens, components;\n" + VALID_CSS
+        errors = []
+        check_site.check_css_accessibility(css, errors)
+        self.assertEqual(errors, [])
+
     def test_rejects_low_contrast_light_accent_on_selection(self):
         bad_css = VALID_CSS.replace("--accent: #0058b0;", "--accent: #0066cc;", 1)
         errors = []

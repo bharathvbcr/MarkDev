@@ -248,14 +248,32 @@ def check_llms(errors):
 
 
 def _iter_css_blocks(css_text):
-    """Yield (prelude, body) pairs for top-level CSS blocks."""
+    """Yield (prelude, body) pairs for top-level CSS blocks.
+
+    A block-form `@layer name { ... }` only assigns its contents to a cascade
+    layer; the rules inside apply exactly as if they were top level. So the
+    wrapper itself is not yielded — its contents are, recursively — or every
+    token block and media query written inside a layer would be invisible to
+    the checks below.
+    """
+    for prelude, body in _iter_raw_css_blocks(css_text):
+        if re.match(r"@layer\b", prelude, re.I):
+            yield from _iter_css_blocks(body)
+        else:
+            yield prelude, body
+
+
+def _iter_raw_css_blocks(css_text):
+    """Yield (prelude, body) pairs for the literal top-level blocks of css_text."""
     idx = 0
     length = len(css_text)
     while idx < length:
         brace = css_text.find("{", idx)
         if brace == -1:
             break
-        prelude = css_text[idx:brace].strip()
+        # A statement at-rule (`@layer a, b;`, `@import ...;`) ends at its
+        # semicolon and is not part of the next block's prelude.
+        prelude = css_text[idx:brace].rsplit(";", 1)[-1].strip()
         depth = 1
         pos = brace + 1
         while pos < length and depth > 0:
