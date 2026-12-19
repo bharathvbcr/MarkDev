@@ -451,15 +451,15 @@ impl ThemePalette {
     /// CSS custom property mappings for `@media (forced-colors: active)` using
     /// standard CSS System Colors so OS forced-color themes preserve legibility.
     pub const fn forced_colors_css_vars() -> &'static str {
-        "--text: CanvasText; --muted: GrayText; --bg: Canvas; --subtle: Canvas; \
-         --border: ButtonBorder; --link: LinkText; --mark: Mark; --accent: Highlight; \
+        "--text: CanvasText; --muted: CanvasText; --bg: Canvas; --subtle: Canvas; \
+         --border: CanvasText; --link: LinkText; --mark: Mark; --accent: Highlight; \
          --note: LinkText; --tip: CanvasText; --important: Highlight; --warning: CanvasText; --caution: CanvasText; \
          --cyan: CanvasText; --orange: CanvasText; --gray: GrayText; \
          --hl-keyword: CanvasText; --hl-string: CanvasText; --hl-number: CanvasText; --hl-comment: GrayText; \
          --hl-function: CanvasText; --hl-type: CanvasText; --hl-constant: CanvasText; --hl-variable: CanvasText; \
          --hl-operator: CanvasText; --hl-punctuation: GrayText; --hl-attribute: CanvasText; \
          --md-canvas: Canvas; --md-node-bg: Canvas; --md-node-stroke: CanvasText; \
-         --md-accent-stroke: Highlight; --md-muted-stroke: GrayText; --md-edge: CanvasText; \
+         --md-accent-stroke: Highlight; --md-muted-stroke: CanvasText; --md-edge: CanvasText; \
          --md-edge-accent: Highlight; --md-note-bg: Canvas; --md-gantt-bg: Canvas; \
          --md-gantt-done: Highlight; --md-gantt-active: Highlight; --md-gantt-crit: CanvasText;"
     }

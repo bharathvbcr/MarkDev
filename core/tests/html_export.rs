@@ -1257,7 +1257,7 @@ fn typed_palette_css_isolates_screen_themes_emits_full_print_and_accessibility_m
     assert!(!auto.contains("@media (prefers-color-scheme: dark)"));
 
     // High-contrast and forced-colors media blocks are emitted.
-    assert!(auto.contains("@media screen and (prefers-contrast: more)"));
+    assert!(auto.contains("@media (prefers-contrast: more)"));
     assert!(auto
         .contains("@media screen and (prefers-color-scheme: dark) and (prefers-contrast: more)"));
     assert!(auto.contains("@media (forced-colors: active)"));
@@ -1316,6 +1316,6 @@ fn typed_palette_css_isolates_screen_themes_emits_full_print_and_accessibility_m
 
     let svg_wrapper =
         std::fs::read_to_string(out_dir.join("diagram.svg.html")).expect("diagram.svg.html");
-    assert!(svg_wrapper.contains("<figure class=\"svg-asset-canvas\">"));
-    assert!(svg_wrapper.contains(".svg-asset-canvas {"));
+    assert!(svg_wrapper.contains("<figure class=\"svg-viewer\">"));
+    assert!(svg_wrapper.contains(".svg-viewer {"));
 }

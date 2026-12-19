@@ -1445,6 +1445,16 @@ const SITE_CHROME_CSS: &str = r#"body.markdev-site { max-width: none; margin: 0;
   .site-nav { width: 100%; border-right: 0; border-bottom: 1px solid var(--border); max-height: 35vh; }
   .site-main { padding: 1.5rem 1.1rem 3rem; }
 }
+@media (prefers-contrast: more) {
+  .site-search input { border-width: 2px; }
+  .site-nav-link.active { outline: 1px solid var(--link); }
+  .site-nav-link:focus-visible, .site-brand:focus-visible, .site-search-item:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+}
+@media (forced-colors: active) {
+  .site-header, .site-nav, .site-search input, .site-search-results, .site-nav-children, .site-backlinks { border-color: CanvasText; }
+  .site-nav-link.active { outline: 2px solid Highlight; outline-offset: -2px; }
+  .site-search input:focus, .site-nav-link:focus-visible, .site-brand:focus-visible, .site-search-item:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+}
 @media print {
   .site-header, .site-nav, .site-search { display: none !important; }
   .site-main { padding: 0; }

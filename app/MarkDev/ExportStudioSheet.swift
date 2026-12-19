@@ -721,7 +721,7 @@ private func emptyPreviewHTML(_ message: String) -> String {
       :root { color-scheme: light dark; }
       body { font: 15px/1.6 -apple-system, BlinkMacSystemFont, sans-serif; color: #4b5563; display: flex; align-items: center; justify-content: center; min-height: 85vh; margin: 0; padding: 24px; text-align: center; }
       @media (prefers-color-scheme: dark) {
-        body { color: #b0b8c1; }
+        body { color: #d0d7de; }
       }
       @media (prefers-contrast: more) {
         body { color: #1f2328; }

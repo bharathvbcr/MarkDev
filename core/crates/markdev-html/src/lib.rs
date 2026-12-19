@@ -3474,6 +3474,12 @@ const DOCUMENT_PREFIX: &str = r#"<!doctype html>
 /// Plain CSS that works in every current browser engine (Safari, Chrome,
 /// Edge, Firefox) without script, fonts, or network access. All color tokens
 /// are generated from [`palette::ThemePalette`] and cached once per process.
+///
+/// Order matters. Token blocks come first; the component rules for
+/// `prefers-contrast` and `forced-colors` come after [`DOCUMENT_RULES_CSS`]
+/// so they win over the base rules they adjust; `@media print` is last so
+/// paper always gets the full print palette, whatever the reader's screen
+/// preferences.
 pub(crate) fn document_middle() -> &'static str {
     static DOCUMENT_MIDDLE: LazyLock<String> = LazyLock::new(|| {
         let mut css = String::with_capacity(16 * 1024);
@@ -3487,7 +3493,7 @@ pub(crate) fn document_middle() -> &'static str {
         palette::ThemePalette::DARK.write_css_vars(&mut css);
         css.push_str(
             "\n  }\n}\n\
-             @media screen and (prefers-contrast: more) {\n  :root {\n    ",
+             @media (prefers-contrast: more) {\n  :root {\n    ",
         );
         palette::ThemePalette::HIGH_CONTRAST_LIGHT.write_css_vars(&mut css);
         css.push_str(
@@ -3495,21 +3501,18 @@ pub(crate) fn document_middle() -> &'static str {
              @media screen and (prefers-color-scheme: dark) and (prefers-contrast: more) {\n  :root {\n    ",
         );
         palette::ThemePalette::HIGH_CONTRAST_DARK.write_css_vars(&mut css);
-        css.push_str(
-            "\n  }\n}\n\
-             @media (forced-colors: active) {\n  :root {\n    ",
-        );
-        css.push_str(palette::ThemePalette::forced_colors_css_vars());
-        css.push_str(
-            "\n  }\n  mark { color: MarkText; }\n  \
-             .callout, .tag, .site-nav-link.active, .svg-asset-canvas { border: 1px solid ButtonBorder; }\n  \
-             .svg-asset-canvas { background: Canvas; }\n}\n",
-        );
+        css.push_str("\n  }\n}\n");
         css.push_str(DOCUMENT_RULES_CSS);
         css.push_str(&format!(
-            ".svg-asset-canvas {{ display: flex; justify-content: center; padding: 1.25rem; border: 1px solid var(--border); border-radius: 10px; background: {}; }}\n",
+            ".svg-viewer {{ display: flex; justify-content: center; padding: 1.25rem; border: 1px solid var(--border); border-radius: 10px; background: {}; }}\n",
             palette::ThemePalette::LIGHT.bg
         ));
+        css.push_str(DOCUMENT_HIGH_CONTRAST_RULES_CSS);
+        css.push_str("@media (forced-colors: active) {\n  :root {\n    ");
+        css.push_str(palette::ThemePalette::forced_colors_css_vars());
+        css.push_str("\n  }\n");
+        css.push_str(DOCUMENT_FORCED_COLORS_RULES_CSS);
+        css.push_str("}\n");
         css.push_str("@media print {\n  :root { color-scheme: light; ");
         palette::ThemePalette::PRINT.write_css_vars(&mut css);
         css.push_str(" font-size: 11pt; }\n");
@@ -3519,6 +3522,29 @@ pub(crate) fn document_middle() -> &'static str {
     });
     &DOCUMENT_MIDDLE
 }
+
+/// Component rules for `prefers-contrast: more`; the tokens are the
+/// high-contrast palettes above.
+const DOCUMENT_HIGH_CONTRAST_RULES_CSS: &str = "@media (prefers-contrast: more) {
+  a:focus-visible, summary:focus-visible, input:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+  .callout, .tag, pre, .mermaid-diagram, th, td { border-width: 1.5px; }
+}
+";
+
+/// Component rules inside `@media (forced-colors: active)`, after its system
+/// colour tokens.
+const DOCUMENT_FORCED_COLORS_RULES_CSS: &str = "  mark { color: MarkText; }
+  a:focus-visible, summary:focus-visible, input:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+  .callout, .tag, .site-nav-link.active, .svg-viewer { border: 1px solid ButtonBorder; }
+  .callout { border-color: CanvasText; border-inline-start: 4px solid Highlight; }
+  .tag { border-color: CanvasText; }
+  .svg-viewer { background: Canvas; border-color: CanvasText; }
+  .mermaid-svg .md-node { fill: Canvas; stroke: CanvasText; }
+  .mermaid-svg .md-node-accent { stroke: Highlight; }
+  .mermaid-svg .md-edge, .mermaid-svg .md-lifeline, .mermaid-svg .md-node-divider { stroke: CanvasText; }
+  .mermaid-svg .md-arrow { fill: CanvasText; }
+  .mermaid-svg .md-label, .mermaid-svg .md-label-muted, .mermaid-svg .md-edge-label, .mermaid-svg .md-er-name, .mermaid-svg .md-er-type, .mermaid-svg .md-subgraph-title { fill: CanvasText; }
+";
 
 const DOCUMENT_RULES_CSS: &str = r#"*, *::before, *::after { box-sizing: border-box; }
 html { background: var(--bg); }
@@ -3532,7 +3558,7 @@ main > :first-child { margin-top: 0; }
 h1:hover .anchor, h2:hover .anchor, h3:hover .anchor, h4:hover .anchor, h5:hover .anchor, h6:hover .anchor, .anchor:focus { opacity: 1; }
 p, ul, ol, dl, table, pre, blockquote, figure { margin: 0 0 1em; }
 a { color: var(--link); text-decoration: underline; text-underline-offset: .15em; }
-a:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; border-radius: 2px; }
+a:focus-visible, summary:focus-visible, input:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; border-radius: 2px; }
 strong { font-weight: 650; }
 mark { background: var(--mark); color: inherit; padding: 0 .15em; border-radius: 3px; }
 del { color: var(--muted); }
@@ -3652,6 +3678,7 @@ th { font-weight: 650; background: var(--subtle); }
 tbody tr:nth-child(even) { background: color-mix(in srgb, var(--subtle) 60%, transparent); }
 img { max-width: 100%; height: auto; border-radius: 4px; }
 img[src$=".svg"], img[src^="data:image/svg+xml"] { border-radius: 0; }
+.svg-viewer img { display: block; max-width: 100%; height: auto; }
 sup { line-height: 0; }
 .footnote-reference a { text-decoration: none; }
 .footnote-definition { display: flex; align-items: baseline; gap: .5em; margin-top: .5em; font-size: .9em; color: var(--muted); }
@@ -3670,7 +3697,7 @@ sup { line-height: 0; }
 const DOCUMENT_PRINT_RULES_CSS: &str = r#"  body { max-width: none; padding: 0; }
   .anchor { display: none; }
   .mermaid-source { display: none; }
-  .svg-asset-canvas { background: var(--bg); }
+  .svg-viewer { background: var(--bg); }
   a[href^="http"]::after { content: " (" attr(href) ")"; font-size: .85em; color: var(--muted); overflow-wrap: anywhere; }
   pre { white-space: pre-wrap; }
   pre, blockquote, table, img, figure { break-inside: avoid; }
@@ -3711,7 +3738,7 @@ pub(crate) fn render_svg_wrapper_page(title: &str, sanitized_svg_bytes: &[u8]) -
     out.push_str(&escaped_title);
     out.push_str(middle);
     out.push_str(DOCUMENT_BODY_OPEN);
-    out.push_str("<figure class=\"svg-asset-canvas\"><img src=\"");
+    out.push_str("<figure class=\"svg-viewer\"><img src=\"");
     out.push_str(&uri);
     out.push_str("\" alt=\"");
     out.push_str(&escaped_title);
