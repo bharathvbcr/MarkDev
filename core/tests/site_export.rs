@@ -277,9 +277,9 @@ fn site_export_wraps_linked_svgs_in_csp_protected_html_pages() {
     let wrapper = read(&wrapper_path);
     assert!(
         wrapper.contains(
-            "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src 'self' data: file:; media-src 'self' data: file:; style-src 'unsafe-inline'; font-src data:; object-src 'none'; base-uri 'none'; form-action 'none'\">"
+            "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src 'self' data:; media-src 'self' data:; style-src 'unsafe-inline'; font-src data:; object-src 'none'; base-uri 'none'; form-action 'none'\">"
         ),
-        "wrapper must include full document CSP meta tag: {wrapper}"
+        "wrapper must include full document CSP meta tag without file: {wrapper}"
     );
     assert!(
         wrapper.contains("<img src=\"data:image/svg+xml;base64,"),
@@ -393,8 +393,10 @@ fn site_export_preserves_index_md_bundles_assets_and_emits_nav_backlinks_search_
     let index_html = read(&out.join("index.html"));
     assert!(index_html.contains("MarkDev Documentation Vault"));
     assert!(index_html.contains("Custom homepage."));
-    // 2. Remote media allowed when opted in, with no-referrer
-    assert!(index_html.contains("img-src 'self' data: file: https: http:;"));
+    // 2. Remote media allowed when opted in, with no-referrer, and without file:
+    assert!(index_html.contains("img-src 'self' data: https: http:;"));
+    assert!(index_html.contains("media-src 'self' data: https: http:;"));
+    assert!(!index_html.contains("img-src 'self' data: file:"));
     assert!(index_html.contains("referrerpolicy=\"no-referrer\""));
     // 3. CSP allows only 'self' scripts, never 'unsafe-inline'
     assert!(index_html.contains("script-src 'self'; connect-src 'self';"));

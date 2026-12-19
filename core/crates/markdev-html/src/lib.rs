@@ -349,7 +349,8 @@ pub fn render_document_with_options(
         .min(MAX_OUTPUT_BYTES);
     let mut output = BoundedHTMLWriter::new(MAX_OUTPUT_BYTES, initial_capacity);
     // Single-file HTML exports always remain script-free (`site_search = false`).
-    let prefix = build_document_prefix(export.remote_media, false, export.theme);
+    let allow_file_urls = export.file_access == FileAccess::Unrestricted;
+    let prefix = build_document_prefix(export.remote_media, false, allow_file_urls, export.theme);
     output
         .write_all(prefix.as_bytes())
         .map_err(|_| output.error())?;
@@ -2110,7 +2111,8 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                 let dest_url = if matches!(link_type, LinkType::WikiLink { .. }) {
                     CowStr::Boxed(self.wikilink_href(&dest_url).into_boxed_str())
                 } else {
-                    let safe = sanitize_destination(dest_url, true, link_type);
+                    let allow_file_urls = self.context.access == FileAccess::Unrestricted;
+                    let safe = sanitize_destination(dest_url, true, allow_file_urls, link_type);
                     match self.rebase_relative(&safe) {
                         Some(rebased) => CowStr::Boxed(rebased.into_boxed_str()),
                         None => safe,
@@ -2610,9 +2612,11 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
         } else {
             alt_text
         };
+        let allow_file_urls = self.context.access == FileAccess::Unrestricted;
         let safe = sanitize_destination(
             CowStr::Borrowed(destination),
             self.context.remote_media,
+            allow_file_urls,
             link_type,
         );
         let found = match (&self.base, safe.as_ref()) {
@@ -3300,13 +3304,14 @@ pub fn slugify(text: &str) -> String {
 fn sanitize_destination<'a>(
     destination: CowStr<'a>,
     allow_remote: bool,
+    allow_file_urls: bool,
     link_type: LinkType,
 ) -> CowStr<'a> {
     if link_type == LinkType::Email {
         return destination;
     }
 
-    if url_policy::classify_url(&destination).allowed_in_html(allow_remote) {
+    if url_policy::classify_url(&destination).allowed_in_html(allow_remote, allow_file_urls) {
         destination
     } else {
         CowStr::Borrowed("#")
@@ -3534,11 +3539,14 @@ fn is_copyable_site_asset_ext(ext: &str) -> bool {
 /// Single-file HTML exports always pass `site_search = false` and stay strictly
 /// script-free. When `site_search` is enabled for a vault website, scripts are
 /// restricted to `'self'` (never `'unsafe-inline'` or remote script origins).
-pub(crate) fn build_csp(remote_media: bool, site_search: bool) -> String {
-    let media_sources = if remote_media {
-        "'self' data: file: https: http:"
-    } else {
-        "'self' data: file:"
+/// `file:` is included in `img-src` and `media-src` only when `allow_file_urls`
+/// is `true` (unrestricted single-file exports).
+pub(crate) fn build_csp(remote_media: bool, site_search: bool, allow_file_urls: bool) -> String {
+    let media_sources = match (allow_file_urls, remote_media) {
+        (true, true) => "'self' data: file: https: http:",
+        (true, false) => "'self' data: file:",
+        (false, true) => "'self' data: https: http:",
+        (false, false) => "'self' data:",
     };
     let script_directives = if site_search {
         " script-src 'self'; connect-src 'self';"
@@ -3553,6 +3561,7 @@ pub(crate) fn build_csp(remote_media: bool, site_search: bool) -> String {
 pub(crate) fn build_document_prefix(
     remote_media: bool,
     site_search: bool,
+    allow_file_urls: bool,
     theme: ExportTheme,
 ) -> String {
     let color_scheme = match theme {
@@ -3560,7 +3569,7 @@ pub(crate) fn build_document_prefix(
         ExportTheme::Light => "light",
         ExportTheme::Dark => "dark",
     };
-    let csp = build_csp(remote_media, site_search);
+    let csp = build_csp(remote_media, site_search, allow_file_urls);
     format!(
         "<!doctype html>\n\
 <html lang=\"en\">\n\
@@ -3631,17 +3640,6 @@ pub(crate) fn build_theme_and_print_css(
 pub(crate) fn escape_html_text(text: &str) -> String {
     escape_html(text)
 }
-
-const DOCUMENT_PREFIX: &str = r#"<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light dark">
-<meta name="generator" content="MarkDev">
-<meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data: file:; media-src 'self' data: file:; style-src 'unsafe-inline'; font-src data:; object-src 'none'; base-uri 'none'; form-action 'none'">
-<title>"#;
 
 /// Plain CSS that works in every current browser engine (Safari, Chrome,
 /// Edge, Firefox) without script, fonts, or network access. All color tokens
@@ -3903,17 +3901,18 @@ pub(crate) fn render_svg_wrapper_page(title: &str, sanitized_svg_bytes: &[u8]) -
     uri.push_str("data:image/svg+xml;base64,");
     base64_encode_into(sanitized_svg_bytes, &mut uri);
 
+    let prefix = build_document_prefix(false, false, false, ExportTheme::Auto);
     let escaped_title = escape_html(title);
     let middle = document_middle();
     let mut out = String::with_capacity(
-        DOCUMENT_PREFIX.len()
+        prefix.len()
             + middle.len()
             + DOCUMENT_SUFFIX.len()
             + uri.len()
             + escaped_title.len() * 2
             + 128,
     );
-    out.push_str(DOCUMENT_PREFIX);
+    out.push_str(&prefix);
     out.push_str(&escaped_title);
     out.push_str(middle);
     out.push_str(DOCUMENT_BODY_OPEN);
@@ -3928,7 +3927,10 @@ pub(crate) fn render_svg_wrapper_page(title: &str, sanitized_svg_bytes: &[u8]) -
 
 #[cfg(test)]
 mod tests {
-    use super::BoundedHTMLWriter;
+    use super::{
+        build_csp, render_document_with_options, render_fragment, BoundedHTMLWriter, ExportOptions,
+        FileAccess,
+    };
     use std::io::Write;
 
     #[test]
@@ -3938,6 +3940,91 @@ mod tests {
         assert!(writer.write_all(b"5").is_err());
         assert_eq!(writer.bytes, b"1234");
         assert_eq!(writer.attempted, 5);
+    }
+
+    #[test]
+    fn build_csp_gates_file_scheme_on_allow_file_urls() {
+        let with_file_local = build_csp(false, false, true);
+        assert!(with_file_local.contains("img-src 'self' data: file:;"));
+        assert!(with_file_local.contains("media-src 'self' data: file:;"));
+
+        let with_file_remote = build_csp(true, false, true);
+        assert!(with_file_remote.contains("img-src 'self' data: file: https: http:;"));
+        assert!(with_file_remote.contains("media-src 'self' data: file: https: http:;"));
+
+        let without_file_local = build_csp(false, false, false);
+        assert!(without_file_local.contains("img-src 'self' data:;"));
+        assert!(without_file_local.contains("media-src 'self' data:;"));
+        assert!(!without_file_local.contains("file:"));
+
+        let without_file_remote = build_csp(true, true, false);
+        assert!(without_file_remote.contains("img-src 'self' data: https: http:;"));
+        assert!(without_file_remote.contains("media-src 'self' data: https: http:;"));
+        assert!(without_file_remote.contains("script-src 'self'; connect-src 'self';"));
+        assert!(!without_file_remote.contains("file:"));
+    }
+
+    #[test]
+    fn exports_gate_file_urls_and_reject_backslash_network_paths() {
+        // CommonMark unescapes `\\` -> `\` and `\/` -> `/` inside link
+        // destinations, so double the backslashes in Markdown source to feed
+        // literal `\\evil.com/x`, `/\evil.com/x`, and `\/evil.com/x` to the
+        // HTML sanitizer.
+        let md = concat!(
+            "[secret](file:///etc/passwd)\n\n",
+            "![secret-img](file:///etc/passwd)\n\n",
+            r"[bs1](<\\\\evil.com/x>)",
+            "\n\n",
+            r"[bs2](</\evil.com/x>)",
+            "\n\n",
+            r"[bs3](<\\/evil.com/x>)",
+            "\n\n",
+            r"![tracker](</\evil.com/tracker.png>)",
+            "\n",
+        );
+
+        for access in [FileAccess::None, FileAccess::Vault] {
+            let opts = ExportOptions {
+                file_access: access,
+                remote_media: false,
+                ..Default::default()
+            };
+            let doc = render_document_with_options(md, "Confined", &opts).unwrap();
+            assert!(
+                !doc.contains("file:///etc/passwd"),
+                "access={access:?}: {doc}"
+            );
+            assert!(
+                !doc.contains("file:"),
+                "CSP must omit file: for {access:?}: {doc}"
+            );
+            assert!(!doc.contains("evil.com"), "access={access:?}: {doc}");
+            assert!(doc.contains("href=\"#\""), "{doc}");
+            assert!(doc.contains("src=\"#\""), "{doc}");
+
+            let frag = render_fragment(md, &opts).unwrap();
+            assert!(
+                !frag.html.contains("file:///etc/passwd"),
+                "access={access:?}: {}",
+                frag.html
+            );
+            assert!(
+                !frag.html.contains("evil.com"),
+                "access={access:?}: {}",
+                frag.html
+            );
+        }
+
+        let unrestricted = ExportOptions {
+            file_access: FileAccess::Unrestricted,
+            remote_media: false,
+            ..Default::default()
+        };
+        let doc = render_document_with_options(md, "Unrestricted", &unrestricted).unwrap();
+        assert!(doc.contains("href=\"file:///etc/passwd\""), "{doc}");
+        assert!(doc.contains("src=\"file:///etc/passwd\""), "{doc}");
+        assert!(doc.contains("img-src 'self' data: file:;"), "{doc}");
+        assert!(!doc.contains("evil.com"), "{doc}");
     }
 }
 

@@ -787,7 +787,12 @@ fn assemble_site_page(
 ) -> String {
     let depth = rel_key.matches('/').count();
     let root_prefix = "../".repeat(depth);
-    let prefix = build_document_prefix(options.remote_media, include_search_scripts, options.theme);
+    let prefix = build_document_prefix(
+        options.remote_media,
+        include_search_scripts,
+        false,
+        options.theme,
+    );
     let extra_css = build_theme_and_print_css(options.theme, None, None);
 
     let full_title = if page_title == site_title {
@@ -1637,3 +1642,68 @@ const SITE_SEARCH_JS: &str = r#"(function () {
   });
 })();
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::{export_site, SiteExportOptions};
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!(
+                "markdev-site-unit-{label}-{}-{nanos}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn export_site_rewrites_file_and_backslash_urls_and_omits_file_from_csp() {
+        let scratch = TempDir::new("csp-file-gating");
+        let vault = scratch.0.join("vault");
+        let output = scratch.0.join("out");
+        fs::create_dir_all(&vault).unwrap();
+        fs::write(
+            vault.join("Note.md"),
+            concat!(
+                "# Security\n\n",
+                "[passwd](file:///etc/passwd)\n\n",
+                "![passwd](file:///etc/passwd)\n\n",
+                r"![tracker](</\evil.com/tracker.png>)",
+                "\n\n",
+                r"[unc](<\\\\evil.com/share>)",
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        let report = export_site(&vault, &output, &SiteExportOptions::default()).unwrap();
+        assert_eq!(report.pages, 1);
+
+        let html = fs::read_to_string(output.join("Note.html")).unwrap();
+        assert!(!html.contains("file:///etc/passwd"), "{html}");
+        assert!(!html.contains("evil.com"), "{html}");
+        assert!(html.contains("img-src 'self' data:;"), "{html}");
+        assert!(html.contains("media-src 'self' data:;"), "{html}");
+        assert!(
+            !html.contains("file:"),
+            "site CSP and body must omit file: {html}"
+        );
+    }
+}

@@ -813,7 +813,7 @@ fn contains_css_import(value: &str) -> bool {
 
 /// Decodes the 5 standard XML entities and numeric character references.
 /// Any unknown entity reference (e.g. `&payload;`) is stripped and flagged.
-fn decode_entities(raw: &str) -> (String, bool) {
+pub(crate) fn decode_entities(raw: &str) -> (String, bool) {
     if !raw.contains('&') {
         return (raw.to_owned(), false);
     }

@@ -132,11 +132,22 @@ final class LinkClickTests: XCTestCase {
             "smb://evil.example/share",
             "foo:bar",
             "file://evil.example/share/note.md",
+            #"file:\\evil.example\share\note.md"#,
+            #"file:/\evil.example/share/note.md"#,
+            #"file:\/evil.example/share/note.md"#,
+            #"\\evil.com/x"#,
+            #"/\evil.com/x"#,
+            #"\/evil.com/x"#,
+            " \t/\\\nevil.com/x",
         ] {
             if let url = URL(string: raw) {
                 XCTAssertEqual(LinkClick.classify(url), .blocked, "expected blocked for \(raw)")
             }
+            XCTAssertEqual(LinkClick.classify(link: raw), .blocked, "expected blocked link for \(raw)")
             XCTAssertEqual(URLPolicy.classify(raw), .disallowed, "expected disallowed for \(raw)")
+            XCTAssertFalse(
+                URLPolicy.isAllowedAnchorHref(raw),
+                "expected anchor href rejected for \(raw)")
         }
     }
 

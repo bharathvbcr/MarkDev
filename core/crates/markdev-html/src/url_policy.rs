@@ -33,11 +33,12 @@ pub enum UrlPolicyClass {
 
 impl UrlPolicyClass {
     /// Whether this class is permitted in an exported HTML `<a href>` or
-    /// `<img src>` attribute given `allow_remote`.
-    pub const fn allowed_in_html(self, allow_remote: bool) -> bool {
+    /// `<img src>` attribute given `allow_remote` and `allow_file_urls`.
+    pub const fn allowed_in_html(self, allow_remote: bool, allow_file_urls: bool) -> bool {
         match self {
             Self::ExternalHttp | Self::ProtocolRelative => allow_remote,
-            Self::ExternalAction | Self::Fragment | Self::DocumentPath | Self::FileUrl => true,
+            Self::FileUrl => allow_file_urls,
+            Self::ExternalAction | Self::Fragment | Self::DocumentPath => true,
             Self::InternalWiki | Self::InternalFootnote | Self::Disallowed => false,
         }
     }
@@ -66,6 +67,10 @@ pub fn classify_url(destination: &str) -> UrlPolicyClass {
 
     if lower.starts_with('#') {
         return UrlPolicyClass::Fragment;
+    }
+
+    if lower.starts_with("\\\\") || lower.starts_with("/\\") || lower.starts_with("\\/") {
+        return UrlPolicyClass::Disallowed;
     }
 
     if lower.starts_with("//") {
@@ -100,30 +105,36 @@ pub(crate) fn compact_lower(destination: &str) -> String {
 }
 
 /// The scheme of a [`compact_lower`]ed destination: what precedes the first
-/// `:`, when that comes before any `/`, `?` or `#`.
+/// `:`, when that comes before any `/`, `\`, `?` or `#`.
 pub(crate) fn scheme_of(lower: &str) -> Option<&str> {
     lower.find(':').and_then(|colon| {
-        let boundary = lower.find(['/', '?', '#']).unwrap_or(usize::MAX);
+        let boundary = lower.find(['/', '\\', '?', '#']).unwrap_or(usize::MAX);
         (colon < boundary).then_some(&lower[..colon])
     })
 }
 
 /// Ensures a `file:` URL has either no authority, an empty authority
 /// (`file:///path`), or `localhost` (`file://localhost/path`). Remote SMB/UNC
-/// authorities such as `file://attacker.invalid/share` are rejected.
+/// authorities such as `file://attacker.invalid/share` or backslash variants
+/// (`file:\\attacker.invalid\share`) are rejected.
 fn has_local_file_authority(lower: &str) -> bool {
     let Some(rest) = lower.strip_prefix("file:") else {
         return false;
     };
-    match rest.strip_prefix("//") {
+    let authority_and_path = rest
+        .strip_prefix("//")
+        .or_else(|| rest.strip_prefix("\\\\"))
+        .or_else(|| rest.strip_prefix("/\\"))
+        .or_else(|| rest.strip_prefix("\\/"));
+    match authority_and_path {
         Some(authority_and_path) => {
             let host_end = authority_and_path
-                .find(['/', '?', '#'])
+                .find(['/', '\\', '?', '#'])
                 .unwrap_or(authority_and_path.len());
             let host = &authority_and_path[..host_end];
             host.is_empty() || host == "localhost"
         }
-        None => !rest.is_empty(),
+        None => !rest.is_empty() && !rest.starts_with('\\'),
     }
 }
 
@@ -197,6 +208,17 @@ mod tests {
             "ftp://example.com/file",
             "foo:bar",
             "file://evil.example/share/x.md",
+            r"file:\\evil.example\share\x.md",
+            r"file:/\evil.example/share/x.md",
+            r"file:\/evil.example/share/x.md",
+            r"file://evil.example\share\x.md",
+            r"file:\evil.example\share\x.md",
+            r"\\evil.com/x",
+            r"/\evil.com/x",
+            r"\/evil.com/x",
+            " \t/\\\nevil.com/x",
+            " \t\\/\nevil.com/x",
+            " \t\\\\\nevil.com/x",
             "https://example.com/\0bad",
         ] {
             assert_eq!(
@@ -205,6 +227,24 @@ mod tests {
                 "input: {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn allowed_in_html_gates_file_urls_and_remote_urls() {
+        assert!(!UrlPolicyClass::FileUrl.allowed_in_html(false, false));
+        assert!(!UrlPolicyClass::FileUrl.allowed_in_html(true, false));
+        assert!(UrlPolicyClass::FileUrl.allowed_in_html(false, true));
+        assert!(UrlPolicyClass::FileUrl.allowed_in_html(true, true));
+
+        assert!(!UrlPolicyClass::ExternalHttp.allowed_in_html(false, true));
+        assert!(UrlPolicyClass::ExternalHttp.allowed_in_html(true, false));
+        assert!(!UrlPolicyClass::ProtocolRelative.allowed_in_html(false, true));
+        assert!(UrlPolicyClass::ProtocolRelative.allowed_in_html(true, false));
+
+        assert!(UrlPolicyClass::DocumentPath.allowed_in_html(false, false));
+        assert!(UrlPolicyClass::Fragment.allowed_in_html(false, false));
+        assert!(UrlPolicyClass::ExternalAction.allowed_in_html(false, false));
+        assert!(!UrlPolicyClass::Disallowed.allowed_in_html(true, true));
     }
 
     #[test]
