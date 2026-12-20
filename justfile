@@ -68,10 +68,13 @@ bench-core:
 
 # Exercise every optional-library configuration used by embedding hosts.
 # Default ffi+highlight is covered by test-core; these cover the other three.
+# markdev-corpus is a scanning tool, not an embedder-facing crate, and it depends
+# on markdev-html and markdev-highlight with their default features. Selecting it
+# would unify `highlight` back on for every crate in the run, so it is excluded.
 test-core-features:
-    cd core && cargo test --locked --no-default-features
-    cd core && cargo test --locked --no-default-features --features highlight
-    cd core && cargo test --locked --no-default-features --features ffi
+    cd core && cargo test --locked --no-default-features --workspace --exclude markdev-corpus
+    cd core && cargo test --locked --no-default-features --features highlight --workspace --exclude markdev-corpus
+    cd core && cargo test --locked --no-default-features --features ffi --workspace --exclude markdev-corpus
 
 lint-core:
     cd core && cargo clippy --locked --all-targets -- -D warnings
