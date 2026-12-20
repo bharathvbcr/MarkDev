@@ -1791,9 +1791,10 @@ fn collect_custom_tasks(
         if existing.binary_search(&at).is_ok() {
             continue;
         }
-        // Bit 0 is "done", as for `[x]`; the status character rides above it
-        // so the editor can draw `[/]`, `[-]`, `[>]` distinctly.
-        let data = 1 | (u32::from(task.status) << TASK_STATUS_SHIFT);
+        // Bit 0 is "completed", as for `[x]`; non-completed custom statuses
+        // leave bit 0 clear while carrying their status character above it so
+        // the editor and HTML export can render `[/]`, `[-]`, `[>]` distinctly.
+        let data = u32::from(task.is_completed()) | (u32::from(task.status) << TASK_STATUS_SHIFT);
         push_span(result, mapper, &task.marker, SpanKind::TaskMarker, 0, data)?;
         // The box and the space after it, exactly as pulldown's own `[x]`.
         let bytes = source.as_bytes();

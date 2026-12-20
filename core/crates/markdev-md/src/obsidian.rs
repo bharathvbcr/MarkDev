@@ -335,13 +335,100 @@ pub fn inline_footnotes(source: &str, excluded: &[Range<usize>]) -> Vec<InlineFo
     out
 }
 
+/// Semantic classification of a Markdown or Obsidian task status character.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TaskStatusKind {
+    /// `- [ ]` — open / incomplete task.
+    Open,
+    /// `- [x]` / `- [X]` — completed task.
+    Completed,
+    /// `- [/]` — task is in progress.
+    InProgress,
+    /// `- [-]` — task is cancelled / dropped.
+    Cancelled,
+    /// `- [>]` — task is deferred / forwarded.
+    Deferred,
+    /// `- [<]` — task is scheduled.
+    Scheduled,
+    /// `- [?]` — task is a question / needs clarification.
+    Question,
+    /// `- [!]` — task is important.
+    Important,
+    /// Any other single-character custom status (e.g. `[*]`, `[i]`).
+    Custom(char),
+}
+
+impl TaskStatusKind {
+    /// Classifies a single-character task status into its semantic kind.
+    pub fn from_char(status: char) -> Self {
+        match status {
+            ' ' => Self::Open,
+            'x' | 'X' => Self::Completed,
+            '/' => Self::InProgress,
+            '-' => Self::Cancelled,
+            '>' => Self::Deferred,
+            '<' => Self::Scheduled,
+            '?' => Self::Question,
+            '!' => Self::Important,
+            other => Self::Custom(other),
+        }
+    }
+
+    /// Whether this status represents a completed task.
+    pub fn is_completed(self) -> bool {
+        matches!(self, Self::Completed)
+    }
+
+    /// Whether this status represents a cancelled task.
+    pub fn is_cancelled(self) -> bool {
+        matches!(self, Self::Cancelled)
+    }
+
+    /// Human-readable status label for assistive technologies.
+    pub fn accessible_label(self) -> &'static str {
+        match self {
+            Self::Open => "Open",
+            Self::Completed => "Completed",
+            Self::InProgress => "In progress",
+            Self::Cancelled => "Cancelled",
+            Self::Deferred => "Deferred",
+            Self::Scheduled => "Scheduled",
+            Self::Question => "Question",
+            Self::Important => "Important",
+            Self::Custom(_) => "Custom task",
+        }
+    }
+}
+
 /// A task marker pulldown-cmark does not recognise: `- [/]`, `- [-]`,
-/// `- [>]`, `- [?]` and the other single-character statuses community themes
-/// draw. Obsidian treats any non-space status as done.
+/// `- [>]`, `- [<]`, `- [?]`, `- [!]` and other single-character statuses
+/// community themes draw.
 pub struct CustomTask {
     /// `[c]`.
     pub marker: Range<usize>,
     pub status: char,
+}
+
+impl CustomTask {
+    /// Semantic classification of [`Self::status`].
+    pub fn kind(&self) -> TaskStatusKind {
+        TaskStatusKind::from_char(self.status)
+    }
+
+    /// Whether this custom task status counts as completed.
+    pub fn is_completed(&self) -> bool {
+        self.kind().is_completed()
+    }
+
+    /// Whether this custom task status counts as cancelled.
+    pub fn is_cancelled(&self) -> bool {
+        self.kind().is_cancelled()
+    }
+
+    /// Human-readable status label for assistive technologies.
+    pub fn accessible_label(&self) -> &'static str {
+        self.kind().accessible_label()
+    }
 }
 
 /// Reads a custom task status at the start of a list item.
@@ -542,6 +629,54 @@ mod tests {
             .filter_map(|&start| custom_task_at(source, start).map(|t| t.status))
             .collect();
         assert_eq!(statuses, ['/', '-']);
+    }
+
+    #[test]
+    fn task_status_kind_classifies_known_and_unknown_statuses() {
+        assert_eq!(TaskStatusKind::from_char(' '), TaskStatusKind::Open);
+        assert!(!TaskStatusKind::Open.is_completed());
+        assert!(!TaskStatusKind::Open.is_cancelled());
+        assert_eq!(TaskStatusKind::Open.accessible_label(), "Open");
+
+        for ch in ['x', 'X'] {
+            let kind = TaskStatusKind::from_char(ch);
+            assert_eq!(kind, TaskStatusKind::Completed);
+            assert!(kind.is_completed());
+            assert!(!kind.is_cancelled());
+            assert_eq!(kind.accessible_label(), "Completed");
+        }
+
+        let cases = [
+            ('/', TaskStatusKind::InProgress, false, false, "In progress"),
+            ('-', TaskStatusKind::Cancelled, false, true, "Cancelled"),
+            ('>', TaskStatusKind::Deferred, false, false, "Deferred"),
+            ('<', TaskStatusKind::Scheduled, false, false, "Scheduled"),
+            ('?', TaskStatusKind::Question, false, false, "Question"),
+            ('!', TaskStatusKind::Important, false, false, "Important"),
+            (
+                '*',
+                TaskStatusKind::Custom('*'),
+                false,
+                false,
+                "Custom task",
+            ),
+            (
+                'i',
+                TaskStatusKind::Custom('i'),
+                false,
+                false,
+                "Custom task",
+            ),
+        ];
+        for (ch, expected_kind, completed, cancelled, label) in cases {
+            let line = format!("- [{ch}] item");
+            let task = custom_task_at(&line, 0).expect("custom task should parse");
+            assert_eq!(task.status, ch);
+            assert_eq!(task.kind(), expected_kind);
+            assert_eq!(task.is_completed(), completed);
+            assert_eq!(task.is_cancelled(), cancelled);
+            assert_eq!(task.accessible_label(), label);
+        }
     }
 
     #[test]

@@ -472,12 +472,48 @@ fn callout_titles_stay_inert() {
 }
 
 #[test]
-fn inline_footnotes_become_numbered_notes() {
+fn inline_footnotes_become_numbered_accessible_endnotes() {
     let html = render_document("Claim^[Source, p. 4] and more^[Second].", "Notes").unwrap();
     let body = main_of(&html);
     assert_eq!(body.matches("class=\"footnote-reference\"").count(), 2);
-    assert!(body.contains("Source, p. 4"));
+    assert!(body.contains("href=\"#fn-markdev-inline-1\" id=\"fnref-markdev-inline-1\" role=\"doc-noteref\" aria-label=\"Footnote 1\">1</a>"));
+    assert!(body.contains("href=\"#fn-markdev-inline-2\" id=\"fnref-markdev-inline-2\" role=\"doc-noteref\" aria-label=\"Footnote 2\">2</a>"));
+    assert!(body.contains(
+        "<section class=\"footnotes\" role=\"doc-endnotes\" aria-label=\"Footnotes\">\n<ol>"
+    ));
+    assert!(body.contains("<li id=\"fn-markdev-inline-1\" class=\"footnote-definition\">"));
+    assert!(body.contains("Source, p. 4 <a href=\"#fnref-markdev-inline-1\" class=\"footnote-backref\" role=\"doc-backlink\" aria-label=\"Back to reference 1\">↩</a>"));
+    assert!(body.contains("Second <a href=\"#fnref-markdev-inline-2\" class=\"footnote-backref\" role=\"doc-backlink\" aria-label=\"Back to reference 2\">↩</a>"));
     assert!(!body.contains("^["));
+}
+
+#[test]
+fn standard_footnotes_emit_prefixed_ids_endnotes_and_backlinks() {
+    let html = render_document(
+        "# 1\n\nText[^1] and again[^1] and other[^note].\n\n[^note]: Second note.\n\n[^1]: First note.",
+        "Footnotes",
+    )
+    .unwrap();
+    let body = main_of(&html);
+    assert!(body.contains("<h1 id=\"1\">"));
+    assert!(body.contains(
+        "href=\"#fn-1\" id=\"fnref-1\" role=\"doc-noteref\" aria-label=\"Footnote 1\">1</a>"
+    ));
+    assert!(body.contains(
+        "href=\"#fn-1\" id=\"fnref-1-2\" role=\"doc-noteref\" aria-label=\"Footnote 1\">1</a>"
+    ));
+    assert!(body.contains(
+        "href=\"#fn-note\" id=\"fnref-note\" role=\"doc-noteref\" aria-label=\"Footnote 2\">2</a>"
+    ));
+    assert!(body.contains(
+        "<section class=\"footnotes\" role=\"doc-endnotes\" aria-label=\"Footnotes\">\n<ol>"
+    ));
+    assert!(body.contains("<li id=\"fn-1\" class=\"footnote-definition\">"));
+    assert!(body.contains("href=\"#fnref-1\" class=\"footnote-backref\" role=\"doc-backlink\" aria-label=\"Back to reference 1.1\""));
+    assert!(body.contains("href=\"#fnref-1-2\" class=\"footnote-backref\" role=\"doc-backlink\" aria-label=\"Back to reference 1.2\""));
+    assert!(body.contains("href=\"#fnref-note\" class=\"footnote-backref\" role=\"doc-backlink\" aria-label=\"Back to reference 2\""));
+    // Definitions appear in reference order (1 before note), not source order.
+    assert!(body.find("id=\"fn-1\"").unwrap() < body.find("id=\"fn-note\"").unwrap());
 }
 
 #[test]
@@ -495,17 +531,30 @@ fn block_ids_become_anchors_and_block_links_target_them() {
 }
 
 #[test]
-fn custom_task_statuses_render_as_checked_boxes() {
+fn custom_task_statuses_omit_checked_and_emit_accessible_labels() {
     let html = render_document(
-        "- [/] started\n- [-] dropped\n- [ ] open\n- [x] done",
+        "- [/] started\n- [-] dropped\n- [>] deferred\n- [<] scheduled\n- [?] question\n- [!] urgent\n- [*] star\n- [ ] open\n- [x] done",
         "Tasks",
     )
     .unwrap();
     let body = main_of(&html);
-    assert!(body.contains("data-task=\"/\"/>\nstarted"));
-    assert!(body.contains("data-task=\"-\"/>\ndropped"));
+    assert!(body.contains("<input disabled=\"\" type=\"checkbox\" data-task=\"/\" aria-label=\"In progress: started\"/>\nstarted"));
+    assert!(body.contains("<input disabled=\"\" type=\"checkbox\" data-task=\"-\" aria-label=\"Cancelled: dropped\"/>\ndropped"));
+    assert!(body.contains("<input disabled=\"\" type=\"checkbox\" data-task=\"&gt;\" aria-label=\"Deferred: deferred\"/>\ndeferred"));
+    assert!(body.contains("<input disabled=\"\" type=\"checkbox\" data-task=\"&lt;\" aria-label=\"Scheduled: scheduled\"/>\nscheduled"));
+    assert!(body.contains("<input disabled=\"\" type=\"checkbox\" data-task=\"?\" aria-label=\"Question: question\"/>\nquestion"));
+    assert!(body.contains("<input disabled=\"\" type=\"checkbox\" data-task=\"!\" aria-label=\"Important: urgent\"/>\nurgent"));
+    assert!(body.contains("<input disabled=\"\" type=\"checkbox\" data-task=\"*\" aria-label=\"Custom task: star\"/>\nstar"));
     assert!(!body.contains("[/]"));
-    assert_eq!(body.matches("checked=\"\"").count(), 3);
+    // Only `- [x] done` is completed and carries `checked=""`.
+    assert_eq!(body.matches("checked=\"\"").count(), 1);
+    // Stylesheet includes reduced-motion override, [data-task] tokens, and visible footnote underlines.
+    assert!(html.contains("@media (prefers-reduced-motion: reduce)"));
+    assert!(html.contains(".anchor, details.callout > summary::after { transition: none; }"));
+    assert!(html.contains(
+        ".footnote-reference a, .footnote-reference a:not(:hover) { text-decoration: underline;"
+    ));
+    assert!(html.contains("input[type=\"checkbox\"][data-task=\"/\"]"));
 }
 
 #[test]

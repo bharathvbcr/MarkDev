@@ -31,11 +31,15 @@ use markdev_md::parse::{
 };
 pub use markdev_md::SyntaxExtensions;
 
+mod footnotes;
 #[cfg(feature = "mermaid")]
 pub mod mermaid;
 pub mod site;
+mod stylesheet;
 pub mod svg;
 pub mod url_policy;
+
+pub(crate) use stylesheet::{build_theme_and_print_css, DOCUMENT_MIDDLE};
 
 pub use svg::{
     sanitize_svg, sanitize_svg_checked, SanitizedSvg, SvgError, MAX_SVG_ATTRIBUTES, MAX_SVG_BYTES,
@@ -1644,6 +1648,10 @@ struct ExportEvents<'a, 'c> {
     frontmatter: Option<String>,
     /// Depth of enclosing Markdown links so link labels never become `#tag` pills.
     in_link: usize,
+    /// Accessible footnote references and definitions collected for this note.
+    footnotes: footnotes::FootnoteCollector<'a>,
+    /// Whether the endnotes section has been emitted at EOF.
+    footnotes_emitted: bool,
 }
 
 impl<'a, 'c> ExportEvents<'a, 'c> {
@@ -1671,6 +1679,8 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
             outline: Vec::new(),
             frontmatter: None,
             in_link: 0,
+            footnotes: footnotes::FootnoteCollector::new(),
+            footnotes_emitted: false,
         }
     }
 
@@ -1907,7 +1917,10 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                                 break;
                             }
                         }
-                        self.emit_task_checkbox(true, Some(task.status));
+                        self.emit_task_checkbox(
+                            task.is_completed(),
+                            Some((task.status, task.kind())),
+                        );
                     }
                 }
             }
@@ -2074,6 +2087,63 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                     self.frontmatter = Some(text);
                 }
             }
+            Event::FootnoteReference(label) => {
+                let markup = self.footnotes.reference(label.as_ref());
+                self.html(markup);
+            }
+            Event::Start(Tag::FootnoteDefinition(label)) => {
+                let mut raw_body = Vec::new();
+                let mut depth = 1usize;
+                while let Some((ev, r)) = self.pull() {
+                    match &ev {
+                        Event::Start(Tag::FootnoteDefinition(_)) => depth += 1,
+                        Event::End(TagEnd::FootnoteDefinition) => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    raw_body.push((ev, r));
+                }
+
+                if self.footnotes.has_definition(label.as_ref()) {
+                    return;
+                }
+
+                let saved_replay = std::mem::take(&mut self.replay);
+                let saved_pending = std::mem::take(&mut self.pending);
+                let saved_ready = std::mem::take(&mut self.ready);
+                let saved_mark = self.mark.take();
+                let saved_outline = std::mem::take(&mut self.outline);
+
+                self.replay.extend(raw_body);
+                while let Some((ev, r)) = self.replay.pop_front() {
+                    let Some((ev, r)) = self.apply_skip(ev, r) else {
+                        continue;
+                    };
+                    self.handle(ev, r);
+                    while let Some(pending_ev) = self.pending.pop_front() {
+                        self.balance_marks(pending_ev);
+                    }
+                }
+                if let Some(run) = self.mark.take() {
+                    self.ready.extend(place_marks(run));
+                }
+                let def_events: Vec<Event<'a>> = self.ready.drain(..).collect();
+                let def_headings = std::mem::take(&mut self.outline);
+
+                self.replay = saved_replay;
+                self.pending = saved_pending;
+                self.ready = saved_ready;
+                self.mark = saved_mark;
+                self.outline = saved_outline;
+
+                self.footnotes
+                    .define(label.as_ref(), def_events, def_headings);
+            }
+            Event::End(TagEnd::FootnoteDefinition) => {}
             Event::Text(value) => self.push_text(value, range),
             // Preserve what the author typed, but never interpret it in the
             // browser. `push_html` escapes Text events for us.
@@ -2093,7 +2163,11 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
     /// interactive link (`<a>`, footnote reference, or WikiLink embed) or has
     /// no text, falls back to `aria-label` on `<input>` so `<label>` never
     /// wraps interactive links or renders empty.
-    fn emit_task_checkbox(&mut self, checked: bool, data_task: Option<char>) {
+    fn emit_task_checkbox(
+        &mut self,
+        checked: bool,
+        custom_task: Option<(char, obsidian::TaskStatusKind)>,
+    ) {
         let mut inline_events: Vec<(Event<'a>, Range<usize>)> = Vec::new();
         let mut boundary: Option<(Event<'a>, Range<usize>)> = None;
         let mut inline_depth = 0usize;
@@ -2157,12 +2231,20 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
         if checked {
             input.push_str(" checked=\"\"");
         }
-        if let Some(status) = data_task {
+        if let Some((status, kind)) = custom_task {
             input.push_str(" data-task=\"");
             input.push_str(&escape_html(&status.to_string()));
             input.push('"');
-        }
-        if !use_label_wrapper {
+            let status_label = kind.accessible_label();
+            let aria = if label_text.is_empty() {
+                status_label.to_owned()
+            } else {
+                format!("{status_label}: {label_text}")
+            };
+            input.push_str(" aria-label=\"");
+            input.push_str(&escape_html(&aria));
+            input.push('"');
+        } else if !use_label_wrapper {
             let aria = if label_text.is_empty() {
                 "Task".to_owned()
             } else {
@@ -2624,9 +2706,22 @@ impl<'a> Iterator for ExportEvents<'a, '_> {
             }
             let Some((event, range)) = self.pull() else {
                 // A highlight still open at the end of the note closes here.
-                let run = self.mark.take()?;
-                self.ready.extend(place_marks(run));
-                continue;
+                if let Some(run) = self.mark.take() {
+                    self.ready.extend(place_marks(run));
+                    continue;
+                }
+                if !self.footnotes_emitted {
+                    self.footnotes_emitted = true;
+                    let footnotes =
+                        std::mem::replace(&mut self.footnotes, footnotes::FootnoteCollector::new());
+                    let (endnotes, footnote_headings) = footnotes.into_endnotes_events();
+                    if !endnotes.is_empty() {
+                        self.outline.extend(footnote_headings);
+                        self.ready.extend(endnotes);
+                        continue;
+                    }
+                }
+                return None;
             };
             let Some((event, range)) = self.apply_skip(event, range) else {
                 continue;
@@ -2818,6 +2913,8 @@ fn is_block_markup(markup: &str) -> bool {
         "<label",
         "</label",
         "<input",
+        "<section",
+        "</section",
     ]
     .iter()
     .any(|prefix| markup.starts_with(prefix))
@@ -3401,43 +3498,6 @@ pub(crate) fn build_document_prefix(
     )
 }
 
-pub(crate) fn build_theme_and_print_css(
-    theme: ExportTheme,
-    paper_size: Option<PrintPaperSize>,
-    margins: Option<PrintMargins>,
-) -> String {
-    let mut css = String::new();
-    match theme {
-        ExportTheme::Auto => {}
-        ExportTheme::Light => {
-            css.push_str(
-                ":root { color-scheme: light; --text: #1f2328; --muted: #59636e; --bg: #ffffff; --subtle: #f6f8fa; --border: #d1d9e0; --link: #0969da; --mark: #fff8c5; --accent: #b91c1c; --note: #0969da; --tip: #1a7f37; --important: #8250df; --warning: #9a6700; --caution: #cf222e; --cyan: #0a8f8c; --orange: #c2410c; --gray: #6e7781; --hl-keyword: #cf222e; --hl-string: #0a3069; --hl-number: #0550ae; --hl-comment: #59636e; --hl-function: #8250df; --hl-type: #953800; --hl-constant: #0550ae; --hl-variable: #1f2328; --hl-operator: #cf222e; --hl-punctuation: #59636e; --hl-attribute: #116329; --md-canvas: #fafbfc; --md-node-bg: #ffffff; --md-node-stroke: #0969da; --md-accent-stroke: #0a8f8c; --md-muted-stroke: #8c959f; --md-edge: #0969da; --md-edge-accent: #1a7f37; --md-note-bg: #fff8c5; --md-gantt-bg: #f6f8fa; --md-gantt-done: #1a7f37; --md-gantt-active: #0969da; --md-gantt-crit: #cf222e; }\n",
-            );
-        }
-        ExportTheme::Dark => {
-            css.push_str(
-                "@media screen { :root { color-scheme: dark; --text: #e6edf3; --muted: #9198a1; --bg: #0d1117; --subtle: #151b23; --border: #3d444d; --link: #4493f8; --mark: #bb800926; --accent: #f87171; --note: #4493f8; --tip: #3fb950; --important: #ab7df8; --warning: #d29922; --caution: #f85149; --cyan: #2cc7c3; --orange: #fb923c; --gray: #9198a1; --hl-keyword: #ff7b72; --hl-string: #a5d6ff; --hl-number: #79c0ff; --hl-comment: #8b949e; --hl-function: #d2a8ff; --hl-type: #ffa657; --hl-constant: #79c0ff; --hl-variable: #e6edf3; --hl-operator: #ff7b72; --hl-punctuation: #9198a1; --hl-attribute: #7ee787; --md-canvas: #060e20; --md-node-bg: #131b2e; --md-node-stroke: #38bdf8; --md-accent-stroke: #34d399; --md-muted-stroke: #3e484f; --md-edge: #38bdf8; --md-edge-accent: #34d399; --md-note-bg: #222a3d; --md-gantt-bg: #131b2e; --md-gantt-done: #34d399; --md-gantt-active: #38bdf8; --md-gantt-crit: #f87171; } }\n",
-            );
-        }
-    }
-    if paper_size.is_some() || margins.is_some() {
-        let size_css = match paper_size.unwrap_or_default() {
-            PrintPaperSize::Letter => "letter",
-            PrintPaperSize::A4 => "A4",
-            PrintPaperSize::Legal => "legal",
-        };
-        let margin_css = match margins.unwrap_or_default() {
-            PrintMargins::Default => "0.75in",
-            PrintMargins::Narrow => "0.4in",
-            PrintMargins::Wide => "1.1in",
-        };
-        css.push_str(&format!(
-            "@page {{ size: {size_css}; margin: {margin_css}; }}\n"
-        ));
-    }
-    css
-}
-
 pub(crate) fn escape_html_text(text: &str) -> String {
     escape_html(text)
 }
@@ -3452,200 +3512,6 @@ const DOCUMENT_PREFIX: &str = r#"<!doctype html>
 <meta name="referrer" content="no-referrer">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data: file:; media-src 'self' data: file:; style-src 'unsafe-inline'; font-src data:; object-src 'none'; base-uri 'none'; form-action 'none'">
 <title>"#;
-
-/// Plain CSS that works in every current browser engine (Safari, Chrome,
-/// Edge, Firefox) without script, fonts, or network access. Colours are
-/// custom properties so the dark palette and print styles only swap values.
-pub(crate) const DOCUMENT_MIDDLE: &str = r#"</title>
-<style>
-:root {
-  color-scheme: light dark;
-  --text: #1f2328; --muted: #59636e; --bg: #ffffff; --subtle: #f6f8fa;
-  --border: #d1d9e0; --link: #0969da; --mark: #fff8c5; --accent: #b91c1c;
-  --note: #0969da; --tip: #1a7f37; --important: #8250df; --warning: #9a6700; --caution: #cf222e;
-  --cyan: #0a8f8c; --orange: #c2410c; --gray: #6e7781;
-  --hl-keyword: #cf222e; --hl-string: #0a3069; --hl-number: #0550ae; --hl-comment: #59636e;
-  --hl-function: #8250df; --hl-type: #953800; --hl-constant: #0550ae; --hl-variable: #1f2328;
-  --hl-operator: #cf222e; --hl-punctuation: #59636e; --hl-attribute: #116329;
-  --md-canvas: #fafbfc; --md-node-bg: #ffffff; --md-node-stroke: #0969da;
-  --md-accent-stroke: #0a8f8c; --md-muted-stroke: #8c959f; --md-edge: #0969da;
-  --md-edge-accent: #1a7f37; --md-note-bg: #fff8c5; --md-gantt-bg: #f6f8fa;
-  --md-gantt-done: #1a7f37; --md-gantt-active: #0969da; --md-gantt-crit: #cf222e;
-  font: 17px/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif;
-  -webkit-text-size-adjust: 100%; text-size-adjust: 100%;
-}
-@media (prefers-color-scheme: dark) {
-  :root {
-    --text: #e6edf3; --muted: #9198a1; --bg: #0d1117; --subtle: #151b23;
-    --border: #3d444d; --link: #4493f8; --mark: #bb800926; --accent: #f87171;
-    --note: #4493f8; --tip: #3fb950; --important: #ab7df8; --warning: #d29922; --caution: #f85149;
-    --cyan: #2cc7c3; --orange: #fb923c; --gray: #9198a1;
-    --hl-keyword: #ff7b72; --hl-string: #a5d6ff; --hl-number: #79c0ff; --hl-comment: #8b949e;
-    --hl-function: #d2a8ff; --hl-type: #ffa657; --hl-constant: #79c0ff; --hl-variable: #e6edf3;
-    --hl-operator: #ff7b72; --hl-punctuation: #9198a1; --hl-attribute: #7ee787;
-    --md-canvas: #060e20; --md-node-bg: #131b2e; --md-node-stroke: #38bdf8;
-    --md-accent-stroke: #34d399; --md-muted-stroke: #3e484f; --md-edge: #38bdf8;
-    --md-edge-accent: #34d399; --md-note-bg: #222a3d; --md-gantt-bg: #131b2e;
-    --md-gantt-done: #34d399; --md-gantt-active: #38bdf8; --md-gantt-crit: #f87171;
-  }
-}
-*, *::before, *::after { box-sizing: border-box; }
-html { background: var(--bg); }
-body { max-width: 780px; margin: 0 auto; padding: 3rem 1.5rem 5rem; color: var(--text); background: var(--bg); overflow-wrap: break-word; }
-h1, h2, h3, h4, h5, h6 { position: relative; margin: 1.8em 0 .6em; line-height: 1.25; font-weight: 650; scroll-margin-top: 1rem; }
-h1 { font-size: 2em; padding-bottom: .3em; border-bottom: 1px solid var(--border); }
-h2 { font-size: 1.5em; padding-bottom: .3em; border-bottom: 1px solid var(--border); }
-h3 { font-size: 1.25em; } h4 { font-size: 1em; } h5 { font-size: .9em; } h6 { font-size: .85em; color: var(--muted); }
-main > :first-child { margin-top: 0; }
-.anchor { margin-inline-start: .35em; color: var(--muted); text-decoration: none; font-weight: 400; opacity: 0; transition: opacity .15s; }
-h1:hover .anchor, h2:hover .anchor, h3:hover .anchor, h4:hover .anchor, h5:hover .anchor, h6:hover .anchor, .anchor:focus { opacity: 1; }
-p, ul, ol, dl, table, pre, blockquote, figure { margin: 0 0 1em; }
-a { color: var(--link); text-underline-offset: .15em; }
-a:not(:hover) { text-decoration: none; }
-strong { font-weight: 650; }
-mark { background: var(--mark); color: inherit; padding: 0 .15em; border-radius: 3px; }
-del { color: var(--muted); }
-hr { height: 1px; margin: 2em 0; border: 0; background: var(--border); }
-ul, ol { padding-inline-start: 1.8em; }
-li + li { margin-top: .25em; }
-li > ul, li > ol { margin-bottom: 0; }
-li:has(> input[type="checkbox"], > label > input[type="checkbox"], > p > input[type="checkbox"], > p > label > input[type="checkbox"]) { list-style: none; margin-inline-start: -1.4em; }
-input[type="checkbox"] { width: 1em; height: 1em; margin: 0 .45em 0 0; vertical-align: -.1em; accent-color: var(--accent); }
-dt { font-weight: 650; margin-top: .6em; }
-dd { margin-inline-start: 1.5em; }
-pre, code, kbd, samp { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace; }
-code { font-size: .875em; padding: .15em .35em; border-radius: 6px; background: var(--subtle); }
-pre { overflow-x: auto; padding: 1rem 1.1rem; border: 1px solid var(--border); border-radius: 10px; background: var(--subtle); line-height: 1.5; tab-size: 4; }
-pre code { padding: 0; background: none; font-size: .85em; }
-pre:has(> code[class*="language-"]) { position: relative; }
-pre > code[class*="language-"]::before { position: absolute; top: .35rem; right: .6rem; color: var(--muted); font: 600 .68rem/1 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; letter-spacing: .04em; text-transform: uppercase; }
-pre > code.language-mermaid::before { content: "Mermaid"; }
-pre > code.language-math::before, pre > code.language-latex::before, pre > code.language-tex::before { content: "Math"; }
-.hl-keyword { color: var(--hl-keyword); }
-.hl-string { color: var(--hl-string); }
-.hl-number { color: var(--hl-number); }
-.hl-comment { color: var(--hl-comment); font-style: italic; }
-.hl-function { color: var(--hl-function); }
-.hl-type { color: var(--hl-type); }
-.hl-constant { color: var(--hl-constant); }
-.hl-variable { color: var(--hl-variable); }
-.hl-operator { color: var(--hl-operator); }
-.hl-punctuation { color: var(--hl-punctuation); }
-.hl-attribute { color: var(--hl-attribute); }
-.mermaid-diagram { margin: 1.25em 0; border: 1px solid var(--border); border-radius: 10px; background: var(--subtle); overflow: hidden; }
-.mermaid-canvas { display: flex; justify-content: center; padding: 1.25rem; background: var(--md-canvas); overflow-x: auto; }
-.mermaid-svg { display: block; max-width: 100%; height: auto; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
-.mermaid-svg .md-node { fill: var(--md-node-bg); stroke: var(--md-node-stroke); stroke-width: 1.35; }
-.mermaid-svg .md-node-accent { stroke: var(--md-accent-stroke); }
-.mermaid-svg .md-node-muted { stroke: var(--md-muted-stroke); stroke-width: 1; }
-.mermaid-svg .md-node-divider { fill: none; stroke: var(--border); stroke-width: 1; }
-.mermaid-svg .md-subgraph { fill: color-mix(in srgb, var(--subtle) 55%, transparent); stroke: var(--border); stroke-width: 1; stroke-dasharray: 4 3; }
-.mermaid-svg .md-subgraph-title { fill: var(--muted); font-size: 11px; font-weight: 600; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-.mermaid-svg .md-label { fill: var(--text); font-size: 13px; font-weight: 500; }
-.mermaid-svg .md-label-bold { font-weight: 650; }
-.mermaid-svg .md-label-muted { fill: var(--muted); font-size: 12px; }
-.mermaid-svg .md-edge { fill: none; stroke: var(--md-edge); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
-.mermaid-svg .md-edge-accent { stroke: var(--md-edge-accent); }
-.mermaid-svg .md-edge-dashed { stroke-dasharray: 5 3; }
-.mermaid-svg .md-edge-thick { stroke-width: 2.6; }
-.mermaid-svg .md-lifeline { fill: none; stroke: var(--border); stroke-width: 1; stroke-dasharray: 4 4; }
-.mermaid-svg .md-arrow { fill: var(--md-edge); stroke: none; }
-.mermaid-svg .md-uml-hollow { fill: var(--md-canvas); stroke: var(--md-edge); stroke-width: 1.4; }
-.mermaid-svg .md-edge-label-bg { fill: var(--md-canvas); stroke: var(--border); stroke-width: 0.75; }
-.mermaid-svg .md-edge-label { fill: var(--muted); font-size: 11.5px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-.mermaid-svg .md-note-box { fill: var(--md-note-bg); stroke: var(--border); stroke-width: 1; }
-.mermaid-svg .md-er-key { fill: var(--md-node-stroke); font-size: 11px; font-weight: 600; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-.mermaid-svg .md-er-key-accent { fill: var(--md-accent-stroke); }
-.mermaid-svg .md-er-type { fill: var(--muted); font-size: 11.5px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-.mermaid-svg .md-er-name { fill: var(--text); font-size: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-.mermaid-svg .md-er-circle { fill: var(--md-canvas); stroke: var(--md-edge-accent); stroke-width: 1.5; }
-.mermaid-svg .md-state-start { fill: var(--md-node-stroke); stroke: none; }
-.mermaid-svg .md-state-end-outer { fill: var(--md-canvas); stroke: var(--md-node-stroke); stroke-width: 1.5; }
-.mermaid-svg .md-gantt-bg { fill: var(--md-gantt-bg); stroke: var(--border); stroke-width: 1; }
-.mermaid-svg .md-gantt-grid { fill: none; stroke: var(--border); stroke-width: 0.75; stroke-dasharray: 3 3; }
-.mermaid-svg .md-gantt-section { fill: color-mix(in srgb, var(--border) 28%, transparent); stroke: none; }
-.mermaid-svg .md-gantt-bar { fill: var(--md-node-stroke); fill-opacity: 0.82; stroke: var(--md-node-stroke); stroke-width: 1; }
-.mermaid-svg .md-gantt-done { fill: var(--md-gantt-done); fill-opacity: 0.75; stroke: var(--md-gantt-done); stroke-width: 1; }
-.mermaid-svg .md-gantt-active { fill: var(--md-gantt-active); fill-opacity: 0.92; stroke: var(--md-gantt-active); stroke-width: 1.2; }
-.mermaid-svg .md-gantt-crit { fill: var(--md-gantt-crit); fill-opacity: 0.85; stroke: var(--md-gantt-crit); stroke-width: 1.2; }
-.mermaid-source { border-top: 1px solid var(--border); background: var(--subtle); }
-.mermaid-source > summary { padding: .5rem .9rem; color: var(--muted); font: 500 .8rem/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; cursor: pointer; user-select: none; }
-.mermaid-source > summary:hover { color: var(--text); }
-.mermaid-source > pre { margin: 0; border: 0; border-top: 1px solid var(--border); border-radius: 0; background: color-mix(in srgb, var(--subtle) 85%, var(--bg)); }
-.mermaid-fallback { margin: 1em 0; border: 1px solid color-mix(in srgb, var(--caution) 45%, var(--border)); border-radius: 10px; overflow: hidden; background: color-mix(in srgb, var(--caution) 6%, var(--subtle)); }
-.mermaid-error { margin: 0; padding: .6rem .9rem; color: var(--caution); font-size: .88rem; border-bottom: 1px solid color-mix(in srgb, var(--caution) 25%, var(--border)); }
-.mermaid-fallback > pre { margin: 0; border: 0; border-radius: 0; }
-kbd { font-size: .8em; padding: .1em .4em; border: 1px solid var(--border); border-bottom-width: 2px; border-radius: 5px; background: var(--subtle); }
-.math { font-family: math, "STIX Two Math", "Cambria Math", "Latin Modern Math", "Times New Roman", serif; }
-math { font-family: math, "STIX Two Math", "Cambria Math", "Latin Modern Math", serif; font-size: 1.08em; }
-.math-source { font-style: italic; }
-p.math-display { margin: 1em 0; }
-.math-display { display: block; overflow-x: auto; margin: 1em 0; padding: .5em 0; text-align: center; font-size: 1.1em; }
-blockquote { padding: .1em 1em; border-inline-start: 4px solid var(--border); color: var(--muted); }
-blockquote > :last-child { margin-bottom: 0; }
-.callout { --callout: var(--note); margin: 0 0 1em; padding: .7em 1em; border-inline-start: 4px solid var(--callout); border-radius: 8px; background: color-mix(in srgb, var(--callout) 9%, transparent); overflow: hidden; }
-.callout-title { display: flex; align-items: center; gap: .5em; color: var(--callout); font-weight: 650; line-height: 1.35; }
-.callout-title-inner { flex: 1; min-width: 0; }
-.callout-icon { width: 1.1em; height: 1.1em; flex: none; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
-.callout-content { margin-top: .55em; }
-.callout-content > :last-child { margin-bottom: 0; }
-.callout-content:empty, .callout-content > p:empty { display: none; }
-details.callout > summary { cursor: pointer; list-style: none; }
-details.callout > summary::-webkit-details-marker { display: none; }
-details.callout > summary::after { content: ""; width: .5em; height: .5em; margin-inline: .25em; border: solid currentColor; border-width: 0 2px 2px 0; transform: rotate(-45deg); transition: transform .15s; }
-details.callout[open] > summary::after { transform: rotate(45deg); }
-details.callout:not([open]) { padding-bottom: .7em; }
-.callout[data-callout="note"], .callout[data-callout="info"], .callout[data-callout="todo"] { --callout: var(--note); }
-.callout[data-callout="abstract"], .callout[data-callout="tip"] { --callout: var(--cyan); }
-.callout[data-callout="success"] { --callout: var(--tip); }
-.callout[data-callout="question"], .callout[data-callout="warning"] { --callout: var(--orange); }
-.callout[data-callout="failure"], .callout[data-callout="danger"], .callout[data-callout="bug"], .callout[data-callout="caution"] { --callout: var(--caution); }
-.callout[data-callout="important"], .callout[data-callout="example"] { --callout: var(--important); }
-.callout[data-callout="quote"] { --callout: var(--gray); }
-.tag { display: inline-block; padding: 0 .55em; border-radius: 999px; background: color-mix(in srgb, var(--link) 12%, transparent); color: var(--link); font-size: .85em; line-height: 1.6; }
-.markdown-embed { margin: 0 0 1em; padding: .1em 0 .1em 1em; border-inline-start: 3px solid var(--border); }
-.markdown-embed-title { margin: .2em 0 .5em; font-size: .85em; font-weight: 650; }
-.markdown-embed-title a { color: var(--muted); }
-.markdown-embed-content > :first-child { margin-top: 0; }
-.markdown-embed-content > :last-child { margin-bottom: 0; }
-.embed-link::before { content: "↪ "; color: var(--muted); }
-.pdf-embed::before { content: "PDF · "; color: var(--muted); font-size: .8em; font-weight: 650; }
-.media-embed { display: block; max-width: 100%; margin: .5em 0; }
-main p:empty { display: none; }
-li:has(> input[type="checkbox"]:checked, > label > input[type="checkbox"]:checked, > p > input[type="checkbox"]:checked, > p > label > input[type="checkbox"]:checked) { color: var(--muted); text-decoration: line-through; }
-li:has(> input[type="checkbox"]:checked, > label > input[type="checkbox"]:checked, > p > input[type="checkbox"]:checked, > p > label > input[type="checkbox"]:checked) li { color: var(--text); text-decoration: none; }
-.block-id { scroll-margin-top: 1rem; }
-table { display: block; width: max-content; max-width: 100%; overflow-x: auto; border-collapse: collapse; font-variant-numeric: tabular-nums; }
-th, td { padding: .45rem .8rem; border: 1px solid var(--border); text-align: start; vertical-align: top; }
-th { font-weight: 650; background: var(--subtle); }
-tbody tr:nth-child(even) { background: color-mix(in srgb, var(--subtle) 60%, transparent); }
-img { max-width: 100%; height: auto; border-radius: 4px; }
-img[src$=".svg"], img[src^="data:image/svg+xml"] { border-radius: 0; }
-sup { line-height: 0; }
-.footnote-reference a { text-decoration: none; }
-.footnote-definition { display: flex; align-items: baseline; gap: .5em; margin-top: .5em; font-size: .9em; color: var(--muted); }
-.footnote-definition:first-of-type { margin-top: 2.5em; padding-top: 1em; border-top: 1px solid var(--border); }
-.footnote-definition p { margin: 0; }
-.footnote-definition-label { font-weight: 650; }
-:target { scroll-margin-top: 1rem; }
-.footnote-definition:target, h1:target, h2:target, h3:target, h4:target { background: var(--mark); }
-@media (max-width: 600px) {
-  :root { font-size: 16px; }
-  body { padding: 1.5rem 1rem 3rem; }
-  pre { margin-inline: -1rem; border-radius: 0; border-inline: 0; }
-}
-@media print {
-  :root { --text: #000; --muted: #444; --bg: #fff; --subtle: #f5f5f5; --border: #bbb; --link: #000; --md-canvas: #fff; --md-node-bg: #fff; --md-node-stroke: #111; --md-accent-stroke: #333; --md-muted-stroke: #666; --md-edge: #111; --md-edge-accent: #222; --md-gantt-bg: #fff; --md-gantt-done: #444; --md-gantt-active: #222; --md-gantt-crit: #000; font-size: 11pt; }
-  body { max-width: none; padding: 0; }
-  .anchor { display: none; }
-  .mermaid-source { display: none; }
-  a[href^="http"]::after { content: " (" attr(href) ")"; font-size: .85em; color: var(--muted); overflow-wrap: anywhere; }
-  pre { white-space: pre-wrap; }
-  pre, blockquote, table, img, figure { break-inside: avoid; }
-  h1, h2, h3, h4, h5, h6 { break-after: avoid; }
-}
-</style>
-"#;
 
 const DOCUMENT_BODY_OPEN: &str = "</head>\n<body>\n<main>\n";
 

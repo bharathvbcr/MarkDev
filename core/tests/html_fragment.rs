@@ -1146,17 +1146,23 @@ fn task_checkboxes_emit_accessible_well_nested_labels() {
         "{gfm}"
     );
 
-    // 2. Obsidian custom task items wrap checkbox + inline text in <label class="task-item">.
-    let obsidian = html("- [/] started\n- [-] dropped");
+    // 2. Obsidian custom task items wrap checkbox + inline text in <label class="task-item">,
+    // omit `checked=""` for non-completed statuses, and carry semantic `aria-label`.
+    let obsidian = html("- [/] started\n- [-] dropped\n- [>] later");
     assert_eq!(audit(&obsidian), Ok(()), "{obsidian}");
     assert!(
-        obsidian.contains("<li><label class=\"task-item\"><input disabled=\"\" type=\"checkbox\" checked=\"\" data-task=\"/\"/>\nstarted</label></li>"),
+        obsidian.contains("<li><label class=\"task-item\"><input disabled=\"\" type=\"checkbox\" data-task=\"/\" aria-label=\"In progress: started\"/>\nstarted</label></li>"),
         "{obsidian}"
     );
     assert!(
-        obsidian.contains("<li><label class=\"task-item\"><input disabled=\"\" type=\"checkbox\" checked=\"\" data-task=\"-\"/>\ndropped</label></li>"),
+        obsidian.contains("<li><label class=\"task-item\"><input disabled=\"\" type=\"checkbox\" data-task=\"-\" aria-label=\"Cancelled: dropped\"/>\ndropped</label></li>"),
         "{obsidian}"
     );
+    assert!(
+        obsidian.contains("<li><label class=\"task-item\"><input disabled=\"\" type=\"checkbox\" data-task=\"&gt;\" aria-label=\"Deferred: later\"/>\nlater</label></li>"),
+        "{obsidian}"
+    );
+    assert!(!obsidian.contains("checked=\"\""), "{obsidian}");
 
     // 3. Loose multi-paragraph list items (both GFM and Obsidian) place <label> inside <p>, never wrapping <p>.
     let loose = html(
@@ -1168,7 +1174,7 @@ fn task_checkboxes_emit_accessible_well_nested_labels() {
         "{loose}"
     );
     assert!(
-        loose.contains("<p><label class=\"task-item\"><input disabled=\"\" type=\"checkbox\" checked=\"\" data-task=\"/\"/>\ncustom first</label></p>\n<p>custom second</p>"),
+        loose.contains("<p><label class=\"task-item\"><input disabled=\"\" type=\"checkbox\" data-task=\"/\" aria-label=\"In progress: custom first\"/>\ncustom first</label></p>\n<p>custom second</p>"),
         "{loose}"
     );
 
@@ -1195,15 +1201,43 @@ fn task_checkboxes_emit_accessible_well_nested_labels() {
         "{with_link}"
     );
     assert!(
-        with_link.contains("<input disabled=\"\" type=\"checkbox\" checked=\"\" data-task=\"/\" aria-label=\"See Spec\"/>"),
+        with_link.contains("<input disabled=\"\" type=\"checkbox\" data-task=\"/\" aria-label=\"In progress: See Spec\"/>"),
         "{with_link}"
     );
 
-    // 6. Empty task items (tight and loose custom) fall back to aria-label="Task" and stay balanced.
+    // 6. Empty task items (tight and loose custom) fall back to aria-label and stay balanced.
     let empty = html("- [ ] \n\n- [/] ");
     assert_eq!(audit(&empty), Ok(()), "{empty}");
     assert!(!empty.contains("<label"), "{empty}");
-    assert_eq!(empty.matches("aria-label=\"Task\"").count(), 2, "{empty}");
+    assert!(empty.contains("aria-label=\"Task\""), "{empty}");
+    assert!(
+        empty.contains("data-task=\"/\" aria-label=\"In progress\""),
+        "{empty}"
+    );
+
+    // 7. Footnotes inside fragments emit accessible endnotes and pass HTML audit.
+    let footnotes = html("Point[^a] and inline^[note body].\n\n[^a]: First detail.");
+    assert_eq!(audit(&footnotes), Ok(()), "{footnotes}");
+    assert!(
+        footnotes.contains("role=\"doc-noteref\" aria-label=\"Footnote 1\""),
+        "{footnotes}"
+    );
+    assert!(
+        footnotes.contains(
+            "<section class=\"footnotes\" role=\"doc-endnotes\" aria-label=\"Footnotes\">"
+        ),
+        "{footnotes}"
+    );
+    assert!(
+        footnotes.contains("role=\"doc-backlink\" aria-label=\"Back to reference 1\""),
+        "{footnotes}"
+    );
+    let duplicate_inline = fragment("^[#]: def");
+    assert_eq!(audit(&duplicate_inline.html), Ok(()));
+    assert_eq!(audit_outline(&duplicate_inline), Ok(()));
+    let heading_in_footnote = fragment("[^1]: # Footnote Heading\n\n# Body Heading\n\nRef[^1].");
+    assert_eq!(audit(&heading_in_footnote.html), Ok(()));
+    assert_eq!(audit_outline(&heading_in_footnote), Ok(()));
 
     // 7. Highlights inside task items stay well-nested inside <label>.
     let highlighted = html("- [ ] ==important== task\n- [x] ==done==");

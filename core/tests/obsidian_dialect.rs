@@ -197,8 +197,8 @@ fn inline_footnotes_collapse_their_brackets() {
 }
 
 #[test]
-fn custom_task_statuses_are_checked_tasks() {
-    let source = "- [/] in progress\n- [-] cancelled\n- [x] done\n- [ ] open";
+fn custom_task_statuses_are_classified_without_marking_incomplete_as_done() {
+    let source = "- [/] in progress\n- [-] cancelled\n- [>] deferred\n- [<] scheduled\n- [?] question\n- [!] important\n- [*] custom\n- [x] done\n- [ ] open";
     let result = parse(source);
     let tasks: Vec<(u32, Option<char>)> = result
         .spans
@@ -209,15 +209,20 @@ fn custom_task_statuses_are_checked_tasks() {
     assert_eq!(
         tasks,
         [
-            (1, Some('/')),
-            (1, Some('-')),
+            (0, Some('/')),
+            (0, Some('-')),
+            (0, Some('>')),
+            (0, Some('<')),
+            (0, Some('?')),
+            (0, Some('!')),
+            (0, Some('*')),
             (1, Some('\0')),
-            (0, Some('\0'))
+            (0, Some('\0')),
         ]
     );
     // Collapses exactly like the `[x]` pulldown recognises.
     assert_eq!(
-        revealed(source),
+        revealed("- [/] in progress\n- [-] cancelled\n- [x] done\n- [ ] open"),
         revealed("- [x] in progress\n- [x] cancelled\n- [x] done\n- [ ] open")
     );
 }
