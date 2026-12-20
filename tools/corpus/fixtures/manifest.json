@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "description": "Pinned subset of real-world ecosystem Markdown fixtures with Mermaid diagrams used by PR CI to catch parser/renderer regressions without network fetches.",
+  "sources": [
+    {
+      "repository": "bharathvbcr/DevType",
+      "commit": "49c5ced4a56f17e5c7e50ab954c5ce5c6b0c5800",
+      "files": [
+        {
+          "source_path": "docs/README.md",
+          "vendored_path": "DevType/docs/README.md"
+        },
+        {
+          "source_path": "docs/PERMISSIONS_GUIDE.md",
+          "vendored_path": "DevType/docs/PERMISSIONS_GUIDE.md"
+        },
+        {
+          "source_path": "docs/VOICE_DICTATION.md",
+          "vendored_path": "DevType/docs/VOICE_DICTATION.md"
+        }
+      ]
+    },
+    {
+      "repository": "bharathvbcr/Portfolio-VBCR",
+      "commit": "7872154779773a591b27bd91ebb41d5d7a6eb1f6",
+      "files": [
+        {
+          "source_path": "e2e/fixtures/markdownContrastFixture.md",
+          "vendored_path": "Portfolio-VBCR/e2e/fixtures/markdownContrastFixture.md"
+        },
+        {
+          "source_path": "public/ScholarLM/docs/dev/ARCHITECTURE_CHANGES.md",
+          "vendored_path": "Portfolio-VBCR/public/ScholarLM/docs/dev/ARCHITECTURE_CHANGES.md"
+        },
+        {
+          "source_path": "public/ScholarLM/docs/dev/AI_SYSTEMS_ARCHITECTURE.md",
+          "vendored_path": "Portfolio-VBCR/public/ScholarLM/docs/dev/AI_SYSTEMS_ARCHITECTURE.md"
+        }
+      ]
+    }
+  ]
+}

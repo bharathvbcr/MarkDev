@@ -226,6 +226,96 @@ class TrendStoreTests(unittest.TestCase):
             self.assertIn("CommonMark 0.31.2", md)
             self.assertIn("GFM 0.29", md)
 
+    def test_collect_corpus_append_and_dashboard_displays_mermaid_metrics(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            report_path = tmp_path / "corpus-report.json"
+            report_path.write_text(
+                json.dumps(
+                    {
+                        "roots": [
+                            {"name": "MarkDev", "files": 43, "bytes": 180000, "lines": 2600},
+                            {"name": "Portfolio-VBCR", "files": 106, "bytes": 900000, "lines": 15000},
+                        ],
+                        "summary": {
+                            "files_scanned": 149,
+                            "total_bytes": 1080000,
+                            "total_lines": 17600,
+                            "fallback_syntect_enabled": True,
+                            "obsidian": {
+                                "parse_errors": 0,
+                                "html_errors": 0,
+                                "total_parse_ms": 112.5,
+                                "p95_parse_ms": 2.4,
+                                "max_parse_ms": 14.0,
+                                "total_html_ms": 420.25,
+                                "p95_html_ms": 8.1,
+                                "max_html_ms": 55.0,
+                            },
+                            "strict_gfm": {
+                                "parse_errors": 0,
+                                "html_errors": 0,
+                                "total_parse_ms": 80.1,
+                                "p95_parse_ms": 1.8,
+                                "max_parse_ms": 10.2,
+                                "total_html_ms": 310.75,
+                                "p95_html_ms": 6.0,
+                                "max_html_ms": 40.0,
+                            },
+                            "code_blocks": {
+                                "total_fenced_non_text": 120,
+                                "highlighted": 120,
+                                "unhighlighted": 0,
+                            },
+                            "mermaid": {
+                                "total_blocks": 71,
+                                "rendered_svgs": 69,
+                                "unsupported_diagrams": 0,
+                                "fallback_banners": 2,
+                                "rendered_by_kind": {"flowchart": 58, "sequence": 10, "state": 1},
+                                "fallbacks_by_error": {"parse": 2},
+                            },
+                        },
+                        "slowest_files": [],
+                        "errors": [],
+                        "mermaid_failures": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            snap_path = tmp_path / "corpus-snap.json"
+            rc = trend_store.main(
+                [
+                    "collect-corpus",
+                    "--input",
+                    str(report_path),
+                    "--runner",
+                    "ubuntu-latest",
+                    "--commit",
+                    "deadbeef12345678",
+                    "--output",
+                    str(snap_path),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            snap = trend_store.read_json(snap_path)
+            self.assertEqual(snap["suite"], "corpus")
+            self.assertEqual(snap["corpus"]["mermaid"]["total_blocks"], 71)
+            self.assertEqual(snap["corpus"]["mermaid"]["rendered_svgs"], 69)
+            self.assertEqual(snap["corpus"]["mermaid"]["fallback_banners"], 2)
+            self.assertEqual(snap["corpus"]["mermaid"]["unsupported_diagrams"], 0)
+            self.assertEqual(snap["metrics"]["obsidian_html"]["median_ms"], 420.25)
+
+            perf_dir = tmp_path / "perf-data"
+            out_path = trend_store.append_snapshot(perf_dir, snap)
+            self.assertTrue(out_path.is_file())
+
+            html_body = trend_store.render_dashboard_html(perf_dir)
+            self.assertIn("Corpus / Mermaid", html_body)
+            self.assertIn("69 pass / 2 fallback / 0 unsupported (71 total)", html_body)
+            self.assertIn("MarkDev, Portfolio-VBCR", html_body)
+
 
 
 class CiWorkflowTests(unittest.TestCase):
