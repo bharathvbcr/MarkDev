@@ -118,6 +118,47 @@ final class EditorPreferencesTests: XCTestCase {
             "missing App Group containers must fall back cleanly to UserDefaults.standard")
     }
 
+    func testAppGroupIdentifierComesFromTheBundleAndIsAbsentWhenUnsetOrEmpty() throws {
+        func bundle(_ value: Any?) throws -> Bundle {
+            let root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("markdev-appgroup-\(UUID().uuidString).bundle")
+            let contents = root.appendingPathComponent("Contents")
+            try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+            addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+            var info: [String: Any] = [
+                "CFBundleIdentifier": "dev.markdev.tests.\(UUID().uuidString)",
+                "CFBundlePackageType": "BNDL",
+            ]
+            if let value { info[EditorPreferences.appGroupInfoKey] = value }
+            let data = try PropertyListSerialization.data(
+                fromPropertyList: info, format: .xml, options: 0)
+            try data.write(to: contents.appendingPathComponent("Info.plist"))
+            return try XCTUnwrap(Bundle(url: root))
+        }
+
+        XCTAssertEqual(
+            EditorPreferences.appGroupIdentifier(in: try bundle("ABCDE12345.dev.markdev.MarkDev")),
+            "ABCDE12345.dev.markdev.MarkDev")
+        // Ad-hoc builds expand MARKDEV_APP_GROUP to an empty string.
+        XCTAssertNil(EditorPreferences.appGroupIdentifier(in: try bundle("")))
+        XCTAssertNil(EditorPreferences.appGroupIdentifier(in: try bundle(nil)))
+        XCTAssertNil(EditorPreferences.appGroupIdentifier(in: try bundle(42)))
+    }
+
+    func testResolveSharedDefaultsUsesStandardWhenTheBuildHasNoAppGroup() {
+        var opened: [String] = []
+        let resolved = EditorPreferences.resolveSharedDefaults(
+            suiteName: nil,
+            standard: .standard,
+            suiteFactory: { name in
+                opened.append(name)
+                return UserDefaults(suiteName: name)
+            })
+
+        XCTAssertTrue(resolved === UserDefaults.standard)
+        XCTAssertEqual(opened, [], "a build without an App Group must not open any group suite")
+    }
+
     func testMigrationCopiesLegacyPreferencesOnceWithoutOverwritingExistingSuiteValues() {
         let legacySuite = "markdev.legacy.\(UUID().uuidString)"
         let groupSuite = "markdev.group.\(UUID().uuidString)"

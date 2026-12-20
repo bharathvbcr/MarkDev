@@ -11,9 +11,30 @@ import Foundation
 /// The single persistence contract shared by settings, every editor window,
 /// Peek panels, and the Finder Quick Look extension.
 public enum EditorPreferences {
-    /// Shared App Group suite identifier matching both `MarkDev.entitlements`
-    /// and `MarkDevQuickLook.entitlements`.
-    public static let appGroupIdentifier = "group.dev.markdev.MarkDev"
+    /// Info.plist key carrying the App Group this bundle's signature grants.
+    public static let appGroupInfoKey = "MarkDevAppGroupIdentifier"
+
+    /// The App Group shared by MarkDev and its Quick Look extension, or `nil`
+    /// when this build was signed without one.
+    ///
+    /// The group is Team-ID-prefixed and exists only in identity-signed
+    /// builds, so the value comes from the build (Info.plist) rather than a
+    /// constant: an ad-hoc build has no team and claims no group, and opening
+    /// a group suite the signature does not grant would silently use a
+    /// different store in each process.
+    public static var appGroupIdentifier: String? {
+        appGroupIdentifier(in: .main)
+    }
+
+    /// Reads ``appGroupInfoKey`` from `bundle`, treating a missing, non-string
+    /// or empty value as "no App Group".
+    public static func appGroupIdentifier(in bundle: Bundle) -> String? {
+        guard let value = bundle.object(forInfoDictionaryKey: appGroupInfoKey) as? String,
+              !value.isEmpty else {
+            return nil
+        }
+        return value
+    }
 
     /// Stable user-defaults keys. Keep these strings unchanged across releases.
     public enum Key {
@@ -47,8 +68,8 @@ public enum EditorPreferences {
 
     /// Resolves the shared App Group `UserDefaults` suite, migrating legacy
     /// `UserDefaults.standard` values once and falling back cleanly to
-    /// `standard` when the App Group container is unavailable (for example in
-    /// unsigned or isolated unit-test environments).
+    /// `standard` when the build has no App Group (ad-hoc builds and unit
+    /// tests) or the suite cannot be opened.
     public static func resolveSharedDefaults(
         suiteName: String? = appGroupIdentifier,
         standard: UserDefaults = .standard,

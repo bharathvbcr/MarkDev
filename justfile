@@ -177,10 +177,13 @@ build-release-signed IDENTITY="Apple Development": verify-toolchain build-core g
     echo "signing with exact certificate $fingerprint (team $team)"
     # Manual signing: a Mac app with no team-restricted entitlements needs no
     # provisioning profile, and automatic signing would insist on fetching one.
+    # The App Group is Team-ID-prefixed (`$team.dev.markdev.MarkDev`), which
+    # macOS grants without registration or a profile.
     xcodebuild -project MarkDev.xcodeproj -scheme MarkDev -configuration Release \
         MARKDEV_SOURCE_COMMIT="$(git rev-parse HEAD)" \
         CODE_SIGN_IDENTITY="$fingerprint" \
         DEVELOPMENT_TEAM="$team" \
+        MARKDEV_APP_GROUP_SIGNING=YES \
         CODE_SIGN_STYLE=Manual \
         ENABLE_HARDENED_RUNTIME=YES \
         {{ locked_package_flags }} \

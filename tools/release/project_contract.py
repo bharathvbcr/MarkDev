@@ -723,28 +723,52 @@ class ProjectVersionTests(unittest.TestCase):
                                 "YES")
 
     def test_main_app_stays_unsandboxed_and_quicklook_is_read_only_sandboxed(self):
-        with Path("app/MarkDev/MarkDev.entitlements").open("rb") as stream:
-            main_entitlements = plistlib.load(stream)
-        self.assertEqual(main_entitlements, {
-            "com.apple.security.application-groups": ["group.dev.markdev.MarkDev"],
-        })
+        def entitlements(path):
+            with Path(path).open("rb") as stream:
+                return plistlib.load(stream)
 
-        with Path("app/MarkDevQuickLook/MarkDevQuickLook.entitlements").open("rb") as stream:
-            entitlements = plistlib.load(stream)
-        self.assertEqual(entitlements, {
+        # Ad-hoc builds claim no App Group: a `group.` identifier forces a
+        # provisioning profile that an ad-hoc build cannot have, and Xcode
+        # refuses to build. Identity-signed builds add the Team-ID-prefixed
+        # group, which macOS grants without one.
+        self.assertFalse(Path("app/MarkDev/MarkDev.entitlements").exists())
+        self.assertEqual(entitlements("app/MarkDevQuickLook/MarkDevQuickLook.entitlements"), {
             "com.apple.security.app-sandbox": True,
-            "com.apple.security.application-groups": ["group.dev.markdev.MarkDev"],
+            "com.apple.security.files.user-selected.read-only": True,
+        })
+        self.assertEqual(entitlements("app/MarkDev/MarkDev.app-group.entitlements"), {
+            "com.apple.security.application-groups": ["$(MARKDEV_APP_GROUP)"],
+        })
+        self.assertEqual(entitlements("app/MarkDevQuickLook/MarkDevQuickLook.app-group.entitlements"), {
+            "com.apple.security.app-sandbox": True,
+            "com.apple.security.application-groups": ["$(MARKDEV_APP_GROUP)"],
             "com.apple.security.files.user-selected.read-only": True,
         })
 
-        settings = json.loads(run("xcodebuild", "-project", "MarkDev.xcodeproj", "-alltargets",
-                                  *LOCKED_PACKAGE_FLAGS, "-configuration", "Release",
-                                  "-showBuildSettings", "-json").stdout)
-        by_target = {item["target"]: item["buildSettings"] for item in settings}
-        self.assertEqual(by_target["MarkDev"].get("ENABLE_APP_SANDBOX"), "NO")
+        def settings_by_target(*overrides):
+            settings = json.loads(run("xcodebuild", "-project", "MarkDev.xcodeproj", "-alltargets",
+                                      *LOCKED_PACKAGE_FLAGS, "-configuration", "Release",
+                                      *overrides, "-showBuildSettings", "-json").stdout)
+            return {item["target"]: item["buildSettings"] for item in settings}
+
+        signed = settings_by_target("DEVELOPMENT_TEAM=ABCDE12345", "MARKDEV_APP_GROUP_SIGNING=YES")
+        for target, path in (
+            ("MarkDev", "app/MarkDev/MarkDev.app-group.entitlements"),
+            ("MarkDevQuickLook", "app/MarkDevQuickLook/MarkDevQuickLook.app-group.entitlements"),
+        ):
+            self.assertEqual(signed[target].get("CODE_SIGN_ENTITLEMENTS"), path)
+            self.assertEqual(
+                signed[target].get("MARKDEV_APP_GROUP"), "ABCDE12345.dev.markdev.MarkDev")
+        source = Path("project.yml").read_text()
         self.assertEqual(
-            by_target["MarkDev"].get("CODE_SIGN_ENTITLEMENTS"),
-            "app/MarkDev/MarkDev.entitlements")
+            source.count("MarkDevAppGroupIdentifier: $(MARKDEV_APP_GROUP)"), 2,
+            "MarkDev and Quick Look must both read the group their signature grants")
+        self.assertIn("MARKDEV_APP_GROUP_SIGNING=YES", Path("justfile").read_text())
+
+        by_target = settings_by_target()
+        self.assertEqual(by_target["MarkDev"].get("MARKDEV_APP_GROUP", ""), "")
+        self.assertEqual(by_target["MarkDev"].get("ENABLE_APP_SANDBOX"), "NO")
+        self.assertEqual(by_target["MarkDev"].get("CODE_SIGN_ENTITLEMENTS", ""), "")
         self.assertEqual(by_target["MarkDevQuickLook"].get("ENABLE_APP_SANDBOX"), "YES")
         self.assertEqual(
             by_target["MarkDevQuickLook"].get("APPLICATION_EXTENSION_API_ONLY"),

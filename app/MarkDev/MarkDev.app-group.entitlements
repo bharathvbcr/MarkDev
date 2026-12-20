@@ -4,7 +4,7 @@
 <dict>
 	<key>com.apple.security.application-groups</key>
 	<array>
-		<string>group.dev.markdev.MarkDev</string>
+		<string>$(MARKDEV_APP_GROUP)</string>
 	</array>
 </dict>
 </plist>

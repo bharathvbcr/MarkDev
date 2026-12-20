@@ -233,6 +233,49 @@ def preflight(tag):
     return result
 
 
+APP_GROUP_NAME = "dev.markdev.MarkDev"
+APP_GROUP_INFO_KEY = "MarkDevAppGroupIdentifier"
+
+
+def signature_team(bundle, architecture):
+    """The TeamIdentifier of one slice's signature, or None for ad-hoc."""
+    result = run("codesign", "--display", "--arch", architecture, "--verbose=4", str(bundle))
+    teams = re.findall(r"(?m)^TeamIdentifier=([^\n]+)$", result.stdout + result.stderr)
+    if len(teams) != 1:
+        raise ReleaseError(f"cannot read the {architecture} signing team of {bundle}")
+    return None if teams[0] in ("", "not set") else teams[0]
+
+
+def expected_app_group(bundle):
+    """The App Group a bundle's signature can grant: `<team>.dev.markdev.MarkDev`
+    when every slice is signed by one team, None when every slice is ad-hoc.
+
+    A `group.` identifier would need a provisioning profile, so the group is
+    Team-ID-prefixed and exists only in identity-signed builds."""
+    teams = {signature_team(bundle, architecture) for architecture in RELEASE_ARCHITECTURES}
+    if len(teams) != 1:
+        raise ReleaseError(f"architecture slices of {bundle} are signed by different teams: {teams}")
+    team = teams.pop()
+    return None if team is None else f"{team}.{APP_GROUP_NAME}"
+
+
+def app_group_entitlements(app_group):
+    if app_group is None:
+        return {}
+    return {"com.apple.security.application-groups": [app_group]}
+
+
+def require_app_group_info(info_path, app_group, owner):
+    """The code opens the group named in Info.plist, so it must be exactly the
+    group the signature grants (empty when there is none)."""
+    with info_path.open("rb") as stream:
+        declared = plistlib.load(stream).get(APP_GROUP_INFO_KEY, "")
+    if declared != (app_group or ""):
+        raise ReleaseError(
+            f"{owner} Info.plist {APP_GROUP_INFO_KEY} is {declared!r} but its signature "
+            f"grants {app_group!r}")
+
+
 def signed_entitlements(bundle, architecture):
     result = run(
         "codesign", "--display", "--arch", architecture,
@@ -601,9 +644,9 @@ def verify_bundle(app, expected, signature_verifier=verify_automated_signature, 
                 contents / "Resources/SwiftTerm_SwiftTerm.bundle", identity_signed),
         ),
     ]
-    required_main = {
-        "com.apple.security.application-groups": ["group.dev.markdev.MarkDev"],
-    }
+    app_group = expected_app_group(app)
+    require_app_group_info(app / "Contents/Info.plist", app_group, "MarkDev")
+    required_main = app_group_entitlements(app_group)
     for architecture in RELEASE_ARCHITECTURES:
         main_entitlements = signed_entitlements(app, architecture)
         if main_entitlements != required_main:
@@ -649,9 +692,12 @@ def verify_bundle(app, expected, signature_verifier=verify_automated_signature, 
             identity_signed,
         ),
     ))
+    if expected_app_group(quicklook) != app_group:
+        raise ReleaseError("Quick Look is signed by a different team than MarkDev.app")
+    require_app_group_info(quicklook / "Contents/Info.plist", app_group, "MarkDevQuickLook")
     required_quicklook = {
         "com.apple.security.app-sandbox": True,
-        "com.apple.security.application-groups": ["group.dev.markdev.MarkDev"],
+        **app_group_entitlements(app_group),
         "com.apple.security.files.user-selected.read-only": True,
     }
     for architecture in RELEASE_ARCHITECTURES:
