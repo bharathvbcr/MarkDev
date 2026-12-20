@@ -44,6 +44,8 @@ struct WorkspaceView: View {
         WorkspaceNarrowPanelPreference = .sidebar
     @AppStorage(EditorPreferences.Key.themePreset)
     private var themePreset: EditorPreferences.ThemePreset = EditorPreferences.defaultThemePreset
+    @AppStorage(EditorPreferences.Key.terminalFontScale)
+    private var storedTerminalFontScale: Double = EditorPreferences.defaultTerminalFontScale
     @AppStorage("shell.inspectorTab") private var inspectorTab: InspectorTab = .outline
     @AppStorage("shell.sidebarTab") private var sidebarTab: SidebarTab = .files
     @State private var vaultSearchQuery = ""
@@ -3483,6 +3485,7 @@ struct WorkspaceView: View {
             paneCount: workspace.layout.paneCount,
             hasDocument: workspace.document(in: focusedPane) != nil,
             hasEditorSurface: focusedSurface != nil,
+            hasTerminalSurface: isTerminalVisible && terminals.current != nil,
             isEditorEditable: focusedMode != .reading && focusedSurface?.isEditable == true,
             hasAttachedWritingSurface: hasAttachedWritingSurface,
             hasTextSelection: (selectionStats[focusedPane]?.chars ?? 0) > 0,
@@ -3919,11 +3922,23 @@ struct WorkspaceView: View {
         case .openHarnessTerminal: openHarnessTerminal()
         case .moveTerminal: setTerminalPlacement(terminalPlacement.other)
         case .zoomIn:
-            editorSurfaces.surface(in: workspace.focusedPane)?.zoomIn()
+            if isTerminalFocused {
+                zoomTerminal(by: EditorPreferences.terminalFontScaleStep)
+            } else {
+                editorSurfaces.surface(in: workspace.focusedPane)?.zoomIn()
+            }
         case .zoomOut:
-            editorSurfaces.surface(in: workspace.focusedPane)?.zoomOut()
+            if isTerminalFocused {
+                zoomTerminal(by: -EditorPreferences.terminalFontScaleStep)
+            } else {
+                editorSurfaces.surface(in: workspace.focusedPane)?.zoomOut()
+            }
         case .resetZoom:
-            editorSurfaces.surface(in: workspace.focusedPane)?.resetZoom()
+            if isTerminalFocused {
+                resetTerminalZoom()
+            } else {
+                editorSurfaces.surface(in: workspace.focusedPane)?.resetZoom()
+            }
         case .exportStudio:
             openExportStudio(
                 initialTab: workspace.document(in: workspace.focusedPane) != nil
@@ -3951,6 +3966,37 @@ struct WorkspaceView: View {
         case .showWelcome:
             showWelcome = true
         }
+    }
+
+    private var isTerminalFocused: Bool {
+        guard let responder = (windowForFocus ?? NSApp.keyWindow)?.firstResponder else {
+            return false
+        }
+        if responder is MarkDevTerminalView {
+            return true
+        }
+        if let view = responder as? NSView {
+            var current: NSView? = view
+            while let candidate = current {
+                if candidate is MarkDevTerminalView { return true }
+                current = candidate.superview
+            }
+        }
+        return false
+    }
+
+    private func zoomTerminal(by delta: Double) {
+        let current = EditorPreferences.clampedTerminalFontScale(storedTerminalFontScale)
+        let updated = EditorPreferences.clampedTerminalFontScale(
+            ((current + delta) * 10.0).rounded() / 10.0)
+        storedTerminalFontScale = updated
+        terminals.applyFontScaleToAllHosts(CGFloat(updated))
+    }
+
+    private func resetTerminalZoom() {
+        let reset = EditorPreferences.defaultTerminalFontScale
+        storedTerminalFontScale = reset
+        terminals.applyFontScaleToAllHosts(CGFloat(reset))
     }
 
     private func openVaultSearch(query: String?, expandReplace: Bool) {

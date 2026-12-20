@@ -15,11 +15,16 @@ public enum EditorPreferences {
         public static let mode = "shell.editorMode"
         public static let themePreset = "markdev.themePreset"
         public static let appearance = "markdev.appearanceOverride"
+        public static let terminalFontScale = "markdev.terminalFontScale"
     }
 
     public static let defaultMode: EditorMode = .livePreview
     public static let defaultThemePreset: ThemePreset = .standard
     public static let defaultAppearance: Appearance = .system
+    public static let defaultTerminalFontScale: Double = 1.0
+    public static let minimumTerminalFontScale: Double = 0.6
+    public static let maximumTerminalFontScale: Double = 3.0
+    public static let terminalFontScaleStep: Double = 0.1
 
     public enum ThemePreset: String, CaseIterable, Identifiable, Sendable {
         case standard
@@ -88,5 +93,20 @@ public enum EditorPreferences {
             return defaultAppearance
         }
         return Appearance(rawValue: rawValue) ?? defaultAppearance
+    }
+
+    /// Clamps a persisted or interactive terminal font scale to `[0.6, 3.0]`.
+    public static func clampedTerminalFontScale(_ scale: Double) -> Double {
+        guard scale.isFinite else { return defaultTerminalFontScale }
+        return min(max(scale, minimumTerminalFontScale), maximumTerminalFontScale)
+    }
+
+    /// Reads the persisted terminal font scale, falling back to `1.0` when
+    /// absent or invalid and clamping out-of-range values to `[0.6, 3.0]`.
+    public static func storedTerminalFontScale(in defaults: UserDefaults = .standard) -> Double {
+        guard defaults.object(forKey: Key.terminalFontScale) != nil else {
+            return defaultTerminalFontScale
+        }
+        return clampedTerminalFontScale(defaults.double(forKey: Key.terminalFontScale))
     }
 }

@@ -23,6 +23,8 @@ public struct SettingsView: View {
     private var appearanceOverride: EditorPreferences.Appearance = EditorPreferences.defaultAppearance
     @AppStorage(EditorPreferences.Key.mode)
     private var defaultMode: EditorMode = EditorPreferences.defaultMode
+    @AppStorage(EditorPreferences.Key.terminalFontScale)
+    private var terminalFontScale: Double = EditorPreferences.defaultTerminalFontScale
     @State private var diagnosticsModel = DiagnosticsSettingsModel()
     @State private var supportPresentation = TransientPresentationCoordinator()
     @State private var supportSavePanel: NSSavePanel?
@@ -91,6 +93,46 @@ public struct SettingsView: View {
                     Text("Reading").tag(EditorMode.reading)
                     Text("Source").tag(EditorMode.source)
                 }
+            }
+
+            Section("Terminal") {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("Terminal Font Size")
+                        Spacer()
+                        Text(terminalFontSizeSummary)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .accessibilityIdentifier("settings.terminalFontSize.value")
+                    }
+
+                    HStack(spacing: 10) {
+                        Slider(
+                            value: $terminalFontScale,
+                            in: EditorPreferences.minimumTerminalFontScale...EditorPreferences
+                                .maximumTerminalFontScale,
+                            step: EditorPreferences.terminalFontScaleStep
+                        ) {
+                            Text("Terminal Font Size")
+                        }
+                        .accessibilityIdentifier("settings.terminalFontSize.slider")
+
+                        Button("Reset") {
+                            terminalFontScale = EditorPreferences.defaultTerminalFontScale
+                        }
+                        .controlSize(.small)
+                        .disabled(
+                            abs(terminalFontScale - EditorPreferences.defaultTerminalFontScale)
+                                < 0.001)
+                        .accessibilityIdentifier("settings.terminalFontSize.reset")
+                    }
+                }
+
+                Text(
+                    "Scales terminal text from 60% (8 pt) to 300% (40.5 pt). Press ⌘+, ⌘-, or ⌘0 while the terminal is focused."
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
@@ -439,6 +481,17 @@ public struct SettingsView: View {
         supportPresentation.invalidateAll()
         supportSavePanel?.cancel(nil)
         supportSavePanel = nil
+    }
+
+    private var terminalFontSizeSummary: String {
+        let clamped = EditorPreferences.clampedTerminalFontScale(terminalFontScale)
+        let percent = Int((clamped * 100).rounded())
+        let points = TerminalTheme.fontPointSize(scale: CGFloat(clamped))
+        let formattedPoints =
+            points.truncatingRemainder(dividingBy: 1) == 0
+            ? String(format: "%.0f", points)
+            : String(format: "%.1f", points)
+        return "\(percent)% (\(formattedPoints) pt)"
     }
 
     private func shortcutRow(_ description: String, _ key: String) -> some View {
