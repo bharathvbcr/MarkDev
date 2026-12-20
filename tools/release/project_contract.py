@@ -723,10 +723,17 @@ class ProjectVersionTests(unittest.TestCase):
                                 "YES")
 
     def test_main_app_stays_unsandboxed_and_quicklook_is_read_only_sandboxed(self):
+        with Path("app/MarkDev/MarkDev.entitlements").open("rb") as stream:
+            main_entitlements = plistlib.load(stream)
+        self.assertEqual(main_entitlements, {
+            "com.apple.security.application-groups": ["group.dev.markdev.MarkDev"],
+        })
+
         with Path("app/MarkDevQuickLook/MarkDevQuickLook.entitlements").open("rb") as stream:
             entitlements = plistlib.load(stream)
         self.assertEqual(entitlements, {
             "com.apple.security.app-sandbox": True,
+            "com.apple.security.application-groups": ["group.dev.markdev.MarkDev"],
             "com.apple.security.files.user-selected.read-only": True,
         })
 
@@ -735,7 +742,9 @@ class ProjectVersionTests(unittest.TestCase):
                                   "-showBuildSettings", "-json").stdout)
         by_target = {item["target"]: item["buildSettings"] for item in settings}
         self.assertEqual(by_target["MarkDev"].get("ENABLE_APP_SANDBOX"), "NO")
-        self.assertEqual(by_target["MarkDev"].get("CODE_SIGN_ENTITLEMENTS", ""), "")
+        self.assertEqual(
+            by_target["MarkDev"].get("CODE_SIGN_ENTITLEMENTS"),
+            "app/MarkDev/MarkDev.entitlements")
         self.assertEqual(by_target["MarkDevQuickLook"].get("ENABLE_APP_SANDBOX"), "YES")
         self.assertEqual(
             by_target["MarkDevQuickLook"].get("APPLICATION_EXTENSION_API_ONLY"),

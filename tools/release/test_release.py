@@ -248,14 +248,21 @@ elif name == "codesign":
         if "MarkDevQuickLook.appex" in args[-1]:
             entitlements = {
                 "com.apple.security.app-sandbox": not option("quicklook_unsandboxed"),
+                "com.apple.security.application-groups": ["group.dev.markdev.MarkDev"],
                 "com.apple.security.files.user-selected.read-only": not option("quicklook_no_read"),
             }
             if option("quicklook_read_write"):
                 entitlements["com.apple.security.files.user-selected.read-write"] = True
             if option("quicklook_get_task_allow"):
                 entitlements["com.apple.security.get-task-allow"] = True
+        elif "MarkDevKit.framework" in args[-1]:
+            entitlements = {}
         else:
-            entitlements = {"com.apple.security.app-sandbox": True} if option("main_sandboxed") else {}
+            entitlements = {
+                "com.apple.security.application-groups": ["group.dev.markdev.MarkDev"],
+            }
+            if option("main_sandboxed"):
+                entitlements["com.apple.security.app-sandbox"] = True
             if option("main_get_task_allow"):
                 entitlements["com.apple.security.get-task-allow"] = True
         print(plistlib.dumps(entitlements).decode())

@@ -8,14 +8,22 @@
 import AppKit
 import Foundation
 
-/// The single persistence contract shared by settings and every editor window.
+/// The single persistence contract shared by settings, every editor window,
+/// Peek panels, and the Finder Quick Look extension.
 public enum EditorPreferences {
+    /// Shared App Group suite identifier matching both `MarkDev.entitlements`
+    /// and `MarkDevQuickLook.entitlements`.
+    public static let appGroupIdentifier = "group.dev.markdev.MarkDev"
+
     /// Stable user-defaults keys. Keep these strings unchanged across releases.
     public enum Key {
         public static let mode = "shell.editorMode"
         public static let themePreset = "markdev.themePreset"
         public static let appearance = "markdev.appearanceOverride"
         public static let terminalFontScale = "markdev.terminalFontScale"
+        public static let fontScale = "markdev.fontScale"
+        public static let useDynamicType = "markdev.useDynamicType"
+        public static let appGroupMigrationComplete = "markdev.appGroupMigrationComplete"
     }
 
     public static let defaultMode: EditorMode = .livePreview
@@ -25,6 +33,59 @@ public enum EditorPreferences {
     public static let minimumTerminalFontScale: Double = 0.6
     public static let maximumTerminalFontScale: Double = 3.0
     public static let terminalFontScaleStep: Double = 0.1
+    public static let defaultFontScale: CGFloat = 1.0
+    public static let fontScaleRange: ClosedRange<CGFloat> = 0.6...3.0
+    public static let defaultUseDynamicType = false
+
+    private static let migratableKeys = [
+        Key.mode,
+        Key.themePreset,
+        Key.appearance,
+        Key.fontScale,
+        Key.useDynamicType,
+    ]
+
+    /// Resolves the shared App Group `UserDefaults` suite, migrating legacy
+    /// `UserDefaults.standard` values once and falling back cleanly to
+    /// `standard` when the App Group container is unavailable (for example in
+    /// unsigned or isolated unit-test environments).
+    public static func resolveSharedDefaults(
+        suiteName: String? = appGroupIdentifier,
+        standard: UserDefaults = .standard,
+        suiteFactory: (String) -> UserDefaults? = { UserDefaults(suiteName: $0) }
+    ) -> UserDefaults {
+        guard let suiteName, !suiteName.isEmpty, let suite = suiteFactory(suiteName) else {
+            return standard
+        }
+        migrateIfNeeded(from: standard, to: suite)
+        return suite
+    }
+
+    /// The canonical shared `UserDefaults` store for MarkDev and MarkDevQuickLook.
+    public static var sharedDefaults: UserDefaults {
+        resolveSharedDefaults()
+    }
+
+    /// Copies existing preference keys from `source` (`UserDefaults.standard`)
+    /// into `destination` (the App Group suite) exactly once, preserving any
+    /// values already set in `destination`.
+    @discardableResult
+    public static func migrateIfNeeded(
+        from source: UserDefaults = .standard,
+        to destination: UserDefaults
+    ) -> Bool {
+        guard source !== destination else { return false }
+        guard !destination.bool(forKey: Key.appGroupMigrationComplete) else { return false }
+
+        for key in migratableKeys {
+            guard destination.object(forKey: key) == nil,
+                  let legacyValue = source.object(forKey: key)
+            else { continue }
+            destination.set(legacyValue, forKey: key)
+        }
+        destination.set(true, forKey: Key.appGroupMigrationComplete)
+        return true
+    }
 
     public enum ThemePreset: String, CaseIterable, Identifiable, Sendable {
         case standard
@@ -65,6 +126,7 @@ public enum EditorPreferences {
                 highContrast: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast)
         }
 
+        #if !MARKDEV_QUICKLOOK
         @MainActor
         public func apply(
             to application: NSApplication = .shared,
@@ -73,22 +135,58 @@ public enum EditorPreferences {
             application.appearance = nsAppearanceName(highContrast: highContrast)
                 .flatMap(NSAppearance.init(named:))
         }
+        #endif
+    }
+
+    /// Clamps a font scale multiplier to the supported `0.6...3.0` range.
+    public static func clampedFontScale(_ value: CGFloat) -> CGFloat {
+        guard value.isFinite, value > 0 else { return defaultFontScale }
+        return min(max(value, fontScaleRange.lowerBound), fontScaleRange.upperBound)
     }
 
     /// Reads the default writing mode for new panes through the same
     /// validation used by the typed UI. Unknown values fall back to
     /// ``defaultMode``.
-    public static func storedMode(in defaults: UserDefaults = .standard) -> EditorMode {
+    public static func storedMode(in defaults: UserDefaults = sharedDefaults) -> EditorMode {
         guard let rawValue = defaults.string(forKey: Key.mode) else {
             return defaultMode
         }
         return EditorMode(rawValue: rawValue) ?? defaultMode
     }
 
+    /// Reads the stored font preset, falling back to ``defaultThemePreset`` for
+    /// missing or unknown values.
+    public static func storedThemePreset(
+        in defaults: UserDefaults = sharedDefaults
+    ) -> ThemePreset {
+        guard let rawValue = defaults.string(forKey: Key.themePreset) else {
+            return defaultThemePreset
+        }
+        return ThemePreset(rawValue: rawValue) ?? defaultThemePreset
+    }
+
+    /// Reads the stored font scale multiplier, clamped to ``fontScaleRange``.
+    public static func storedFontScale(in defaults: UserDefaults = sharedDefaults) -> CGFloat {
+        guard defaults.object(forKey: Key.fontScale) != nil else {
+            return defaultFontScale
+        }
+        return clampedFontScale(CGFloat(defaults.double(forKey: Key.fontScale)))
+    }
+
+    /// Reads whether typography follows the system Dynamic Type body size.
+    public static func storedUseDynamicType(in defaults: UserDefaults = sharedDefaults) -> Bool {
+        guard defaults.object(forKey: Key.useDynamicType) != nil else {
+            return defaultUseDynamicType
+        }
+        return defaults.bool(forKey: Key.useDynamicType)
+    }
+
     /// Reads the launch value through the same validation used by the typed UI.
-    /// Unknown values fail back to the system appearance instead of pinning a
+    /// Unknown values fall back to the system appearance instead of pinning a
     /// stale or future spelling indefinitely.
-    public static func storedAppearance(in defaults: UserDefaults = .standard) -> Appearance {
+    public static func storedAppearance(
+        in defaults: UserDefaults = sharedDefaults
+    ) -> Appearance {
         guard let rawValue = defaults.string(forKey: Key.appearance) else {
             return defaultAppearance
         }

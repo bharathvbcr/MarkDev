@@ -42,10 +42,9 @@ struct WorkspaceView: View {
     @AppStorage("shell.showInspector") private var showInspector = true
     @AppStorage("shell.preferredNarrowPanel") private var preferredNarrowPanel:
         WorkspaceNarrowPanelPreference = .sidebar
-    @AppStorage(EditorPreferences.Key.themePreset)
-    private var themePreset: EditorPreferences.ThemePreset = EditorPreferences.defaultThemePreset
     @AppStorage(EditorPreferences.Key.terminalFontScale)
     private var storedTerminalFontScale: Double = EditorPreferences.defaultTerminalFontScale
+    private var typography = TypographySettingsStore.shared
     @AppStorage("shell.inspectorTab") private var inspectorTab: InspectorTab = .outline
     @AppStorage("shell.sidebarTab") private var sidebarTab: SidebarTab = .files
     @State private var vaultSearchQuery = ""
@@ -661,6 +660,7 @@ struct WorkspaceView: View {
             if let peek {
                 PeekPanel(
                     url: peek,
+                    theme: typography.resolvedTheme,
                     onOpen: {
                         let target = peek
                         self.peek = nil
@@ -1474,7 +1474,7 @@ struct WorkspaceView: View {
                     }
                 ),
                 mode: state.mode,
-                theme: themePreset.theme,
+                theme: typography.resolvedTheme,
                 prefetchOwner: ContentPrefetcher.Owner(id: pane.id),
                 documentDirectory: workspace.document(in: pane)?.url?
                     .deletingLastPathComponent(),
@@ -3925,19 +3925,19 @@ struct WorkspaceView: View {
             if isTerminalFocused {
                 zoomTerminal(by: EditorPreferences.terminalFontScaleStep)
             } else {
-                editorSurfaces.surface(in: workspace.focusedPane)?.zoomIn()
+                typography.zoomIn()
             }
         case .zoomOut:
             if isTerminalFocused {
                 zoomTerminal(by: -EditorPreferences.terminalFontScaleStep)
             } else {
-                editorSurfaces.surface(in: workspace.focusedPane)?.zoomOut()
+                typography.zoomOut()
             }
         case .resetZoom:
             if isTerminalFocused {
                 resetTerminalZoom()
             } else {
-                editorSurfaces.surface(in: workspace.focusedPane)?.resetZoom()
+                typography.resetZoom()
             }
         case .exportStudio:
             openExportStudio(

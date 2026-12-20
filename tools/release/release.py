@@ -601,9 +601,12 @@ def verify_bundle(app, expected, signature_verifier=verify_automated_signature, 
                 contents / "Resources/SwiftTerm_SwiftTerm.bundle", identity_signed),
         ),
     ]
+    required_main = {
+        "com.apple.security.application-groups": ["group.dev.markdev.MarkDev"],
+    }
     for architecture in RELEASE_ARCHITECTURES:
         main_entitlements = signed_entitlements(app, architecture)
-        if main_entitlements:
+        if main_entitlements != required_main:
             raise ReleaseError(
                 f"main app {architecture} slice has unexpected signed entitlements: "
                 f"{sorted(main_entitlements)}")
@@ -648,6 +651,7 @@ def verify_bundle(app, expected, signature_verifier=verify_automated_signature, 
     ))
     required_quicklook = {
         "com.apple.security.app-sandbox": True,
+        "com.apple.security.application-groups": ["group.dev.markdev.MarkDev"],
         "com.apple.security.files.user-selected.read-only": True,
     }
     for architecture in RELEASE_ARCHITECTURES:
