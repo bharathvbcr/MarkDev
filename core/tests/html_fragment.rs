@@ -1146,19 +1146,30 @@ fn task_checkboxes_emit_accessible_well_nested_labels() {
         "{gfm}"
     );
 
-    // 2. Obsidian custom task items wrap checkbox + inline text in <label class="task-item">.
-    let obsidian = html("- [/] started\n- [-] dropped");
+    // 2. Obsidian custom task items render as semantic status badges, never checkboxes.
+    let obsidian = html("- [/] started\n- [-] dropped\n- [?] question\n- [!] urgent");
     assert_eq!(audit(&obsidian), Ok(()), "{obsidian}");
+    assert!(!obsidian.contains("<input"), "{obsidian}");
+    assert!(!obsidian.contains("checked=\"\""), "{obsidian}");
+    assert!(!obsidian.contains("<label"), "{obsidian}");
     assert!(
-        obsidian.contains("<li><label class=\"task-item\"><input disabled=\"\" type=\"checkbox\" checked=\"\" data-task=\"/\"/>\nstarted</label></li>"),
+        obsidian.contains("<li><span class=\"task-status\" data-task=\"/\" role=\"img\" aria-label=\"In progress\">◐</span>\nstarted</li>"),
         "{obsidian}"
     );
     assert!(
-        obsidian.contains("<li><label class=\"task-item\"><input disabled=\"\" type=\"checkbox\" checked=\"\" data-task=\"-\"/>\ndropped</label></li>"),
+        obsidian.contains("<li><span class=\"task-status\" data-task=\"-\" role=\"img\" aria-label=\"Cancelled\">−</span>\ndropped</li>"),
+        "{obsidian}"
+    );
+    assert!(
+        obsidian.contains("<li><span class=\"task-status\" data-task=\"?\" role=\"img\" aria-label=\"Question\">?</span>\nquestion</li>"),
+        "{obsidian}"
+    );
+    assert!(
+        obsidian.contains("<li><span class=\"task-status\" data-task=\"!\" role=\"img\" aria-label=\"Important\">!</span>\nurgent</li>"),
         "{obsidian}"
     );
 
-    // 3. Loose multi-paragraph list items (both GFM and Obsidian) place <label> inside <p>, never wrapping <p>.
+    // 3. Loose multi-paragraph list items place <label> or .task-status inside <p>, never wrapping <p>.
     let loose = html(
         "- [ ] first paragraph\n\n  second paragraph\n\n- [/] custom first\n\n  custom second",
     );
@@ -1168,7 +1179,7 @@ fn task_checkboxes_emit_accessible_well_nested_labels() {
         "{loose}"
     );
     assert!(
-        loose.contains("<p><label class=\"task-item\"><input disabled=\"\" type=\"checkbox\" checked=\"\" data-task=\"/\"/>\ncustom first</label></p>\n<p>custom second</p>"),
+        loose.contains("<p><span class=\"task-status\" data-task=\"/\" role=\"img\" aria-label=\"In progress\">◐</span>\ncustom first</p>\n<p>custom second</p>"),
         "{loose}"
     );
 
@@ -1184,7 +1195,7 @@ fn task_checkboxes_emit_accessible_well_nested_labels() {
         "{nested}"
     );
 
-    // 5. Task items containing links fall back to aria-label so <label> never wraps <a>.
+    // 5. GFM task items containing links fall back to aria-label; custom tasks emit a badge before the link.
     let with_link = html("- [ ] Read [the docs](https://example.com) first\n- [/] See [[Spec]]");
     assert_eq!(audit(&with_link), Ok(()), "{with_link}");
     assert!(!with_link.contains("<label"), "{with_link}");
@@ -1195,15 +1206,19 @@ fn task_checkboxes_emit_accessible_well_nested_labels() {
         "{with_link}"
     );
     assert!(
-        with_link.contains("<input disabled=\"\" type=\"checkbox\" checked=\"\" data-task=\"/\" aria-label=\"See Spec\"/>"),
+        with_link.contains("<span class=\"task-status\" data-task=\"/\" role=\"img\" aria-label=\"In progress\">◐</span>\nSee <a"),
         "{with_link}"
     );
 
-    // 6. Empty task items (tight and loose custom) fall back to aria-label="Task" and stay balanced.
+    // 6. Empty task items stay balanced: GFM falls back to aria-label="Task", custom emits its status badge.
     let empty = html("- [ ] \n\n- [/] ");
     assert_eq!(audit(&empty), Ok(()), "{empty}");
     assert!(!empty.contains("<label"), "{empty}");
-    assert_eq!(empty.matches("aria-label=\"Task\"").count(), 2, "{empty}");
+    assert_eq!(empty.matches("aria-label=\"Task\"").count(), 1, "{empty}");
+    assert!(
+        empty.contains("<span class=\"task-status\" data-task=\"/\" role=\"img\" aria-label=\"In progress\">◐</span>"),
+        "{empty}"
+    );
 
     // 7. Highlights inside task items stay well-nested inside <label>.
     let highlighted = html("- [ ] ==important== task\n- [x] ==done==");
@@ -1216,4 +1231,55 @@ fn task_checkboxes_emit_accessible_well_nested_labels() {
         highlighted.contains("<label class=\"task-item\"><input disabled=\"\" type=\"checkbox\" checked=\"\"/>\n<mark>done</mark></label>"),
         "{highlighted}"
     );
+}
+
+#[test]
+fn accessible_footnotes_stream_in_author_order_and_pass_audit() {
+    let contiguous = html("Alpha[^1] and Beta[^2].\n\n[^1]: Note one.\n[^2]: Note two.");
+    assert_eq!(audit(&contiguous), Ok(()), "{contiguous}");
+    assert_eq!(
+        contiguous
+            .matches("<section class=\"footnotes\" role=\"doc-endnotes\">")
+            .count(),
+        1,
+        "{contiguous}"
+    );
+    assert!(
+        contiguous.contains("<sup class=\"footnote-reference\"><a id=\"fnref-1\" href=\"#fn-1\" role=\"doc-noteref\" aria-label=\"Footnote 1\">1</a></sup>"),
+        "{contiguous}"
+    );
+    assert!(
+        contiguous.contains("<li class=\"footnote-definition\" id=\"fn-1\" value=\"1\">"),
+        "{contiguous}"
+    );
+    assert!(
+        contiguous.contains("<a class=\"footnote-backref\" href=\"#fnref-1\" role=\"doc-backlink\" aria-label=\"Back to reference 1\">↩</a>"),
+        "{contiguous}"
+    );
+
+    // Scattered definitions stay in author order, each wrapped in its own endnotes section.
+    let scattered = html("One[^1].\n\n[^1]: First.\n\nBetween.\n\nTwo[^2].\n\n[^2]: Second.");
+    assert_eq!(audit(&scattered), Ok(()), "{scattered}");
+    assert_eq!(
+        scattered
+            .matches("<section class=\"footnotes\" role=\"doc-endnotes\">")
+            .count(),
+        2,
+        "{scattered}"
+    );
+    let first_pos = scattered.find("id=\"fn-1\"").unwrap();
+    let mid_pos = scattered.find("Between.").unwrap();
+    let second_pos = scattered.find("id=\"fn-2\"").unwrap();
+    assert!(first_pos < mid_pos && mid_pos < second_pos, "{scattered}");
+
+    // Inline footnotes and highlights inside footnotes stay balanced.
+    let inline = html("Claim^[==highlighted== note].");
+    assert_eq!(audit(&inline), Ok(()), "{inline}");
+    assert!(inline.contains("id=\"fnref-markdev-inline-1\""), "{inline}");
+    assert!(inline.contains("id=\"fn-markdev-inline-1\""), "{inline}");
+    assert!(
+        inline.contains("href=\"#fnref-markdev-inline-1\""),
+        "{inline}"
+    );
+    assert!(inline.contains("<mark>highlighted</mark>"), "{inline}");
 }

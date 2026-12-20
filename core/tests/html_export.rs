@@ -495,17 +495,40 @@ fn block_ids_become_anchors_and_block_links_target_them() {
 }
 
 #[test]
-fn custom_task_statuses_render_as_checked_boxes() {
+fn custom_task_statuses_render_as_status_badges() {
     let html = render_document(
-        "- [/] started\n- [-] dropped\n- [ ] open\n- [x] done",
+        "- [/] started\n- [-] dropped\n- [?] open question\n- [!] urgent\n- [ ] open\n- [x] done",
         "Tasks",
     )
     .unwrap();
     let body = main_of(&html);
-    assert!(body.contains("data-task=\"/\"/>\nstarted"));
-    assert!(body.contains("data-task=\"-\"/>\ndropped"));
+    assert!(
+        body.contains("<span class=\"task-status\" data-task=\"/\" role=\"img\" aria-label=\"In progress\">◐</span>\nstarted"),
+        "{body}"
+    );
+    assert!(
+        body.contains("<span class=\"task-status\" data-task=\"-\" role=\"img\" aria-label=\"Cancelled\">−</span>\ndropped"),
+        "{body}"
+    );
+    assert!(
+        body.contains("<span class=\"task-status\" data-task=\"?\" role=\"img\" aria-label=\"Question\">?</span>\nopen question"),
+        "{body}"
+    );
+    assert!(
+        body.contains("<span class=\"task-status\" data-task=\"!\" role=\"img\" aria-label=\"Important\">!</span>\nurgent"),
+        "{body}"
+    );
     assert!(!body.contains("[/]"));
-    assert_eq!(body.matches("checked=\"\"").count(), 3);
+    assert_eq!(body.matches("type=\"checkbox\"").count(), 2, "{body}");
+    assert_eq!(body.matches("checked=\"\"").count(), 1, "{body}");
+    assert!(
+        html.contains(".task-status[data-task=\"-\"]"),
+        "cancelled custom task strikethrough CSS must be present"
+    );
+    assert!(
+        html.contains("> .task-status, > p > .task-status"),
+        "bullet suppression for custom task items must be present"
+    );
 }
 
 #[test]
@@ -1235,5 +1258,135 @@ fn ffi_configured_renders_honor_the_dialect_policy_and_refuse_unknown_bits() {
     assert!(
         render(r#"{"dialect_policy":{"mode":"sometimes"}}"#).is_none(),
         "an unknown mode must be refused"
+    );
+}
+
+#[test]
+fn custom_task_badges_escape_special_characters() {
+    let html = render_document(
+        "- [\"] quoted\n- [&] ampersand\n- [<] scheduled\n- [>] deferred",
+        "Escaped Tasks",
+    )
+    .unwrap();
+    let body = main_of(&html);
+    assert!(
+        body.contains("<span class=\"task-status\" data-task=\"&quot;\" role=\"img\" aria-label=\"Quote\">“</span>\nquoted"),
+        "{body}"
+    );
+    assert!(
+        body.contains("<span class=\"task-status\" data-task=\"&amp;\" role=\"img\" aria-label=\"Task status: &amp;\">&amp;</span>\nampersand"),
+        "{body}"
+    );
+    assert!(
+        body.contains("<span class=\"task-status\" data-task=\"&lt;\" role=\"img\" aria-label=\"Scheduled\">←</span>\nscheduled"),
+        "{body}"
+    );
+    assert!(
+        body.contains("<span class=\"task-status\" data-task=\"&gt;\" role=\"img\" aria-label=\"Deferred\">→</span>\ndeferred"),
+        "{body}"
+    );
+    assert!(!body.contains("type=\"checkbox\""), "{body}");
+    assert!(!body.contains("checked=\"\""), "{body}");
+}
+
+#[test]
+fn footnotes_emit_accessible_landmarks_prefixed_ids_backlinks_and_underlines() {
+    let md = "First[^a] and again[^a], then inline^[Inline body].\n\n[^a]: First note.\n\nMiddle paragraph.\n\n[^b]: Unreferenced note.";
+    let html = render_document(md, "Footnotes").unwrap();
+    let body = main_of(&html);
+
+    // Prefixed IDs, doc-noteref role, and aria-label on references.
+    assert!(
+        body.contains("<sup class=\"footnote-reference\"><a id=\"fnref-a\" href=\"#fn-a\" role=\"doc-noteref\" aria-label=\"Footnote 1\">1</a></sup>"),
+        "{body}"
+    );
+    assert!(
+        body.contains("<sup class=\"footnote-reference\"><a id=\"fnref-a-2\" href=\"#fn-a\" role=\"doc-noteref\" aria-label=\"Footnote 1\">1</a></sup>"),
+        "{body}"
+    );
+    assert!(
+        body.contains("<sup class=\"footnote-reference\"><a id=\"fnref-markdev-inline-1\" href=\"#fn-markdev-inline-1\" role=\"doc-noteref\" aria-label=\"Footnote 2\">2</a></sup>"),
+        "{body}"
+    );
+
+    // Endnotes landmark, prefixed definition IDs, and doc-backlink return links.
+    assert!(
+        body.contains("<section class=\"footnotes\" role=\"doc-endnotes\">\n<ol>\n<li class=\"footnote-definition\" id=\"fn-a\" value=\"1\">"),
+        "{body}"
+    );
+    assert!(
+        body.contains(
+            "href=\"#fnref-a\" role=\"doc-backlink\" aria-label=\"Back to reference 1.1\""
+        ),
+        "{body}"
+    );
+    assert!(
+        body.contains(
+            "href=\"#fnref-a-2\" role=\"doc-backlink\" aria-label=\"Back to reference 1.2\""
+        ),
+        "{body}"
+    );
+    assert!(
+        body.contains("<li class=\"footnote-definition\" id=\"fn-markdev-inline-1\" value=\"2\">"),
+        "{body}"
+    );
+    assert!(
+        body.contains("href=\"#fnref-markdev-inline-1\" role=\"doc-backlink\" aria-label=\"Back to reference 2\""),
+        "{body}"
+    );
+
+    // Unreferenced definition stays in author order without a dangling backlink.
+    assert!(
+        body.contains("<li class=\"footnote-definition\" id=\"fn-b\" value=\"3\">"),
+        "{body}"
+    );
+    assert!(!body.contains("href=\"#fnref-b\""), "{body}");
+
+    // Footnote links remain visibly underlined.
+    assert!(
+        html.contains(".footnote-reference a { text-decoration: underline; }"),
+        "footnote reference links must be underlined"
+    );
+    assert!(
+        !html.contains(".footnote-reference a { text-decoration: none; }"),
+        "footnote reference links must not strip underline"
+    );
+}
+
+#[test]
+fn css_transitions_are_guarded_by_prefers_reduced_motion() {
+    let html = render_document("# Heading\n\n> [!note]+ Fold\n> Body", "Motion").unwrap();
+    let style_start = html.find("<style>").expect("style open");
+    let style_end = html.find("</style>").expect("style close");
+    let css = &html[style_start..style_end];
+
+    let media_marker = "@media (prefers-reduced-motion: no-preference)";
+    let media_pos = css
+        .find(media_marker)
+        .expect("opt-in motion media query must exist");
+    let media_block_end = css[media_pos..]
+        .find("\n}")
+        .map(|offset| media_pos + offset + 2)
+        .expect("motion media query must close");
+
+    let before_media = &css[..media_pos];
+    let inside_media = &css[media_pos..media_block_end];
+    let after_media = &css[media_block_end..];
+
+    assert!(
+        !before_media.contains("transition:"),
+        "no CSS transitions may appear outside prefers-reduced-motion: no-preference"
+    );
+    assert!(
+        !after_media.contains("transition:"),
+        "no CSS transitions may appear outside prefers-reduced-motion: no-preference"
+    );
+    assert!(
+        inside_media.contains(".anchor { transition: opacity .15s; }"),
+        "{inside_media}"
+    );
+    assert!(
+        inside_media.contains("details.callout > summary::after { transition: transform .15s; }"),
+        "{inside_media}"
     );
 }
