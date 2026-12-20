@@ -182,6 +182,8 @@ public struct CommandAvailability: Equatable, Sendable {
     public let maximumPaneCount: Int
     public let hasDocument: Bool
     public let hasEditorSurface: Bool
+    /// Whether an embedded terminal surface is currently visible.
+    public let hasTerminalSurface: Bool
     /// Whether the focused editor surface is currently editable (false in Reading mode).
     public let isEditorEditable: Bool
     public let hasAttachedWritingSurface: Bool
@@ -201,6 +203,7 @@ public struct CommandAvailability: Equatable, Sendable {
         maximumPaneCount: Int = SplitLayout.maximumPanes,
         hasDocument: Bool,
         hasEditorSurface: Bool,
+        hasTerminalSurface: Bool = false,
         isEditorEditable: Bool = true,
         hasAttachedWritingSurface: Bool,
         hasTextSelection: Bool,
@@ -216,6 +219,7 @@ public struct CommandAvailability: Equatable, Sendable {
         self.maximumPaneCount = max(1, maximumPaneCount)
         self.hasDocument = hasDocument
         self.hasEditorSurface = hasEditorSurface
+        self.hasTerminalSurface = hasTerminalSurface
         self.isEditorEditable = isEditorEditable
         self.hasAttachedWritingSurface = hasAttachedWritingSurface
         self.hasTextSelection = hasTextSelection
@@ -271,7 +275,7 @@ public struct CommandAvailability: Equatable, Sendable {
         case .openHarnessTerminal:
             return canRevealHarnessTerminal
         case .zoomIn, .zoomOut, .resetZoom:
-            return hasEditorSurface
+            return hasEditorSurface || hasTerminalSurface
         case .printDocument:
             return hasDocument && hasEditorSurface
         case .format:
