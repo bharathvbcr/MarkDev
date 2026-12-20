@@ -2,8 +2,8 @@ name: Cross-Repo Corpus Scan
 
 on:
   schedule:
-    # Run daily at 06:00 UTC to catch parser, highlighter, or latency regressions
-    # across live MarkDev and GitPulse Markdown documentation.
+    # Run daily at 06:00 UTC to catch parser, highlighter, Mermaid, or latency regressions
+    # across live MarkDev, GitPulse, DevType, and Portfolio-VBCR Markdown documentation.
     - cron: "0 6 * * *"
   workflow_dispatch:
     inputs:
@@ -11,13 +11,21 @@ on:
         description: "GitPulse commit SHA or ref to scan"
         required: false
         default: "0cbecaf59962430e44ab7f47fb831b8d2c5a460f"
+      devtype_ref:
+        description: "DevType commit SHA or ref to scan"
+        required: false
+        default: "49c5ced4a56f17e5c7e50ab954c5ce5c6b0c5800"
+      portfolio_vbcr_ref:
+        description: "Portfolio-VBCR commit SHA or ref to scan"
+        required: false
+        default: "7872154779773a591b27bd91ebb41d5d7a6eb1f6"
       max_latency_ratio:
         description: "Maximum allowed total latency multiplier vs baseline (0 disables)"
         required: false
         default: "3.0"
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: corpus-${{ github.ref }}
@@ -25,7 +33,7 @@ concurrency:
 
 jobs:
   corpus-scan:
-    name: MarkDev + GitPulse Corpus Scan
+    name: MarkDev Ecosystem Corpus Scan
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -44,6 +52,24 @@ jobs:
           token: ${{ secrets.CORPUS_REPO_TOKEN || github.token }}
           persist-credentials: false
 
+      - name: Checkout pinned DevType ref
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: bharathvbcr/DevType
+          ref: ${{ inputs.devtype_ref || '49c5ced4a56f17e5c7e50ab954c5ce5c6b0c5800' }}
+          path: DevType
+          token: ${{ secrets.CORPUS_REPO_TOKEN || github.token }}
+          persist-credentials: false
+
+      - name: Checkout pinned Portfolio-VBCR ref
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: bharathvbcr/Portfolio-VBCR
+          ref: ${{ inputs.portfolio_vbcr_ref || '7872154779773a591b27bd91ebb41d5d7a6eb1f6' }}
+          path: Portfolio-VBCR
+          token: ${{ secrets.CORPUS_REPO_TOKEN || github.token }}
+          persist-credentials: false
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master
         with:
@@ -53,21 +79,70 @@ jobs:
         with:
           workspaces: MarkDev/core
 
-      - name: Run markdev-corpus against MarkDev and GitPulse
+      - name: Run markdev-corpus against MarkDev, GitPulse, DevType, and Portfolio-VBCR
         working-directory: MarkDev/core
         run: |
           cargo run --locked --release -p markdev-corpus --features fallback-syntect -- \
             --root MarkDev="$GITHUB_WORKSPACE/MarkDev" \
             --root GitPulse="$GITHUB_WORKSPACE/GitPulse" \
+            --root DevType="$GITHUB_WORKSPACE/DevType" \
+            --root Portfolio-VBCR="$GITHUB_WORKSPACE/Portfolio-VBCR" \
             --baseline "$GITHUB_WORKSPACE/MarkDev/tools/corpus/baseline.json" \
             --max-latency-ratio "${{ inputs.max_latency_ratio || '3.0' }}" \
             --output "$GITHUB_WORKSPACE/corpus-report.json" \
             --fail-on-errors
 
-      - name: Upload corpus JSON report
+      - name: Collect corpus trend snapshot
+        if: always()
+        run: |
+          if [ -f "$GITHUB_WORKSPACE/corpus-report.json" ]; then
+            python3 "$GITHUB_WORKSPACE/MarkDev/tools/perf/trend_store.py" collect-corpus \
+              --input "$GITHUB_WORKSPACE/corpus-report.json" \
+              --runner ubuntu-latest \
+              --commit "${{ github.sha }}" \
+              --suite corpus_ecosystem \
+              --output "$GITHUB_WORKSPACE/corpus-snapshot.json"
+          fi
+
+      - name: Append corpus snapshot to perf-data branch
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+        working-directory: MarkDev
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ ! -f "$GITHUB_WORKSPACE/corpus-snapshot.json" ]; then
+            exit 0
+          fi
+          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')"
+          worktree_dir="$(mktemp -d)"
+          trap 'rm -rf "$worktree_dir"' EXIT
+
+          if git -c "http.extraheader=$auth_header" fetch --depth=1 origin perf-data:refs/remotes/origin/perf-data 2>/dev/null; then
+            git worktree add --detach "$worktree_dir" origin/perf-data
+          else
+            git worktree add --orphan -b perf-data "$worktree_dir"
+          fi
+
+          python3 tools/perf/trend_store.py append \
+            --perf-data-dir "$worktree_dir" \
+            --snapshot "$GITHUB_WORKSPACE/corpus-snapshot.json"
+
+          cd "$worktree_dir"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add snapshots index.json dashboard/index.html
+          if ! git diff --cached --quiet; then
+            git commit -m "perf: append ecosystem corpus snapshot for ${{ github.sha }}"
+            git -c "http.extraheader=$auth_header" push origin HEAD:refs/heads/perf-data
+          fi
+
+      - name: Upload corpus JSON report and snapshot
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: corpus-report
-          path: corpus-report.json
+          path: |
+            corpus-report.json
+            corpus-snapshot.json
           if-no-files-found: warn

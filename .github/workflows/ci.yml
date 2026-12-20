@@ -39,6 +39,14 @@ jobs:
         run: bash tools/ci/install-pinned-tools.sh just
       - name: Rust, performance, and release checks
         run: just ci-core
+      - name: Run Mermaid & Markdown corpus check (MarkDev + vendored fixtures)
+        run: |
+          mkdir -p build/perf
+          cd core && cargo run --locked --release -p markdev-corpus -- \
+            --root MarkDev="$GITHUB_WORKSPACE" \
+            --output "$GITHUB_WORKSPACE/build/perf/corpus-report-${{ matrix.runner }}.json" \
+            --fail-on-errors \
+            --fail-on-mermaid-fallbacks
       - name: Collect Rust Criterion and conformance snapshot
         run: |
           mkdir -p build/perf
@@ -48,6 +56,11 @@ jobs:
             --runner "${{ matrix.runner }}" \
             --commit "${{ github.sha }}" \
             --output "build/perf/rust-${{ matrix.runner }}.json"
+          python3 tools/perf/trend_store.py collect-corpus \
+            --input "build/perf/corpus-report-${{ matrix.runner }}.json" \
+            --runner "${{ matrix.runner }}" \
+            --commit "${{ github.sha }}" \
+            --output "build/perf/corpus-${{ matrix.runner }}.json"
       - name: Compare against rolling 10-commit baseline window
         run: |
           perf_dir=""
@@ -73,6 +86,8 @@ jobs:
             build/perf/rust-${{ matrix.runner }}.json
             build/perf/rust-${{ matrix.runner }}-compare.json
             build/perf/rust-${{ matrix.runner }}-summary.md
+            build/perf/corpus-report-${{ matrix.runner }}.json
+            build/perf/corpus-${{ matrix.runner }}.json
             core/target/criterion
 
   # The app needs Xcode 27.0 (27A266a), which `just verify-toolchain` pins and
@@ -187,6 +202,8 @@ jobs:
           for snap in \
             build/downloaded-perf/perf-rust-macos-26/rust-macos-26.json \
             build/downloaded-perf/perf-rust-macos-26-intel/rust-macos-26-intel.json \
+            build/downloaded-perf/perf-rust-macos-26/corpus-macos-26.json \
+            build/downloaded-perf/perf-rust-macos-26-intel/corpus-macos-26-intel.json \
             build/downloaded-perf/perf-swift-xcode-27/swift-xcode-27.json; do
             if [ -f "$snap" ]; then
               python3 tools/perf/trend_store.py append --perf-data-dir "$worktree_dir" --snapshot "$snap"

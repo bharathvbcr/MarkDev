@@ -211,6 +211,79 @@ def collect_swift_snapshot(
     }
 
 
+def collect_corpus_snapshot(
+    corpus_report_path: Path,
+    runner: str,
+    commit: str,
+    timestamp: str | None = None,
+    suite: str = "corpus",
+) -> dict[str, Any]:
+    """Convert a `markdev-corpus` JSON report into a validated trend snapshot."""
+    raw = read_json(corpus_report_path)
+    summary = raw.get("summary")
+    if not isinstance(summary, dict):
+        raise ValueError(f"corpus report missing summary object: {corpus_report_path}")
+
+    files_scanned = int(summary.get("files_scanned", 0))
+    obsidian = summary.get("obsidian", {})
+    strict_gfm = summary.get("strict_gfm", {})
+    code_blocks = summary.get("code_blocks", {})
+    mermaid = summary.get("mermaid", {})
+
+    def _mode_metric(mode: dict[str, Any], stage: str) -> dict[str, Any]:
+        total_ms = round(float(mode.get(f"total_{stage}_ms", 0.0)), 6)
+        p95_ms = round(float(mode.get(f"p95_{stage}_ms", 0.0)), 6)
+        max_ms = round(float(mode.get(f"max_{stage}_ms", 0.0)), 6)
+        return {
+            "mean_ms": total_ms,
+            "median_ms": total_ms,
+            "std_dev_ms": 0.0,
+            "p95_ms": p95_ms,
+            "max_ms": max_ms,
+            "sample_count": files_scanned,
+        }
+
+    metrics = {
+        "obsidian_parse": _mode_metric(obsidian, "parse"),
+        "obsidian_html": _mode_metric(obsidian, "html"),
+        "strict_gfm_parse": _mode_metric(strict_gfm, "parse"),
+        "strict_gfm_html": _mode_metric(strict_gfm, "html"),
+    }
+
+    corpus_meta = {
+        "files_scanned": files_scanned,
+        "total_bytes": int(summary.get("total_bytes", 0)),
+        "total_lines": int(summary.get("total_lines", 0)),
+        "roots": [str(r.get("name", "")) for r in raw.get("roots", []) if isinstance(r, dict)],
+        "errors": len(raw.get("errors", [])),
+        "code_blocks": {
+            "total_fenced_non_text": int(code_blocks.get("total_fenced_non_text", 0)),
+            "highlighted": int(code_blocks.get("highlighted", 0)),
+            "unhighlighted": int(code_blocks.get("unhighlighted", 0)),
+        },
+        "mermaid": {
+            "total_blocks": int(mermaid.get("total_blocks", 0)),
+            "rendered_svgs": int(mermaid.get("rendered_svgs", 0)),
+            "unsupported_diagrams": int(mermaid.get("unsupported_diagrams", 0)),
+            "fallback_banners": int(mermaid.get("fallback_banners", 0)),
+            "rendered_by_kind": dict(mermaid.get("rendered_by_kind", {})),
+            "fallbacks_by_error": dict(mermaid.get("fallbacks_by_error", {})),
+        },
+    }
+
+    snapshot = {
+        "schema_version": SCHEMA_VERSION,
+        "suite": suite,
+        "runner": runner,
+        "commit": commit,
+        "timestamp": timestamp or utc_now_iso(),
+        "metrics": metrics,
+        "corpus": corpus_meta,
+    }
+    validate_snapshot(snapshot)
+    return snapshot
+
+
 def validate_snapshot(snapshot: dict[str, Any]) -> None:
     if snapshot.get("schema_version") != SCHEMA_VERSION:
         raise ValueError(f"unsupported snapshot schema_version: {snapshot.get('schema_version')}")
@@ -223,6 +296,16 @@ def validate_snapshot(snapshot: dict[str, Any]) -> None:
         for key in ("mean_ms", "median_ms", "std_dev_ms"):
             if key not in metric or not isinstance(metric[key], (int, float)):
                 raise ValueError(f"metric {name!r} missing numeric {key}")
+    corpus = snapshot.get("corpus")
+    if corpus is not None:
+        if not isinstance(corpus, dict):
+            raise ValueError("snapshot corpus field must be an object")
+        mermaid = corpus.get("mermaid")
+        if not isinstance(mermaid, dict):
+            raise ValueError("snapshot corpus.mermaid must be an object")
+        for key in ("total_blocks", "rendered_svgs", "unsupported_diagrams", "fallback_banners"):
+            if key not in mermaid or not isinstance(mermaid[key], int):
+                raise ValueError(f"corpus.mermaid missing integer {key}")
 
 
 def load_rolling_window(
@@ -429,6 +512,21 @@ def render_dashboard_html(perf_data_dir: Path) -> str:
             f"{html.escape(k)}: {v['median_ms']:.3f}ms"
             for k, v in sorted(entry.get("metrics", {}).items())
         )
+        corpus = entry.get("corpus")
+        if isinstance(corpus, dict):
+            mmd = corpus.get("mermaid", {})
+            files_scanned = corpus.get("files_scanned", 0)
+            roots = ", ".join(corpus.get("roots", []))
+            roots_label = f" ({html.escape(roots)})" if roots else ""
+            corpus_str = (
+                f"{files_scanned} files{roots_label} · "
+                f"Mermaid: {mmd.get('rendered_svgs', 0)} pass / "
+                f"{mmd.get('fallback_banners', 0)} fallback / "
+                f"{mmd.get('unsupported_diagrams', 0)} unsupported "
+                f"({mmd.get('total_blocks', 0)} total)"
+            )
+        else:
+            corpus_str = "—"
         rows_html.append(
             "<tr>"
             f"<td>{html.escape(str(entry.get('timestamp', '')))}</td>"
@@ -436,6 +534,7 @@ def render_dashboard_html(perf_data_dir: Path) -> str:
             f"<td>{html.escape(str(entry.get('runner', '')))}</td>"
             f"<td>{html.escape(str(entry.get('suite', '')))}</td>"
             f"<td>{metrics_str}</td>"
+            f"<td>{corpus_str}</td>"
             "</tr>"
         )
 
@@ -457,7 +556,7 @@ def render_dashboard_html(perf_data_dir: Path) -> str:
         "  <h1>MarkDev Performance &amp; Conformance Trend Dashboard</h1>\n"
         f"  <p>Total recorded snapshots: <strong>{len(entries)}</strong></p>\n"
         "  <table>\n"
-        "    <thead><tr><th>Timestamp</th><th>Commit</th><th>Runner</th><th>Suite</th><th>Medians</th></tr></thead>\n"
+        "    <thead><tr><th>Timestamp</th><th>Commit</th><th>Runner</th><th>Suite</th><th>Medians</th><th>Corpus / Mermaid</th></tr></thead>\n"
         "    <tbody>\n"
         + "\n".join(rows_html)
         + "\n    </tbody>\n"
@@ -480,20 +579,21 @@ def append_snapshot(perf_data_dir: Path, snapshot: dict[str, Any]) -> Path:
     index_path = perf_data_dir / "index.json"
     index = read_json(index_path) if index_path.is_file() else {"schema_version": SCHEMA_VERSION, "entries": []}
     entries = index.setdefault("entries", [])
-    entries.append(
-        {
-            "timestamp": snapshot["timestamp"],
-            "commit": snapshot["commit"],
-            "runner": runner,
-            "suite": suite,
-            "path": rel_path.as_posix(),
-            "metrics": {
-                k: {"mean_ms": v["mean_ms"], "median_ms": v["median_ms"]}
-                for k, v in snapshot["metrics"].items()
-            },
-            "conformance": snapshot.get("conformance"),
-        }
-    )
+    entry: dict[str, Any] = {
+        "timestamp": snapshot["timestamp"],
+        "commit": snapshot["commit"],
+        "runner": runner,
+        "suite": suite,
+        "path": rel_path.as_posix(),
+        "metrics": {
+            k: {"mean_ms": v["mean_ms"], "median_ms": v["median_ms"]}
+            for k, v in snapshot["metrics"].items()
+        },
+        "conformance": snapshot.get("conformance"),
+    }
+    if snapshot.get("corpus") is not None:
+        entry["corpus"] = snapshot["corpus"]
+    entries.append(entry)
     entries.sort(key=lambda e: (e["timestamp"], e["commit"], e["runner"], e["suite"]))
     write_json(index_path, index)
 
@@ -519,6 +619,13 @@ def main(argv: list[str] | None = None) -> int:
     p_swift.add_argument("--runner", required=True)
     p_swift.add_argument("--commit", required=True)
     p_swift.add_argument("--output", type=Path, required=True)
+
+    p_corpus = sub.add_parser("collect-corpus", help="Collect markdev-corpus JSON report")
+    p_corpus.add_argument("--input", type=Path, required=True)
+    p_corpus.add_argument("--runner", required=True)
+    p_corpus.add_argument("--commit", required=True)
+    p_corpus.add_argument("--suite", default="corpus")
+    p_corpus.add_argument("--output", type=Path, required=True)
 
     p_cmp = sub.add_parser("compare", help="Compare snapshot against rolling window or baseline")
     p_cmp.add_argument("--candidate", type=Path, required=True)
@@ -549,6 +656,12 @@ def main(argv: list[str] | None = None) -> int:
         snap = collect_swift_snapshot(args.input, args.runner, args.commit)
         write_json(args.output, snap)
         print(f"wrote Swift snapshot to {args.output}")
+        return 0
+
+    if args.command == "collect-corpus":
+        snap = collect_corpus_snapshot(args.input, args.runner, args.commit, suite=args.suite)
+        write_json(args.output, snap)
+        print(f"wrote Corpus snapshot to {args.output}")
         return 0
 
     if args.command == "compare":

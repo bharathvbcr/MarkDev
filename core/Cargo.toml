@@ -24,6 +24,7 @@ default-members = [
     "crates/markdev-html",
     "crates/markdev-vault",
     "crates/markdev-sync",
+    "crates/markdev-corpus",
 ]
 resolver = "2"
 
