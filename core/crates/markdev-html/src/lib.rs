@@ -13,7 +13,7 @@
 //! sized pictures, audio/video embeds, and `![[note]]` transclusion.
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::ops::Range;
@@ -1644,6 +1644,22 @@ struct ExportEvents<'a, 'c> {
     frontmatter: Option<String>,
     /// Depth of enclosing Markdown links so link labels never become `#tag` pills.
     in_link: usize,
+    /// Maps each footnote label to its unique slug (without the `fn-`/`fnref-` prefix).
+    footnote_slugs: HashMap<String, String>,
+    /// Slugs already claimed by footnotes in this document.
+    used_footnote_slugs: HashSet<String>,
+    /// 1-based display number assigned to each referenced footnote label.
+    footnote_numbers: HashMap<String, usize>,
+    /// Footnote labels in order of first reference.
+    footnote_order: Vec<String>,
+    /// Reference element IDs (`fnref-…`) emitted for each footnote label.
+    footnote_refs: HashMap<String, Vec<String>>,
+    /// Buffered processed events and outline headings for each footnote definition, keyed by label.
+    footnote_defs: HashMap<String, (Vec<Event<'a>>, Vec<FragmentHeading>)>,
+    /// Footnote definition labels in source order (deduplicated).
+    footnote_def_order: Vec<String>,
+    /// Whether the endnotes `<section>` has been queued at EOF.
+    footnotes_emitted: bool,
 }
 
 impl<'a, 'c> ExportEvents<'a, 'c> {
@@ -1671,6 +1687,14 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
             outline: Vec::new(),
             frontmatter: None,
             in_link: 0,
+            footnote_slugs: HashMap::new(),
+            used_footnote_slugs: HashSet::new(),
+            footnote_numbers: HashMap::new(),
+            footnote_order: Vec::new(),
+            footnote_refs: HashMap::new(),
+            footnote_defs: HashMap::new(),
+            footnote_def_order: Vec::new(),
+            footnotes_emitted: false,
         }
     }
 
@@ -1703,6 +1727,157 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
             self.slugs.entry(slug.clone()).or_insert(1);
         }
         slug
+    }
+
+    /// Returns a unique, URL/ID-safe slug for a footnote label, avoiding
+    /// collisions with other footnotes and with heading slugs.
+    fn footnote_slug(&mut self, label: &str) -> String {
+        if let Some(existing) = self.footnote_slugs.get(label) {
+            return existing.clone();
+        }
+        let base = slugify(label);
+        let base = if base.is_empty() {
+            "note".to_owned()
+        } else {
+            base
+        };
+        let mut candidate = base.clone();
+        let mut suffix = 2usize;
+        while self.used_footnote_slugs.contains(&candidate)
+            || self.slugs.contains_key(&format!("fn-{candidate}"))
+        {
+            candidate = format!("{base}-{suffix}");
+            suffix += 1;
+        }
+        self.used_footnote_slugs.insert(candidate.clone());
+        // Reserve the prefixed definition ID so a later heading literally
+        // titled `fn-1` cannot collide with footnote `[^1]`.
+        self.slugs.entry(format!("fn-{candidate}")).or_insert(1);
+        self.footnote_slugs
+            .insert(label.to_owned(), candidate.clone());
+        candidate
+    }
+
+    /// Registers a footnote citation and returns `(slug, ref_id, number)`.
+    fn register_footnote_ref(&mut self, label: &str) -> (String, String, usize) {
+        let slug = self.footnote_slug(label);
+        let number = if let Some(&num) = self.footnote_numbers.get(label) {
+            num
+        } else {
+            let num = self.footnote_order.len() + 1;
+            self.footnote_numbers.insert(label.to_owned(), num);
+            self.footnote_order.push(label.to_owned());
+            num
+        };
+        let refs = self.footnote_refs.entry(label.to_owned()).or_default();
+        let occurrence = refs.len() + 1;
+        let ref_id = if occurrence == 1 {
+            format!("fnref-{slug}")
+        } else {
+            format!("fnref-{slug}-{occurrence}")
+        };
+        refs.push(ref_id.clone());
+        (slug, ref_id, number)
+    }
+
+    /// Emits all buffered footnote definitions as a semantic endnotes landmark
+    /// at the end of the body. Returns `true` if any events were queued.
+    fn flush_footnotes(&mut self) -> bool {
+        if self.footnotes_emitted || self.footnote_defs.is_empty() {
+            return false;
+        }
+        self.footnotes_emitted = true;
+
+        // Order referenced definitions by citation order, then any unreferenced
+        // definitions in source order so `<ol>` numbering matches citations.
+        let mut ordered_labels: Vec<String> = Vec::with_capacity(self.footnote_defs.len());
+        let mut seen: HashSet<String> = HashSet::with_capacity(self.footnote_defs.len());
+        for label in &self.footnote_order {
+            if self.footnote_defs.contains_key(label) && seen.insert(label.clone()) {
+                ordered_labels.push(label.clone());
+            }
+        }
+        for label in &self.footnote_def_order {
+            if self.footnote_defs.contains_key(label) && seen.insert(label.clone()) {
+                ordered_labels.push(label.clone());
+            }
+        }
+        if ordered_labels.is_empty() {
+            return false;
+        }
+
+        let heading_id = if self.slugs.contains_key("footnotes-label") {
+            self.unique_slug("footnotes-label")
+        } else {
+            self.slugs.entry("footnotes-label".to_owned()).or_insert(1);
+            "footnotes-label".to_owned()
+        };
+
+        self.outline.push(FragmentHeading {
+            level: 2,
+            text: "Footnotes".to_owned(),
+            id: heading_id.clone(),
+        });
+        self.html(format!(
+            "<section class=\"footnotes\" role=\"doc-endnotes\" aria-labelledby=\"{heading_id}\">\n\
+             <h2 id=\"{heading_id}\" class=\"sr-only\">Footnotes</h2>\n\
+             <ol>\n"
+        ));
+
+        for (index, label) in ordered_labels.into_iter().enumerate() {
+            let Some((mut events, def_outline)) = self.footnote_defs.remove(&label) else {
+                continue;
+            };
+            self.outline.extend(def_outline);
+            let slug = self.footnote_slug(&label);
+            let number = self
+                .footnote_numbers
+                .get(&label)
+                .copied()
+                .unwrap_or(index + 1);
+            let ref_ids = self
+                .footnote_refs
+                .get(&label)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+
+            let mut backlinks = String::new();
+            if ref_ids.len() == 1 {
+                let ref_id = &ref_ids[0];
+                backlinks.push_str(&format!(
+                    " <a href=\"#{ref_id}\" class=\"footnote-backref\" role=\"doc-backlink\" aria-label=\"Back to reference {number}\">\u{21A9}</a>"
+                ));
+            } else if ref_ids.len() > 1 {
+                for (occ, ref_id) in ref_ids.iter().enumerate() {
+                    let cite = occ + 1;
+                    backlinks.push_str(&format!(
+                        " <a href=\"#{ref_id}\" class=\"footnote-backref\" role=\"doc-backlink\" aria-label=\"Back to reference {number}, citation {cite}\">\u{21A9}<sup>{cite}</sup></a>"
+                    ));
+                }
+            }
+
+            self.html(format!(
+                "<li id=\"fn-{slug}\" class=\"footnote-definition\">\n"
+            ));
+
+            if !backlinks.is_empty() && matches!(events.last(), Some(Event::End(TagEnd::Paragraph)))
+            {
+                let end_p = events.pop().unwrap();
+                self.pending.extend(events);
+                self.html(backlinks);
+                self.pending.push_back(end_p);
+            } else {
+                self.pending.extend(events);
+                if !backlinks.is_empty() {
+                    self.html(format!("<p class=\"footnote-backlinks\">{backlinks}</p>\n"));
+                }
+            }
+
+            self.html("</li>\n".to_owned());
+        }
+
+        self.html("</ol>\n</section>\n".to_owned());
+        true
     }
 
     /// Drops or trims events inside [`Self::skip`].
@@ -1907,7 +2082,7 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                                 break;
                             }
                         }
-                        self.emit_task_checkbox(true, Some(task.status));
+                        self.emit_task_checkbox(false, Some(task.status));
                     }
                 }
             }
@@ -2074,6 +2249,53 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                     self.frontmatter = Some(text);
                 }
             }
+            Event::FootnoteReference(label) => {
+                let (slug, ref_id, number) = self.register_footnote_ref(&label);
+                self.html(format!(
+                    "<sup class=\"footnote-reference\"><a href=\"#fn-{slug}\" id=\"{ref_id}\" role=\"doc-noteref\" aria-label=\"Footnote {number}\">{number}</a></sup>"
+                ));
+            }
+            Event::Start(Tag::FootnoteDefinition(label)) => {
+                let mut raw_body: Vec<(Event<'a>, Range<usize>)> = Vec::new();
+                let mut depth = 1usize;
+                while let Some((ev, r)) = self.pull() {
+                    match &ev {
+                        Event::Start(Tag::FootnoteDefinition(_)) => depth += 1,
+                        Event::End(TagEnd::FootnoteDefinition) => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    raw_body.push((ev, r));
+                }
+                let saved_pending = std::mem::take(&mut self.pending);
+                let saved_replay = std::mem::take(&mut self.replay);
+                let saved_skip = self.skip.take();
+                let saved_outline = std::mem::take(&mut self.outline);
+                self.replay.extend(raw_body);
+                while let Some((ev, r)) = self.replay.pop_front() {
+                    let Some((ev, r)) = self.apply_skip(ev, r) else {
+                        continue;
+                    };
+                    self.handle(ev, r);
+                }
+                let processed: Vec<Event<'a>> = std::mem::take(&mut self.pending).into();
+                let def_outline = std::mem::take(&mut self.outline);
+                self.pending = saved_pending;
+                self.replay = saved_replay;
+                self.skip = saved_skip;
+                self.outline = saved_outline;
+
+                let key = label.into_string();
+                if !self.footnote_defs.contains_key(&key) {
+                    self.footnote_def_order.push(key.clone());
+                    self.footnote_defs.insert(key, (processed, def_outline));
+                }
+            }
+            Event::End(TagEnd::FootnoteDefinition) => {}
             Event::Text(value) => self.push_text(value, range),
             // Preserve what the author typed, but never interpret it in the
             // browser. `push_html` escapes Text events for us.
@@ -2153,6 +2375,7 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
         let label_text: String = plain.split_whitespace().collect::<Vec<_>>().join(" ");
         let use_label_wrapper = !has_interactive_or_embed && !label_text.is_empty();
 
+        let status_label = data_task.map(custom_task_status_label);
         let mut input = String::from("<input disabled=\"\" type=\"checkbox\"");
         if checked {
             input.push_str(" checked=\"\"");
@@ -2163,10 +2386,22 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
             input.push('"');
         }
         if !use_label_wrapper {
-            let aria = if label_text.is_empty() {
-                "Task".to_owned()
-            } else {
-                escape_html(&label_text)
+            let aria = match &status_label {
+                Some(status_name) => {
+                    let escaped_status = escape_html(status_name);
+                    if label_text.is_empty() {
+                        format!("{escaped_status}: Task")
+                    } else {
+                        format!("{escaped_status}: {}", escape_html(&label_text))
+                    }
+                }
+                None => {
+                    if label_text.is_empty() {
+                        "Task".to_owned()
+                    } else {
+                        escape_html(&label_text)
+                    }
+                }
             };
             input.push_str(" aria-label=\"");
             input.push_str(&aria);
@@ -2175,7 +2410,14 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
         input.push_str("/>\n");
 
         if use_label_wrapper {
-            self.html(format!("<label class=\"task-item\">{input}"));
+            if let Some(status_name) = &status_label {
+                self.html(format!(
+                    "<label class=\"task-item\">{input}<span class=\"sr-only\">{}</span>",
+                    escape_html(&format!("{status_name}: "))
+                ));
+            } else {
+                self.html(format!("<label class=\"task-item\">{input}"));
+            }
         } else {
             self.html(input);
         }
@@ -2624,9 +2866,14 @@ impl<'a> Iterator for ExportEvents<'a, '_> {
             }
             let Some((event, range)) = self.pull() else {
                 // A highlight still open at the end of the note closes here.
-                let run = self.mark.take()?;
-                self.ready.extend(place_marks(run));
-                continue;
+                if let Some(run) = self.mark.take() {
+                    self.ready.extend(place_marks(run));
+                    continue;
+                }
+                if self.flush_footnotes() {
+                    continue;
+                }
+                return None;
             };
             let Some((event, range)) = self.apply_skip(event, range) else {
                 continue;
@@ -2800,9 +3047,23 @@ fn is_task_inline_tag(tag: &Tag<'_>) -> bool {
     is_inline_tag(tag) || matches!(tag, Tag::Image { .. })
 }
 
+/// Human-readable status label for an Obsidian custom task checkbox status.
+fn custom_task_status_label(status: char) -> Cow<'static, str> {
+    match status {
+        '/' => Cow::Borrowed("In progress"),
+        '-' => Cow::Borrowed("Cancelled"),
+        '>' => Cow::Borrowed("Deferred"),
+        '<' => Cow::Borrowed("Scheduled"),
+        '?' => Cow::Borrowed("Question"),
+        '!' => Cow::Borrowed("Important"),
+        '*' => Cow::Borrowed("Starred"),
+        other => Cow::Owned(format!("Status {other}")),
+    }
+}
+
 /// Whether markup this module wrote is block-level (a callout, an embed,
-/// display math) or a task-item control boundary, and so cannot sit inside a
-/// `<mark>`.
+/// display math, footnotes) or a task-item control boundary, and so cannot sit
+/// inside a `<mark>`.
 fn is_block_markup(markup: &str) -> bool {
     let markup = markup.trim_start();
     [
@@ -2812,6 +3073,14 @@ fn is_block_markup(markup: &str) -> bool {
         "</details",
         "<summary",
         "</summary",
+        "<section",
+        "</section",
+        "<ol",
+        "</ol",
+        "<li",
+        "</li",
+        "<h2",
+        "</h2",
         "<p>",
         "<p ",
         "</p>",
@@ -3612,8 +3881,25 @@ details.callout:not([open]) { padding-bottom: .7em; }
 .pdf-embed::before { content: "PDF · "; color: var(--muted); font-size: .8em; font-weight: 650; }
 .media-embed { display: block; max-width: 100%; margin: .5em 0; }
 main p:empty { display: none; }
-li:has(> input[type="checkbox"]:checked, > label > input[type="checkbox"]:checked, > p > input[type="checkbox"]:checked, > p > label > input[type="checkbox"]:checked) { color: var(--muted); text-decoration: line-through; }
-li:has(> input[type="checkbox"]:checked, > label > input[type="checkbox"]:checked, > p > input[type="checkbox"]:checked, > p > label > input[type="checkbox"]:checked) li { color: var(--text); text-decoration: none; }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+input[type="checkbox"][data-task] { appearance: none; -webkit-appearance: none; display: inline-grid; place-content: center; width: 1.05em; height: 1.05em; border: 1.5px solid var(--task-color, var(--muted)); border-radius: 3px; background: color-mix(in srgb, var(--task-color, var(--muted)) 12%, transparent); color: var(--task-color, var(--muted)); font: 700 .72em/1 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; vertical-align: -.15em; }
+input[type="checkbox"][data-task]::before { content: attr(data-task); }
+input[type="checkbox"][data-task="/"] { --task-color: var(--note); }
+input[type="checkbox"][data-task="/"]::before { content: "\25D0"; }
+input[type="checkbox"][data-task="-"] { --task-color: var(--gray); }
+input[type="checkbox"][data-task="-"]::before { content: "\2212"; }
+input[type="checkbox"][data-task=">"] { --task-color: var(--cyan); }
+input[type="checkbox"][data-task=">"]::before { content: "\2192"; }
+input[type="checkbox"][data-task="<"] { --task-color: var(--note); }
+input[type="checkbox"][data-task="<"]::before { content: "\2190"; }
+input[type="checkbox"][data-task="?"] { --task-color: var(--orange); }
+input[type="checkbox"][data-task="?"]::before { content: "?"; }
+input[type="checkbox"][data-task="!"] { --task-color: var(--caution); }
+input[type="checkbox"][data-task="!"]::before { content: "!"; }
+input[type="checkbox"][data-task="*"] { --task-color: var(--warning); }
+input[type="checkbox"][data-task="*"]::before { content: "\2605"; }
+li:has(> input[type="checkbox"]:checked, > label > input[type="checkbox"]:checked, > p > input[type="checkbox"]:checked, > p > label > input[type="checkbox"]:checked, > input[type="checkbox"][data-task="-"], > label > input[type="checkbox"][data-task="-"], > p > input[type="checkbox"][data-task="-"], > p > label > input[type="checkbox"][data-task="-"]) { color: var(--muted); text-decoration: line-through; }
+li:has(> input[type="checkbox"]:checked, > label > input[type="checkbox"]:checked, > p > input[type="checkbox"]:checked, > p > label > input[type="checkbox"]:checked, > input[type="checkbox"][data-task="-"], > label > input[type="checkbox"][data-task="-"], > p > input[type="checkbox"][data-task="-"], > p > label > input[type="checkbox"][data-task="-"]) li { color: var(--text); text-decoration: none; }
 .block-id { scroll-margin-top: 1rem; }
 table { display: block; width: max-content; max-width: 100%; overflow-x: auto; border-collapse: collapse; font-variant-numeric: tabular-nums; }
 th, td { padding: .45rem .8rem; border: 1px solid var(--border); text-align: start; vertical-align: top; }
@@ -3622,13 +3908,19 @@ tbody tr:nth-child(even) { background: color-mix(in srgb, var(--subtle) 60%, tra
 img { max-width: 100%; height: auto; border-radius: 4px; }
 img[src$=".svg"], img[src^="data:image/svg+xml"] { border-radius: 0; }
 sup { line-height: 0; }
-.footnote-reference a { text-decoration: none; }
-.footnote-definition { display: flex; align-items: baseline; gap: .5em; margin-top: .5em; font-size: .9em; color: var(--muted); }
-.footnote-definition:first-of-type { margin-top: 2.5em; padding-top: 1em; border-top: 1px solid var(--border); }
-.footnote-definition p { margin: 0; }
-.footnote-definition-label { font-weight: 650; }
+.footnote-reference a { text-decoration: underline; }
+.footnotes { margin-top: 2.5em; padding-top: 1em; border-top: 1px solid var(--border); font-size: .9em; color: var(--muted); }
+.footnotes > ol { margin: 0; padding-inline-start: 1.5em; }
+.footnotes li + li { margin-top: .5em; }
+.footnote-definition p { margin: 0 0 .5em; }
+.footnote-definition p:last-child { margin-bottom: 0; }
+.footnote-backref { margin-inline-start: .3em; text-decoration: none; }
+.footnote-backref:hover, .footnote-backref:focus { text-decoration: underline; }
 :target { scroll-margin-top: 1rem; }
 .footnote-definition:target, h1:target, h2:target, h3:target, h4:target { background: var(--mark); }
+@media (prefers-reduced-motion: reduce) {
+  .anchor, details.callout > summary::after { transition: none; }
+}
 @media (max-width: 600px) {
   :root { font-size: 16px; }
   body { padding: 1.5rem 1rem 3rem; }
@@ -3639,6 +3931,7 @@ sup { line-height: 0; }
   body { max-width: none; padding: 0; }
   .anchor { display: none; }
   .mermaid-source { display: none; }
+  input[type="checkbox"][data-task] { background: none; }
   a[href^="http"]::after { content: " (" attr(href) ")"; font-size: .85em; color: var(--muted); overflow-wrap: anywhere; }
   pre { white-space: pre-wrap; }
   pre, blockquote, table, img, figure { break-inside: avoid; }

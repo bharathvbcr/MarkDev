@@ -941,3 +941,32 @@ fn ffi_configured_site_export_and_preview_honor_the_dialect_policy() {
         "no .obsidian here: {detected}"
     );
 }
+
+#[test]
+fn site_export_includes_reduced_motion_css_accessible_tasks_and_footnotes() {
+    let vault = Scratch::new("a11y-site");
+    vault.write(".obsidian/app.json", b"{}");
+    vault.write(
+        "Notes.md",
+        b"# Notes\n\n- [/] in flight\n- [-] dropped\n- [x] shipped\n\nSee claim[^1] and inline^[Inline detail].\n\n[^1]: First note.\n",
+    );
+    let out = vault.0.join("_site");
+    export_site(&vault.0, &out, &SiteExportOptions::default()).unwrap();
+
+    let page = read(&out.join("Notes.html"));
+    assert!(
+        page.contains("@media (prefers-reduced-motion: reduce) {\n  .anchor, details.callout > summary::after { transition: none; }\n}"),
+        "site pages inherit reduced-motion CSS from DOCUMENT_MIDDLE"
+    );
+    assert!(
+        page.contains("data-task=\"/\"/>\n<span class=\"sr-only\">In progress: </span>in flight")
+    );
+    assert!(page.contains("data-task=\"-\"/>\n<span class=\"sr-only\">Cancelled: </span>dropped"));
+    assert_eq!(page.matches("checked=\"\"").count(), 1);
+    assert!(page.contains("role=\"doc-noteref\""));
+    assert!(page.contains(
+        "<section class=\"footnotes\" role=\"doc-endnotes\" aria-labelledby=\"footnotes-label\">"
+    ));
+    assert!(page.contains("role=\"doc-backlink\""));
+    assert!(page.contains("fn-markdev-inline-1"));
+}

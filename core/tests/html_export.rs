@@ -495,17 +495,24 @@ fn block_ids_become_anchors_and_block_links_target_them() {
 }
 
 #[test]
-fn custom_task_statuses_render_as_checked_boxes() {
+fn custom_task_statuses_render_unchecked_with_accessible_status_labels() {
     let html = render_document(
         "- [/] started\n- [-] dropped\n- [ ] open\n- [x] done",
         "Tasks",
     )
     .unwrap();
     let body = main_of(&html);
-    assert!(body.contains("data-task=\"/\"/>\nstarted"));
-    assert!(body.contains("data-task=\"-\"/>\ndropped"));
+    assert!(
+        body.contains("<input disabled=\"\" type=\"checkbox\" data-task=\"/\"/>\n<span class=\"sr-only\">In progress: </span>started"),
+        "{body}"
+    );
+    assert!(
+        body.contains("<input disabled=\"\" type=\"checkbox\" data-task=\"-\"/>\n<span class=\"sr-only\">Cancelled: </span>dropped"),
+        "{body}"
+    );
     assert!(!body.contains("[/]"));
-    assert_eq!(body.matches("checked=\"\"").count(), 3);
+    // Only the completed GFM `[x]` task carries `checked=""`.
+    assert_eq!(body.matches("checked=\"\"").count(), 1, "{body}");
 }
 
 #[test]
@@ -1235,5 +1242,209 @@ fn ffi_configured_renders_honor_the_dialect_policy_and_refuse_unknown_bits() {
     assert!(
         render(r#"{"dialect_policy":{"mode":"sometimes"}}"#).is_none(),
         "an unknown mode must be refused"
+    );
+}
+
+#[test]
+fn custom_task_statuses_expose_all_status_names_and_theme_css() {
+    let md = "\
+- [/] working
+- [-] cancelled
+- [>] deferred
+- [<] scheduled
+- [?] question
+- [!] important
+- [*] starred
+- [b] bookmark
+- [ ] open
+- [x] completed
+";
+    let html = render_document(md, "Statuses").unwrap();
+    let body = main_of(&html);
+
+    for (code, label) in [
+        ("/", "In progress"),
+        ("-", "Cancelled"),
+        ("&gt;", "Deferred"),
+        ("&lt;", "Scheduled"),
+        ("?", "Question"),
+        ("!", "Important"),
+        ("*", "Starred"),
+        ("b", "Status b"),
+    ] {
+        let expected_input = format!(
+            "<input disabled=\"\" type=\"checkbox\" data-task=\"{code}\"/>\n<span class=\"sr-only\">{label}: </span>"
+        );
+        assert!(
+            body.contains(&expected_input),
+            "missing {code}/{label} in {body}"
+        );
+    }
+    assert_eq!(body.matches("checked=\"\"").count(), 1, "{body}");
+
+    // Stylesheet defines theme-token `[data-task]` styles and applies strikethrough
+    // only to `:checked` and `[data-task="-"]` items.
+    assert!(
+        html.contains("input[type=\"checkbox\"][data-task=\"/\"] { --task-color: var(--note); }")
+    );
+    assert!(
+        html.contains("input[type=\"checkbox\"][data-task=\"-\"] { --task-color: var(--gray); }")
+    );
+    assert!(
+        html.contains("input[type=\"checkbox\"][data-task=\">\"] { --task-color: var(--cyan); }")
+    );
+    assert!(
+        html.contains("input[type=\"checkbox\"][data-task=\"<\"] { --task-color: var(--note); }")
+    );
+    assert!(
+        html.contains("input[type=\"checkbox\"][data-task=\"?\"] { --task-color: var(--orange); }")
+    );
+    assert!(html
+        .contains("input[type=\"checkbox\"][data-task=\"!\"] { --task-color: var(--caution); }"));
+    assert!(html
+        .contains("input[type=\"checkbox\"][data-task=\"*\"] { --task-color: var(--warning); }"));
+    assert!(
+        html.contains("[data-task=\"-\"]) { color: var(--muted); text-decoration: line-through; }")
+    );
+    assert!(
+        !html.contains("[data-task=\"/\"] { color: var(--muted); text-decoration: line-through; }")
+    );
+}
+
+#[test]
+fn footnotes_emit_endnotes_landmark_prefixed_ids_and_backlinks() {
+    let md = "\
+First claim[^alpha], second claim[^beta], and repeated[^alpha].
+
+[^beta]: Beta note.
+[^alpha]: Alpha note.
+";
+    let html = render_document(md, "Footnotes").unwrap();
+    let body = main_of(&html);
+
+    // Inline references have prefixed IDs, doc-noteref role, and descriptive aria-labels.
+    assert!(
+        body.contains(
+            "<sup class=\"footnote-reference\"><a href=\"#fn-alpha\" id=\"fnref-alpha\" role=\"doc-noteref\" aria-label=\"Footnote 1\">1</a></sup>"
+        ),
+        "{body}"
+    );
+    assert!(
+        body.contains(
+            "<sup class=\"footnote-reference\"><a href=\"#fn-beta\" id=\"fnref-beta\" role=\"doc-noteref\" aria-label=\"Footnote 2\">2</a></sup>"
+        ),
+        "{body}"
+    );
+    assert!(
+        body.contains(
+            "<sup class=\"footnote-reference\"><a href=\"#fn-alpha\" id=\"fnref-alpha-2\" role=\"doc-noteref\" aria-label=\"Footnote 1\">1</a></sup>"
+        ),
+        "{body}"
+    );
+
+    // Endnotes landmark with visually hidden heading and ordered list in citation order.
+    assert!(
+        body.contains("<section class=\"footnotes\" role=\"doc-endnotes\" aria-labelledby=\"footnotes-label\">\n<h2 id=\"footnotes-label\" class=\"sr-only\">Footnotes</h2>\n<ol>\n"),
+        "{body}"
+    );
+    let alpha_pos = body
+        .find("<li id=\"fn-alpha\" class=\"footnote-definition\">")
+        .expect("fn-alpha");
+    let beta_pos = body
+        .find("<li id=\"fn-beta\" class=\"footnote-definition\">")
+        .expect("fn-beta");
+    assert!(
+        alpha_pos < beta_pos,
+        "ordered list follows citation order: {body}"
+    );
+
+    // Repeated footnote emits one back-link per citation; single footnote emits one back-link.
+    assert!(
+        body.contains("href=\"#fnref-alpha\" class=\"footnote-backref\" role=\"doc-backlink\" aria-label=\"Back to reference 1, citation 1\""),
+        "{body}"
+    );
+    assert!(
+        body.contains("href=\"#fnref-alpha-2\" class=\"footnote-backref\" role=\"doc-backlink\" aria-label=\"Back to reference 1, citation 2\""),
+        "{body}"
+    );
+    assert!(
+        body.contains("href=\"#fnref-beta\" class=\"footnote-backref\" role=\"doc-backlink\" aria-label=\"Back to reference 2\""),
+        "{body}"
+    );
+
+    // Footnote references retain visible underlines in the stylesheet.
+    assert!(html.contains(".footnote-reference a { text-decoration: underline; }"));
+}
+
+#[test]
+fn footnote_ids_avoid_heading_slug_collisions() {
+    let md = "\
+# 1
+
+# fn-1
+
+# Footnotes Label
+
+Text[^1].
+
+[^1]: Footnote body.
+";
+    let html = render_document(md, "Collisions").unwrap();
+    let body = main_of(&html);
+
+    assert!(body.contains("<h1 id=\"1\">"), "{body}");
+    assert!(body.contains("<h1 id=\"fn-1\">"), "{body}");
+    assert!(body.contains("<h1 id=\"footnotes-label\">"), "{body}");
+    // Because `# fn-1` already claimed `fn-1`, the footnote avoids collision.
+    assert!(body.contains("href=\"#fn-1-2\" id=\"fnref-1-2\""), "{body}");
+    assert!(
+        body.contains("<li id=\"fn-1-2\" class=\"footnote-definition\">"),
+        "{body}"
+    );
+    // Because `# Footnotes Label` already claimed `footnotes-label`, the endnotes heading avoids collision.
+    assert!(
+        body.contains("aria-labelledby=\"footnotes-label-1\">\n<h2 id=\"footnotes-label-1\" class=\"sr-only\">Footnotes</h2>"),
+        "{body}"
+    );
+}
+
+#[test]
+fn inline_footnotes_receive_accessible_endnotes_and_backlinks() {
+    let html = render_document("Claim^[First inline] and more^[Second inline].", "Inline").unwrap();
+    let body = main_of(&html);
+
+    assert!(
+        body.contains("href=\"#fn-markdev-inline-1\" id=\"fnref-markdev-inline-1\" role=\"doc-noteref\" aria-label=\"Footnote 1\""),
+        "{body}"
+    );
+    assert!(
+        body.contains("href=\"#fn-markdev-inline-2\" id=\"fnref-markdev-inline-2\" role=\"doc-noteref\" aria-label=\"Footnote 2\""),
+        "{body}"
+    );
+    assert!(body.contains("<section class=\"footnotes\" role=\"doc-endnotes\" aria-labelledby=\"footnotes-label\">"), "{body}");
+    assert!(
+        body.contains("<li id=\"fn-markdev-inline-1\" class=\"footnote-definition\">"),
+        "{body}"
+    );
+    assert!(
+        body.contains("<li id=\"fn-markdev-inline-2\" class=\"footnote-definition\">"),
+        "{body}"
+    );
+    assert!(
+        body.contains("href=\"#fnref-markdev-inline-1\" class=\"footnote-backref\" role=\"doc-backlink\" aria-label=\"Back to reference 1\""),
+        "{body}"
+    );
+    assert!(
+        body.contains("href=\"#fnref-markdev-inline-2\" class=\"footnote-backref\" role=\"doc-backlink\" aria-label=\"Back to reference 2\""),
+        "{body}"
+    );
+}
+
+#[test]
+fn exported_document_disables_transitions_under_prefers_reduced_motion() {
+    let html = render_document("# Heading\n\n> [!note]+ Foldable\n> Body", "Motion").unwrap();
+    assert!(
+        html.contains("@media (prefers-reduced-motion: reduce) {\n  .anchor, details.callout > summary::after { transition: none; }\n}"),
+        "{html}"
     );
 }

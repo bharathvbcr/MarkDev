@@ -493,7 +493,10 @@ fn callouts_tasks_breaks_footnotes_and_definitions_render() {
     assert!(html("line two  \nhard").contains("line two<br />"));
     let notes = html("Ref[^1].\n\n[^1]: The note.");
     assert!(notes.contains("class=\"footnote-reference\""), "{notes}");
+    assert!(notes.contains("role=\"doc-noteref\""), "{notes}");
+    assert!(notes.contains("role=\"doc-endnotes\""), "{notes}");
     assert!(notes.contains("class=\"footnote-definition\""), "{notes}");
+    assert!(notes.contains("role=\"doc-backlink\""), "{notes}");
     assert_eq!(
         html("Term\n: Definition"),
         "<dl>\n<dt>Term</dt>\n<dd>Definition</dd>\n</dl>\n"
@@ -1146,17 +1149,18 @@ fn task_checkboxes_emit_accessible_well_nested_labels() {
         "{gfm}"
     );
 
-    // 2. Obsidian custom task items wrap checkbox + inline text in <label class="task-item">.
+    // 2. Obsidian custom task items stay unchecked and expose their status label inside <label class="task-item">.
     let obsidian = html("- [/] started\n- [-] dropped");
     assert_eq!(audit(&obsidian), Ok(()), "{obsidian}");
     assert!(
-        obsidian.contains("<li><label class=\"task-item\"><input disabled=\"\" type=\"checkbox\" checked=\"\" data-task=\"/\"/>\nstarted</label></li>"),
+        obsidian.contains("<li><label class=\"task-item\"><input disabled=\"\" type=\"checkbox\" data-task=\"/\"/>\n<span class=\"sr-only\">In progress: </span>started</label></li>"),
         "{obsidian}"
     );
     assert!(
-        obsidian.contains("<li><label class=\"task-item\"><input disabled=\"\" type=\"checkbox\" checked=\"\" data-task=\"-\"/>\ndropped</label></li>"),
+        obsidian.contains("<li><label class=\"task-item\"><input disabled=\"\" type=\"checkbox\" data-task=\"-\"/>\n<span class=\"sr-only\">Cancelled: </span>dropped</label></li>"),
         "{obsidian}"
     );
+    assert!(!obsidian.contains("checked=\"\""), "{obsidian}");
 
     // 3. Loose multi-paragraph list items (both GFM and Obsidian) place <label> inside <p>, never wrapping <p>.
     let loose = html(
@@ -1168,7 +1172,7 @@ fn task_checkboxes_emit_accessible_well_nested_labels() {
         "{loose}"
     );
     assert!(
-        loose.contains("<p><label class=\"task-item\"><input disabled=\"\" type=\"checkbox\" checked=\"\" data-task=\"/\"/>\ncustom first</label></p>\n<p>custom second</p>"),
+        loose.contains("<p><label class=\"task-item\"><input disabled=\"\" type=\"checkbox\" data-task=\"/\"/>\n<span class=\"sr-only\">In progress: </span>custom first</label></p>\n<p>custom second</p>"),
         "{loose}"
     );
 
@@ -1195,15 +1199,19 @@ fn task_checkboxes_emit_accessible_well_nested_labels() {
         "{with_link}"
     );
     assert!(
-        with_link.contains("<input disabled=\"\" type=\"checkbox\" checked=\"\" data-task=\"/\" aria-label=\"See Spec\"/>"),
+        with_link.contains("<input disabled=\"\" type=\"checkbox\" data-task=\"/\" aria-label=\"In progress: See Spec\"/>"),
         "{with_link}"
     );
 
-    // 6. Empty task items (tight and loose custom) fall back to aria-label="Task" and stay balanced.
+    // 6. Empty task items (tight and loose custom) fall back to aria-label and stay balanced.
     let empty = html("- [ ] \n\n- [/] ");
     assert_eq!(audit(&empty), Ok(()), "{empty}");
     assert!(!empty.contains("<label"), "{empty}");
-    assert_eq!(empty.matches("aria-label=\"Task\"").count(), 2, "{empty}");
+    assert!(empty.contains("aria-label=\"Task\""), "{empty}");
+    assert!(
+        empty.contains("aria-label=\"In progress: Task\""),
+        "{empty}"
+    );
 
     // 7. Highlights inside task items stay well-nested inside <label>.
     let highlighted = html("- [ ] ==important== task\n- [x] ==done==");
