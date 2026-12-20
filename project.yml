@@ -239,6 +239,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.markdev.MarkDev
+        CODE_SIGN_ENTITLEMENTS: app/MarkDev/MarkDev.entitlements
         ENABLE_APP_SANDBOX: false
         COMBINE_HIDPI_IMAGES: true
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
@@ -267,7 +268,9 @@ targets:
       - path: app/MarkDevKit/Editor/BlockControl.swift
       - path: app/MarkDevKit/Editor/BlockDecoration.swift
       - path: app/MarkDevKit/Editor/CodeBlockSource.swift
+      - path: app/MarkDevKit/Editor/EditorPreferences.swift
       - path: app/MarkDevKit/Editor/EditorTheme.swift
+      - path: app/MarkDevKit/Editor/TypographySettingsStore.swift
       - path: app/MarkDevKit/Editor/FrontmatterLayout.swift
       - path: app/MarkDevKit/Editor/HTMLComment.swift
       - path: app/MarkDevKit/Editor/HTMLFlow.swift

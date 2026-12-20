@@ -17,17 +17,18 @@ public struct SettingsView: View {
         let panel: NSSavePanel
     }
 
-    @AppStorage(EditorPreferences.Key.themePreset)
-    private var themePreset: EditorPreferences.ThemePreset = EditorPreferences.defaultThemePreset
-    @AppStorage(EditorPreferences.Key.appearance)
+    @AppStorage(EditorPreferences.Key.appearance, store: EditorPreferences.sharedDefaults)
     private var appearanceOverride: EditorPreferences.Appearance = EditorPreferences.defaultAppearance
-    @AppStorage(EditorPreferences.Key.mode)
+    @AppStorage(EditorPreferences.Key.mode, store: EditorPreferences.sharedDefaults)
     private var defaultMode: EditorMode = EditorPreferences.defaultMode
+    @State private var typography: TypographySettingsStore
     @State private var diagnosticsModel = DiagnosticsSettingsModel()
     @State private var supportPresentation = TransientPresentationCoordinator()
     @State private var supportSavePanel: NSSavePanel?
 
-    public init() {}
+    public init(typography: TypographySettingsStore = .shared) {
+        self._typography = State(initialValue: typography)
+    }
 
     public var body: some View {
         TabView {
@@ -78,19 +79,88 @@ public struct SettingsView: View {
     }
 
     private var editorTab: some View {
-        Form {
+        let scalePercent = Int((typography.fontScale * 100).rounded())
+        let previewTheme = typography.resolvedTheme
+
+        return Form {
             Section("Typography & Theme") {
-                Picker("Font Preset", selection: $themePreset) {
+                Picker("Font Preset", selection: $typography.themePreset) {
                     Text("Standard (San Francisco)").tag(EditorPreferences.ThemePreset.standard)
                     Text("Serif (Georgia)").tag(EditorPreferences.ThemePreset.serif)
                     Text("Monospace (SF Mono)").tag(EditorPreferences.ThemePreset.mono)
                 }
+                .accessibilityIdentifier("settings.typography.preset")
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Font Scale")
+                        Spacer()
+                        Text("\(scalePercent)%")
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .accessibilityIdentifier("settings.typography.scaleValue")
+                        if abs(typography.fontScale - EditorPreferences.defaultFontScale) > 0.001 {
+                            Button("Reset") {
+                                typography.resetZoom()
+                            }
+                            .controlSize(.small)
+                            .accessibilityLabel("Reset font scale to 100%")
+                            .accessibilityIdentifier("settings.typography.scaleReset")
+                        }
+                    }
+
+                    HStack(spacing: 10) {
+                        Slider(
+                            value: $typography.fontScale,
+                            in: EditorPreferences.fontScaleRange,
+                            step: 0.1
+                        )
+                        .accessibilityLabel("Font Scale")
+                        .accessibilityValue("\(scalePercent)%")
+                        .accessibilityIdentifier("settings.typography.scaleSlider")
+
+                        Stepper(
+                            "Font Scale",
+                            value: $typography.fontScale,
+                            in: EditorPreferences.fontScaleRange,
+                            step: 0.1
+                        )
+                        .labelsHidden()
+                        .accessibilityLabel("Adjust Font Scale")
+                        .accessibilityValue("\(scalePercent)%")
+                        .accessibilityIdentifier("settings.typography.scaleStepper")
+                    }
+                }
+
+                Toggle("Follow System Text Size (Dynamic Type)", isOn: $typography.useDynamicType)
+                    .accessibilityIdentifier("settings.typography.dynamicType")
+
+                Text("Applies identically across editor panes, Peek panels, and Finder Quick Look previews.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
 
                 Picker("Default View Mode", selection: $defaultMode) {
                     Text("Live Preview").tag(EditorMode.livePreview)
                     Text("Reading").tag(EditorMode.reading)
                     Text("Source").tag(EditorMode.source)
                 }
+            }
+
+            Section("Live Preview") {
+                VStack(alignment: .leading, spacing: min(previewTheme.paragraphSpacing * 0.5, 12)) {
+                    Text("Typography Preview")
+                        .font(Font(previewTheme.headingFont(level: 3) as CTFont))
+                    Text("The quick brown fox jumps over the lazy dog.")
+                        .font(Font(previewTheme.bodyFont as CTFont))
+                    Text("let scale = \(scalePercent)%")
+                        .font(Font(previewTheme.monoFont as CTFont))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 4)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("settings.typography.preview")
             }
         }
         .formStyle(.grouped)

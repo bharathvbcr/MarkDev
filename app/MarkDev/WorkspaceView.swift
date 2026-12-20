@@ -42,8 +42,7 @@ struct WorkspaceView: View {
     @AppStorage("shell.showInspector") private var showInspector = true
     @AppStorage("shell.preferredNarrowPanel") private var preferredNarrowPanel:
         WorkspaceNarrowPanelPreference = .sidebar
-    @AppStorage(EditorPreferences.Key.themePreset)
-    private var themePreset: EditorPreferences.ThemePreset = EditorPreferences.defaultThemePreset
+    private var typography = TypographySettingsStore.shared
     @AppStorage("shell.inspectorTab") private var inspectorTab: InspectorTab = .outline
     @AppStorage("shell.sidebarTab") private var sidebarTab: SidebarTab = .files
     @State private var vaultSearchQuery = ""
@@ -659,6 +658,7 @@ struct WorkspaceView: View {
             if let peek {
                 PeekPanel(
                     url: peek,
+                    theme: typography.resolvedTheme,
                     onOpen: {
                         let target = peek
                         self.peek = nil
@@ -1472,7 +1472,7 @@ struct WorkspaceView: View {
                     }
                 ),
                 mode: state.mode,
-                theme: themePreset.theme,
+                theme: typography.resolvedTheme,
                 prefetchOwner: ContentPrefetcher.Owner(id: pane.id),
                 documentDirectory: workspace.document(in: pane)?.url?
                     .deletingLastPathComponent(),
@@ -3858,11 +3858,11 @@ struct WorkspaceView: View {
         case .openHarnessTerminal: openHarnessTerminal()
         case .moveTerminal: setTerminalPlacement(terminalPlacement.other)
         case .zoomIn:
-            editorSurfaces.surface(in: workspace.focusedPane)?.zoomIn()
+            typography.zoomIn()
         case .zoomOut:
-            editorSurfaces.surface(in: workspace.focusedPane)?.zoomOut()
+            typography.zoomOut()
         case .resetZoom:
-            editorSurfaces.surface(in: workspace.focusedPane)?.resetZoom()
+            typography.resetZoom()
         case .exportStudio:
             openExportStudio(
                 initialTab: workspace.document(in: workspace.focusedPane) != nil

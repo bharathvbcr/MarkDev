@@ -157,7 +157,10 @@ public struct EditorTheme {
 
     /// Returns a new theme with font sizes and line spacings scaled by `factor`.
     public func scaled(by factor: CGFloat) -> EditorTheme {
-        let clampedFactor = min(max(factor, 0.6), 3.0)
+        let clampedFactor = min(max(factor, EditorPreferences.fontScaleRange.lowerBound), EditorPreferences.fontScaleRange.upperBound)
+        if abs(clampedFactor - 1.0) < 0.0001 {
+            return self
+        }
         let scaledBody = NSFont(descriptor: bodyFont.fontDescriptor, size: max((bodyFont.pointSize * clampedFactor).rounded(), 9)) ?? bodyFont
         let scaledMono = NSFont(descriptor: monoFont.fontDescriptor, size: max((monoFont.pointSize * clampedFactor).rounded(), 8)) ?? monoFont
         var copy = self
@@ -166,6 +169,32 @@ public struct EditorTheme {
         copy.lineSpacing = max(lineSpacing * clampedFactor, 1)
         copy.paragraphSpacing = max(paragraphSpacing * clampedFactor, 2)
         return copy
+    }
+
+    /// Resolves a typography preset with optional Dynamic Type sizing and user
+    /// font scale (`0.6...3.0`) into one concrete `EditorTheme`.
+    public static func resolved(
+        preset: EditorPreferences.ThemePreset,
+        fontScale: CGFloat = EditorPreferences.defaultFontScale,
+        useDynamicType: Bool = EditorPreferences.defaultUseDynamicType,
+        dynamicBodyPointSize: CGFloat? = nil
+    ) -> EditorTheme {
+        var base = preset.theme
+        if useDynamicType {
+            let preferredSize = max(
+                dynamicBodyPointSize ?? NSFont.preferredFont(forTextStyle: .body).pointSize,
+                9)
+            let baselineBodySize = max(base.bodyFont.pointSize, 1)
+            let ratio = preferredSize / baselineBodySize
+            let dynamicBody = NSFont(descriptor: base.bodyFont.fontDescriptor, size: preferredSize) ?? base.bodyFont
+            let dynamicMonoSize = max((base.monoFont.pointSize * ratio).rounded(), 8)
+            let dynamicMono = NSFont(descriptor: base.monoFont.fontDescriptor, size: dynamicMonoSize) ?? base.monoFont
+            base.bodyFont = dynamicBody
+            base.monoFont = dynamicMono
+            base.lineSpacing = max(base.lineSpacing * ratio, 1)
+            base.paragraphSpacing = max(base.paragraphSpacing * ratio, 2)
+        }
+        return base.scaled(by: fontScale)
     }
 
     /// Bold heading font for `level` (1–6).
