@@ -23,6 +23,10 @@ public struct SettingsView: View {
     private var appearanceOverride: EditorPreferences.Appearance = EditorPreferences.defaultAppearance
     @AppStorage(EditorPreferences.Key.mode)
     private var defaultMode: EditorMode = EditorPreferences.defaultMode
+    @AppStorage(EditorPreferences.Key.fontScale)
+    private var fontScale: Double = EditorPreferences.defaultFontScale
+    @AppStorage(EditorPreferences.Key.useDynamicType)
+    private var useDynamicType: Bool = EditorPreferences.defaultUseDynamicType
     @State private var diagnosticsModel = DiagnosticsSettingsModel()
     @State private var supportPresentation = TransientPresentationCoordinator()
     @State private var supportSavePanel: NSSavePanel?
@@ -77,6 +81,17 @@ public struct SettingsView: View {
         .formStyle(.grouped)
     }
 
+    private var clampedFontScaleBinding: Binding<Double> {
+        Binding(
+            get: { EditorPreferences.clampedFontScale(fontScale) },
+            set: { fontScale = EditorPreferences.clampedFontScale($0) }
+        )
+    }
+
+    private var fontScalePercentage: Int {
+        Int((EditorPreferences.clampedFontScale(fontScale) * 100).rounded())
+    }
+
     private var editorTab: some View {
         Form {
             Section("Typography & Theme") {
@@ -91,6 +106,56 @@ public struct SettingsView: View {
                     Text("Reading").tag(EditorMode.reading)
                     Text("Source").tag(EditorMode.source)
                 }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("Font Scale")
+                        Spacer()
+                        Text("\(fontScalePercentage)%")
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .accessibilityIdentifier("settings.editor.fontScaleValue")
+                        Stepper(
+                            "Font Scale",
+                            value: clampedFontScaleBinding,
+                            in: EditorPreferences.fontScaleRange,
+                            step: EditorPreferences.fontScaleStep
+                        )
+                        .labelsHidden()
+                        .accessibilityLabel("Font Scale")
+                        .accessibilityValue("\(fontScalePercentage)%")
+                        .accessibilityIdentifier("settings.editor.fontScaleStepper")
+                    }
+
+                    HStack(spacing: 10) {
+                        Slider(
+                            value: clampedFontScaleBinding,
+                            in: EditorPreferences.fontScaleRange,
+                            step: EditorPreferences.fontScaleStep
+                        )
+                        .accessibilityLabel("Font Scale")
+                        .accessibilityValue("\(fontScalePercentage)%")
+                        .accessibilityIdentifier("settings.editor.fontScaleSlider")
+
+                        Button("Reset to 100%") {
+                            fontScale = EditorPreferences.defaultFontScale
+                        }
+                        .controlSize(.small)
+                        .disabled(
+                            abs(EditorPreferences.clampedFontScale(fontScale) - EditorPreferences.defaultFontScale)
+                                < 0.001
+                        )
+                        .accessibilityIdentifier("settings.editor.fontScaleReset")
+                    }
+                }
+
+                Toggle("Follow System Text Size", isOn: $useDynamicType)
+                    .accessibilityIdentifier("settings.editor.useDynamicType")
+
+                Text("Scales editor and Peek text from 60% to 300% on top of macOS system text size.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .formStyle(.grouped)

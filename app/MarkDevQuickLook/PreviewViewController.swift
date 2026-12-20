@@ -19,7 +19,8 @@ final class PreviewViewController: NSViewController, QLPreviewingController {
     private static let logger = Logger(
         subsystem: "dev.markdev.MarkDev.QuickLook",
         category: "preview")
-    private let preview = MarkdownPreviewController()
+    private let preview = MarkdownPreviewController(
+        theme: EditorTheme.standard.resolved(useDynamicType: true))
     private let previewCoordinator = QuickLookPreviewCoordinator<Data>()
 
     override func loadView() {

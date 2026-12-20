@@ -726,7 +726,126 @@ final class ContentZoomTests: XCTestCase {
 
         XCTAssertFalse(shown, "a failure must be reported as one")
         XCTAssertTrue(viewer.isPresented, "and still shown, or the click did nothing at all")
+        XCTAssertEqual(
+            viewer.failureLabelForTesting.font,
+            NSFont.preferredFont(forTextStyle: .body),
+            "failure messages should scale with Dynamic Type")
         viewer.dismiss()
+    }
+
+    func testAccessibilityDescriptionsCoverEveryZoomableBlockKind() throws {
+        let imageWithAlt = RenderedBlock(kind: .image(alt: "Architecture diagram"), source: "arch.png")
+        XCTAssertEqual(
+            ZoomedContent.accessibilityDescription(for: imageWithAlt),
+            "Architecture diagram")
+
+        let imageWithoutAlt = RenderedBlock(kind: .image(alt: "   "), source: "diagrams/system.png")
+        XCTAssertEqual(
+            ZoomedContent.accessibilityDescription(for: imageWithoutAlt),
+            "Image: system.png")
+
+        let htmlFlow = try XCTUnwrap(
+            HTMLFlow.parse(#"<p><img src="hero.png" alt="Hero banner"></p>"#))
+        let htmlBlock = RenderedBlock(kind: .htmlFlow(htmlFlow), source: "hero.png")
+        XCTAssertEqual(
+            ZoomedContent.accessibilityDescription(for: htmlBlock),
+            "Hero banner")
+
+        let mathBlock = RenderedBlock(kind: .math, source: "E = mc^2")
+        XCTAssertEqual(
+            ZoomedContent.accessibilityDescription(for: mathBlock),
+            "Math formula: E = mc^2")
+
+        let flowchartBlock = RenderedBlock(
+            kind: .diagram, source: "flowchart TD\nA[Start] --> B[End]")
+        XCTAssertEqual(
+            ZoomedContent.accessibilityDescription(for: flowchartBlock),
+            "Mermaid flowchart diagram")
+
+        let sequenceBlock = RenderedBlock(
+            kind: .diagram, source: "sequenceDiagram\nAlice->>Bob: Hello")
+        XCTAssertEqual(
+            ZoomedContent.accessibilityDescription(for: sequenceBlock),
+            "Mermaid sequence diagram")
+
+        let noteBlock = RenderedBlock(kind: .noteEmbed(title: "Design Notes"), source: "Design Notes")
+        XCTAssertEqual(
+            ZoomedContent.accessibilityDescription(for: noteBlock),
+            "Embedded note: Design Notes")
+    }
+
+    func testViewerSetsImageAccessibilityRoleLabelAndZoomValueAndSupportsActions() throws {
+        let viewer = ContentZoomViewer()
+        defer { viewer.dismiss() }
+
+        let block = RenderedBlock(kind: .math, source: "\\frac{a}{b} = c")
+        XCTAssertTrue(
+            viewer.present(block, documentDirectory: nil, textColor: .labelColor, dark: false))
+
+        let imageView = viewer.imageViewForTesting
+        XCTAssertTrue(imageView.isAccessibilityElement())
+        XCTAssertEqual(imageView.accessibilityRole(), .image)
+        XCTAssertEqual(imageView.accessibilityLabel(), "Math formula: \\frac{a}{b} = c")
+        XCTAssertEqual(imageView.accessibilityValue() as? String, "100% zoom")
+
+        let scrollView = try XCTUnwrap(viewer.scrollViewForTesting)
+        var announcements: [String] = []
+        scrollView.onAnnouncement = { announcements.append($0) }
+
+        let actions = try XCTUnwrap(scrollView.accessibilityCustomActions())
+        let names = actions.map(\.name)
+        XCTAssertEqual(names, ["Zoom In", "Zoom Out", "Fit to Window", "Actual Size"])
+
+        let zoomInAction = try XCTUnwrap(actions.first { $0.name == "Zoom In" })
+        XCTAssertTrue(zoomInAction.handler?() ?? false)
+        XCTAssertEqual(scrollView.magnification, 1.25, accuracy: 0.01)
+        XCTAssertEqual(imageView.accessibilityValue() as? String, "125% zoom")
+        XCTAssertEqual(announcements.last, "Zoom 125%")
+
+        let actualSizeAction = try XCTUnwrap(actions.first { $0.name == "Actual Size" })
+        XCTAssertTrue(actualSizeAction.handler?() ?? false)
+        XCTAssertEqual(scrollView.magnification, 1.0, accuracy: 0.01)
+        XCTAssertEqual(imageView.accessibilityValue() as? String, "100% zoom")
+        XCTAssertEqual(announcements.last, "Zoom 100%")
+
+        XCTAssertTrue(scrollView.handle("+"))
+        XCTAssertEqual(imageView.accessibilityValue() as? String, "125% zoom")
+        XCTAssertTrue(scrollView.handle("-"))
+        XCTAssertEqual(imageView.accessibilityValue() as? String, "100% zoom")
+        XCTAssertTrue(scrollView.handle("0"))
+        XCTAssertEqual(announcements.last, "Zoom 100%")
+        XCTAssertTrue(scrollView.handle("\u{1b}"))
+        XCTAssertFalse(viewer.isPresented)
+    }
+
+    func testViewerPreservesAccessibilityMetadataAcrossAppearanceFlip() throws {
+        let originalAppAppearance = NSApp?.appearance
+        defer { NSApp?.appearance = originalAppAppearance }
+        NSApp?.appearance = NSAppearance(named: .aqua)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        let viewer = ContentZoomViewer()
+        defer { viewer.dismiss() }
+        var dark = false
+        let block = RenderedBlock(kind: .diagram, source: "flowchart TD\nA-->B")
+        XCTAssertTrue(
+            viewer.present(block, documentDirectory: nil) {
+                (dark ? NSColor.white : NSColor.black, dark)
+            })
+
+        let scrollView = try XCTUnwrap(viewer.scrollViewForTesting)
+        XCTAssertTrue(scrollView.handle("+"))
+        let expectedValue = viewer.imageViewForTesting.accessibilityValue() as? String
+        XCTAssertEqual(viewer.imageViewForTesting.accessibilityLabel(), "Mermaid flowchart diagram")
+
+        dark = true
+        NSApp?.appearance = NSAppearance(named: .darkAqua)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+
+        XCTAssertTrue(viewer.imageViewForTesting.isAccessibilityElement())
+        XCTAssertEqual(viewer.imageViewForTesting.accessibilityRole(), .image)
+        XCTAssertEqual(viewer.imageViewForTesting.accessibilityLabel(), "Mermaid flowchart diagram")
+        XCTAssertEqual(viewer.imageViewForTesting.accessibilityValue() as? String, expectedValue)
     }
 
     /// A solid PNG of the given size.

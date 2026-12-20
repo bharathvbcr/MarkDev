@@ -16,25 +16,54 @@ import SwiftUI
 /// preview is not a second renderer. See ``MarkdownPreviewController``.
 public struct PeekPanel: View {
     public let url: URL
+    /// Optional explicit base theme; when `nil`, resolves from `EditorPreferences`.
+    public var theme: EditorTheme?
+    /// Optional explicit font scale (`0.6...3.0`); when `nil`, reads from `EditorPreferences`.
+    public var fontScale: CGFloat?
     /// Opens the note properly, dismissing the peek.
     public var onOpen: (() -> Void)?
     /// Dismisses without opening.
     public var onDismiss: (() -> Void)?
 
+    @AppStorage(EditorPreferences.Key.themePreset)
+    private var storedThemePreset: EditorPreferences.ThemePreset = EditorPreferences.defaultThemePreset
+    @AppStorage(EditorPreferences.Key.fontScale)
+    private var storedFontScale: Double = EditorPreferences.defaultFontScale
+    @AppStorage(EditorPreferences.Key.useDynamicType)
+    private var storedUseDynamicType: Bool = EditorPreferences.defaultUseDynamicType
+
     @State private var content: Result<String, PeekLoadFailure>?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     public init(
         url: URL,
+        theme: EditorTheme? = nil,
+        fontScale: CGFloat? = nil,
         onOpen: (() -> Void)? = nil,
         onDismiss: (() -> Void)? = nil
     ) {
         self.url = url
+        self.theme = theme
+        self.fontScale = fontScale
         self.onOpen = onOpen
         self.onDismiss = onDismiss
     }
 
+    @MainActor
+    public var resolvedTheme: EditorTheme {
+        theme ?? storedThemePreset.theme.resolved(
+            fontScale: 1.0,
+            useDynamicType: storedUseDynamicType)
+    }
+
+    public var resolvedFontScale: CGFloat {
+        CGFloat(EditorPreferences.clampedFontScale(
+            fontScale.map(Double.init) ?? storedFontScale))
+    }
+
     public var body: some View {
+        let _ = dynamicTypeSize
         VStack(spacing: 0) {
             header
             Divider().opacity(0.4)
@@ -84,6 +113,8 @@ public struct PeekPanel: View {
             MarkdownEditorView(
                 text: .constant(text),
                 mode: .reading,
+                theme: resolvedTheme,
+                fontScale: resolvedFontScale,
                 documentDirectory: url.deletingLastPathComponent()
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)

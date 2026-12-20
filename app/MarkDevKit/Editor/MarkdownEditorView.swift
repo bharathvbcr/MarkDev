@@ -16,6 +16,9 @@ public struct MarkdownEditorView: View {
     @Binding public var text: String
     public var mode: EditorMode
     public var theme: EditorTheme
+    /// Optional persisted font scale (`0.6...3.0`) synchronized onto the editor.
+    /// When `nil`, the editor preserves its own imperative `zoomFactor`.
+    public var fontScale: CGFloat?
     /// Stable identity for this split's speculative render work. Omitted by
     /// standalone consumers, whose mounted text view creates its own owner.
     public var prefetchOwner: ContentPrefetcher.Owner?
@@ -64,6 +67,7 @@ public struct MarkdownEditorView: View {
         text: Binding<String>,
         mode: EditorMode = .livePreview,
         theme: EditorTheme = .standard,
+        fontScale: CGFloat? = nil,
         prefetchOwner: ContentPrefetcher.Owner? = nil,
         documentDirectory: URL? = nil,
         vaultRoot: URL? = nil,
@@ -83,6 +87,7 @@ public struct MarkdownEditorView: View {
         self._text = text
         self.mode = mode
         self.theme = theme
+        self.fontScale = fontScale
         self.prefetchOwner = prefetchOwner
         self.documentDirectory = documentDirectory
         self.vaultRoot = vaultRoot
@@ -112,6 +117,7 @@ public struct MarkdownEditorView: View {
                 text: $text,
                 mode: mode,
                 theme: theme,
+                fontScale: fontScale,
                 prefetchOwner: prefetchOwner,
                 documentDirectory: documentDirectory,
                 vaultRoot: vaultRoot,
@@ -191,6 +197,7 @@ public struct MarkdownEditorView: View {
         @Binding var text: String
         var mode: EditorMode
         var theme: EditorTheme
+        var fontScale: CGFloat?
         var prefetchOwner: ContentPrefetcher.Owner?
         var documentDirectory: URL?
         var vaultRoot: URL?
@@ -210,6 +217,9 @@ public struct MarkdownEditorView: View {
 
         func makeNSView(context: Context) -> NSScrollView {
             let textView = MarkdownTextView.make(theme: theme)
+            if let fontScale {
+                textView.zoomFactor = CGFloat(EditorPreferences.clampedFontScale(Double(fontScale)))
+            }
             #if !MARKDEV_QUICKLOOK
             if let prefetchOwner {
                 textView.setContentPrefetchOwner(prefetchOwner)
@@ -286,8 +296,15 @@ public struct MarkdownEditorView: View {
             }
             #endif
             if textView.mode != mode { textView.mode = mode }
-            if textView.baseTheme.bodyFont != theme.bodyFont || textView.theme.lineSpacing != theme.lineSpacing {
+            let baseChanged = !textView.baseTheme.matchesBaseTypography(of: theme)
+            let targetScale = fontScale.map { CGFloat(EditorPreferences.clampedFontScale(Double($0))) }
+            let scaleChanged = targetScale.map { abs(textView.zoomFactor - $0) > 0.0001 } ?? false
+            if baseChanged && scaleChanged, let targetScale {
+                textView.setBaseTheme(theme, zoomFactor: targetScale)
+            } else if baseChanged {
                 textView.setBaseTheme(theme)
+            } else if scaleChanged, let targetScale {
+                textView.zoomFactor = targetScale
             }
             // Assigning re-renders only on a genuine change; the property guards
             // itself, so a document switching folders repaints its images and one

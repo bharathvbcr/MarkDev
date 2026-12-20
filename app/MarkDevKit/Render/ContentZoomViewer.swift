@@ -131,6 +131,81 @@ public enum ZoomedContent {
         }
     }
 
+    /// VoiceOver label derived from `block`'s semantic metadata (alt text,
+    /// LaTeX source summary, Mermaid diagram kind/header, or embedded note title).
+    public static func accessibilityDescription(for block: RenderedBlock) -> String {
+        switch block.kind {
+        case .image(let alt):
+            let trimmed = alt.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+            let name = (block.source as NSString).lastPathComponent
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return name.isEmpty ? "Image" : "Image: \(name)"
+        case .htmlFlow(let flow):
+            if flow.images.count == 1, let image = flow.images.first {
+                let trimmed = image.alt.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return trimmed }
+                let name = (image.source as NSString).lastPathComponent
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !name.isEmpty { return "Image: \(name)" }
+            }
+            return "Image"
+        case .math:
+            let summary = collapsedSummary(block.source, limit: 120)
+            return summary.isEmpty ? "Math formula" : "Math formula: \(summary)"
+        case .diagram:
+            return diagramAccessibilityDescription(for: block.source)
+        case .noteEmbed(let title):
+            let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? "Embedded note" : "Embedded note: \(trimmed)"
+        case .htmlComment:
+            return "HTML comment"
+        }
+    }
+
+    private static func collapsedSummary(_ source: String, limit: Int) -> String {
+        let collapsed = source
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard collapsed.count > limit else { return collapsed }
+        return String(collapsed.prefix(limit)) + "…"
+    }
+
+    private static func diagramAccessibilityDescription(for source: String) -> String {
+        let header = source
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty && !$0.hasPrefix("%%") } ?? ""
+        guard !header.isEmpty else { return "Diagram" }
+
+        let lowered = header.lowercased()
+        if lowered.hasPrefix("flowchart") || lowered.hasPrefix("graph") {
+            return "Mermaid flowchart diagram"
+        } else if lowered.hasPrefix("sequencediagram") {
+            return "Mermaid sequence diagram"
+        } else if lowered.hasPrefix("classdiagram") {
+            return "Mermaid class diagram"
+        } else if lowered.hasPrefix("statediagram") {
+            return "Mermaid state diagram"
+        } else if lowered.hasPrefix("erdiagram") {
+            return "Mermaid entity relationship diagram"
+        } else if lowered.hasPrefix("xychart") {
+            return "Mermaid XY chart diagram"
+        } else if lowered.hasPrefix("gantt") {
+            return "Mermaid Gantt chart diagram"
+        } else if lowered.hasPrefix("pie") {
+            return "Mermaid pie chart diagram"
+        } else if lowered.hasPrefix("mindmap") {
+            return "Mermaid mindmap diagram"
+        } else if lowered.hasPrefix("timeline") {
+            return "Mermaid timeline diagram"
+        } else if lowered.hasPrefix("gitgraph") {
+            return "Mermaid Git graph diagram"
+        }
+        return "Diagram: \(collapsedSummary(header, limit: 60))"
+    }
+
     /// The magnification that fits `content` into `viewport`.
     ///
     /// Never above 1: opening a small picture should show it at its own size,
@@ -166,7 +241,13 @@ public final class ContentZoomViewer {
 
     private var window: NSWindow?
     private var scrollView: ZoomScrollView?
-    private let imageView = NSImageView()
+    private let imageView: NSImageView = {
+        let view = NSImageView()
+        view.setAccessibilityElement(true)
+        view.setAccessibilityRole(.image)
+        return view
+    }()
+    private var currentAccessibilityLabel: String = ""
     /// Shown in place of the picture when it cannot be rendered. A label rather
     /// than something drawn in the scroll view: the clip view fills the scroll
     /// view's bounds and paints its background over anything the scroll view
@@ -174,7 +255,7 @@ public final class ContentZoomViewer {
     private let failureLabel: NSTextField = {
         let label = NSTextField(labelWithString: "")
         label.alignment = .center
-        label.font = .systemFont(ofSize: 13)
+        label.font = .preferredFont(forTextStyle: .body)
         label.textColor = .secondaryLabelColor
         label.lineBreakMode = .byWordWrapping
         label.maximumNumberOfLines = 4
@@ -215,12 +296,13 @@ public final class ContentZoomViewer {
     ) -> Bool {
         current = (block, documentDirectory, ink)
         let title = ZoomedContent.title(for: block)
+        let accessibilityLabel = ZoomedContent.accessibilityDescription(for: block)
         let (textColor, dark) = ink()
         switch ZoomedContent.render(
             block, documentDirectory: documentDirectory, textColor: textColor, dark: dark)
         {
         case .success(let content):
-            show(content, title: title)
+            show(content, title: title, accessibilityLabel: accessibilityLabel)
             return true
         case .failure(let failure):
             // Never a blank window: the block rendered at reading size, so if
@@ -277,6 +359,9 @@ public final class ContentZoomViewer {
             scrollView.contentView.scroll(to: offset)
             scrollView.reflectScrolledClipView(scrollView.contentView)
         }
+        applyImageAccessibility(
+            label: currentAccessibilityLabel,
+            magnification: scrollView?.magnification ?? magnification ?? 1)
         contentSize = content.size
     }
 
@@ -297,18 +382,52 @@ public final class ContentZoomViewer {
     /// The appearance the viewer window currently resolves to, for tests.
     var effectiveAppearanceForTesting: NSAppearance? { scrollView?.effectiveAppearance }
 
-    private func show(_ content: RenderedContent, title: String) {
+    /// The zoomed image view, for accessibility tests.
+    var imageViewForTesting: NSImageView { imageView }
+
+    /// The scroll view hosting zoomed content, for keyboard/accessibility tests.
+    var scrollViewForTesting: ZoomScrollView? { scrollView }
+
+    /// The failure label, for typography tests.
+    var failureLabelForTesting: NSTextField { failureLabel }
+
+    static func magnificationPercentage(_ magnification: CGFloat) -> Int {
+        guard magnification.isFinite, magnification > 0 else { return 100 }
+        return max(1, Int((magnification * 100).rounded()))
+    }
+
+    private func applyImageAccessibility(label: String, magnification: CGFloat) {
+        currentAccessibilityLabel = label
+        imageView.setAccessibilityElement(true)
+        imageView.setAccessibilityRole(.image)
+        imageView.setAccessibilityLabel(label)
+        updateZoomAccessibilityValue(magnification: magnification)
+    }
+
+    private func updateZoomAccessibilityValue(magnification: CGFloat) {
+        let percent = Self.magnificationPercentage(magnification)
+        imageView.setAccessibilityValue("\(percent)% zoom")
+    }
+
+    private func show(
+        _ content: RenderedContent,
+        title: String,
+        accessibilityLabel: String
+    ) {
         let host = prepareWindow(titled: title)
         contentSize = content.size
 
         imageView.image = content.image
         imageView.imageScaling = .scaleProportionallyUpOrDown
         imageView.frame = CGRect(origin: .zero, size: content.size)
+        applyImageAccessibility(
+            label: accessibilityLabel,
+            magnification: scrollView?.magnification ?? 1)
         scrollView?.documentView = imageView
 
         host.setContentSize(Self.windowSize(for: content.size, on: host.screen))
         host.center()
-        fitToWindow()
+        fitToWindow(announce: false)
         present(host)
     }
 
@@ -331,13 +450,14 @@ public final class ContentZoomViewer {
     }
 
     /// Scales the content to fit the window, as it is first shown.
-    private func fitToWindow() {
+    private func fitToWindow(announce: Bool = true) {
         guard let scrollView, scrollView.documentView != nil else { return }
         let magnification = ZoomedContent.fitMagnification(
             content: contentSize, viewport: scrollView.contentSize)
         scrollView.magnification = magnification
         scrollView.contentView.scroll(to: .zero)
         scrollView.reflectScrolledClipView(scrollView.contentView)
+        scrollView.notifyMagnificationChanged(announce: announce)
     }
 
     /// The window, built on first use and reused after that.
@@ -375,9 +495,12 @@ public final class ContentZoomViewer {
         host.tabbingMode = .disallowed
 
         scroll.onClose = { [weak host] in host?.close() }
-        scroll.onFit = { [weak self] in self?.fitToWindow() }
+        scroll.onFit = { [weak self] in self?.fitToWindow(announce: true) }
         scroll.onAppearanceChange = { [weak self] in
             self?.rerenderForCurrentAppearance()
+        }
+        scroll.onMagnificationChange = { [weak self] magnification in
+            self?.updateZoomAccessibilityValue(magnification: magnification)
         }
 
         window = host
@@ -406,12 +529,59 @@ final class ZoomScrollView: NSScrollView {
     /// Fired when the appearance this window resolves to has changed, so the
     /// bitmap on show can be rendered again for it.
     var onAppearanceChange: (() -> Void)?
+    /// Fired whenever magnification updates so the zoomed image's accessibility
+    /// value stays synchronized.
+    var onMagnificationChange: ((CGFloat) -> Void)?
+    /// Optional observer invoked when a VoiceOver magnification announcement
+    /// is posted, allowing tests to assert spoken feedback directly.
+    var onAnnouncement: ((String) -> Void)?
 
     override var acceptsFirstResponder: Bool { true }
+
+    override var magnification: CGFloat {
+        didSet {
+            if magnification != oldValue {
+                onMagnificationChange?(magnification)
+            }
+        }
+    }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         onAppearanceChange?()
+    }
+
+    override func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? {
+        [
+            NSAccessibilityCustomAction(name: "Zoom In") { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return false }
+                    self.zoomIn()
+                    return true
+                }
+            },
+            NSAccessibilityCustomAction(name: "Zoom Out") { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return false }
+                    self.zoomOut()
+                    return true
+                }
+            },
+            NSAccessibilityCustomAction(name: "Fit to Window") { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return false }
+                    self.fitToWindowAction()
+                    return true
+                }
+            },
+            NSAccessibilityCustomAction(name: "Actual Size") { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return false }
+                    self.zoomToActualSize()
+                    return true
+                }
+            },
+        ]
     }
 
     override func keyDown(with event: NSEvent) {
@@ -432,22 +602,46 @@ final class ZoomScrollView: NSScrollView {
         return handle(event.charactersIgnoringModifiers)
     }
 
+    func zoomIn() {
+        zoom(to: magnification * 1.25)
+    }
+
+    func zoomOut() {
+        zoom(to: magnification * 0.8)
+    }
+
+    func zoomToActualSize() {
+        zoom(to: 1)
+    }
+
+    func fitToWindowAction() {
+        onFit?()
+    }
+
+    func notifyMagnificationChanged(announce: Bool = true) {
+        onMagnificationChange?(magnification)
+        if announce {
+            announceMagnification(magnification)
+        }
+    }
+
     /// The viewer's whole keyboard, in one place.
     ///
     /// Accepted with and without ⌘: there is nothing here to type into, so a
     /// bare `+` can only mean zoom.
-    private func handle(_ characters: String?) -> Bool {
+    @discardableResult
+    func handle(_ characters: String?) -> Bool {
         switch characters {
         case "\u{1b}":
             onClose?()
         case "0":
-            onFit?()
+            fitToWindowAction()
         case "1":
-            zoom(to: 1)
+            zoomToActualSize()
         case "+", "=":
-            zoom(to: magnification * 1.25)
+            zoomIn()
         case "-", "_":
-            zoom(to: magnification * 0.8)
+            zoomOut()
         default:
             return false
         }
@@ -458,5 +652,21 @@ final class ZoomScrollView: NSScrollView {
         let clamped = min(max(magnification, minMagnification), maxMagnification)
         let centre = CGPoint(x: contentView.bounds.midX, y: contentView.bounds.midY)
         setMagnification(clamped, centeredAt: centre)
+        notifyMagnificationChanged(announce: true)
+    }
+
+    private func announceMagnification(_ magnification: CGFloat) {
+        let percent = ContentZoomViewer.magnificationPercentage(magnification)
+        let message = "Zoom \(percent)%"
+        onAnnouncement?(message)
+        NSAccessibility.post(
+            element: self,
+            notification: .announcementRequested,
+            userInfo: [
+                NSAccessibility.NotificationUserInfoKey.announcement: message,
+                NSAccessibility.NotificationUserInfoKey.priority:
+                    NSAccessibilityPriorityLevel.high.rawValue,
+            ]
+        )
     }
 }

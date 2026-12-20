@@ -815,6 +815,193 @@ final class RenderingGapsAndPolishTests: XCTestCase {
             "a remote <img> must not be fetched")
     }
 
+    // MARK: - Persistent Font Scale, Dynamic Type, Peek & Preview Zoom
+
+    func testThemeDynamicTypeScalingPreservesPresetRatiosAndClamps() {
+        XCTAssertEqual(
+            EditorTheme.dynamicTypeScale(preferredBodyPointSize: 13), 1.0, accuracy: 0.001)
+        XCTAssertEqual(
+            EditorTheme.dynamicTypeScale(preferredBodyPointSize: 26), 2.0, accuracy: 0.001)
+        XCTAssertEqual(
+            EditorTheme.dynamicTypeScale(preferredBodyPointSize: 100), 3.0, accuracy: 0.001)
+        XCTAssertEqual(
+            EditorTheme.dynamicTypeScale(preferredBodyPointSize: 2), 0.6, accuracy: 0.001)
+        XCTAssertEqual(
+            EditorTheme.dynamicTypeScale(preferredBodyPointSize: .nan), 1.0, accuracy: 0.001)
+
+        let standard2x = EditorTheme.standard.resolved(
+            fontScale: 1.0, useDynamicType: true, preferredBodyPointSize: 26)
+        let serif2x = EditorTheme.serif.resolved(
+            fontScale: 1.0, useDynamicType: true, preferredBodyPointSize: 26)
+        let mono2x = EditorTheme.mono.resolved(
+            fontScale: 1.0, useDynamicType: true, preferredBodyPointSize: 26)
+
+        XCTAssertEqual(standard2x.bodyFont.pointSize, 30, accuracy: 0.5)
+        XCTAssertEqual(serif2x.bodyFont.pointSize, 32, accuracy: 0.5)
+        XCTAssertEqual(mono2x.bodyFont.pointSize, 28, accuracy: 0.5)
+        XCTAssertEqual(standard2x.monoFont.pointSize, 27, accuracy: 0.5)
+        XCTAssertGreaterThan(serif2x.bodyFont.pointSize, standard2x.bodyFont.pointSize)
+        XCTAssertGreaterThan(standard2x.bodyFont.pointSize, mono2x.bodyFont.pointSize)
+
+        let disabledDynamic = EditorTheme.standard.resolved(
+            fontScale: 1.5, useDynamicType: false, preferredBodyPointSize: 26)
+        XCTAssertEqual(
+            disabledDynamic.bodyFont.pointSize,
+            (EditorTheme.standard.bodyFont.pointSize * 1.5).rounded(),
+            accuracy: 0.5)
+    }
+
+    func testEditorPreferencesFontScaleAndDynamicTypeClampingAndPersistence() {
+        let suite = "markdev.fontscale.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        XCTAssertEqual(EditorPreferences.Key.fontScale, "markdev.fontScale")
+        XCTAssertEqual(EditorPreferences.Key.useDynamicType, "markdev.useDynamicType")
+        XCTAssertEqual(EditorPreferences.storedFontScale(in: defaults), 1.0, accuracy: 0.001)
+        XCTAssertTrue(EditorPreferences.storedUseDynamicType(in: defaults))
+
+        defaults.set(2.0, forKey: EditorPreferences.Key.fontScale)
+        XCTAssertEqual(EditorPreferences.storedFontScale(in: defaults), 2.0, accuracy: 0.001)
+
+        defaults.set(0.1, forKey: EditorPreferences.Key.fontScale)
+        XCTAssertEqual(EditorPreferences.storedFontScale(in: defaults), 0.6, accuracy: 0.001)
+
+        defaults.set(9.5, forKey: EditorPreferences.Key.fontScale)
+        XCTAssertEqual(EditorPreferences.storedFontScale(in: defaults), 3.0, accuracy: 0.001)
+
+        defaults.set("not-a-number", forKey: EditorPreferences.Key.fontScale)
+        XCTAssertEqual(EditorPreferences.storedFontScale(in: defaults), 1.0, accuracy: 0.001)
+
+        defaults.set(false, forKey: EditorPreferences.Key.useDynamicType)
+        XCTAssertFalse(EditorPreferences.storedUseDynamicType(in: defaults))
+
+        XCTAssertEqual(EditorPreferences.clampedFontScale(.nan), 1.0, accuracy: 0.001)
+        XCTAssertEqual(EditorPreferences.clampedFontScale(.infinity), 1.0, accuracy: 0.001)
+        XCTAssertEqual(EditorPreferences.steppedFontScale(from: 1.0, delta: 0.1), 1.1, accuracy: 0.0001)
+        XCTAssertEqual(EditorPreferences.steppedFontScale(from: 3.0, delta: 0.1), 3.0, accuracy: 0.0001)
+        XCTAssertEqual(EditorPreferences.steppedFontScale(from: 0.6, delta: -0.1), 0.6, accuracy: 0.0001)
+    }
+
+    func test200PercentScalingLaysOutProseHeadingsCodeAndTablesCleanly() throws {
+        let markdown = """
+            # Scaled Heading
+
+            Regular prose paragraph at double size.
+
+            ```swift
+            let scaled = true
+            ```
+
+            | Column A | Column B |
+            |---|---|
+            | Alpha | Beta |
+            """
+        let view = MarkdownTextView.make(theme: .standard)
+        view.frame = NSRect(x: 0, y: 0, width: 640, height: 800)
+        view.zoomFactor = 2.0
+        view.setMarkdown(markdown)
+        view.textLayoutManager?.ensureLayout(for: view.textLayoutManager!.documentRange)
+
+        let storage = try XCTUnwrap(view.textStorage)
+        let ns = markdown as NSString
+        let headingFont = try XCTUnwrap(
+            storage.attribute(.font, at: ns.range(of: "Scaled Heading").location, effectiveRange: nil)
+                as? NSFont)
+        let proseFont = try XCTUnwrap(
+            storage.attribute(.font, at: ns.range(of: "Regular prose").location, effectiveRange: nil)
+                as? NSFont)
+        let codeFont = try XCTUnwrap(
+            storage.attribute(.font, at: ns.range(of: "let scaled").location, effectiveRange: nil)
+                as? NSFont)
+
+        XCTAssertEqual(proseFont.pointSize, 30, accuracy: 0.5)
+        XCTAssertGreaterThan(headingFont.pointSize, proseFont.pointSize)
+        XCTAssertEqual(codeFont.pointSize, 27, accuracy: 0.5)
+
+        let allFragments = fragments(view)
+        XCTAssertFalse(allFragments.isEmpty)
+        for fragment in allFragments {
+            let frame = fragment.layoutFragmentFrame
+            XCTAssertTrue(frame.width.isFinite && frame.height.isFinite)
+            XCTAssertGreaterThan(frame.height, 0)
+        }
+    }
+
+    func testBaseThemeComparisonAndSetBaseThemePreserveActiveZoom() {
+        let view = MarkdownTextView.make(theme: .standard)
+        view.zoomFactor = 1.8
+
+        XCTAssertTrue(view.baseTheme.matchesBaseTypography(of: .standard))
+        XCTAssertFalse(view.baseTheme.matchesBaseTypography(of: .serif))
+        XCTAssertNotEqual(view.theme.lineSpacing, EditorTheme.standard.lineSpacing)
+
+        view.setBaseTheme(.serif)
+        XCTAssertEqual(view.zoomFactor, 1.8, accuracy: 0.001)
+        XCTAssertEqual(
+            view.theme.bodyFont.pointSize,
+            (EditorTheme.serif.bodyFont.pointSize * 1.8).rounded(),
+            accuracy: 0.5)
+
+        view.setBaseTheme(.mono, zoomFactor: 2.0)
+        XCTAssertEqual(view.zoomFactor, 2.0, accuracy: 0.001)
+        XCTAssertEqual(
+            view.theme.bodyFont.pointSize,
+            (EditorTheme.mono.bodyFont.pointSize * 2.0).rounded(),
+            accuracy: 0.5)
+    }
+
+    func testPeekPanelPropagatesExplicitThemeAndFontScale() {
+        let url = URL(fileURLWithPath: "/tmp/example.md")
+        let peek = PeekPanel(url: url, theme: .serif, fontScale: 2.0)
+
+        XCTAssertEqual(peek.resolvedTheme.bodyFont.fontName, EditorTheme.serif.bodyFont.fontName)
+        XCTAssertEqual(peek.resolvedFontScale, 2.0, accuracy: 0.001)
+
+        let clampedPeek = PeekPanel(url: url, theme: .mono, fontScale: 9.0)
+        XCTAssertEqual(clampedPeek.resolvedTheme.bodyFont.fontName, EditorTheme.mono.bodyFont.fontName)
+        XCTAssertEqual(clampedPeek.resolvedFontScale, 3.0, accuracy: 0.001)
+    }
+
+    func testMarkdownPreviewControllerSupportsDynamicTypeThemeAndKeyboardZoom() throws {
+        let dynamicTheme = EditorTheme.standard.resolved(
+            fontScale: 1.0, useDynamicType: true, preferredBodyPointSize: 26)
+        let controller = MarkdownPreviewController(theme: dynamicTheme)
+        controller.show("# Preview\n\nBody text.\n", directory: nil)
+
+        let textView = try XCTUnwrap(controller.view.documentView as? MarkdownTextView)
+        XCTAssertEqual(textView.theme.bodyFont.pointSize, 30, accuracy: 0.5)
+        XCTAssertEqual(controller.zoomFactor, 1.0, accuracy: 0.001)
+
+        let zoomInEvent = try XCTUnwrap(
+            NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
+                windowNumber: 0, context: nil, characters: "=", charactersIgnoringModifiers: "=",
+                isARepeat: false, keyCode: 24))
+        XCTAssertTrue(controller.view.performKeyEquivalent(with: zoomInEvent))
+        XCTAssertEqual(controller.zoomFactor, 1.1, accuracy: 0.001)
+
+        let zoomOutEvent = try XCTUnwrap(
+            NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
+                windowNumber: 0, context: nil, characters: "-", charactersIgnoringModifiers: "-",
+                isARepeat: false, keyCode: 27))
+        XCTAssertTrue(controller.view.performKeyEquivalent(with: zoomOutEvent))
+        XCTAssertEqual(controller.zoomFactor, 1.0, accuracy: 0.001)
+
+        controller.zoomIn()
+        controller.zoomIn()
+        XCTAssertEqual(controller.zoomFactor, 1.2, accuracy: 0.001)
+
+        let resetEvent = try XCTUnwrap(
+            NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
+                windowNumber: 0, context: nil, characters: "0", charactersIgnoringModifiers: "0",
+                isARepeat: false, keyCode: 29))
+        XCTAssertTrue(controller.view.performKeyEquivalent(with: resetEvent))
+        XCTAssertEqual(controller.zoomFactor, 1.0, accuracy: 0.001)
+    }
+
     private func fragments(_ view: MarkdownTextView) -> [MarkdownLayoutFragment] {
         guard let manager = view.textLayoutManager else { return [] }
         manager.ensureLayout(for: manager.documentRange)

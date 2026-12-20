@@ -155,9 +155,47 @@ public struct EditorTheme {
         self.markerColor = markerColor
     }
 
+    /// macOS standard system body text size used as the 1.0x Dynamic Type baseline.
+    public static let macOSBodyBaselinePointSize: CGFloat = 13
+
+    /// Computes the Dynamic Type scale multiplier from `NSFont.preferredFont(forTextStyle: .body)`
+    /// relative to the 13pt macOS body baseline, clamped to `0.6...3.0`.
+    public static func dynamicTypeScale(
+        preferredBodyPointSize: CGFloat = NSFont.preferredFont(forTextStyle: .body).pointSize
+    ) -> CGFloat {
+        guard preferredBodyPointSize.isFinite, preferredBodyPointSize > 0 else { return 1.0 }
+        return min(max(preferredBodyPointSize / macOSBodyBaselinePointSize, 0.6), 3.0)
+    }
+
+    /// Returns a theme resolved with optional Dynamic Type scaling and explicit user `fontScale`,
+    /// preserving preset font ratios and clamped to `0.6...3.0`.
+    public func resolved(
+        fontScale: CGFloat = 1.0,
+        useDynamicType: Bool = true,
+        preferredBodyPointSize: CGFloat = NSFont.preferredFont(forTextStyle: .body).pointSize
+    ) -> EditorTheme {
+        let userScale = fontScale.isFinite ? min(max(fontScale, 0.6), 3.0) : 1.0
+        let dynamicScale = useDynamicType
+            ? Self.dynamicTypeScale(preferredBodyPointSize: preferredBodyPointSize)
+            : 1.0
+        let combined = min(max(userScale * dynamicScale, 0.6), 3.0)
+        return combined == 1.0 ? self : scaled(by: combined)
+    }
+
+    /// Compares unscaled typographic metrics so SwiftUI updates can detect genuine
+    /// base-theme changes without being fooled by an active zoom scale.
+    public func matchesBaseTypography(of other: EditorTheme) -> Bool {
+        bodyFont == other.bodyFont
+            && monoFont == other.monoFont
+            && headingScale == other.headingScale
+            && lineSpacing == other.lineSpacing
+            && paragraphSpacing == other.paragraphSpacing
+            && contentWidth == other.contentWidth
+    }
+
     /// Returns a new theme with font sizes and line spacings scaled by `factor`.
     public func scaled(by factor: CGFloat) -> EditorTheme {
-        let clampedFactor = min(max(factor, 0.6), 3.0)
+        let clampedFactor = factor.isFinite ? min(max(factor, 0.6), 3.0) : 1.0
         let scaledBody = NSFont(descriptor: bodyFont.fontDescriptor, size: max((bodyFont.pointSize * clampedFactor).rounded(), 9)) ?? bodyFont
         let scaledMono = NSFont(descriptor: monoFont.fontDescriptor, size: max((monoFont.pointSize * clampedFactor).rounded(), 8)) ?? monoFont
         var copy = self

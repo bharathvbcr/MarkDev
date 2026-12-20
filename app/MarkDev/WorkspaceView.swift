@@ -44,6 +44,10 @@ struct WorkspaceView: View {
         WorkspaceNarrowPanelPreference = .sidebar
     @AppStorage(EditorPreferences.Key.themePreset)
     private var themePreset: EditorPreferences.ThemePreset = EditorPreferences.defaultThemePreset
+    @AppStorage(EditorPreferences.Key.fontScale)
+    private var storedFontScale: Double = EditorPreferences.defaultFontScale
+    @AppStorage(EditorPreferences.Key.useDynamicType)
+    private var useDynamicType: Bool = EditorPreferences.defaultUseDynamicType
     @AppStorage("shell.inspectorTab") private var inspectorTab: InspectorTab = .outline
     @AppStorage("shell.sidebarTab") private var sidebarTab: SidebarTab = .files
     @State private var vaultSearchQuery = ""
@@ -273,7 +277,17 @@ struct WorkspaceView: View {
     @State private var terminalMounted = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.openWindow) private var openWindow
+
+    private var activeFontScale: CGFloat {
+        CGFloat(EditorPreferences.clampedFontScale(storedFontScale))
+    }
+
+    private var editorBaseTheme: EditorTheme {
+        let _ = dynamicTypeSize
+        return themePreset.theme.resolved(fontScale: 1.0, useDynamicType: useDynamicType)
+    }
     @Namespace private var glass
 
     /// Vertical space the floating toolbar occupies, so content can clear it.
@@ -659,6 +673,8 @@ struct WorkspaceView: View {
             if let peek {
                 PeekPanel(
                     url: peek,
+                    theme: editorBaseTheme,
+                    fontScale: activeFontScale,
                     onOpen: {
                         let target = peek
                         self.peek = nil
@@ -1472,7 +1488,8 @@ struct WorkspaceView: View {
                     }
                 ),
                 mode: state.mode,
-                theme: themePreset.theme,
+                theme: editorBaseTheme,
+                fontScale: activeFontScale,
                 prefetchOwner: ContentPrefetcher.Owner(id: pane.id),
                 documentDirectory: workspace.document(in: pane)?.url?
                     .deletingLastPathComponent(),
@@ -3858,11 +3875,17 @@ struct WorkspaceView: View {
         case .openHarnessTerminal: openHarnessTerminal()
         case .moveTerminal: setTerminalPlacement(terminalPlacement.other)
         case .zoomIn:
-            editorSurfaces.surface(in: workspace.focusedPane)?.zoomIn()
+            setWorkspaceFontScale(
+                EditorPreferences.steppedFontScale(
+                    from: storedFontScale,
+                    delta: EditorPreferences.fontScaleStep))
         case .zoomOut:
-            editorSurfaces.surface(in: workspace.focusedPane)?.zoomOut()
+            setWorkspaceFontScale(
+                EditorPreferences.steppedFontScale(
+                    from: storedFontScale,
+                    delta: -EditorPreferences.fontScaleStep))
         case .resetZoom:
-            editorSurfaces.surface(in: workspace.focusedPane)?.resetZoom()
+            setWorkspaceFontScale(EditorPreferences.defaultFontScale)
         case .exportStudio:
             openExportStudio(
                 initialTab: workspace.document(in: workspace.focusedPane) != nil
@@ -3889,6 +3912,15 @@ struct WorkspaceView: View {
             printDocument()
         case .showWelcome:
             showWelcome = true
+        }
+    }
+
+    private func setWorkspaceFontScale(_ scale: Double) {
+        let clamped = EditorPreferences.clampedFontScale(scale)
+        storedFontScale = clamped
+        let factor = CGFloat(clamped)
+        for surface in editorSurfaces.mountedSurfaces {
+            surface.zoomFactor = factor
         }
     }
 

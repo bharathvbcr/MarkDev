@@ -39,8 +39,9 @@ public final class MarkdownPreviewController {
 
     private let textView: MarkdownTextView
 
-    public init(theme: EditorTheme = .standard) {
-        textView = MarkdownTextView.make(theme: theme)
+    public init(theme: EditorTheme? = nil) {
+        let resolvedTheme = theme ?? EditorTheme.standard.resolved(useDynamicType: true)
+        textView = MarkdownTextView.make(theme: resolvedTheme)
         textView.allowsPlainTextFallback = false
         #if !MARKDEV_QUICKLOOK
         // Before any content: assigning the mode also drops editability, and
@@ -54,7 +55,31 @@ public final class MarkdownPreviewController {
         // the clip view's bounds-change notifications to learn it moved; a
         // hand-rolled host that omits them scrolls into blank space, and the
         // omission is invisible until someone scrolls a long note.
-        view = ScrollingTextView.scrollView(hosting: textView)
+        let scrollView = PreviewScrollView()
+        ScrollingTextView.configureScrollView(scrollView, hosting: textView)
+        view = scrollView
+
+        scrollView.onZoomIn = { [weak self] in self?.zoomIn() }
+        scrollView.onZoomOut = { [weak self] in self?.zoomOut() }
+        scrollView.onResetZoom = { [weak self] in self?.resetZoom() }
+    }
+
+    /// Current local zoom scale of the preview surface (`0.6...3.0`).
+    public var zoomFactor: CGFloat { textView.zoomFactor }
+
+    /// Increases preview text scale by 10%, clamped to `3.0`.
+    public func zoomIn() {
+        textView.zoomIn()
+    }
+
+    /// Decreases preview text scale by 10%, clamped to `0.6`.
+    public func zoomOut() {
+        textView.zoomOut()
+    }
+
+    /// Resets preview text scale to 100%.
+    public func resetZoom() {
+        textView.resetZoom()
     }
 
     #if !MARKDEV_QUICKLOOK
@@ -128,4 +153,36 @@ public final class MarkdownPreviewController {
 
     /// The text currently previewed.
     public var markdown: String { textView.markdown }
+}
+
+/// Scroll view hosting the read-only preview surface, adding local keyboard
+/// zoom (`⌘=`, `⌘-`, `⌘0`) for Quick Look and standalone preview controllers.
+@MainActor
+final class PreviewScrollView: NSScrollView {
+    var onZoomIn: (() -> Void)?
+    var onZoomOut: (() -> Void)?
+    var onResetZoom: (() -> Void)?
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        guard flags.contains(.command),
+            !flags.contains(.control),
+            !flags.contains(.option)
+        else {
+            return super.performKeyEquivalent(with: event)
+        }
+        switch event.charactersIgnoringModifiers {
+        case "=", "+":
+            onZoomIn?()
+            return true
+        case "-", "_":
+            onZoomOut?()
+            return true
+        case "0":
+            onResetZoom?()
+            return true
+        default:
+            return super.performKeyEquivalent(with: event)
+        }
+    }
 }
