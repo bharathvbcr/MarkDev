@@ -841,6 +841,54 @@ class ProjectVersionTests(unittest.TestCase):
             "the renderer must not reach SwiftMath's process-global mutable font manager",
         )
 
+    def test_quicklook_sources_compile_no_app_authority(self):
+        # release.py's verify_quicklook_link_surface refuses these symbols in
+        # the built extension, but only when a release bundle is verified.
+        # Shared MarkDevKit files reach Quick Look through its source list, so
+        # an unguarded use lands silently (#67 compiled EditorPreferences.swift
+        # into Quick Look with an NSWorkspace read outside its guard). This
+        # catches it from source: every use must sit where MARKDEV_QUICKLOOK
+        # compiles it out. `Process` is Foundation's NSTask.
+        authority = re.compile(
+            r"\b(NSWorkspace|NSApplication|NSApp|NSPasteboard|NSTask|Process)\b")
+        quicklook = self._target_block(Path("project.yml").read_text(), "MarkDevQuickLook")
+        files = []
+        for member in re.findall(r"- path: (app/\S+)", quicklook):
+            path = Path(member)
+            if path.is_dir():
+                files.extend(sorted(path.rglob("*.swift")))
+            elif path.suffix == ".swift":
+                files.append(path)
+        self.assertGreater(len(files), 10, "Quick Look's Swift source list was not found")
+
+        offenders = []
+        for path in files:
+            # One frame per open #if: "out" when Quick Look does not compile
+            # the branch, "in" when only Quick Look does, "other" otherwise.
+            frames = []
+            for number, line in enumerate(path.read_text().splitlines(), 1):
+                directive = line.strip()
+                if directive.startswith("#if"):
+                    condition = directive[3:].strip()
+                    frames.append({"!MARKDEV_QUICKLOOK": "out",
+                                   "MARKDEV_QUICKLOOK": "in"}.get(condition, "other"))
+                elif directive.startswith("#elseif"):
+                    if frames:
+                        frames[-1] = "other"
+                elif directive.startswith("#else"):
+                    if frames:
+                        frames[-1] = {"out": "in", "in": "out"}.get(frames[-1], "other")
+                elif directive.startswith("#endif"):
+                    if frames:
+                        frames.pop()
+                elif "out" not in frames:
+                    match = authority.search(line.split("//", 1)[0])
+                    if match:
+                        offenders.append(f"{path}:{number}: {match.group(1)}")
+        self.assertEqual(
+            offenders, [],
+            "Quick Look compiles app-only authority; guard it with #if !MARKDEV_QUICKLOOK")
+
     def test_settings_diagnostic_exports_use_one_exact_native_panel_lease(self):
         source = Path("app/MarkDev/SettingsView.swift").read_text()
 

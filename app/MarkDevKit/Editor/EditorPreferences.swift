@@ -142,12 +142,15 @@ public enum EditorPreferences {
             }
         }
 
+        // Reading the system contrast setting goes through NSWorkspace, which
+        // the Quick Look extension must not reference; it compiles this file
+        // only for the shared preference keys and typography values.
+        #if !MARKDEV_QUICKLOOK
         public var nsAppearanceName: NSAppearance.Name? {
             nsAppearanceName(
                 highContrast: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast)
         }
 
-        #if !MARKDEV_QUICKLOOK
         @MainActor
         public func apply(
             to application: NSApplication = .shared,
