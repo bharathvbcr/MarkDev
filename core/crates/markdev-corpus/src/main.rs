@@ -959,13 +959,17 @@ mod tests {
         }])
         .unwrap();
 
+        // The `click` directive no longer falls back: the integrated export
+        // strips it to an inert SVG (PR #57), so that block renders. PR #71
+        // was written against a tree that still refused it with
+        // `unsupported_directive`.
         assert_eq!(report.summary.mermaid.total_blocks, 5);
-        assert_eq!(report.summary.mermaid.rendered_svgs, 2);
+        assert_eq!(report.summary.mermaid.rendered_svgs, 3);
         assert_eq!(report.summary.mermaid.unsupported_diagrams, 1);
-        assert_eq!(report.summary.mermaid.fallback_banners, 2);
+        assert_eq!(report.summary.mermaid.fallback_banners, 1);
         assert_eq!(
             report.summary.mermaid.rendered_by_kind.get("flowchart"),
-            Some(&1)
+            Some(&2)
         );
         assert_eq!(
             report.summary.mermaid.rendered_by_kind.get("sequence"),
@@ -981,23 +985,15 @@ mod tests {
                 .mermaid
                 .fallbacks_by_error
                 .get("unsupported_directive"),
-            Some(&1)
+            None
         );
 
-        assert_eq!(report.mermaid_failures.len(), 2);
+        assert_eq!(report.mermaid_failures.len(), 1);
         assert_eq!(report.mermaid_failures[0].root, "docs");
         assert_eq!(report.mermaid_failures[0].path, "diagrams.md");
         assert_eq!(report.mermaid_failures[0].line, 19);
         assert_eq!(report.mermaid_failures[0].category, "parse");
         assert!(report.mermaid_failures[0].error.contains("syntax error"));
-
-        assert_eq!(report.mermaid_failures[1].root, "docs");
-        assert_eq!(report.mermaid_failures[1].path, "diagrams.md");
-        assert_eq!(report.mermaid_failures[1].line, 24);
-        assert_eq!(report.mermaid_failures[1].category, "unsupported_directive");
-        assert!(report.mermaid_failures[1]
-            .error
-            .contains("unsupported directive"));
     }
 
     #[test]
