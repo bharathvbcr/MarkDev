@@ -102,6 +102,18 @@ final class InlineMathRun: NSObject, NSCopying, @unchecked Sendable {
 /// keys.
 @MainActor
 enum InlineMathTypesetter {
+    /// Maximum number of completed inline-math bitmaps applied per main-actor
+    /// editing batch so burst completions never stall typing or scrolling.
+    static let asyncBatchSize = 16
+
+    /// One cache-missed inline formula currently rasterising on ``RasterLane``.
+    struct PendingSpan: Sendable {
+        let body: NSRange
+        let latex: String
+        let fontSize: CGFloat
+        let ticket: RichContentRenderer.RasterTicket
+    }
+
     static func apply(
         document: ParsedDocument,
         hidden: HiddenRanges,
@@ -112,16 +124,101 @@ enum InlineMathTypesetter {
         ink: NSColor,
         renderer: RichContentRenderer = .shared
     ) {
-        guard !document.inlineMathSpans.isEmpty, storage.length > 0 else { return }
-        let full = NSRange(location: 0, length: storage.length)
-        let target = scope ?? full
-        let text = storage.string as NSString
+        _ = applyPass(
+            document: document,
+            hidden: hidden,
+            to: storage,
+            theme: theme,
+            scope: scope,
+            maxWidth: maxWidth,
+            ink: ink,
+            renderer: renderer,
+            deferCacheMisses: false)
+    }
 
-        for span in document.inlineMathSpans {
+    /// Applies cached inline-math runs immediately and schedules off-main
+    /// rasterisation for cache misses, leaving fail-open source runs visible
+    /// until bounded main-actor batches install finished bitmaps.
+    static func applyDeferringCacheMisses(
+        document: ParsedDocument,
+        hidden: HiddenRanges,
+        to storage: NSTextStorage,
+        theme: EditorTheme,
+        scope: NSRange? = nil,
+        maxWidth: CGFloat? = nil,
+        ink: NSColor,
+        renderer: RichContentRenderer = .shared
+    ) -> [PendingSpan] {
+        applyPass(
+            document: document,
+            hidden: hidden,
+            to: storage,
+            theme: theme,
+            scope: scope,
+            maxWidth: maxWidth,
+            ink: ink,
+            renderer: renderer,
+            deferCacheMisses: true)
+    }
+
+    /// Installs a single completed asynchronous math raster if the storage
+    /// still holds the exact source text and collapsed delimiters.
+    @discardableResult
+    static func applyPendingResult(
+        _ result: Result<RenderedContent, RenderFailure>,
+        for pending: PendingSpan,
+        in storage: NSTextStorage,
+        hidden: HiddenRanges,
+        theme: EditorTheme,
+        ink: NSColor
+    ) -> Bool {
+        let text = storage.string as NSString
+        guard pending.body.location >= 0,
+            pending.body.length > 0,
+            NSMaxRange(pending.body) <= text.length,
+            text.substring(with: pending.body) == pending.latex,
+            let (openingMarker, closingMarker) = Self.delimiters(around: pending.body, in: text),
+            hidden.covers(openingMarker), hidden.covers(closingMarker)
+        else { return false }
+
+        let sourceFont = NSFont(
+            descriptor: theme.monoFont.fontDescriptor, size: pending.fontSize)
+            ?? theme.monoFont
+        return installResult(
+            result,
+            body: pending.body,
+            latex: pending.latex,
+            fontSize: pending.fontSize,
+            sourceFont: sourceFont,
+            in: storage,
+            text: text,
+            theme: theme,
+            ink: ink)
+    }
+
+    private static func applyPass(
+        document: ParsedDocument,
+        hidden: HiddenRanges,
+        to storage: NSTextStorage,
+        theme: EditorTheme,
+        scope: NSRange?,
+        maxWidth: CGFloat?,
+        ink: NSColor,
+        renderer: RichContentRenderer,
+        deferCacheMisses: Bool
+    ) -> [PendingSpan] {
+        guard !document.inlineMathSpans.isEmpty, storage.length > 0 else { return [] }
+        let full = NSRange(location: 0, length: storage.length)
+        let target = scope.map { NSIntersectionRange($0, full) } ?? full
+        guard target.length > 0 else { return [] }
+        let text = storage.string as NSString
+        let window = document.inlineMathSpanIndices(overlapping: target)
+        var pending: [PendingSpan] = []
+
+        for span in document.inlineMathSpans[window] {
             let body = NSIntersectionRange(span.range, full)
             guard body.length > 0 else { continue }
-            if NSMaxRange(body) <= target.location { continue }
-            if body.location >= NSMaxRange(target) { break }
+            guard NSIntersectionRange(body, target).length > 0 else { continue }
 
             guard let (openingMarker, closingMarker) = Self.delimiters(around: body, in: text)
             else { continue }
@@ -166,63 +263,96 @@ enum InlineMathTypesetter {
             guard collapsed else { continue }
 
             let latex = text.substring(with: body)
-            switch renderer.math(
-                latex, fontSize: fontSize, color: ink, display: false,
-                maxWidth: maxWidth)
-            {
-            case .success(let content):
-                // One anchor for one grapheme. A single UTF-16 code unit could
-                // split an astral leading symbol and corrupt run boundaries.
-                let anchor = text.rangeOfComposedCharacterSequence(at: body.location)
-                guard anchor.length > 0, NSMaxRange(anchor) <= NSMaxRange(body),
-                    let image = content.cgImage,
-                    let baselineFromBottom = content.baselineFromBottom,
-                    baselineFromBottom.isFinite, baselineFromBottom >= 0,
-                    baselineFromBottom <= content.size.height
-                else { continue }
-
-                // Transparent text reserves the formula's exact dimensions;
-                // layout fragments and table cells paint the bitmap over it.
-                let reserveFont = NSFont.systemFont(
-                    ofSize: max(fontSize, content.size.height))
-                let anchorText = text.substring(with: anchor)
-                let glyphWidth = (anchorText as NSString).size(
-                    withAttributes: [.font: reserveFont]).width
-                let spacing = content.size.width - glyphWidth
-                let run = InlineMathRun(
-                    image: image, size: content.size, source: latex, ink: ink,
-                    fontSize: fontSize, baselineFromBottom: baselineFromBottom)
-
-                storage.addAttributes(
-                    [
-                        .font: theme.hiddenMarkerFont,
-                        .foregroundColor: NSColor.clear,
-                        .kern: 0,
-                    ],
-                    range: body)
-                storage.addAttributes(
-                    [
-                        .font: reserveFont,
-                        .foregroundColor: NSColor.clear,
-                        .kern: spacing,
-                        .inlineMathRun: run,
-                    ],
-                    range: anchor)
-
-            case .failure(let failure):
-                // Fail open and visibly: malformed or bounded-out LaTeX stays
-                // readable source instead of becoming a silent blank.
-                storage.addAttributes(
-                    [
-                        .font: sourceFont,
-                        .foregroundColor: theme.accentColor,
-                        .underlineStyle: NSUnderlineStyle([.thick, .patternDot]).rawValue,
-                        .underlineColor: NSColor.systemRed,
-                        .toolTip: failure.reason,
-                        .inlineMathFailure: true,
-                    ],
-                    range: body)
+            if deferCacheMisses {
+                switch renderer.scheduleMath(
+                    latex, fontSize: fontSize, color: ink, display: false, maxWidth: maxWidth)
+                {
+                case .immediate(let result):
+                    _ = installResult(
+                        result, body: body, latex: latex, fontSize: fontSize,
+                        sourceFont: sourceFont, in: storage, text: text, theme: theme, ink: ink)
+                case .pending(let ticket):
+                    pending.append(
+                        PendingSpan(body: body, latex: latex, fontSize: fontSize, ticket: ticket))
+                }
+            } else {
+                let result = renderer.math(
+                    latex, fontSize: fontSize, color: ink, display: false, maxWidth: maxWidth)
+                _ = installResult(
+                    result, body: body, latex: latex, fontSize: fontSize,
+                    sourceFont: sourceFont, in: storage, text: text, theme: theme, ink: ink)
             }
+        }
+        return pending
+    }
+
+    @discardableResult
+    private static func installResult(
+        _ result: Result<RenderedContent, RenderFailure>,
+        body: NSRange,
+        latex: String,
+        fontSize: CGFloat,
+        sourceFont: NSFont,
+        in storage: NSTextStorage,
+        text: NSString,
+        theme: EditorTheme,
+        ink: NSColor
+    ) -> Bool {
+        switch result {
+        case .success(let content):
+            // One anchor for one grapheme. A single UTF-16 code unit could
+            // split an astral leading symbol and corrupt run boundaries.
+            let anchor = text.rangeOfComposedCharacterSequence(at: body.location)
+            guard anchor.length > 0, NSMaxRange(anchor) <= NSMaxRange(body),
+                let image = content.cgImage,
+                let baselineFromBottom = content.baselineFromBottom,
+                baselineFromBottom.isFinite, baselineFromBottom >= 0,
+                baselineFromBottom <= content.size.height
+            else { return false }
+
+            // Transparent text reserves the formula's exact dimensions;
+            // layout fragments and table cells paint the bitmap over it.
+            let reserveFont = NSFont.systemFont(
+                ofSize: max(fontSize, content.size.height))
+            let anchorText = text.substring(with: anchor)
+            let glyphWidth = (anchorText as NSString).size(
+                withAttributes: [.font: reserveFont]).width
+            let spacing = content.size.width - glyphWidth
+            let run = InlineMathRun(
+                image: image, size: content.size, source: latex, ink: ink,
+                fontSize: fontSize, baselineFromBottom: baselineFromBottom)
+
+            storage.addAttributes(
+                [
+                    .font: theme.hiddenMarkerFont,
+                    .foregroundColor: NSColor.clear,
+                    .kern: 0,
+                ],
+                range: body)
+            storage.addAttributes(
+                [
+                    .font: reserveFont,
+                    .foregroundColor: NSColor.clear,
+                    .kern: spacing,
+                    .inlineMathRun: run,
+                ],
+                range: anchor)
+            return true
+
+        case .failure(let failure):
+            // Fail open and visibly: malformed or bounded-out LaTeX stays
+            // readable source instead of becoming a silent blank.
+            storage.addAttributes(
+                [
+                    .font: sourceFont,
+                    .foregroundColor: theme.accentColor,
+                    .underlineStyle: NSUnderlineStyle([.thick, .patternDot]).rawValue,
+                    .underlineColor: NSColor.systemRed,
+                    .toolTip: failure.reason,
+                    .inlineMathFailure: true,
+                ],
+                range: body)
+            return true
         }
     }
 
@@ -345,10 +475,10 @@ public enum MarkdownStyler {
 
         applyBase(to: storage, range: target, theme: theme)
         applyBlocks(
-            document.blocks, document: document, to: storage, limit: full, scope: target,
+            document: document, to: storage, limit: full, scope: target,
             theme: theme)
-        applyBlockSpacing(document.blocks, to: storage, limit: full, scope: target, theme: theme)
-        applySpans(document.spans, to: storage, limit: full, scope: target, theme: theme)
+        applyBlockSpacing(document, to: storage, limit: full, scope: target, theme: theme)
+        applySpans(document, to: storage, limit: full, scope: target, theme: theme)
         applyLinkTargets(document, to: storage, limit: full, scope: target)
         // Marker styling must win over the span attributes it overlaps, or a
         // heading's `# ` would be re-inflated to heading size.
@@ -423,21 +553,17 @@ public enum MarkdownStyler {
 
     @MainActor
     private static func applyBlocks(
-        _ blocks: [BlockDescriptor],
         document: ParsedDocument,
         to storage: NSTextStorage,
         limit: NSRange,
         scope: NSRange,
         theme: EditorTheme
     ) {
-        // Built once, then searched per list item. Re-filtering or scanning
-        // all blocks in that inner loop is quadratic for list-heavy notes.
-        let listBlocks = document.blocks.filter { block in
-            block.kind == .list || block.kind == .listItem
-        }
+        let listBlocks = document.listBlocks
         let text = storage.string as NSString
+        let window = document.blockIndices(overlapping: scope)
 
-        for block in blocks {
+        for block in document.blocks[window] {
             // Paragraph attributes are decided per *line*: TextKit lays a line
             // out with the style of its first character. A nested list item's
             // parsed range begins after the spaces that indent it, so applying
@@ -555,7 +681,7 @@ public enum MarkdownStyler {
     /// and paying it per item turns a tight list into a spaced one.
     @MainActor
     private static func applyBlockSpacing(
-        _ blocks: [BlockDescriptor],
+        _ document: ParsedDocument,
         to storage: NSTextStorage,
         limit: NSRange,
         scope: NSRange,
@@ -563,11 +689,9 @@ public enum MarkdownStyler {
     ) {
         guard theme.paragraphSpacing > 0 else { return }
         let text = storage.string as NSString
+        let window = document.topLevelBlockIndices(overlapping: scope)
 
-        for block in topLevel(blocks) {
-            // Cheapest test first: a block the scope cannot reach is skipped
-            // before it costs a line lookup. This pass walks every block in
-            // the document, and it runs on the keystroke path.
+        for block in document.topLevelBlocks[window] {
             guard NSIntersectionRange(clamp(block.range, to: limit), scope).length > 0
             else { continue }
             // A block that paints a panel already carries its own padding,
@@ -690,43 +814,16 @@ public enum MarkdownStyler {
         return HiddenRanges.contentRange(of: next, in: text).length == 0
     }
 
-    /// The blocks no other block contains, in document order.
-    ///
-    /// A linear sweep rather than a containment test per pair. At a shared
-    /// start the parent is the longest block: a List and its first ListItem
-    /// open at the same offset, and taking the child first made every item
-    /// look top-level (paragraph spacing per bullet) whenever the parse
-    /// array was rematerialised.
-    private static func topLevel(_ blocks: [BlockDescriptor]) -> [BlockDescriptor] {
-        var result: [BlockDescriptor] = []
-        var end = Int.min
-        var index = 0
-        while index < blocks.count {
-            let block = blocks[index]
-            index += 1
-            guard block.range.length > 0, block.range.location >= end else { continue }
-            var best = block
-            while index < blocks.count, blocks[index].range.location == best.range.location {
-                if blocks[index].range.length > best.range.length {
-                    best = blocks[index]
-                }
-                index += 1
-            }
-            result.append(best)
-            end = NSMaxRange(best.range)
-        }
-        return result
-    }
-
     @MainActor
     private static func applySpans(
-        _ spans: [StyleSpan],
+        _ document: ParsedDocument,
         to storage: NSTextStorage,
         limit: NSRange,
         scope: NSRange,
         theme: EditorTheme
     ) {
-        for span in spans {
+        let window = document.spanIndices(overlapping: scope)
+        for span in document.spans[window] {
             let range = NSIntersectionRange(clamp(span.range, to: limit), scope)
             guard range.length > 0 else { continue }
 
@@ -849,7 +946,8 @@ public enum MarkdownStyler {
         limit: NSRange,
         scope: NSRange
     ) {
-        for span in document.spans {
+        let window = document.spanIndices(overlapping: scope)
+        for span in document.spans[window] {
             let range = NSIntersectionRange(clamp(span.range, to: limit), scope)
             guard range.length > 0 else { continue }
 
@@ -921,10 +1019,10 @@ public enum MarkdownStyler {
         theme: EditorTheme
     ) {
         // Visible markers: dimmed, so revealed syntax reads as scaffolding.
-        // `covers` binary-searches; testing each marker against every hidden
-        // range made styling quadratic and cost seconds per keystroke on a
-        // large document.
-        for marker in document.markers {
+        // Binary-searched window avoids scanning every marker in the document
+        // during scoped restyles.
+        let markerWindow = document.markerIndices(overlapping: scope)
+        for marker in document.markers[markerWindow] {
             let full = clamp(marker.range, to: limit)
             let range = NSIntersectionRange(full, scope)
             guard range.length > 0, !hidden.covers(full) else { continue }
@@ -932,7 +1030,8 @@ public enum MarkdownStyler {
         }
 
         // Hidden markers: shrunk to nothing but still present in storage.
-        for range in hidden.ranges {
+        let hiddenWindow = hidden.rangeIndices(overlapping: scope)
+        for range in hidden.ranges[hiddenWindow] {
             let clamped = NSIntersectionRange(clamp(range, to: limit), scope)
             guard clamped.length > 0 else { continue }
             storage.addAttributes(
@@ -971,7 +1070,8 @@ public enum MarkdownStyler {
         let font = NSFont.systemFont(ofSize: EditorTheme.hiddenMarkerFontSize)
 
         var previousLine = NSRange(location: NSNotFound, length: 0)
-        for range in hidden.ranges {
+        let hiddenWindow = hidden.rangeIndices(overlapping: scope)
+        for range in hidden.ranges[hiddenWindow] {
             let clamped = NSIntersectionRange(clamp(range, to: limit), scope)
             guard clamped.length > 0 else { continue }
 
@@ -1038,8 +1138,25 @@ public enum MarkdownStyler {
             collapsed.insert(separator.location)
         }
 
-        for range in hidden.ranges {
-            let clamped = clamp(range, to: limit)
+        // A hidden line can collapse an immediately adjacent separator inside
+        // `scope`, so widen the lookup by one line in each direction and clip
+        // every walk to that expanded window.
+        let expandedStart =
+            scope.location > 0
+            ? text.lineRange(for: NSRange(location: scope.location - 1, length: 0)).location
+            : scope.location
+        let scopeEnd = NSMaxRange(scope)
+        let expandedEnd =
+            scopeEnd < text.length
+            ? NSMaxRange(text.lineRange(for: NSRange(location: scopeEnd, length: 0)))
+            : scopeEnd
+        let expanded = clamp(
+            NSRange(location: expandedStart, length: max(0, expandedEnd - expandedStart)),
+            to: limit)
+        let hiddenWindow = hidden.rangeIndices(overlapping: expanded)
+
+        for range in hidden.ranges[hiddenWindow] {
+            let clamped = NSIntersectionRange(clamp(range, to: limit), expanded)
             guard clamped.length > 0 else { continue }
             var cursor = clamped.location
             while cursor < NSMaxRange(clamped) {

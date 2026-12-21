@@ -56,6 +56,36 @@
       "enforced_gate": "`< 16.6ms` (one frame)",
       "enforced_in": "`app/Tests/EditorPerformanceTests.swift`",
       "historical_sample": "**0.6ms**"
+    },
+    {
+      "id": "focus_transition",
+      "subsystem": "Focus Transition",
+      "readme_label": null,
+      "target_budget": "`< 16.6ms`",
+      "measurement_target": "10,000 lines focus gain/loss (Swift)",
+      "enforced_gate": "`< 50ms` (Debug)",
+      "enforced_in": "`app/Tests/EditorPerformanceTests.swift`",
+      "historical_sample": "**< 5ms**"
+    },
+    {
+      "id": "block_toggle",
+      "subsystem": "Block Toggle",
+      "readme_label": null,
+      "target_budget": "`< 16.6ms`",
+      "measurement_target": "10,000 lines callout/failed-block toggle",
+      "enforced_gate": "`< 50ms` (Debug)",
+      "enforced_in": "`app/Tests/EditorPerformanceTests.swift`",
+      "historical_sample": "**< 5ms**"
+    },
+    {
+      "id": "live_resize",
+      "subsystem": "Live Resize (Tables + Math)",
+      "readme_label": null,
+      "target_budget": "`< 16.6ms`",
+      "measurement_target": "10,000 lines viewport-scoped resize tick",
+      "enforced_gate": "`< 50ms` (Debug)",
+      "enforced_in": "`app/Tests/EditorPerformanceTests.swift`",
+      "historical_sample": "**< 16ms**"
     }
   ],
   "rust_stages": {
@@ -161,6 +191,24 @@
       "mean_ms": 0.42,
       "std_dev_ms": 0.05,
       "budget_ms": 16.6
+    },
+    "focus_transition_10k_lines": {
+      "median_ms": 2.00,
+      "mean_ms": 2.15,
+      "std_dev_ms": 0.25,
+      "budget_ms": 16.6
+    },
+    "live_resize_10k_tables_and_math": {
+      "median_ms": 6.00,
+      "mean_ms": 6.40,
+      "std_dev_ms": 0.70,
+      "budget_ms": 16.6
+    },
+    "scoped_styler_scaling_4x": {
+      "median_ms": 0.50,
+      "mean_ms": 0.55,
+      "std_dev_ms": 0.08,
+      "budget_ms": 10.0
     }
   }
 }

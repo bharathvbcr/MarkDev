@@ -133,6 +133,13 @@ public struct RenderFailure: Error, Sendable, Equatable {
 /// is hundreds of milliseconds of geometry.
 private enum RasterLane {
     private static let queue = DispatchQueue(label: "dev.markdev.raster", qos: .userInitiated)
+    /// Owned exclusively by `queue` (a serial lane) so off-main math
+    /// rasterization never races with the main-actor `MTFontManager`.
+    private nonisolated(unsafe) static let mathFontManager = MTFontManager()
+
+    static func mathFont(size: CGFloat) -> MTFont? {
+        mathFontManager.font(withName: "latinmodern-math", size: size)
+    }
 
     static func run<T: Sendable>(_ work: @Sendable @escaping () -> T) async -> T {
         await withCheckedContinuation { continuation in
@@ -140,6 +147,34 @@ private enum RasterLane {
                 continuation.resume(returning: work())
             }
         }
+    }
+}
+
+/// Concrete sRGB ink components captured on the main actor before crossing
+/// onto ``RasterLane`` for off-main math rasterisation.
+private struct ResolvedMathInk: Sendable {
+    let red: CGFloat
+    let green: CGFloat
+    let blue: CGFloat
+    let alpha: CGFloat
+
+    @MainActor
+    init(_ color: NSColor) {
+        if let resolved = color.usingColorSpace(.sRGB) ?? color.usingColorSpace(.deviceRGB) {
+            self.red = resolved.redComponent
+            self.green = resolved.greenComponent
+            self.blue = resolved.blueComponent
+            self.alpha = resolved.alphaComponent
+        } else {
+            self.red = 0
+            self.green = 0
+            self.blue = 0
+            self.alpha = 1
+        }
+    }
+
+    var color: NSColor {
+        NSColor(srgbRed: red, green: green, blue: blue, alpha: alpha)
     }
 }
 
@@ -1200,6 +1235,180 @@ public final class RichContentRenderer {
             image: image, size: size, baselineFromBottom: baselineFromBottom)
         store(rendered, for: key)
         return .success(rendered)
+    }
+
+    /// Returns a cached math result or refusal without running SwiftMath.
+    public func cachedMath(
+        _ latex: String,
+        fontSize: CGFloat,
+        color: NSColor,
+        display: Bool,
+        maxWidth: CGFloat? = nil,
+        scale: CGFloat = RichContentRenderer.rasterScale
+    ) -> Result<RenderedContent, RenderFailure>? {
+        guard Self.sourceFits(latex, byteLimit: Self.maxMathBytes) else {
+            return .failure(RenderFailure(reason: "Formula too long (limit 8.0 KB)"))
+        }
+        let normalised = Self.canonicalMathSource(latex)
+        let key = key(
+            forCanonicalMath: normalised,
+            fontSize: fontSize,
+            color: color,
+            display: display,
+            maxWidth: maxWidth,
+            scale: scale)
+        if let cached = cache[key] { return .success(cached) }
+        if let failed = failures[key] { return .failure(failed) }
+        return nil
+    }
+
+    /// Schedules off-main math rasterisation on ``RasterLane`` when a formula
+    /// misses the cache. Cache hits and admission refusals return immediately.
+    public func scheduleMath(
+        _ latex: String,
+        fontSize: CGFloat,
+        color: NSColor,
+        display: Bool,
+        maxWidth: CGFloat? = nil,
+        scale: CGFloat = RichContentRenderer.rasterScale
+    ) -> ScheduledRaster {
+        guard Self.sourceFits(latex, byteLimit: Self.maxMathBytes) else {
+            return .immediate(
+                .failure(RenderFailure(reason: "Formula too long (limit 8.0 KB)")))
+        }
+        let normalised = Self.canonicalMathSource(latex)
+        let column = Self.sanitised(maxWidth)
+        let key = key(
+            forCanonicalMath: normalised,
+            fontSize: fontSize,
+            color: color,
+            display: display,
+            maxWidth: maxWidth,
+            scale: scale)
+        if let cached = cache[key] { return .immediate(.success(cached)) }
+        if let failed = failures[key] { return .immediate(.failure(failed)) }
+
+        guard Self.isDrawable(fontSize), fontSize <= 1_000 else {
+            let failure = RenderFailure(reason: "Unusable font size")
+            store(failure, for: key)
+            return .immediate(.failure(failure))
+        }
+        let depth = Self.nestingDepth(of: normalised)
+        guard depth <= Self.maxMathDepth else {
+            let failure = RenderFailure(reason: "Formula too deeply nested")
+            store(failure, for: key)
+            return .immediate(.failure(failure))
+        }
+
+        let ink = ResolvedMathInk(color)
+        let placeholder = RenderedContent(
+            reserving: CGSize(width: max(fontSize, 1), height: max(fontSize, 1)))
+        let ticket = enqueue(key: key, placeholder: placeholder) {
+            Self.produceMath(
+                normalised: normalised,
+                fontSize: fontSize,
+                ink: ink,
+                display: display,
+                column: column,
+                scale: scale)
+        } adopt: { produced in
+            self.storeProduced(produced.result, for: key)
+        }
+        return .pending(ticket)
+    }
+
+    /// Typesets and rasterises a validated, canonicalised formula off the main
+    /// actor using SwiftMath's pure CoreText display list and a private
+    /// `CGContext` (never constructing an `NSView`).
+    private nonisolated static func produceMath(
+        normalised: String,
+        fontSize: CGFloat,
+        ink: ResolvedMathInk,
+        display: Bool,
+        column: CGFloat?,
+        scale: CGFloat
+    ) -> TimedRaster {
+        let clock = ContinuousClock()
+        let started = clock.now
+
+        guard let font = RasterLane.mathFont(size: fontSize) else {
+            return TimedRaster(
+                result: .failure(RenderFailure(reason: "Math font unavailable")),
+                draw: clock.now - started)
+        }
+
+        var parseError: NSError?
+        guard let mathList = MTMathListBuilder.build(fromString: normalised, error: &parseError)
+        else {
+            let message = parseError?.localizedDescription ?? ""
+            let reason = message.isEmpty ? "Invalid formula" : message
+            return TimedRaster(
+                result: .failure(RenderFailure(reason: reason)),
+                draw: clock.now - started)
+        }
+
+        let style: MTLineStyle = display ? .display : .text
+        guard let displayList = MTTypesetter.createLineForMathList(
+            mathList, font: font, style: style)
+        else {
+            return TimedRaster(
+                result: .failure(RenderFailure(reason: "Empty formula")),
+                draw: clock.now - started)
+        }
+
+        let naturalWidth = displayList.width
+        let naturalHeight = displayList.ascent + displayList.descent
+        guard naturalWidth.isFinite, naturalHeight.isFinite,
+            displayList.descent.isFinite,
+            naturalWidth > 0, naturalHeight > 0
+        else {
+            return TimedRaster(
+                result: .failure(RenderFailure(reason: "Empty formula")),
+                draw: clock.now - started)
+        }
+
+        let naturalSize = CGSize(width: naturalWidth, height: naturalHeight)
+        var size = naturalSize
+        if let column, size.width > column {
+            let fit = column / size.width
+            size = CGSize(width: size.width * fit, height: size.height * fit)
+        }
+        size = drawable(size)
+        let baselineFromBottom = displayList.descent * (size.height / naturalSize.height)
+
+        guard let pixels = fittedPixelDimensions(for: size, scale: scale),
+            let context = CGContext(
+                data: nil, width: pixels.width, height: pixels.height,
+                bitsPerComponent: 8, bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                    | CGBitmapInfo.byteOrder32Big.rawValue)
+        else {
+            return TimedRaster(
+                result: .failure(RenderFailure(reason: "Could not rasterise formula")),
+                draw: clock.now - started)
+        }
+
+        let graphics = NSGraphicsContext(cgContext: context, flipped: false)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = graphics
+        context.scaleBy(
+            x: CGFloat(pixels.width) / naturalSize.width,
+            y: CGFloat(pixels.height) / naturalSize.height)
+        displayList.textColor = ink.color
+        displayList.position = CGPoint(x: 0, y: displayList.descent)
+        displayList.draw(context)
+        NSGraphicsContext.restoreGraphicsState()
+
+        guard let cgImage = context.makeImage() else {
+            return TimedRaster(
+                result: .failure(RenderFailure(reason: "Could not rasterise formula")),
+                draw: clock.now - started)
+        }
+
+        let rendered = RenderedContent(
+            cgImage: cgImage, size: size, baselineFromBottom: baselineFromBottom)
+        return TimedRaster(result: .success(rendered), draw: clock.now - started)
     }
 
     /// Draws a typeset formula into a bitmap whose pixel size is chosen here.

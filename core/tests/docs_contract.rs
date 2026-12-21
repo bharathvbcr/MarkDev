@@ -90,6 +90,24 @@ const GATES: &[Gate] = &[
         enforced_in: "app/Tests/EditorPerformanceTests.swift",
         assertion: "caret.best, Self.frameBudget",
     },
+    Gate {
+        subsystem: "Focus Transition",
+        documented: Some("`< 50ms` (Debug)"),
+        enforced_in: "app/Tests/EditorPerformanceTests.swift",
+        assertion: "focus.best, 0.050",
+    },
+    Gate {
+        subsystem: "Block Toggle",
+        documented: Some("`< 50ms` (Debug)"),
+        enforced_in: "app/Tests/EditorPerformanceTests.swift",
+        assertion: "toggle.best, 0.050",
+    },
+    Gate {
+        subsystem: "Live Resize (Tables + Math)",
+        documented: Some("`< 50ms` (Debug)"),
+        enforced_in: "app/Tests/EditorPerformanceTests.swift",
+        assertion: "resize.best, 0.050",
+    },
 ];
 
 /// Pull one row out of the performance table by its subsystem name.

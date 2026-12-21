@@ -144,6 +144,28 @@ private func documentWithFormulas(_ count: Int) -> String {
     return out
 }
 
+private func tableAndMathDocument(lines: Int) -> String {
+    var out: [String] = []
+    out.reserveCapacity(lines)
+    var i = 0
+    while out.count < lines {
+        out.append("## Section \(i)")
+        out.append("")
+        out.append("Inline math $x_{\(i)}^2 + y_{\(i)}^2 = r_{\(i)}^2$ beside **bold** and `code`.")
+        out.append("")
+        out.append("| Metric | Formula | Value |")
+        out.append("|---|:---:|---:|")
+        out.append("| Row \(i) | $a_{\(i)} + b_{\(i)}$ | \(i) |")
+        out.append("| Status | ok | 100% |")
+        out.append("")
+        out.append("> [!NOTE]- Foldable callout \(i)")
+        out.append("> Body line inside callout \(i).")
+        out.append("")
+        i += 1
+    }
+    return out.prefix(lines).joined(separator: "\n")
+}
+
 @MainActor
 private func hostedEditor() -> (MarkdownTextView, NSWindow, ContentPrefetcher) {
     let prefetcher = ContentPrefetcher(renderer: RichContentRenderer())
@@ -430,6 +452,74 @@ private func runAllScenarios() -> BenchReport {
         results["caret_movement_10k_lines"] = summarize(
             name: "caret_movement_10k_lines",
             samplesSec: caretSamples
+        )
+    }
+
+    // 12. Focus transition on 10k lines (live preview)
+    do {
+        let (view, window, _) = hostedEditor()
+        defer { withExtendedLifetime(window) {} }
+        _ = view.setMarkdown(rich10k)
+        let length = (rich10k as NSString).length
+        view.setSelectedRange(NSRange(location: length / 2, length: 0))
+        let focusSamples = measureSamples(iterations: 9) {
+            _ = window.makeFirstResponder(view)
+            _ = window.makeFirstResponder(nil)
+        }
+        results["focus_transition_10k_lines"] = summarize(
+            name: "focus_transition_10k_lines",
+            samplesSec: focusSamples
+        )
+    }
+
+    // 13. Live resize tick on 10k-line table + inline math document
+    do {
+        let (view, window, _) = hostedEditor()
+        defer { withExtendedLifetime(window) {} }
+        _ = view.setMarkdown(tableAndMathDocument(lines: 10_000))
+        window.contentView?.layoutSubtreeIfNeeded()
+        view.textLayoutManager?.textViewportLayoutController.layoutViewport()
+
+        let widths: [CGFloat] = [560, 640, 520, 680, 600, 540, 660]
+        var step = 0
+        let resizeSamples = measureSamples(iterations: widths.count) {
+            let nextWidth = widths[step % widths.count]
+            step += 1
+            window.setContentSize(NSSize(width: nextWidth, height: 400))
+            window.contentView?.layoutSubtreeIfNeeded()
+            view.textLayoutManager?.textViewportLayoutController.layoutViewport()
+        }
+        view.viewDidEndLiveResize()
+        results["live_resize_10k_tables_and_math"] = summarize(
+            name: "live_resize_10k_tables_and_math",
+            samplesSec: resizeSamples
+        )
+    }
+
+    // 14. Scoped MarkdownStyler.apply scaling (2.5k vs 10k lines)
+    do {
+        func singleBlockSamples(lines: Int) -> [TimeInterval] {
+            let source = largeDocument(lines: lines)
+            let parsed = ParsedDocument.parse(source)
+            let storage = NSTextStorage(string: source)
+            let hidden = HiddenRanges(document: parsed, revealingBlock: 0)
+            let midBlock = parsed.blocks[parsed.blocks.count / 2].range
+            let rounds = 20
+            return measureSamples(iterations: 7) {
+                for _ in 0..<rounds {
+                    _ = MarkdownStyler.apply(
+                        document: parsed, hidden: hidden, to: storage, theme: .standard,
+                        scope: midBlock)
+                }
+            }.map { $0 / Double(rounds) }
+        }
+        let smallSamples = singleBlockSamples(lines: 2_500)
+        let largeSamples = singleBlockSamples(lines: 10_000)
+        let ratio = (largeSamples.min() ?? 0) / max(smallSamples.min() ?? 1e-9, 1e-9)
+        results["scoped_styler_scaling_4x"] = summarize(
+            name: "scoped_styler_scaling_4x",
+            samplesSec: largeSamples,
+            ratio: ratio
         )
     }
 

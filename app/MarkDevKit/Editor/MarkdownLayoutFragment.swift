@@ -255,6 +255,10 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
     /// fragment must ask again before painting it. Zero means never stamped —
     /// a state only a hand-built fragment can be in, and treated as stale.
     var stampedGeneration: Int = 0
+    /// Width generation this fragment's table, frontmatter, or HTML flow layout
+    /// was solved against. Stale off-screen fragments re-resolve lazily when
+    /// scrolled into view or before draw.
+    var stampedWidthGeneration: UInt64 = 0
     /// Why rendering failed, when it did.
     var renderFailure: RenderFailure?
 
@@ -649,15 +653,22 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
             let fragment = reference.fragment
             guard let store = fragment.paletteStore else { return }
             let generation = store.generation
-            guard fragment.stampedGeneration != generation else { return }
+            let paletteStale = fragment.stampedGeneration != generation
+            let widthStale = fragment.stampedWidthGeneration != view.widthGeneration
+            guard paletteStale || widthStale else { return }
 
             // Drawing runs on the main thread — AppKit's display and event
             // paths both — but the override is formally nonisolated. Keep all
             // mutable fragment access within the checked actor boundary.
             let heightBefore = fragment.contentHeight
-            view.resolveRenderedContent(for: fragment)
+            if paletteStale {
+                view.resolveRenderedContent(for: fragment)
+                fragment.stampedGeneration = generation
+            }
+            if widthStale {
+                view.refreshFragmentForCurrentWidth(fragment)
+            }
             if fragment.contentHeight != heightBefore { view.needsLayout = true }
-            fragment.stampedGeneration = generation
         }
     }
 

@@ -56,6 +56,19 @@ public struct ParsedDocument: Sendable, Equatable {
     /// blockquotes.
     private let codeBlocks: [BlockDescriptor]
 
+    /// Every `.list` and `.listItem` block in document order, precomputed once
+    /// per parse so styling does not re-filter `blocks` on every pass.
+    public let listBlocks: [BlockDescriptor]
+
+    /// Top-level blocks (those no other block contains), sorted by start offset
+    /// and disjoint. Precomputed once per parse so `applyBlockSpacing` slices
+    /// only blocks intersecting `scope` in O(log N + K) time.
+    public let topLevelBlocks: [BlockDescriptor]
+
+    /// Prefix maximum for the full block array so `blockIndices(overlapping:)`
+    /// can widen backwards over enclosing container blocks in O(log N + K).
+    private let blockPrefixMaxEnd: [Int]
+
     /// The parse's task markers (`- [x]`), sorted and disjoint.
     ///
     /// The fragment delegate asks "does an item start on this line" once per
@@ -116,6 +129,7 @@ public struct ParsedDocument: Sendable, Equatable {
         var tables: [BlockDescriptor] = []
         var heads: [BlockDescriptor] = []
         var codeBlocks: [BlockDescriptor] = []
+        var listBlocks: [BlockDescriptor] = []
         for block in blocks {
             switch block.kind {
             case .table:
@@ -124,6 +138,8 @@ public struct ParsedDocument: Sendable, Equatable {
                 heads.append(block)
             case .codeBlock, .mermaidBlock, .mathBlock, .frontmatter:
                 codeBlocks.append(block)
+            case .list, .listItem:
+                listBlocks.append(block)
             default:
                 break
             }
@@ -131,6 +147,9 @@ public struct ParsedDocument: Sendable, Equatable {
         self.tables = tables
         self.tableHeads = heads
         self.codeBlocks = codeBlocks
+        self.listBlocks = listBlocks
+        self.topLevelBlocks = Self.computeTopLevelBlocks(blocks)
+        self.blockPrefixMaxEnd = Self.prefixMaximumEnds(blocks)
         self.taskMarkerSpans = spans.filter { $0.kind == .taskMarker }
         self.inlineMathSpans = spans.filter { $0.kind == .inlineMath }
 
@@ -312,6 +331,53 @@ public struct ParsedDocument: Sendable, Equatable {
         Self.overlapWindow(spans, prefixMaximumEnds: spanPrefixMaxEnd, range: range)
     }
 
+    /// The blocks that can overlap `range`, as an index window into ``blocks``.
+    public func blockIndices(overlapping range: NSRange) -> Range<Int> {
+        Self.overlapWindow(blocks, prefixMaximumEnds: blockPrefixMaxEnd, range: range)
+    }
+
+    /// The top-level blocks overlapping `range`, as an index window into
+    /// ``topLevelBlocks``.
+    public func topLevelBlockIndices(overlapping range: NSRange) -> Range<Int> {
+        Self.disjointOverlapWindow(topLevelBlocks, range: range)
+    }
+
+    /// The inline math spans overlapping `range`, as an index window into
+    /// ``inlineMathSpans``.
+    public func inlineMathSpanIndices(overlapping range: NSRange) -> Range<Int> {
+        Self.disjointOverlapWindow(inlineMathSpans, range: range)
+    }
+
+    /// The non-prose leaf blocks (code, mermaid, math, frontmatter) overlapping
+    /// `range`.
+    func codeBlocksOverlapping(_ range: NSRange) -> ArraySlice<BlockDescriptor> {
+        codeBlocks[Self.disjointOverlapWindow(codeBlocks, range: range)]
+    }
+
+    /// The first block starting at `location` (optionally matching `kind`),
+    /// found by binary search in O(log N) time.
+    public func block(startingAt location: Int, kind: BlockKind? = nil) -> BlockDescriptor? {
+        guard !blocks.isEmpty, location >= 0 else { return nil }
+        var low = 0
+        var high = blocks.count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if blocks[mid].range.location < location {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        var index = low
+        while index < blocks.count, blocks[index].range.location == location {
+            if kind == nil || blocks[index].kind == kind {
+                return blocks[index]
+            }
+            index += 1
+        }
+        return nil
+    }
+
     /// The destination a link-like span points at.
     ///
     /// For a wikilink this is the raw target as written — `Note`,
@@ -385,6 +451,68 @@ public struct ParsedDocument: Sendable, Equatable {
             lower -= 1
         }
         return lower..<upper
+    }
+
+    /// Exact index window into a sorted, disjoint `RangedValue` array for
+    /// entries overlapping `range`, in O(log N) time.
+    private static func disjointOverlapWindow<T: RangedValue>(
+        _ entries: [T], range: NSRange
+    ) -> Range<Int> {
+        guard range.length > 0, !entries.isEmpty, let end = checkedEnd(of: range) else {
+            return 0..<0
+        }
+
+        // First entry whose end is strictly greater than `range.location`.
+        var low = 0
+        var high = entries.count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if (checkedEnd(of: entries[mid].range) ?? 0) <= range.location {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        let lower = low
+
+        // First entry whose start is at or past `end`.
+        low = lower
+        high = entries.count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if entries[mid].range.location < end {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        return lower..<low
+    }
+
+    /// The blocks no other block contains, in document order.
+    ///
+    /// At a shared start the parent is the longest block: a List and its first
+    /// ListItem open at the same offset, so taking the widest block keeps items
+    /// nested under their list.
+    private static func computeTopLevelBlocks(_ blocks: [BlockDescriptor]) -> [BlockDescriptor] {
+        var result: [BlockDescriptor] = []
+        var end = Int.min
+        var index = 0
+        while index < blocks.count {
+            let block = blocks[index]
+            index += 1
+            guard block.range.length > 0, block.range.location >= end else { continue }
+            var best = block
+            while index < blocks.count, blocks[index].range.location == best.range.location {
+                if blocks[index].range.length > best.range.length {
+                    best = blocks[index]
+                }
+                index += 1
+            }
+            result.append(best)
+            end = checkedEnd(of: best.range) ?? Int.max
+        }
+        return result
     }
 }
 
