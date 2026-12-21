@@ -169,6 +169,9 @@ final class TerminalContrastTests: XCTestCase {
             styleMask: [.titled],
             backing: .buffered,
             defer: false)
+        // `close()` otherwise releases a window this scope still owns, and the
+        // runner dies on the second release after the test has finished.
+        window.isReleasedWhenClosed = false
         window.contentView?.addSubview(terminalView)
         defer { window.close() }
 
