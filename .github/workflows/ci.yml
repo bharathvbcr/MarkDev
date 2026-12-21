@@ -70,10 +70,9 @@ jobs:
             --output "build/perf/corpus-${{ matrix.runner }}.json"
       - name: Compare against rolling 10-commit baseline window
         run: |
+          bash tools/perf/perf_data_branch.sh fetch build/perf-data
           perf_dir=""
-          if git fetch --depth=1 origin perf-data:refs/remotes/origin/perf-data 2>/dev/null; then
-            mkdir -p build/perf-data
-            git archive origin/perf-data | tar -x -C build/perf-data
+          if [ -d build/perf-data ]; then
             perf_dir="--perf-data-dir build/perf-data"
           fi
           status=0
@@ -85,7 +84,14 @@ jobs:
             --markdown-out "build/perf/rust-${{ matrix.runner }}-summary.md" \
             --json-out "build/perf/rust-${{ matrix.runner }}-compare.json" \
             --fail-on-regression || status=$?
-          cat "build/perf/rust-${{ matrix.runner }}-summary.md" >> "$GITHUB_STEP_SUMMARY"
+          if [ -f "build/perf/rust-${{ matrix.runner }}-summary.md" ]; then
+            cat "build/perf/rust-${{ matrix.runner }}-summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          # 4: nothing failed, but some metrics have no baseline to be judged by.
+          if [ "$status" -eq 4 ]; then
+            echo "::warning::performance is only partly verified: some metrics have no trustworthy baseline (see the job summary)"
+            exit 0
+          fi
           exit "$status"
       - name: Upload Rust benchmark and Criterion artifacts
         if: always()
@@ -140,10 +146,9 @@ jobs:
             --output build/perf/swift-xcode-27.json
       - name: Compare Release Swift benchmarks against rolling 10-commit window
         run: |
+          bash tools/perf/perf_data_branch.sh fetch build/perf-data
           perf_dir=""
-          if git fetch --depth=1 origin perf-data:refs/remotes/origin/perf-data 2>/dev/null; then
-            mkdir -p build/perf-data
-            git archive origin/perf-data | tar -x -C build/perf-data
+          if [ -d build/perf-data ]; then
             perf_dir="--perf-data-dir build/perf-data"
           fi
           status=0
@@ -155,7 +160,14 @@ jobs:
             --markdown-out build/perf/swift-xcode-27-summary.md \
             --json-out build/perf/swift-xcode-27-compare.json \
             --fail-on-regression || status=$?
-          cat build/perf/swift-xcode-27-summary.md >> "$GITHUB_STEP_SUMMARY"
+          if [ -f build/perf/swift-xcode-27-summary.md ]; then
+            cat build/perf/swift-xcode-27-summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          # 4: nothing failed, but some metrics have no baseline to be judged by.
+          if [ "$status" -eq 4 ]; then
+            echo "::warning::performance is only partly verified: some metrics have no trustworthy baseline (see the job summary)"
+            exit 0
+          fi
           exit "$status"
       - name: Upload Release Swift benchmark artifacts
         if: always()
@@ -182,7 +194,11 @@ jobs:
 
   publish-perf-data:
     name: Append Main Performance & Conformance Snapshots
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # Runs even when a benchmark job failed: comparisons need this history, so
+    # requiring them to pass first would keep the branch from ever starting.
+    # `append` records each run's verdict and a regressed run is never used as a
+    # baseline. A job that failed before benchmarking uploads no snapshot.
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     needs: [rust-checks, macos-app]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -201,36 +217,12 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
-          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')"
-          worktree_dir="$(mktemp -d)"
-          trap 'rm -rf "$worktree_dir"' EXIT
-
-          if git -c "http.extraheader=$auth_header" fetch --depth=1 origin perf-data:refs/remotes/origin/perf-data 2>/dev/null; then
-            git worktree add --detach "$worktree_dir" origin/perf-data
-          else
-            git worktree add --orphan -b perf-data "$worktree_dir"
-          fi
-
-          for snap in \
+          bash tools/perf/perf_data_branch.sh publish "perf: append snapshots for ${{ github.sha }}" \
             build/downloaded-perf/perf-rust-macos-26/rust-macos-26.json \
             build/downloaded-perf/perf-rust-macos-26-intel/rust-macos-26-intel.json \
             build/downloaded-perf/perf-rust-macos-26/corpus-macos-26.json \
             build/downloaded-perf/perf-rust-macos-26-intel/corpus-macos-26-intel.json \
-            build/downloaded-perf/perf-swift-xcode-27/swift-xcode-27.json; do
-            if [ -f "$snap" ]; then
-              python3 tools/perf/trend_store.py append --perf-data-dir "$worktree_dir" --snapshot "$snap"
-            fi
-          done
-
-          cd "$worktree_dir"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add snapshots index.json dashboard/index.html
-          if ! git diff --cached --quiet; then
-            git commit -m "perf: append snapshots for ${{ github.sha }}"
-            git -c "http.extraheader=$auth_header" push origin HEAD:refs/heads/perf-data
-          fi
+            build/downloaded-perf/perf-swift-xcode-27/swift-xcode-27.json
 
   # Verify runtime compatibility on macOS 15 (Sequoia). Hosted macos-15 runners
   # do not carry Xcode 27, so this job consumes the test products built by

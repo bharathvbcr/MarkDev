@@ -113,3 +113,62 @@ Before modifying incremental parsing behavior, run the 1,500-case property test 
 ```bash
 cd core && cargo test --locked --test incremental
 ```
+
+---
+
+## 5. CI Performance Trend Check
+
+CI benchmarks the Rust stages on `macos-26` and `macos-26-intel` and the Release
+Swift editor on `xcode-27`, then compares each metric with earlier runs from the
+**same runner**. `tools/perf/trend_store.py` is the only comparison; the Rust,
+Swift and corpus suites all go through it. The gates in section 1 and 2 are
+separate assertions inside the test suites.
+
+A metric's baseline is its last ten usable runs: the measured runs pinned in
+`contracts/perf/baseline.json`, followed by the history on the `perf-data` branch.
+
+| Status | Meaning | CI job |
+|---|---|---|
+| `OK` | Compared, and not 10% slower than the baseline | passes |
+| `SLOWER, UNCONFIRMED` | At least 10% slower, but within what a busy runner produces | passes, reported |
+| `NO BASELINE` | Nothing trustworthy to compare with, so nothing was checked | passes with a warning |
+| `REGRESSION` | Slower by more than runner noise explains | fails |
+| `NOT MEASURED`, `MISSING` | The benchmark recorded no duration, or left the metric out | fails |
+
+A run is a regression when its **median** sample is at least 10% above the
+median baseline run, beyond the spread between baseline runs, and its fastest
+sample moved too. A busy machine delays some samples; slower code delays all of
+them. The run's own scatter never counts in its favour, and a median three times
+the baseline fails regardless. The fastest-sample check is skipped for a metric
+that records none, such as the corpus totals.
+
+Hosted runners are shared, which limits what one run can show. Across thirteen
+`macos-26` runs whose highlighter code was identical, the slowest was 1.9 times
+the median. Judging each of those runs by the others, on its mean alone, wrongly
+fails one and marks two unconfirmed. CI also checks the fastest sample, which
+those logs did not record, so whether that clears the failure is not yet known.
+Re-run a failure there before trusting it. The four `macos-26-intel` runs all
+pass the same exercise.
+
+The **Target** column repeats `budget_ms` and is not enforced.
+
+### How the baseline changes
+
+Every push to `main` records its results, even when the comparison failed,
+because the check cannot start without history. A regressed run is recorded and
+never used as a baseline. An unconfirmed one widens the spread but does not move
+the level.
+
+To accept a deliberate slowdown, edit that run's snapshot on the `perf-data`
+branch: in `snapshots/<runner>/<file>.json`, change the metric under
+`verdict.metrics` from `regression` to `accepted`. Its baseline restarts there.
+
+To compare a local Swift run with the pinned baseline:
+
+```bash
+just bench-app-release build/perf/swift-bench.json
+python3 tools/perf/trend_store.py collect-swift --input build/perf/swift-bench.json \
+  --runner xcode-27 --commit local --output build/perf/swift.json
+python3 tools/perf/trend_store.py compare --candidate build/perf/swift.json \
+  --baseline contracts/perf/baseline.json --fail-on-regression
+```
