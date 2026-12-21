@@ -49,17 +49,9 @@ final class EditorPreferencesTests: XCTestCase {
     }
 
     func testAppearanceValuesMapToTheExpectedApplicationAppearance() {
-        XCTAssertNil(EditorPreferences.Appearance.system.nsAppearanceName(highContrast: false))
-        XCTAssertEqual(EditorPreferences.Appearance.light.nsAppearanceName(highContrast: false), .aqua)
-        XCTAssertEqual(EditorPreferences.Appearance.dark.nsAppearanceName(highContrast: false), .darkAqua)
-
-        XCTAssertNil(EditorPreferences.Appearance.system.nsAppearanceName(highContrast: true))
-        XCTAssertEqual(
-            EditorPreferences.Appearance.light.nsAppearanceName(highContrast: true),
-            .accessibilityHighContrastAqua)
-        XCTAssertEqual(
-            EditorPreferences.Appearance.dark.nsAppearanceName(highContrast: true),
-            .accessibilityHighContrastDarkAqua)
+        XCTAssertNil(EditorPreferences.Appearance.system.nsAppearanceName)
+        XCTAssertEqual(EditorPreferences.Appearance.light.nsAppearanceName, .aqua)
+        XCTAssertEqual(EditorPreferences.Appearance.dark.nsAppearanceName, .darkAqua)
     }
 
     func testAppearanceAppliesToTheApplicationAndSystemClearsTheOverride() {
@@ -67,40 +59,39 @@ final class EditorPreferencesTests: XCTestCase {
         let original = application.appearance
         defer { application.appearance = original }
 
-        EditorPreferences.Appearance.dark.apply(to: application, highContrast: false)
+        EditorPreferences.Appearance.dark.apply(to: application)
         XCTAssertEqual(application.appearance?.name, .darkAqua)
 
-        EditorPreferences.Appearance.system.apply(to: application, highContrast: false)
+        EditorPreferences.Appearance.system.apply(to: application)
         XCTAssertNil(application.appearance)
 
-        EditorPreferences.Appearance.dark.apply(to: application, highContrast: true)
-        XCTAssertEqual(application.appearance?.name, .accessibilityHighContrastDarkAqua)
+        EditorPreferences.Appearance.light.apply(to: application)
+        XCTAssertEqual(application.appearance?.name, .aqua)
 
-        EditorPreferences.Appearance.light.apply(to: application, highContrast: true)
-        XCTAssertEqual(application.appearance?.name, .accessibilityHighContrastAqua)
-
-        EditorPreferences.Appearance.system.apply(to: application, highContrast: true)
+        EditorPreferences.Appearance.system.apply(to: application)
         XCTAssertNil(application.appearance)
     }
 
+    /// Choosing Light or Dark by hand must not cost the reader Increase
+    /// Contrast, nor Increase Contrast cost them their choice.
     func testAppearancePreservesHighContrastVariantsWhenIncreaseContrastIsActive() {
-        XCTAssertNil(EditorPreferences.Appearance.system.nsAppearanceName(highContrast: true))
-        XCTAssertEqual(
-            EditorPreferences.Appearance.light.nsAppearanceName(highContrast: true),
-            .accessibilityHighContrastAqua)
-        XCTAssertEqual(
-            EditorPreferences.Appearance.dark.nsAppearanceName(highContrast: true),
-            .accessibilityHighContrastDarkAqua)
-
         let application = NSApplication.shared
         let original = application.appearance
         defer { application.appearance = original }
 
-        EditorPreferences.Appearance.light.apply(to: application, highContrast: true)
-        XCTAssertEqual(application.appearance?.name, .accessibilityHighContrastAqua)
-
-        EditorPreferences.Appearance.dark.apply(to: application, highContrast: true)
-        XCTAssertEqual(application.appearance?.name, .accessibilityHighContrastDarkAqua)
+        for (choice, expected) in [
+            (EditorPreferences.Appearance.light, SemanticPalette.Appearance.highContrastLight),
+            (.dark, .highContrastDark),
+        ] {
+            expected.withContrast {
+                choice.apply(to: application)
+                XCTAssertNotNil(
+                    application.appearance, "\(choice) fell back to following the system")
+                XCTAssertEqual(
+                    SemanticPalette.Appearance(nsAppearance: application.effectiveAppearance),
+                    expected)
+            }
+        }
     }
 
     func testResolveSharedDefaultsFallsBackToStandardWhenSuiteUnavailable() {

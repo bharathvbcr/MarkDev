@@ -313,9 +313,6 @@ final class MarkDevApplicationDelegate: NSObject, NSApplicationDelegate {
     /// The inbox cannot see this for itself: readiness is answered by AppKit,
     /// and nothing in SwiftUI reports "a window is now on screen".
     private var keyWindowObserver: (any NSObjectProtocol)?
-    /// Re-applies manual Light/Dark overrides when macOS Increase Contrast
-    /// toggles so the application switches to or from the high-contrast variant.
-    private var accessibilityDisplayObserver: (any NSObjectProtocol)?
     /// Coalesces repeated Quit requests and guarantees that every deferred
     /// AppKit termination decision receives one eventual reply.
     private var terminationReviewTask: Task<Void, Never>?
@@ -326,13 +323,6 @@ final class MarkDevApplicationDelegate: NSObject, NSApplicationDelegate {
             forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main
         ) { _ in
             MainActor.assumeIsolated { DocumentInbox.shared.refresh() }
-        }
-        accessibilityDisplayObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
-            object: nil,
-            queue: .main
-        ) { _ in
-            MainActor.assumeIsolated { EditorPreferences.storedAppearance().apply() }
         }
     }
 

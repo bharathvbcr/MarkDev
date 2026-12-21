@@ -132,32 +132,29 @@ public enum EditorPreferences {
 
         public var id: String { rawValue }
 
-        /// Resolves the AppKit appearance name while preserving macOS Increase
-        /// Contrast when `highContrast` is enabled.
-        public func nsAppearanceName(highContrast: Bool) -> NSAppearance.Name? {
+        /// The AppKit appearance this choice forces, or `nil` to follow the
+        /// system.
+        ///
+        /// Never one of the high-contrast names. AppKit gives those back from
+        /// `bestMatch(from:)` for these two while Increase Contrast is on; they
+        /// are not for assigning, and its header documents
+        /// `NSAppearance(named:)` as returning `nil` for them, which would turn
+        /// an explicit Light or Dark into System.
+        public var nsAppearanceName: NSAppearance.Name? {
             switch self {
             case .system: nil
-            case .light: highContrast ? .accessibilityHighContrastAqua : .aqua
-            case .dark: highContrast ? .accessibilityHighContrastDarkAqua : .darkAqua
+            case .light: .aqua
+            case .dark: .darkAqua
             }
         }
 
-        // Reading the system contrast setting goes through NSWorkspace, which
-        // the Quick Look extension must not reference; it compiles this file
-        // only for the shared preference keys and typography values.
+        // The Quick Look extension must not reference the shared application;
+        // it compiles this file only for the shared preference keys and
+        // typography values.
         #if !MARKDEV_QUICKLOOK
-        public var nsAppearanceName: NSAppearance.Name? {
-            nsAppearanceName(
-                highContrast: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast)
-        }
-
         @MainActor
-        public func apply(
-            to application: NSApplication = .shared,
-            highContrast: Bool = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
-        ) {
-            application.appearance = nsAppearanceName(highContrast: highContrast)
-                .flatMap(NSAppearance.init(named:))
+        public func apply(to application: NSApplication = .shared) {
+            application.appearance = nsAppearanceName.flatMap(NSAppearance.init(named:))
         }
         #endif
     }

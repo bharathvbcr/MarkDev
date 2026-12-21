@@ -93,43 +93,38 @@ final class TerminalContrastTests: XCTestCase {
     // MARK: - Palette contrast floors
 
     func testLightAndDarkPalettesMeetWCAGAA() throws {
-        let cases: [(NSAppearance.Name, TerminalTheme.AppearanceVariant)] = [
-            (.aqua, .light),
-            (.darkAqua, .dark),
-        ]
-
-        for (name, expectedVariant) in cases {
-            let appearance = try XCTUnwrap(NSAppearance(named: name))
-            let theme = TerminalTheme.resolved(for: appearance)
-            XCTAssertEqual(theme.variant, expectedVariant)
-            assertPaletteMeetsFloor(theme: theme, minimumContrast: 4.5, label: name.rawValue)
+        for (mode, expectedVariant) in [
+            (SemanticPalette.Appearance.light, TerminalTheme.AppearanceVariant.light),
+            (.dark, .dark),
+        ] {
+            try mode.withContrast {
+                let appearance = try XCTUnwrap(NSAppearance(named: mode.baseName))
+                let theme = TerminalTheme.resolved(for: appearance)
+                XCTAssertEqual(theme.variant, expectedVariant)
+                assertPaletteMeetsFloor(theme: theme, minimumContrast: 4.5, label: "\(mode)")
+            }
         }
     }
 
     func testHighContrastPalettesMeetWCAGAAA() throws {
-        let cases: [(NSAppearance.Name, TerminalTheme.AppearanceVariant)] = [
-            (.accessibilityHighContrastAqua, .highContrastLight),
-            (.accessibilityHighContrastDarkAqua, .highContrastDark),
-        ]
-
-        for (name, expectedVariant) in cases {
-            let appearance = try XCTUnwrap(NSAppearance(named: name))
-            let theme = TerminalTheme.resolved(for: appearance)
-            XCTAssertEqual(theme.variant, expectedVariant)
-            assertPaletteMeetsFloor(theme: theme, minimumContrast: 7.0, label: name.rawValue)
+        for (mode, expectedVariant) in [
+            (SemanticPalette.Appearance.highContrastLight,
+                TerminalTheme.AppearanceVariant.highContrastLight),
+            (.highContrastDark, .highContrastDark),
+        ] {
+            try mode.withContrast {
+                let appearance = try XCTUnwrap(NSAppearance(named: mode.baseName))
+                let theme = TerminalTheme.resolved(for: appearance)
+                XCTAssertEqual(theme.variant, expectedVariant)
+                assertPaletteMeetsFloor(theme: theme, minimumContrast: 7.0, label: "\(mode)")
+            }
         }
     }
 
     func testDynamicTerminalBackgroundAndForegroundResolveAcrossAllFourAppearances() throws {
-        let cases: [(NSAppearance.Name, Double)] = [
-            (.aqua, 4.5),
-            (.darkAqua, 4.5),
-            (.accessibilityHighContrastAqua, 7.0),
-            (.accessibilityHighContrastDarkAqua, 7.0),
-        ]
-
-        for (name, floor) in cases {
-            let appearance = try XCTUnwrap(NSAppearance(named: name))
+        try SemanticPalette.Appearance.forEach { mode in
+            let floor = mode.isHighContrast ? 7.0 : 4.5
+            let appearance = try XCTUnwrap(NSAppearance(named: mode.baseName))
             var resolvedBG = RGBA(NSColor.black)
             var resolvedFG = RGBA(NSColor.white)
             appearance.performAsCurrentDrawingAppearance {
@@ -138,11 +133,11 @@ final class TerminalContrastTests: XCTestCase {
             }
             XCTAssertEqual(
                 resolvedBG.a, 1.0, accuracy: 0.001,
-                "\(name.rawValue): dynamic background must be opaque")
+                "\(mode): dynamic background must be opaque")
             let ratio = contrastRatio(resolvedFG, resolvedBG)
             XCTAssertGreaterThanOrEqual(
                 ratio, floor,
-                "\(name.rawValue): dynamic fg/bg contrast \(String(format: "%.2f", ratio)):1 < \(floor):1")
+                "\(mode): dynamic fg/bg contrast \(String(format: "%.2f", ratio)):1 < \(floor):1")
         }
     }
 
@@ -175,18 +170,20 @@ final class TerminalContrastTests: XCTestCase {
         window.contentView?.addSubview(terminalView)
         defer { window.close() }
 
-        let sequence: [(NSAppearance.Name, TerminalTheme.AppearanceVariant, Double)] = [
-            (.aqua, .light, 4.5),
-            (.darkAqua, .dark, 4.5),
-            (.accessibilityHighContrastAqua, .highContrastLight, 7.0),
-            (.accessibilityHighContrastDarkAqua, .highContrastDark, 7.0),
-            (.aqua, .light, 4.5),
+        let sequence: [(SemanticPalette.Appearance, TerminalTheme.AppearanceVariant, Double)] = [
+            (.light, .light, 4.5),
+            (.dark, .dark, 4.5),
+            (.highContrastLight, .highContrastLight, 7.0),
+            (.highContrastDark, .highContrastDark, 7.0),
+            (.light, .light, 4.5),
         ]
 
-        for (name, expectedVariant, floor) in sequence {
-            let appearance = try XCTUnwrap(NSAppearance(named: name))
-            terminalView.appearance = appearance
-            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        for (mode, expectedVariant, floor) in sequence {
+            let appearance = try XCTUnwrap(NSAppearance(named: mode.baseName))
+            mode.withContrast {
+                terminalView.appearance = appearance
+                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            }
 
             XCTAssertEqual(
                 terminalView.appliedAppearanceVariant, expectedVariant,
@@ -200,7 +197,7 @@ final class TerminalContrastTests: XCTestCase {
             for (index, ansi) in terminalView.appliedAnsiColors.enumerated() {
                 XCTAssertGreaterThanOrEqual(
                     contrastRatio(RGBA(ansi), bg), floor,
-                    "\(name.rawValue): installed ANSI[\(index)] below \(floor):1")
+                    "\(mode): installed ANSI[\(index)] below \(floor):1")
             }
 
             XCTAssertEqual(host.processIdentifier, initialPID, "appearance flip must not restart PTY")
@@ -215,12 +212,15 @@ final class TerminalContrastTests: XCTestCase {
         defer { application.appearance = originalAppAppearance }
         terminalView.appearance = nil
 
-        for (name, expectedVariant) in [
-            (NSAppearance.Name.darkAqua, TerminalTheme.AppearanceVariant.dark),
-            (NSAppearance.Name.aqua, TerminalTheme.AppearanceVariant.light),
+        for (mode, expectedVariant) in [
+            (SemanticPalette.Appearance.dark, TerminalTheme.AppearanceVariant.dark),
+            (.light, .light),
         ] {
-            application.appearance = try XCTUnwrap(NSAppearance(named: name))
-            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            let appearance = try XCTUnwrap(NSAppearance(named: mode.baseName))
+            mode.withContrast {
+                application.appearance = appearance
+                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            }
             XCTAssertEqual(terminalView.appliedAppearanceVariant, expectedVariant)
             XCTAssertEqual(host.processIdentifier, initialPID)
             XCTAssertEqual(host.generation, initialGeneration)
