@@ -131,6 +131,8 @@ public final class MarkdownTextView: ScrollingTextView {
     private var cachedAccessibilityIndex: DocumentAccessibilityIndex = .empty
     private var accessibilityIndexDirty = true
     private var cachedAccessibilityElements: [DocumentAccessibilityElement]?
+    /// The failed blocks ``cachedAccessibilityIndex`` offers Show source for.
+    private var indexedFailedBlocks: Set<Int> = []
 
     private var isQuickLookSurface: Bool {
         #if MARKDEV_QUICKLOOK
@@ -145,6 +147,7 @@ public final class MarkdownTextView: ScrollingTextView {
     /// latency in large Markdown files does not regress.
     public var accessibilityIndex: DocumentAccessibilityIndex {
         if accessibilityIndexDirty {
+            indexedFailedBlocks = failedBlockStarts()
             cachedAccessibilityIndex = DocumentAccessibilityIndex(
                 document: parsed,
                 rendered: renderedBlocks,
@@ -153,6 +156,7 @@ public final class MarkdownTextView: ScrollingTextView {
                 hidden: hiddenRanges,
                 toggledCallouts: toggledCallouts,
                 toggledFailedBlocks: toggledFailedBlocks,
+                failedBlocks: indexedFailedBlocks,
                 isQuickLook: isQuickLookSurface)
             accessibilityIndexDirty = false
             cachedAccessibilityElements = nil
@@ -165,6 +169,45 @@ public final class MarkdownTextView: ScrollingTextView {
         accessibilityIndexDirty = true
         cachedAccessibilityElements = nil
     }
+
+    /// Where the blocks now drawing a failure banner with a Show source chip
+    /// start. Read from the chips on screen, so VoiceOver is offered exactly
+    /// what is drawn; a render that has not run yet has not failed.
+    private func failedBlockStarts() -> Set<Int> {
+        #if MARKDEV_QUICKLOOK
+        return []
+        #else
+        guard let manager = textLayoutManager else { return [] }
+        var starts: Set<Int> = []
+        for candidate in controlFragments.allObjects where candidate.offersSourceToggle {
+            // The fragment now in the candidate's place: a restyle replaces
+            // fragments, and the table still holds the retired ones.
+            guard let location = candidate.textElement?.elementRange?.location,
+                let current = manager.textLayoutFragment(for: location)
+                    as? MarkdownLayoutFragment,
+                current.offersSourceToggle, !current.sourceToggleShowingSource,
+                let range = characterRange(of: current),
+                let entry = renderedBlocks.entry(overlapping: range)
+            else { continue }
+            starts.insert(entry.range.location)
+        }
+        return starts
+        #endif
+    }
+
+    #if !MARKDEV_QUICKLOOK
+    /// Rebuilds the accessibility index when a render lands and changes which
+    /// chip a block offers. Layout and the raster lane both finish after the
+    /// restyle that last invalidated it.
+    private func noteSourceOffer(_ offered: Bool, at range: NSRange) {
+        guard !accessibilityIndexDirty,
+            let entry = renderedBlocks.entry(overlapping: range),
+            indexedFailedBlocks.contains(entry.range.location) != offered
+        else { return }
+        invalidateAccessibilityIndex()
+        scheduleAccessibilityLayoutNotification()
+    }
+    #endif
 
     /// The parse's tables, in document order.
     ///
@@ -3163,6 +3206,9 @@ extension MarkdownTextView {
             {
                 fragment.offersSourceToggle = true
                 fragment.sourceToggleShowingSource = false
+            }
+            if !fragment.renderPending {
+                noteSourceOffer(fragment.offersSourceToggle, at: range)
             }
         default:
             break
