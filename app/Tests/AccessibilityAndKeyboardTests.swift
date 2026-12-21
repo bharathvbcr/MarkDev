@@ -101,7 +101,7 @@ final class AccessibilityAndKeyboardTests: XCTestCase {
         let checkboxes = accessibilityProxies(in: view).filter {
             $0.accessibilityRole() == .checkBox
         }
-        XCTAssertEqual(checkboxes.count, 2)
+        try requireCount(checkboxes, 2)
 
         let first = checkboxes[0]
         let second = checkboxes[1]
@@ -230,13 +230,13 @@ final class AccessibilityAndKeyboardTests: XCTestCase {
             accessibilityProxies(in: view).first { $0.accessibilityRole() == .table },
             "HTML table should expose a .table accessibility element")
         let rows = (table.accessibilityRows() ?? []).compactMap { $0 as? NSAccessibilityElement }
-        XCTAssertEqual(rows.count, 2)
+        try requireCount(rows, 2)
         XCTAssertTrue(rows.allSatisfy { $0.accessibilityRole() == .row })
 
         let firstRowCells = (rows[0].accessibilityChildren() ?? []).compactMap {
             $0 as? NSAccessibilityElement
         }
-        XCTAssertEqual(firstRowCells.count, 2)
+        try requireCount(firstRowCells, 2)
         XCTAssertTrue(firstRowCells.allSatisfy { $0.accessibilityRole() == .cell })
         XCTAssertEqual(firstRowCells[0].accessibilityLabel(), "Alpha")
         XCTAssertEqual(firstRowCells[1].accessibilityLabel(), "Beta")
