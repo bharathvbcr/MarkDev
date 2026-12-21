@@ -82,16 +82,24 @@ def render_markdown_support_table(mermaid_ledger: dict) -> str:
     return "\n".join(lines)
 
 
+def render_website_mermaid_html_export(mermaid_ledger: dict) -> str:
+    html_labels = [
+        d["label"]
+        for d in mermaid_ledger["diagrams"]
+        if d["html_export"] == "supported"
+    ]
+    return _oxford_join(html_labels)
+
+
 def render_website_mermaid_feature(mermaid_ledger: dict) -> str:
     diagrams = mermaid_ledger["diagrams"]
-    html_labels = [d["label"] for d in diagrams if d["html_export"] == "supported"]
     native_only_labels = [
         d["label"]
         for d in diagrams
         if d["native_editor"] == "supported" and d["html_export"] != "supported"
     ]
     base = (
-        f"Math, Mermaid diagrams ({_oxford_join(html_labels)}), tables, and local images "
+        f"Math, Mermaid diagrams ({render_website_mermaid_html_export(mermaid_ledger)}), tables, and local images "
         "render natively and export as zero-JavaScript inline SVG"
     )
     if native_only_labels:
@@ -167,15 +175,6 @@ def render_readme_shortcuts_table(commands_contract: dict) -> str:
     return "\n".join(lines)
 
 
-def render_website_mermaid_html_export(mermaid_ledger: dict) -> str:
-    html_labels = [
-        d["label"]
-        for d in mermaid_ledger["diagrams"]
-        if d["html_export"] == "supported"
-    ]
-    return _oxford_join(html_labels)
-
-
 def replace_managed_block(content: str, block_name: str, rendered: str) -> str:
     start_marker = f"<!-- BEGIN GENERATED: {block_name} -->"
     end_marker = f"<!-- END GENERATED: {block_name} -->"
@@ -224,15 +223,6 @@ def sync_all(check: bool = False) -> int:
             [
                 ("readme-performance-table", render_readme_performance_table(baseline)),
                 ("readme-shortcuts-table", render_readme_shortcuts_table(commands_contract)),
-            ],
-        ),
-        (
-            REPO_ROOT / "website/index.html",
-            [
-                (
-                    "website-mermaid-html-export",
-                    render_website_mermaid_html_export(mermaid_ledger),
-                )
             ],
         ),
         (

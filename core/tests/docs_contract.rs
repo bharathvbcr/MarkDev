@@ -569,7 +569,7 @@ struct WorkspaceCommandEntryContract {
 }
 
 #[test]
-fn workspace_commands_and_website_mermaid_managed_blocks_match_contracts() {
+fn workspace_command_managed_blocks_match_contract() {
     let contract: WorkspaceCommandsContract =
         serde_json::from_str(&read("contracts/conformance/workspace_commands.json"))
             .expect("parse contracts/conformance/workspace_commands.json");
@@ -617,21 +617,6 @@ fn workspace_commands_and_website_mermaid_managed_blocks_match_contracts() {
         extract_managed_block(&read("README.md"), "readme-shortcuts-table"),
         expected_readme.join("\n"),
         "README.md shortcuts table drifted from contracts/conformance/workspace_commands.json — run `just sync-docs`"
-    );
-
-    let ledger: MermaidContract =
-        serde_json::from_str(&read("contracts/conformance/mermaid_capabilities.json"))
-            .expect("parse contracts/conformance/mermaid_capabilities.json");
-    let html_kinds: Vec<String> = ledger
-        .diagrams
-        .iter()
-        .filter(|d| d.html_export == "supported")
-        .map(|d| d.label.clone())
-        .collect();
-    assert_eq!(
-        extract_managed_block(&read("website/index.html"), "website-mermaid-html-export"),
-        oxford_join(&html_kinds),
-        "website/index.html Mermaid HTML export list drifted from contracts/conformance/mermaid_capabilities.json — run `just sync-docs`"
     );
 }
 
