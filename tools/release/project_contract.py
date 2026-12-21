@@ -383,8 +383,8 @@ class ProjectVersionTests(unittest.TestCase):
             with self.subTest(option=option):
                 self.assertIn(option, source)
         for exact_size in (
-            "2146038",
-            "2330963",
+            "2174952",
+            "2357655",
             "4319508",
             "13944744",
             "15285963",
