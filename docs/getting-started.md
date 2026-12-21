@@ -23,7 +23,7 @@ Before building MarkDev, ensure your development machine has the following tools
    Run the final command from MarkDev's repository root. The checked-in
    `rust-toolchain.toml` selects the repository toolchain without mutating your
    global Rust default.
-4. **Build Tools**: CI and release validation require `just` 1.58.0 and
+4. **Build Tools**: CI and release validation require `just` 1.59.0 and
    XcodeGen >= 2.45.4 (CI installs pinned 2.45.4). Release publication additionally requires `gh 2.95.0`.
 
 Bootstrap the exact checksum-pinned build tools locally into `build/pinned-tools/bin` using the canonical installer:

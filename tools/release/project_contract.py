@@ -334,9 +334,9 @@ class ProjectVersionTests(unittest.TestCase):
         self.assertTrue(installer.is_file(), "CI needs a canonical pinned-tool installer")
         installer_source = installer.read_text() if installer.is_file() else ""
         for required in (
-            "just 1.58.0",
-            "50ae3e996c974a0bf32ea7d10f495070df33f1b43e0616b2769e3d4821ed8f48",
-            "9a09cfef66aaa79da58203970103a0684307716caaabd3e9844cacc4dc0f4023",
+            "just 1.59.0",
+            "6574cea774ed4cae12e24b6aa11857de33e80dab4667cf628fd5840df96a2a9d",
+            "036ead9df9bc31dbae9934ae3b4236ed124d0bafcffd33439460ae084d5c9cb7",
             "Version: 2.45.4",
             "090ec29491aad50aec10631bf6e62253fed733c50f3aab0f5ffc86bc170bdbef",
         ):

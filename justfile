@@ -361,7 +361,7 @@ verify-core-toolchain:
     set -euo pipefail
     expected_rust='rustc 1.100.0 (0ef1bc386 2026-11-09)'
     expected_cargo='cargo 1.100.0 (3acc79c0c 2026-11-05)'
-    expected_just='just 1.58.0'
+    expected_just='just 1.59.0'
     actual_rust=$(rustc --version)
     actual_cargo=$(cargo --version)
     actual_just=$(just --version)
