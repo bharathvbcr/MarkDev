@@ -681,7 +681,10 @@ final class TableLayoutResolver {
         guard end > start else { return Self.emptyCellSource }
 
         let absolute = NSRange(location: start, length: end - start)
-        let localSpans = document.spans.compactMap { span -> StyleSpan? in
+        // Only what can overlap the cell. Filtering every span and marker in the
+        // document per cell made one table cost as much as the whole file.
+        let spanWindow = document.spanIndices(overlapping: absolute)
+        let localSpans = document.spans[spanWindow].compactMap { span -> StyleSpan? in
             let clipped = NSIntersectionRange(span.range, absolute)
             guard clipped.length > 0 else { return nil }
             return StyleSpan(
@@ -689,7 +692,8 @@ final class TableLayoutResolver {
                     location: clipped.location - absolute.location, length: clipped.length),
                 kind: span.kind, depth: span.depth, data: span.data)
         }
-        let localMarkers = document.markers.compactMap { marker -> SyntaxMarker? in
+        let markerWindow = document.markerIndices(overlapping: absolute)
+        let localMarkers = document.markers[markerWindow].compactMap { marker -> SyntaxMarker? in
             let clipped = NSIntersectionRange(marker.range, absolute)
             guard clipped.length > 0 else { return nil }
             return SyntaxMarker(
