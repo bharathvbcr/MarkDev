@@ -749,7 +749,7 @@ def format_comparison_markdown(report: dict[str, Any]) -> str:
         "| Target (not enforced) | Status |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
     ]
-    notes = []
+    notes: dict[str, list[str]] = {}  # metrics by reason, so a shared one prints once
     for row in report["comparisons"]:
         baseline = _format_ms(row["baseline_ms"])
         if row["baseline_runs"]:
@@ -765,9 +765,10 @@ def format_comparison_markdown(report: dict[str, Any]) -> str:
             f"| {ROW_BADGES[row['status']]} |"
         )
         if row["reason"]:
-            notes.append(f"- `{row['metric']}`: {row['reason']}")
+            notes.setdefault(row["reason"], []).append(f"`{row['metric']}`")
     if notes:
-        lines.extend(["", *notes])
+        lines.append("")
+        lines.extend(f"- {', '.join(metrics)}: {reason}" for reason, metrics in notes.items())
 
     conformance = report.get("conformance")
     if conformance:
