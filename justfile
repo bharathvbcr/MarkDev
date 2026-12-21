@@ -144,9 +144,11 @@ generate: icons
 build: build-core-debug generate
     xcodebuild -project MarkDev.xcodeproj -scheme MarkDev -configuration Debug {{ locked_package_flags }} -skipPackagePluginValidation -derivedDataPath build/DerivedData/Debug build
 
+# The generic destination is what makes a Release universal. Without one,
+# xcodebuild picks this Mac and builds only its own architecture.
 build-release: verify-toolchain build-core generate
     python3 tools/release/project_contract.py -v
-    xcodebuild -project MarkDev.xcodeproj -scheme MarkDev -configuration Release MARKDEV_SOURCE_COMMIT="$(git rev-parse HEAD)" {{ locked_package_flags }} -skipPackagePluginValidation -derivedDataPath build/DerivedData/Release clean build
+    xcodebuild -project MarkDev.xcodeproj -scheme MarkDev -configuration Release -destination 'generic/platform=macOS' MARKDEV_SOURCE_COMMIT="$(git rev-parse HEAD)" {{ locked_package_flags }} -skipPackagePluginValidation -derivedDataPath build/DerivedData/Release clean build
 
 # A Release signed with a real identity.
 #
@@ -180,6 +182,7 @@ build-release-signed IDENTITY="Apple Development": verify-toolchain build-core g
     # The App Group is Team-ID-prefixed (`$team.dev.markdev.MarkDev`), which
     # macOS grants without registration or a profile.
     xcodebuild -project MarkDev.xcodeproj -scheme MarkDev -configuration Release \
+        -destination 'generic/platform=macOS' \
         MARKDEV_SOURCE_COMMIT="$(git rev-parse HEAD)" \
         CODE_SIGN_IDENTITY="$fingerprint" \
         DEVELOPMENT_TEAM="$team" \

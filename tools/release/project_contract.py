@@ -179,6 +179,30 @@ class ProjectVersionTests(unittest.TestCase):
                 "release staging must not mutate the dependency graph while locating products",
             )
 
+    def test_release_app_recipes_build_for_any_mac(self):
+        # With no -destination, xcodebuild takes the first match, "My Mac" on
+        # arm64, and builds only that slice: Xcode 27.3 exports
+        # ONLY_ACTIVE_ARCH=YES and ARCHS=arm64 over project.yml's Release
+        # settings, while -showBuildSettings still reports both architectures.
+        # MarkDevBench is not distributed, so only the app scheme is held to it.
+        source = re.sub(r"\\\n\s*", " ", Path("justfile").read_text())
+        commands = [
+            command
+            for command in re.findall(r"xcodebuild -project MarkDev\.xcodeproj[^\n]*", source)
+            if "-scheme MarkDev " in command
+            and "-configuration Release" in command
+            and command.rstrip().endswith(" build")
+        ]
+        self.assertEqual(
+            len(commands), 2, "expected the ad-hoc and signed Release app builds")
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertIn(
+                    "-destination 'generic/platform=macOS'",
+                    command,
+                    "a distributable Release must carry the Intel and Apple Silicon slices",
+                )
+
     def test_release_core_recipe_builds_and_verifies_the_exact_universal_archive(self):
         source = Path("justfile").read_text()
         match = re.search(
