@@ -98,16 +98,13 @@ public struct SettingsView: View {
 
     private var shortcutsTab: some View {
         List {
-            shortcutRow("Command Palette", "⌘K")
-            shortcutRow("New Document", "⌘N")
-            shortcutRow("Open File / Vault", "⌘O / ⇧⌘O")
-            shortcutRow("Save / Save As", "⌘S / ⇧⌘S")
-            shortcutRow("Export HTML / Print", "Menu / ⌘P")
-            shortcutRow("Zoom In / Out / Reset", "⌘+ / ⌘- / ⌘0")
-            shortcutRow("Toggle Sidebar / Terminal", "⌘\\ / ⌘J")
-            shortcutRow("Toggle Inspector / Graph", "⌥⌘I / ⌥⌘G")
-            shortcutRow("Split Right / Down", "Menu")
-            shortcutRow("Switch Panes / Tabs", "⌥⌘← / ⌥⌘→ / ⌘1–9")
+            ForEach(WorkspaceCommandGroup.allCases) { group in
+                Section(group.title) {
+                    ForEach(WorkspaceCommandCatalog.descriptors(in: group)) { descriptor in
+                        shortcutRow(descriptor.title, descriptor.shortcutDisplay)
+                    }
+                }
+            }
         }
         .listStyle(.inset)
     }

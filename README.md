@@ -72,23 +72,30 @@ These are test thresholds, not a promise about every keystroke or Mac. The [perf
 
 ## Keyboard Shortcuts
 
+<!-- BEGIN GENERATED: readme-shortcuts-table -->
 | Shortcut | Action |
-|---|---|
+| --- | --- |
 | `⌘ K` | Open Command Palette (files, commands, headings) |
-| `⌘ N` | New Document |
-| `⌘ O` | Open File |
-| `⇧ ⌘ O` | Open Vault Folder |
-| `⌘ S` | Save Document |
-| `⇧ ⌘ S` | Save Document As… |
 | `⌘ \` | Toggle File Navigator Sidebar |
 | `⌥ ⌘ I` | Toggle Metadata & Backlinks Inspector |
 | `⌘ J` | Toggle Terminal Drawer |
 | `⌥ ⌘ G` | Toggle Vault Graph View |
+| `⌘ N` | New Document |
+| `⌘ O` | Open File… |
+| `⇧ ⌘ O` | Open Vault Folder |
+| `⌘ S` | Save Document |
+| `⇧ ⌘ S` | Save Document As… |
+| `⌥ ⌘ E` | Open Export Studio (PDF, HTML, Vault Website) |
 | `⌥ ⌘ P` | Preview Note in Browser |
+| `⌘ P` | Print… |
 | `⌘ F` | Find in Document |
-| `⌥ ⌘ F` | Find and Replace |
-| `⌘ G` / `⇧ ⌘ G` | Find Next / Previous Match |
+| `⌥ ⌘ F` | Find and Replace… |
+| `⌘ G` | Find Next |
+| `⇧ ⌘ G` | Find Previous |
+| `⇧ ⌘ F` | Find in Vault… |
+| `⌥ ⇧ ⌘ F` | Replace in Vault… |
 | `Space` *(hold)* | Peek preview link or tree item under cursor |
+<!-- END GENERATED: readme-shortcuts-table -->
 
 ## Learn the workspace
 

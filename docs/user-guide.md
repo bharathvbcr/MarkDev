@@ -34,33 +34,52 @@ Tables, task lists, local images, math, and supported Mermaid diagrams render in
 
 Save your note before adding image assets. Image paste/drop validates supported inputs and publishes them under the document's `assets/` directory. Remote images are not fetched while reading a note. See [Markdown support](markdown-support.md) for limitations.
 
-Choose **File → Export as HTML…** to export a note through the bounded HTML renderer, **File → Preview in Browser** (`⌥⌘P`) to open the same rendering in your default browser, **File → Export Vault as Website…** to turn a whole vault into linked pages with an index, or **Print…** (`⌘P`) to print. Exported pages embed the note's local pictures (SVG, PNG, JPEG, GIF, WebP, AVIF, BMP, ICO), follow the system light or dark appearance, and give every heading a link anchor. Math is typeset for the browser as MathML. The HTML export is a separate rendering path, so math may look slightly different from the editor, and Mermaid diagrams appear as source.
+Choose **File → Export and Publish…** (`⌥⌘E`) to open Export Studio for configuring and previewing PDF, HTML, or Vault Website exports. You can also run **File → Export as PDF…**, **File → Export as HTML…**, **File → Export Vault as Website…**, **File → Preview in Browser** (`⌥⌘P`), **File → Copy as Rich Text**, **File → Copy as HTML**, **File → Share…**, or **File → Print…** (`⌘P`) directly. Exported HTML pages embed the note's local pictures (SVG, PNG, JPEG, GIF, WebP, AVIF, BMP, ICO), follow the system light or dark appearance, give every heading a link anchor, typeset math as MathML, and render supported Mermaid diagrams (flowchart, sequence, class, state, ER, and Gantt) as zero-JavaScript sanitized inline SVG; unsupported Mermaid kinds (such as `xychart-beta`) remain preserved as source code.
 
 ## Optional writing assistance
 
 **Writing Tools → Rewrite Selection…** (`⇧⌘E`) works on selected text. **Proofread Document** (`⇧⌘P`) and **Read This Note** provide document assistance. Apple Intelligence must be supported, enabled, and ready; the panel explains when it is unavailable. Runs can cover bounded excerpts or passages, and the UI reports those limits. Review proposed changes before applying them.
 
-The Assist panel also offers **MANVI**, installed and configured separately. Choose its executable, provider/model, and authority in Settings. Advisory and file-editing authority are different modes. Provider configuration can allow remote processing after confirmation, so MANVI is not covered by the on-device Apple Intelligence description.
+The Assist panel also offers **MANVI**, installed and configured separately. Expand the **MANVI settings** disclosure group in the Assist panel (`⌥⌘I`) to configure its Binary, Server, Model, Force local provider, and Authority controls. Advisory and file-editing authority are different modes. Provider configuration can allow remote processing after confirmation, so MANVI is not covered by the on-device Apple Intelligence description.
 
 ## Keyboard reference
 
+<!-- BEGIN GENERATED: user-guide-shortcuts-table -->
 | Shortcut | Action |
 | --- | --- |
-| `⌘N` / `⌘O` / `⇧⌘O` | New document / open file / open vault |
-| `⌘S` / `⇧⌘S` | Save / Save As |
-| `⌘K` | Command palette |
-| `⌘\` | Toggle sidebar |
-| `⌥⌘I` / `⌘J` / `⌥⌘G` | Inspector / terminal / graph |
-| `⌘F` / `⌥⌘F` | Find / find and replace |
-| `⌘G` / `⇧⌘G` | Next / previous match |
-| `⌘E` | Use selection for Find |
-| `⌘1`–`⌘9` | Select a tab in the focused pane |
-| `⌥⌘→` / `⌥⌘←` | Next / previous pane |
-| `⌃⌘W` | Close pane |
-| `⌘=` / `⌘-` / `⌘0` | Zoom in / out / actual size |
-| `⌘P` / `⌥⌘P` | Print / preview in browser |
-| `⇧⌘E` / `⇧⌘P` | Rewrite selection / proofread document |
+| `⌘K` | Command Palette… |
+| `⌘\` | Toggle Sidebar |
+| `⌥⌘I` | Toggle Inspector |
+| `⌘J` | Toggle Terminal |
+| `⌥⌘G` | Graph View |
+| `⌘N` | New Document |
+| `⌘O` | Open File… |
+| `⇧⌘O` | Open Vault… |
+| `⌘W` | Close Tab |
+| `⇧⌘W` | Close Window |
+| `⌘S` | Save |
+| `⇧⌘S` | Save As… |
+| `⌥⌘E` | Export and Publish… |
+| `⌥⌘P` | Preview in Browser |
+| `⌘P` | Print… |
+| `⌘F` | Find… |
+| `⌥⌘F` | Find and Replace… |
+| `⌘G` | Find Next |
+| `⇧⌘G` | Find Previous |
+| `⌘E` | Use Selection for Find |
+| `⇧⌘F` | Find in Vault… |
+| `⌥⇧⌘F` | Replace in Vault… |
+| `⌘=` | Zoom In |
+| `⌘-` | Zoom Out |
+| `⌘0` | Actual Size |
+| `⌃⌘W` | Close Pane |
+| `⌥⌘→` | Focus Next Pane |
+| `⌥⌘←` | Focus Previous Pane |
+| `⌘1–⌘9` | Select Tab in Focused Pane |
+| `⇧⌘E` | Rewrite Selection… |
+| `⇧⌘P` | Proofread Document |
 | Hold `Space` | Peek over a supported link or tree item |
+<!-- END GENERATED: user-guide-shortcuts-table -->
 
 Menus disable actions when the focused workspace cannot perform them. The mode commands also show their Control-number shortcuts in the Editor menu.
 
