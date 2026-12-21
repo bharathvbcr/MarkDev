@@ -24,9 +24,9 @@ the gate column cannot drift from what the suite really does.
 | **Incremental Shift** | 10,000 lines single-word edit | *correctness only — no timing gate* | `core/tests/incremental.rs` | **0.01ms** |
 | **Editor Keystroke** | 10,000 lines prose edit (Swift) | `< 50ms` (Debug) | `app/Tests/EditorPerformanceTests.swift` | **14.0ms** |
 | **Caret Navigation** | Movement across collapsed runs | `< 16.6ms` (one frame) | `app/Tests/EditorPerformanceTests.swift` | **0.6ms** |
-| **Focus Transition** | 10,000 lines focus gain/loss (Swift) | `< 50ms` (Debug) | `app/Tests/EditorPerformanceTests.swift` | **< 5ms** |
-| **Block Toggle** | 10,000 lines callout/failed-block toggle | `< 50ms` (Debug) | `app/Tests/EditorPerformanceTests.swift` | **< 5ms** |
-| **Live Resize (Tables + Math)** | 10,000 lines viewport-scoped resize tick | `< 50ms` (Debug) | `app/Tests/EditorPerformanceTests.swift` | **< 16ms** |
+| **Focus Transition** | 10,000 lines focus gain/loss (Swift) | `< 50ms` (Debug) | `app/Tests/EditorPerformanceTests.swift` | *not yet recorded* |
+| **Block Toggle** | 10,000 lines callout/failed-block toggle | `< 50ms` (Debug) | `app/Tests/EditorPerformanceTests.swift` | *not yet recorded* |
+| **Live Resize (Tables + Math)** | 10,000 lines viewport-scoped resize tick | `< 50ms` (Debug) | `app/Tests/EditorPerformanceTests.swift` | *not yet recorded* |
 <!-- END GENERATED: performance-budgets-table -->
 
 The sample column records earlier observations on one development machine. It
@@ -81,7 +81,7 @@ The editor suite in `app/Tests/EditorPerformanceTests.swift` enforces scoped-wor
 1. **Keystrokes**: Simulates typing in a 10,000-line document, measuring scoped attribute application (`MarkdownStyler`), Tree-sitter syntax highlighting (`SyntaxHighlighter`), and layout fragment invalidation while subtracting the measured debug FFI parse duration so Swift regressions cannot hide behind Rust variations.
 2. **Sub-linear scoped styling**: Measures single-block `MarkdownStyler.apply` on 2,500 vs 10,000 lines to verify binary-searched range slicing over blocks, spans, markers, and hidden ranges scales with scope size rather than document size.
 3. **Focus transitions & block toggles**: Verifies `becomeFirstResponder()`, `resignFirstResponder()`, `toggleCalloutFold(startingAt:)`, and `toggleFailedBlockSource(startingAt:)` restyle only the affected block ranges (`< 50ms` Debug) and skip restyling in `.source` and `.reading` modes where reveal does not follow the caret.
-4. **Viewport-scoped live resize & async inline math**: Verifies live pane resizing on a 10,000-line table-and-math fixture re-resolves only fragments intersecting the active viewport without invalidating `manager.documentRange` (`< 50ms` Debug), lazily updates off-screen fragments on scroll, and discards stale off-main-actor inline math rasters across rapid edits.
+4. **Viewport-scoped live resize**: Verifies live pane resizing on a 10,000-line table-and-math fixture re-resolves only fragments intersecting the active viewport without invalidating `manager.documentRange` (`< 50ms` Debug), and lazily updates off-screen fragments and inline math on scroll. Inline math is typeset on the main actor; a formula that fits its column is drawn once and reused at every width.
 
 ```bash
 just test-app MarkDevKitTests/EditorPerformanceTests

@@ -179,6 +179,7 @@ private func hostedEditor() -> (MarkdownTextView, NSWindow, ContentPrefetcher) {
         defer: false
     )
     scrollView.frame = NSRect(x: 0, y: 0, width: 700, height: 400)
+    scrollView.autoresizingMask = [.width, .height]
     window.contentView?.addSubview(scrollView)
     window.contentView?.layoutSubtreeIfNeeded()
     return (view, window, prefetcher)
@@ -460,6 +461,7 @@ private func runAllScenarios() -> BenchReport {
         let (view, window, _) = hostedEditor()
         defer { withExtendedLifetime(window) {} }
         _ = view.setMarkdown(rich10k)
+        view.flushPendingParse()
         let length = (rich10k as NSString).length
         view.setSelectedRange(NSRange(location: length / 2, length: 0))
         let focusSamples = measureSamples(iterations: 9) {
@@ -477,6 +479,7 @@ private func runAllScenarios() -> BenchReport {
         let (view, window, _) = hostedEditor()
         defer { withExtendedLifetime(window) {} }
         _ = view.setMarkdown(tableAndMathDocument(lines: 10_000))
+        view.flushPendingParse()
         window.contentView?.layoutSubtreeIfNeeded()
         view.textLayoutManager?.textViewportLayoutController.layoutViewport()
 

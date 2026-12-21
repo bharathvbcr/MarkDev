@@ -67,7 +67,6 @@ public final class MarkdownTextView: ScrollingTextView {
             #if !MARKDEV_QUICKLOOK
             warmedGeometry = nil
             #endif
-            invalidateInlineMathRasters()
             // The palette is captured from the theme (colours, and the marker
             // fonts sized from `bodyFont`), so it is recaptured whole. TextKit
             // reuses fragments across a restyle, which is why this must go
@@ -92,7 +91,6 @@ public final class MarkdownTextView: ScrollingTextView {
             // plain click follow a wikilink: an editable text view treats a
             // click on a link as "put the caret here" instead.
             isEditable = mode != .reading
-            invalidateInlineMathRasters()
             // The cache belongs to the mode that was just left; carrying it
             // into the new one would have the next caret move compare against
             // a set answering a different question.
@@ -419,20 +417,6 @@ public final class MarkdownTextView: ScrollingTextView {
     /// ``lastInlineMathWidth``. Cleared whenever the width changes so
     /// off-screen formulas update lazily on scroll.
     private var resolvedInlineMathRanges = IndexSet()
-
-    /// Generation token for in-flight asynchronous inline-math rasterisations.
-    /// Bumped on document edits, replacements, theme, appearance, mode, or
-    /// width changes so stale bitmaps are discarded before touching storage.
-    private var inlineMathGeneration: UInt64 = 1
-    private var inlineMathTasks: [UInt64: Task<Void, Never>] = [:]
-    private var nextInlineMathTaskID: UInt64 = 1
-
-    /// Forces asynchronous inline-math rasterisation even when detached from a
-    /// window (windowed views always use async inline math outside Quick Look).
-    var prefersAsyncInlineMath = false
-
-    /// Whether any asynchronous inline-math rasterisation batch is still in flight.
-    var hasPendingInlineMathRasters: Bool { !inlineMathTasks.isEmpty }
 
     /// Diagnostic counters for tests verifying viewport-scoped resize work.
     private(set) var lastResizeResolvedFragmentCount: Int = 0
@@ -1283,7 +1267,6 @@ public final class MarkdownTextView: ScrollingTextView {
         warmedContents = []
         #endif
         setFallbackError(parseFailure)
-        invalidateInlineMathRasters()
         parsed = parseFailure == nil ? document.parsed : .empty
         toggledFailedBlocks.removeAll()
         refreshRevealedBlocks()
@@ -1530,7 +1513,6 @@ public final class MarkdownTextView: ScrollingTextView {
         }
 
         setFallbackError(nil)
-        invalidateInlineMathRasters()
         parsed = parsedDocument
         if let editedRange, delta != 0, !toggledFailedBlocks.isEmpty {
             let replacedEnd = editedRange.location + editedRange.length - delta
@@ -1766,7 +1748,6 @@ public final class MarkdownTextView: ScrollingTextView {
             document: parsed, hidden: hiddenRanges, to: storage, theme: theme, scope: scope)
         let touched = scope == nil ? nil : written
         if scope == nil {
-            invalidateInlineMathRasters()
             lastInlineMathWidth = renderContext.width
             resolvedInlineMathRanges =
                 storage.length > 0 ? IndexSet(integersIn: 0..<storage.length) : IndexSet()
@@ -1817,90 +1798,6 @@ public final class MarkdownTextView: ScrollingTextView {
     }
     #endif
 
-    private var shouldTypesetInlineMathAsynchronously: Bool {
-        #if MARKDEV_QUICKLOOK
-        return false
-        #else
-        return window != nil || prefersAsyncInlineMath
-        #endif
-    }
-
-    private func invalidateInlineMathRasters() {
-        inlineMathGeneration &+= 1
-        if inlineMathGeneration == 0 { inlineMathGeneration = 1 }
-        for task in inlineMathTasks.values { task.cancel() }
-        inlineMathTasks.removeAll()
-    }
-
-    private func scheduleInlineMathBatchApplication(
-        _ pending: [InlineMathTypesetter.PendingSpan]
-    ) {
-        guard !pending.isEmpty else { return }
-        let taskID = nextInlineMathTaskID
-        nextInlineMathTaskID &+= 1
-        let generation = inlineMathGeneration
-        let themeSnapshot = theme
-        let inkSnapshot = resolvedInk
-        let batchSize = InlineMathTypesetter.asyncBatchSize
-
-        let task = Task { @MainActor [weak self] in
-            defer { self?.inlineMathTasks.removeValue(forKey: taskID) }
-            var completed:
-                [(InlineMathTypesetter.PendingSpan, Result<RenderedContent, RenderFailure>)] = []
-            completed.reserveCapacity(min(pending.count, batchSize))
-
-            func flushBatch() {
-                guard let self,
-                    !Task.isCancelled,
-                    self.inlineMathGeneration == generation,
-                    let storage = self.textStorage,
-                    !completed.isEmpty
-                else {
-                    completed.removeAll(keepingCapacity: true)
-                    return
-                }
-                let wasStyling = self.isStyling
-                self.isStyling = true
-                storage.beginEditing()
-                var dirtyRange: NSRange?
-                for (item, result) in completed {
-                    if InlineMathTypesetter.applyPendingResult(
-                        result, for: item, in: storage, hidden: self.hiddenRanges,
-                        theme: themeSnapshot, ink: inkSnapshot)
-                    {
-                        dirtyRange = dirtyRange.map { NSUnionRange($0, item.body) } ?? item.body
-                    }
-                }
-                #if !MARKDEV_QUICKLOOK
-                if let dirtyRange {
-                    self.applyProofreadingUnderlines(in: storage, scope: dirtyRange)
-                }
-                #endif
-                storage.endEditing()
-                self.isStyling = wasStyling
-                if let dirtyRange {
-                    self.invalidateFragments(scope: dirtyRange)
-                }
-                completed.removeAll(keepingCapacity: true)
-            }
-
-            for item in pending {
-                if Task.isCancelled { return }
-                let result = await RichContentRenderer.shared.finish(item.ticket)
-                guard let self, !Task.isCancelled, self.inlineMathGeneration == generation else {
-                    return
-                }
-                completed.append((item, result))
-                if completed.count >= batchSize {
-                    flushBatch()
-                    await Task.yield()
-                }
-            }
-            flushBatch()
-        }
-        inlineMathTasks[taskID] = task
-    }
-
     /// Replaces collapsed `$…$` source with one source-preserving attachment.
     ///
     /// The attributed string's characters are never replaced: the first
@@ -1912,18 +1809,9 @@ public final class MarkdownTextView: ScrollingTextView {
     private func applyInlineMathTypesetting(
         in storage: NSTextStorage, scope: NSRange?
     ) {
-        if shouldTypesetInlineMathAsynchronously {
-            let pending = InlineMathTypesetter.applyDeferringCacheMisses(
-                document: parsed, hidden: hiddenRanges, to: storage, theme: theme,
-                scope: scope, maxWidth: renderContext.width, ink: resolvedInk)
-            if !pending.isEmpty {
-                scheduleInlineMathBatchApplication(pending)
-            }
-        } else {
-            InlineMathTypesetter.apply(
-                document: parsed, hidden: hiddenRanges, to: storage, theme: theme,
-                scope: scope, maxWidth: renderContext.width, ink: resolvedInk)
-        }
+        InlineMathTypesetter.apply(
+            document: parsed, hidden: hiddenRanges, to: storage, theme: theme,
+            scope: scope, maxWidth: renderContext.width, ink: resolvedInk)
     }
 
     /// Re-rasterises inline formulae without reparsing or touching prose.
@@ -1996,7 +1884,6 @@ public final class MarkdownTextView: ScrollingTextView {
         if abs(width - lastInlineMathWidth) > 0.5 {
             lastInlineMathWidth = width
             resolvedInlineMathRanges.removeAll()
-            invalidateInlineMathRasters()
             resolveVisibleInlineMathForCurrentWidth()
         } else if resolvedInlineMathRanges.isEmpty, !parsed.inlineMathSpans.isEmpty {
             resolveVisibleInlineMathForCurrentWidth()
@@ -3062,7 +2949,6 @@ extension MarkdownTextView: @preconcurrency NSTextLayoutManagerDelegate {
         reresolveTableFragments()
         paletteStore.replace(makePalette())
         reresolveRenderedContentInView()
-        invalidateInlineMathRasters()
         resolvedInlineMathRanges.removeAll()
         refreshInlineMathTypesetting()
         needsDisplay = true
@@ -3229,6 +3115,41 @@ extension MarkdownTextView {
         return nil
     }
 
+    /// Visits the fragments whose frames intersect `viewport`, which is in this
+    /// view's coordinates.
+    ///
+    /// Enumeration starts from a text location, not a point. The point lookup
+    /// is the cheap way to find one, but it answers from TextKit's usage bounds,
+    /// which lag after an edit (see ``blockControl(at:)``) and return nil below
+    /// that edge. TextKit's own viewport is next, when it does not start past
+    /// `viewport`; the document start is always correct, only slower.
+    private func enumerateFragments(
+        in viewport: CGRect,
+        of manager: NSTextLayoutManager,
+        _ visit: (NSTextLayoutFragment) -> Void
+    ) {
+        let origin = textContainerOrigin
+        let target = viewport.offsetBy(dx: -origin.x, dy: -origin.y)
+        let hit = manager.textLayoutFragment(for: CGPoint(x: 0, y: max(0, target.minY)))
+            ?? manager.textViewportLayoutController.viewportRange
+            .flatMap { manager.textLayoutFragment(for: $0.location) }
+        let start: any NSTextLocation
+        if let hit, hit.layoutFragmentFrame.minY <= max(0, target.minY) {
+            start = hit.rangeInElement.location
+        } else {
+            start = manager.documentRange.location
+        }
+        // Laid out as it goes: a fragment TextKit has not reached reports an
+        // empty frame at the origin, so without this every unvisited line of
+        // the document counts as on screen and the walk never stops.
+        manager.enumerateTextLayoutFragments(from: start, options: .ensuresLayout) { fragment in
+            let frame = fragment.layoutFragmentFrame
+            if frame.minY > target.maxY { return false }
+            if frame.maxY >= target.minY { visit(fragment) }
+            return true
+        }
+    }
+
     /// Character range intersecting the current viewport, derived from laid-out
     /// fragments inside ``effectiveViewportRect()`` (falling back to TextKit 2's
     /// viewport range).
@@ -3237,19 +3158,13 @@ extension MarkdownTextView {
         let start = manager.documentRange.location
         if let viewport = effectiveViewportRect() {
             var range: NSRange?
-            manager.enumerateTextLayoutFragments(
-                from: CGPoint(x: 0, y: max(0, viewport.minY)), options: []
-            ) { fragment in
-                let frame = fragment.layoutFragmentFrame
-                if frame.minY > viewport.maxY { return false }
-                if frame.maxY < viewport.minY { return true }
-                guard let element = fragment.textElement?.elementRange else { return true }
+            enumerateFragments(in: viewport, of: manager) { fragment in
+                guard let element = fragment.textElement?.elementRange else { return }
                 let from = manager.offset(from: start, to: element.location)
                 let to = manager.offset(from: start, to: element.endLocation)
-                guard from >= 0, to >= from else { return true }
+                guard from >= 0, to >= from else { return }
                 let fragRange = NSRange(location: from, length: to - from)
                 range = range.map { NSUnionRange($0, fragRange) } ?? fragRange
-                return true
             }
             if let range { return range }
         }
@@ -3341,15 +3256,7 @@ extension MarkdownTextView {
         }
 
         if let viewport = effectiveViewportRect() {
-            manager.enumerateTextLayoutFragments(
-                from: CGPoint(x: 0, y: max(0, viewport.minY)), options: []
-            ) { fragment in
-                let frame = fragment.layoutFragmentFrame
-                if frame.minY > viewport.maxY { return false }
-                if frame.maxY < viewport.minY { return true }
-                visit(fragment)
-                return true
-            }
+            enumerateFragments(in: viewport, of: manager, visit)
         } else {
             manager.enumerateTextLayoutFragments(from: manager.documentRange.location) { fragment in
                 visit(fragment)
@@ -3362,7 +3269,9 @@ extension MarkdownTextView {
             manager.invalidateLayout(for: range)
         }
         lastResizeResolvedFragmentCount = resolved
-        lastResizeInvalidatedDocumentRange = false
+        lastResizeInvalidatedDocumentRange = rangesToInvalidate.contains {
+            $0.isEqual(to: manager.documentRange)
+        }
         return resolved
     }
 

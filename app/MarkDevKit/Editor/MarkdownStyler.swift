@@ -102,18 +102,6 @@ final class InlineMathRun: NSObject, NSCopying, @unchecked Sendable {
 /// keys.
 @MainActor
 enum InlineMathTypesetter {
-    /// Maximum number of completed inline-math bitmaps applied per main-actor
-    /// editing batch so burst completions never stall typing or scrolling.
-    static let asyncBatchSize = 16
-
-    /// One cache-missed inline formula currently rasterising on ``RasterLane``.
-    struct PendingSpan: Sendable {
-        let body: NSRange
-        let latex: String
-        let fontSize: CGFloat
-        let ticket: RichContentRenderer.RasterTicket
-    }
-
     static func apply(
         document: ParsedDocument,
         hidden: HiddenRanges,
@@ -124,96 +112,12 @@ enum InlineMathTypesetter {
         ink: NSColor,
         renderer: RichContentRenderer = .shared
     ) {
-        _ = applyPass(
-            document: document,
-            hidden: hidden,
-            to: storage,
-            theme: theme,
-            scope: scope,
-            maxWidth: maxWidth,
-            ink: ink,
-            renderer: renderer,
-            deferCacheMisses: false)
-    }
-
-    /// Applies cached inline-math runs immediately and schedules off-main
-    /// rasterisation for cache misses, leaving fail-open source runs visible
-    /// until bounded main-actor batches install finished bitmaps.
-    static func applyDeferringCacheMisses(
-        document: ParsedDocument,
-        hidden: HiddenRanges,
-        to storage: NSTextStorage,
-        theme: EditorTheme,
-        scope: NSRange? = nil,
-        maxWidth: CGFloat? = nil,
-        ink: NSColor,
-        renderer: RichContentRenderer = .shared
-    ) -> [PendingSpan] {
-        applyPass(
-            document: document,
-            hidden: hidden,
-            to: storage,
-            theme: theme,
-            scope: scope,
-            maxWidth: maxWidth,
-            ink: ink,
-            renderer: renderer,
-            deferCacheMisses: true)
-    }
-
-    /// Installs a single completed asynchronous math raster if the storage
-    /// still holds the exact source text and collapsed delimiters.
-    @discardableResult
-    static func applyPendingResult(
-        _ result: Result<RenderedContent, RenderFailure>,
-        for pending: PendingSpan,
-        in storage: NSTextStorage,
-        hidden: HiddenRanges,
-        theme: EditorTheme,
-        ink: NSColor
-    ) -> Bool {
-        let text = storage.string as NSString
-        guard pending.body.location >= 0,
-            pending.body.length > 0,
-            NSMaxRange(pending.body) <= text.length,
-            text.substring(with: pending.body) == pending.latex,
-            let (openingMarker, closingMarker) = Self.delimiters(around: pending.body, in: text),
-            hidden.covers(openingMarker), hidden.covers(closingMarker)
-        else { return false }
-
-        let sourceFont = NSFont(
-            descriptor: theme.monoFont.fontDescriptor, size: pending.fontSize)
-            ?? theme.monoFont
-        return installResult(
-            result,
-            body: pending.body,
-            latex: pending.latex,
-            fontSize: pending.fontSize,
-            sourceFont: sourceFont,
-            in: storage,
-            text: text,
-            theme: theme,
-            ink: ink)
-    }
-
-    private static func applyPass(
-        document: ParsedDocument,
-        hidden: HiddenRanges,
-        to storage: NSTextStorage,
-        theme: EditorTheme,
-        scope: NSRange?,
-        maxWidth: CGFloat?,
-        ink: NSColor,
-        renderer: RichContentRenderer,
-        deferCacheMisses: Bool
-    ) -> [PendingSpan] {
-        guard !document.inlineMathSpans.isEmpty, storage.length > 0 else { return [] }
+        guard !document.inlineMathSpans.isEmpty, storage.length > 0 else { return }
         let full = NSRange(location: 0, length: storage.length)
         let target = scope.map { NSIntersectionRange($0, full) } ?? full
-        guard target.length > 0 else { return [] }
+        guard target.length > 0 else { return }
         let text = storage.string as NSString
         let window = document.inlineMathSpanIndices(overlapping: target)
-        var pending: [PendingSpan] = []
 
         for span in document.inlineMathSpans[window] {
             let body = NSIntersectionRange(span.range, full)
@@ -263,96 +167,63 @@ enum InlineMathTypesetter {
             guard collapsed else { continue }
 
             let latex = text.substring(with: body)
-            if deferCacheMisses {
-                switch renderer.scheduleMath(
-                    latex, fontSize: fontSize, color: ink, display: false, maxWidth: maxWidth)
-                {
-                case .immediate(let result):
-                    _ = installResult(
-                        result, body: body, latex: latex, fontSize: fontSize,
-                        sourceFont: sourceFont, in: storage, text: text, theme: theme, ink: ink)
-                case .pending(let ticket):
-                    pending.append(
-                        PendingSpan(body: body, latex: latex, fontSize: fontSize, ticket: ticket))
-                }
-            } else {
-                let result = renderer.math(
-                    latex, fontSize: fontSize, color: ink, display: false, maxWidth: maxWidth)
-                _ = installResult(
-                    result, body: body, latex: latex, fontSize: fontSize,
-                    sourceFont: sourceFont, in: storage, text: text, theme: theme, ink: ink)
+            switch renderer.math(
+                latex, fontSize: fontSize, color: ink, display: false,
+                maxWidth: maxWidth)
+            {
+            case .success(let content):
+                // One anchor for one grapheme. A single UTF-16 code unit could
+                // split an astral leading symbol and corrupt run boundaries.
+                let anchor = text.rangeOfComposedCharacterSequence(at: body.location)
+                guard anchor.length > 0, NSMaxRange(anchor) <= NSMaxRange(body),
+                    let image = content.cgImage,
+                    let baselineFromBottom = content.baselineFromBottom,
+                    baselineFromBottom.isFinite, baselineFromBottom >= 0,
+                    baselineFromBottom <= content.size.height
+                else { continue }
+
+                // Transparent text reserves the formula's exact dimensions;
+                // layout fragments and table cells paint the bitmap over it.
+                let reserveFont = NSFont.systemFont(
+                    ofSize: max(fontSize, content.size.height))
+                let anchorText = text.substring(with: anchor)
+                let glyphWidth = (anchorText as NSString).size(
+                    withAttributes: [.font: reserveFont]).width
+                let spacing = content.size.width - glyphWidth
+                let run = InlineMathRun(
+                    image: image, size: content.size, source: latex, ink: ink,
+                    fontSize: fontSize, baselineFromBottom: baselineFromBottom)
+
+                storage.addAttributes(
+                    [
+                        .font: theme.hiddenMarkerFont,
+                        .foregroundColor: NSColor.clear,
+                        .kern: 0,
+                    ],
+                    range: body)
+                storage.addAttributes(
+                    [
+                        .font: reserveFont,
+                        .foregroundColor: NSColor.clear,
+                        .kern: spacing,
+                        .inlineMathRun: run,
+                    ],
+                    range: anchor)
+
+            case .failure(let failure):
+                // Fail open and visibly: malformed or bounded-out LaTeX stays
+                // readable source instead of becoming a silent blank.
+                storage.addAttributes(
+                    [
+                        .font: sourceFont,
+                        .foregroundColor: theme.accentColor,
+                        .underlineStyle: NSUnderlineStyle([.thick, .patternDot]).rawValue,
+                        .underlineColor: NSColor.systemRed,
+                        .toolTip: failure.reason,
+                        .inlineMathFailure: true,
+                    ],
+                    range: body)
             }
-        }
-        return pending
-    }
-
-    @discardableResult
-    private static func installResult(
-        _ result: Result<RenderedContent, RenderFailure>,
-        body: NSRange,
-        latex: String,
-        fontSize: CGFloat,
-        sourceFont: NSFont,
-        in storage: NSTextStorage,
-        text: NSString,
-        theme: EditorTheme,
-        ink: NSColor
-    ) -> Bool {
-        switch result {
-        case .success(let content):
-            // One anchor for one grapheme. A single UTF-16 code unit could
-            // split an astral leading symbol and corrupt run boundaries.
-            let anchor = text.rangeOfComposedCharacterSequence(at: body.location)
-            guard anchor.length > 0, NSMaxRange(anchor) <= NSMaxRange(body),
-                let image = content.cgImage,
-                let baselineFromBottom = content.baselineFromBottom,
-                baselineFromBottom.isFinite, baselineFromBottom >= 0,
-                baselineFromBottom <= content.size.height
-            else { return false }
-
-            // Transparent text reserves the formula's exact dimensions;
-            // layout fragments and table cells paint the bitmap over it.
-            let reserveFont = NSFont.systemFont(
-                ofSize: max(fontSize, content.size.height))
-            let anchorText = text.substring(with: anchor)
-            let glyphWidth = (anchorText as NSString).size(
-                withAttributes: [.font: reserveFont]).width
-            let spacing = content.size.width - glyphWidth
-            let run = InlineMathRun(
-                image: image, size: content.size, source: latex, ink: ink,
-                fontSize: fontSize, baselineFromBottom: baselineFromBottom)
-
-            storage.addAttributes(
-                [
-                    .font: theme.hiddenMarkerFont,
-                    .foregroundColor: NSColor.clear,
-                    .kern: 0,
-                ],
-                range: body)
-            storage.addAttributes(
-                [
-                    .font: reserveFont,
-                    .foregroundColor: NSColor.clear,
-                    .kern: spacing,
-                    .inlineMathRun: run,
-                ],
-                range: anchor)
-            return true
-
-        case .failure(let failure):
-            // Fail open and visibly: malformed or bounded-out LaTeX stays
-            // readable source instead of becoming a silent blank.
-            storage.addAttributes(
-                [
-                    .font: sourceFont,
-                    .foregroundColor: theme.accentColor,
-                    .underlineStyle: NSUnderlineStyle([.thick, .patternDot]).rawValue,
-                    .underlineColor: NSColor.systemRed,
-                    .toolTip: failure.reason,
-                    .inlineMathFailure: true,
-                ],
-                range: body)
-            return true
         }
     }
 

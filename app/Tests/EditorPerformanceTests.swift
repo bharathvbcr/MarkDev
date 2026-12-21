@@ -160,6 +160,7 @@ final class EditorPerformanceTests: XCTestCase {
             contentRect: NSRect(x: 0, y: 0, width: 700, height: 400),
             styleMask: [.titled, .resizable], backing: .buffered, defer: false)
         scrollView.frame = NSRect(x: 0, y: 0, width: 700, height: 400)
+        scrollView.autoresizingMask = [.width, .height]
         window.contentView?.addSubview(scrollView)
         window.contentView?.layoutSubtreeIfNeeded()
         return (view, window, prefetcher)
@@ -638,7 +639,7 @@ final class EditorPerformanceTests: XCTestCase {
             "caret movement must not cost a full restyle")
     }
 
-    // MARK: - Indexed styling, focus, toggles, live resize, and async inline math
+    // MARK: - Indexed styling, focus, toggles, live resize, and inline math
 
     /// A 10,000-line fixture mixing foldable callouts, tables, and inline math
     /// so focus, toggle, and live-resize gates exercise every width-dependent
@@ -711,6 +712,7 @@ final class EditorPerformanceTests: XCTestCase {
         defer { withExtendedLifetime(window) {} }
         let source = Self.largeDocument(lines: 10_000)
         view.setMarkdown(source)
+        view.flushPendingParse()
         let length = (source as NSString).length
         view.setSelectedRange(NSRange(location: length / 2, length: 0))
 
@@ -747,6 +749,7 @@ final class EditorPerformanceTests: XCTestCase {
         let source = header + Self.tableAndMathDocument(lines: 10_000)
         let view = MarkdownTextView.make()
         view.setMarkdown(source)
+        view.flushPendingParse()
         let length = (source as NSString).length
 
         let callout = try XCTUnwrap(
@@ -790,6 +793,7 @@ final class EditorPerformanceTests: XCTestCase {
         defer { withExtendedLifetime(window) {} }
         let source = Self.tableAndMathDocument(lines: 10_000)
         view.setMarkdown(source)
+        view.flushPendingParse()
         window.contentView?.layoutSubtreeIfNeeded()
         view.textLayoutManager?.textViewportLayoutController.layoutViewport()
 
@@ -828,13 +832,10 @@ final class EditorPerformanceTests: XCTestCase {
         }
     }
 
-    func testRapidEditsDiscardStaleAsyncInlineMathRasters() async {
+    func testRapidEditsKeepInlineMathOnCurrentSpans() throws {
         let view = MarkdownTextView.make()
-        view.prefersAsyncInlineMath = true
-        view.setMarkdown("Check $a_1 + b_1 = c_1$ and $d_2 + e_2 = f_2$.")
+        view.setMarkdown("Check $a_1 + b_1 = c_1$ and $d_2 + e_2 = f_2$.\n\nEnd.")
 
-        // Mutate the document rapidly while async inline-math rasters may still
-        // be in flight, then wait for all pending tasks to drain.
         for suffix in [" + x", " + y", " + z"] {
             let text = view.markdown as NSString
             let target = text.range(of: "c_1")
@@ -844,30 +845,74 @@ final class EditorPerformanceTests: XCTestCase {
                 replacementRange: NSRange(location: NSMaxRange(target), length: 0))
         }
 
-        await view.settleInlineMath()
-
-        XCTAssertFalse(view.hasPendingInlineMathRasters)
         XCTAssertEqual(
             view.markdown,
-            "Check $a_1 + b_1 = c_1 + z + y + x$ and $d_2 + e_2 = f_2$.")
+            "Check $a_1 + b_1 = c_1 + z + y + x$ and $d_2 + e_2 = f_2$.\n\nEnd.")
+        // Out of the formulas' block, so live preview draws them again.
+        view.setSelectedRange(NSRange(location: (view.markdown as NSString).length, length: 0))
 
-        // Every installed InlineMathRun must belong to a valid inline-math span
-        // in the current parse, confirming stale rasters were discarded.
-        guard let storage = view.textStorage else {
-            return XCTFail("missing textStorage")
+        // Every span in the current parse carries its own formula, and no run
+        // is left over from a span an edit moved or rewrote.
+        let storage = try XCTUnwrap(view.textStorage)
+        let text = storage.string as NSString
+        let spans = view.parsed.inlineMathSpans.map(\.range)
+        XCTAssertEqual(spans.count, 2)
+        for span in spans {
+            XCTAssertNotNil(
+                storage.attribute(.inlineMathRun, at: span.location, effectiveRange: nil),
+                "no formula drawn for \(text.substring(with: span))")
         }
-        let validBodies = Set(view.parsed.inlineMathSpans.map(\.body))
         storage.enumerateAttribute(
-            .inlineMathRun,
-            in: NSRange(location: 0, length: storage.length)
+            .inlineMathRun, in: NSRange(location: 0, length: storage.length)
         ) { value, range, _ in
             guard value != nil else { return }
-            let belongsToCurrentSpan = validBodies.contains { body in
-                NSIntersectionRange(body, range).length > 0
-            }
             XCTAssertTrue(
-                belongsToCurrentSpan,
+                spans.contains { NSIntersectionRange($0, range).length == range.length },
                 "stale InlineMathRun landed outside any current inline-math span at \(range)")
         }
+    }
+
+    func testDeletionAfterResizeStillRefitsOffscreenInlineMath() throws {
+        // A resize refits only the formulas on screen. The rest keep their old
+        // width until they are scrolled into view, and an edit that moves them
+        // there must not leave them that way.
+        let (view, window, _) = hostedEditor()
+        defer { withExtendedLifetime(window) {} }
+        let filler = (0..<60).map { "Filler paragraph \($0) with nothing to typeset." }
+        // Wide but few characters, between headings: the refitted filler has to
+        // span more text than the screenful of formulas that replaces it.
+        let wide = Array(repeating: "x", count: 14).joined(separator: "\\qquad ")
+        let formulas = (0..<12).map { "Sum $\(wide) + \($0)$ end.\n\n# A\n\n# B" }
+        view.setMarkdown((filler + formulas).joined(separator: "\n\n"))
+        let layOut = {
+            window.contentView?.layoutSubtreeIfNeeded()
+            view.textLayoutManager?.textViewportLayoutController.layoutViewport()
+        }
+        layOut()
+        window.setContentSize(NSSize(width: 360, height: 400))
+        layOut()
+
+        let storage = try XCTUnwrap(view.textStorage)
+        func widths() -> [CGFloat] {
+            view.parsed.inlineMathSpans.compactMap {
+                (storage.attribute(.inlineMathRun, at: $0.range.location, effectiveRange: nil)
+                    as? InlineMathRun)?.size.width
+            }
+        }
+        XCTAssertGreaterThan(
+            try XCTUnwrap(widths().last), 360, "off-screen formulas must start unfitted")
+
+        let firstFormula = (view.markdown as NSString).range(of: "Sum $").location
+        view.insertText("", replacementRange: NSRange(location: 0, length: firstFormula))
+        layOut()
+        let scrollView = try XCTUnwrap(view.enclosingScrollView)
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: 4))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        layOut()
+
+        // The second one: the edit restyles the first with its own block.
+        XCTAssertLessThanOrEqual(
+            widths()[1], 360,
+            "a formula scrolled into view kept the width it had before the resize")
     }
 }

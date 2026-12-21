@@ -65,7 +65,7 @@
       "measurement_target": "10,000 lines focus gain/loss (Swift)",
       "enforced_gate": "`< 50ms` (Debug)",
       "enforced_in": "`app/Tests/EditorPerformanceTests.swift`",
-      "historical_sample": "**< 5ms**"
+      "historical_sample": "*not yet recorded*"
     },
     {
       "id": "block_toggle",
@@ -75,7 +75,7 @@
       "measurement_target": "10,000 lines callout/failed-block toggle",
       "enforced_gate": "`< 50ms` (Debug)",
       "enforced_in": "`app/Tests/EditorPerformanceTests.swift`",
-      "historical_sample": "**< 5ms**"
+      "historical_sample": "*not yet recorded*"
     },
     {
       "id": "live_resize",
@@ -85,7 +85,7 @@
       "measurement_target": "10,000 lines viewport-scoped resize tick",
       "enforced_gate": "`< 50ms` (Debug)",
       "enforced_in": "`app/Tests/EditorPerformanceTests.swift`",
-      "historical_sample": "**< 16ms**"
+      "historical_sample": "*not yet recorded*"
     }
   ],
   "rust_stages": {

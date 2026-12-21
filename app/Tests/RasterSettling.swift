@@ -43,24 +43,4 @@ extension MarkdownTextView {
             try? await Task.sleep(for: .milliseconds(10))
         }
     }
-
-    /// Waits until all asynchronous inline-math rasterisation tasks have
-    /// finished applying or been cancelled.
-    func settleInlineMath(
-        timeout: Duration = .seconds(10),
-        file: StaticString = #filePath,
-        line: UInt = #line
-    ) async {
-        let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: timeout)
-        while hasPendingInlineMathRasters {
-            guard clock.now < deadline else {
-                XCTFail(
-                    "inline math rasters still pending after \(timeout)",
-                    file: file, line: line)
-                return
-            }
-            try? await Task.sleep(for: .milliseconds(10))
-        }
-    }
 }

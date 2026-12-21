@@ -242,6 +242,28 @@ final class MathStressTests: XCTestCase {
 
     /// Refusals are cached like failures: a note carrying a hostile formula
     /// pays for the refusal once per source, not once per layout pass.
+    func testAnInlineFormulaThatFitsIsDrawnOnceAcrossColumnWidths() throws {
+        // Every width a live resize passes through is a new column. Only a
+        // formula too wide for its column may cost another draw.
+        let renderer = RichContentRenderer()
+        func image(_ latex: String, column: CGFloat?) throws -> RenderedContent {
+            try renderer.math(
+                latex, fontSize: 15, color: .black, display: false, maxWidth: column).get()
+        }
+        let first = try image("a^2 + b^2", column: 600)
+        XCTAssertTrue(try image("a^2 + b^2", column: 480).cgImage === first.cgImage)
+        XCTAssertTrue(try image("a^2 + b^2", column: nil).cgImage === first.cgImage)
+
+        // Scaled ones still answer to their own column, in either order.
+        let wide = Array(repeating: "x", count: 40).joined(separator: " + ")
+        XCTAssertLessThanOrEqual(try image(wide, column: 200).size.width, 200)
+        let natural = try image(wide, column: nil).size.width
+        XCTAssertGreaterThan(natural, 200)
+        XCTAssertLessThanOrEqual(try image(wide, column: 200).size.width, 200)
+        XCTAssertLessThanOrEqual(try image(wide, column: 150).size.width, 150)
+        XCTAssertEqual(try image(wide, column: natural + 50).size.width, natural)
+    }
+
     func testRefusalsAreCachedSoAHostileNoteCostsOnce() {
         let renderer = makeRenderer()
         let latex = String(repeating: "\\frac{1}{", count: 900) + "1" + String(repeating: "}", count: 900)
