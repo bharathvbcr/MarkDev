@@ -67,6 +67,7 @@ public final class MarkdownTextView: ScrollingTextView {
             #if !MARKDEV_QUICKLOOK
             warmedGeometry = nil
             #endif
+            invalidateInlineMathRasters()
             // The palette is captured from the theme (colours, and the marker
             // fonts sized from `bodyFont`), so it is recaptured whole. TextKit
             // reuses fragments across a restyle, which is why this must go
@@ -91,6 +92,7 @@ public final class MarkdownTextView: ScrollingTextView {
             // plain click follow a wikilink: an editable text view treats a
             // click on a link as "put the caret here" instead.
             isEditable = mode != .reading
+            invalidateInlineMathRasters()
             // The cache belongs to the mode that was just left; carrying it
             // into the new one would have the next caret move compare against
             // a set answering a different question.
@@ -357,10 +359,38 @@ public final class MarkdownTextView: ScrollingTextView {
     /// The width the laid-out tables were last solved for.
     private var lastTableWidth: CGFloat = 0
 
+    /// Monotonic generation bumped whenever the target layout width changes
+    /// beyond the half-point tolerance. Fragments stamp this when solved so
+    /// off-screen fragments re-resolve lazily on scroll or draw.
+    private(set) var widthGeneration: UInt64 = 1
+
     /// Quantised column width the inline-formula attachments were rendered
     /// against. Unlike prose glyphs, an attachment owns its width, so a pane
     /// resize must replace it when the available column crosses a cache bucket.
     private var lastInlineMathWidth: CGFloat = 0
+
+    /// Ranges whose inline math has already been resolved for the current
+    /// ``lastInlineMathWidth``. Cleared whenever the width changes so
+    /// off-screen formulas update lazily on scroll.
+    private var resolvedInlineMathRanges = IndexSet()
+
+    /// Generation token for in-flight asynchronous inline-math rasterisations.
+    /// Bumped on document edits, replacements, theme, appearance, mode, or
+    /// width changes so stale bitmaps are discarded before touching storage.
+    private var inlineMathGeneration: UInt64 = 1
+    private var inlineMathTasks: [UInt64: Task<Void, Never>] = [:]
+    private var nextInlineMathTaskID: UInt64 = 1
+
+    /// Forces asynchronous inline-math rasterisation even when detached from a
+    /// window (windowed views always use async inline math outside Quick Look).
+    var prefersAsyncInlineMath = false
+
+    /// Whether any asynchronous inline-math rasterisation batch is still in flight.
+    var hasPendingInlineMathRasters: Bool { !inlineMathTasks.isEmpty }
+
+    /// Diagnostic counters for tests verifying viewport-scoped resize work.
+    private(set) var lastResizeResolvedFragmentCount: Int = 0
+    private(set) var lastResizeInvalidatedDocumentRange: Bool = false
 
     /// Solved table grids, kept across layout passes.
     ///
@@ -1073,6 +1103,7 @@ public final class MarkdownTextView: ScrollingTextView {
         warmedContents = []
         #endif
         setFallbackError(parseFailure)
+        invalidateInlineMathRasters()
         parsed = parseFailure == nil ? document.parsed : .empty
         toggledFailedBlocks.removeAll()
         refreshRevealedBlocks()
@@ -1155,6 +1186,7 @@ public final class MarkdownTextView: ScrollingTextView {
         }
 
         setFallbackError(nil)
+        invalidateInlineMathRasters()
         parsed = document.parsed
         if let editedRange, delta != 0, !toggledFailedBlocks.isEmpty {
             let replacedEnd = editedRange.location + editedRange.length - delta
@@ -1315,6 +1347,9 @@ public final class MarkdownTextView: ScrollingTextView {
     /// budget can only infer it, and infers it worst on a busy machine.
     public private(set) var lastRestyleScope: NSRange?
 
+    /// Total number of restyle passes executed by this view.
+    public private(set) var restyleCount: Int = 0
+
     /// Foldable callouts the reader has clicked open or shut, keyed by where
     /// the callout starts. A click flips the callout from how its `+`/`-`
     /// asked to start; clicking again restores it. View state only: nothing
@@ -1333,6 +1368,7 @@ public final class MarkdownTextView: ScrollingTextView {
         guard !isStyling, let storage = textStorage else { return }
         isStyling = true
         defer { isStyling = false }
+        restyleCount += 1
         lastRestyleScope = scope
 
         if isInPlainTextFallback {
@@ -1383,8 +1419,16 @@ public final class MarkdownTextView: ScrollingTextView {
         let written = MarkdownStyler.apply(
             document: parsed, hidden: hiddenRanges, to: storage, theme: theme, scope: scope)
         let touched = scope == nil ? nil : written
+        if scope == nil {
+            invalidateInlineMathRasters()
+            lastInlineMathWidth = renderContext.width
+            resolvedInlineMathRanges =
+                storage.length > 0 ? IndexSet(integersIn: 0..<storage.length) : IndexSet()
+        } else if written.length > 0 {
+            resolvedInlineMathRanges.insert(
+                integersIn: written.location..<NSMaxRange(written))
+        }
         applyInlineMathTypesetting(in: storage, scope: touched)
-        lastInlineMathWidth = renderContext.width
         // Semantic token colours must be the final foreground layer. The
         // base Markdown pass intentionally resets stale attributes first.
         applyCodeHighlighting(in: storage, scope: touched)
@@ -1426,6 +1470,90 @@ public final class MarkdownTextView: ScrollingTextView {
     }
     #endif
 
+    private var shouldTypesetInlineMathAsynchronously: Bool {
+        #if MARKDEV_QUICKLOOK
+        return false
+        #else
+        return window != nil || prefersAsyncInlineMath
+        #endif
+    }
+
+    private func invalidateInlineMathRasters() {
+        inlineMathGeneration &+= 1
+        if inlineMathGeneration == 0 { inlineMathGeneration = 1 }
+        for task in inlineMathTasks.values { task.cancel() }
+        inlineMathTasks.removeAll()
+    }
+
+    private func scheduleInlineMathBatchApplication(
+        _ pending: [InlineMathTypesetter.PendingSpan]
+    ) {
+        guard !pending.isEmpty else { return }
+        let taskID = nextInlineMathTaskID
+        nextInlineMathTaskID &+= 1
+        let generation = inlineMathGeneration
+        let themeSnapshot = theme
+        let inkSnapshot = resolvedInk
+        let batchSize = InlineMathTypesetter.asyncBatchSize
+
+        let task = Task { @MainActor [weak self] in
+            defer { self?.inlineMathTasks.removeValue(forKey: taskID) }
+            var completed:
+                [(InlineMathTypesetter.PendingSpan, Result<RenderedContent, RenderFailure>)] = []
+            completed.reserveCapacity(min(pending.count, batchSize))
+
+            func flushBatch() {
+                guard let self,
+                    !Task.isCancelled,
+                    self.inlineMathGeneration == generation,
+                    let storage = self.textStorage,
+                    !completed.isEmpty
+                else {
+                    completed.removeAll(keepingCapacity: true)
+                    return
+                }
+                let wasStyling = self.isStyling
+                self.isStyling = true
+                storage.beginEditing()
+                var dirtyRange: NSRange?
+                for (item, result) in completed {
+                    if InlineMathTypesetter.applyPendingResult(
+                        result, for: item, in: storage, hidden: self.hiddenRanges,
+                        theme: themeSnapshot, ink: inkSnapshot)
+                    {
+                        dirtyRange = dirtyRange.map { NSUnionRange($0, item.body) } ?? item.body
+                    }
+                }
+                #if !MARKDEV_QUICKLOOK
+                if let dirtyRange {
+                    self.applyProofreadingUnderlines(in: storage, scope: dirtyRange)
+                }
+                #endif
+                storage.endEditing()
+                self.isStyling = wasStyling
+                if let dirtyRange {
+                    self.invalidateFragments(scope: dirtyRange)
+                }
+                completed.removeAll(keepingCapacity: true)
+            }
+
+            for item in pending {
+                if Task.isCancelled { return }
+                let result = await RichContentRenderer.shared.finish(item.ticket)
+                guard let self, !Task.isCancelled, self.inlineMathGeneration == generation else {
+                    return
+                }
+                completed.append((item, result))
+                if completed.count >= batchSize {
+                    flushBatch()
+                    await Task.yield()
+                }
+            }
+            flushBatch()
+        }
+        inlineMathTasks[taskID] = task
+    }
+
     /// Replaces collapsed `$…$` source with one source-preserving attachment.
     ///
     /// The attributed string's characters are never replaced: the first
@@ -1437,37 +1565,95 @@ public final class MarkdownTextView: ScrollingTextView {
     private func applyInlineMathTypesetting(
         in storage: NSTextStorage, scope: NSRange?
     ) {
-        InlineMathTypesetter.apply(
-            document: parsed, hidden: hiddenRanges, to: storage, theme: theme,
-            scope: scope, maxWidth: renderContext.width, ink: resolvedInk)
+        if shouldTypesetInlineMathAsynchronously {
+            let pending = InlineMathTypesetter.applyDeferringCacheMisses(
+                document: parsed, hidden: hiddenRanges, to: storage, theme: theme,
+                scope: scope, maxWidth: renderContext.width, ink: resolvedInk)
+            if !pending.isEmpty {
+                scheduleInlineMathBatchApplication(pending)
+            }
+        } else {
+            InlineMathTypesetter.apply(
+                document: parsed, hidden: hiddenRanges, to: storage, theme: theme,
+                scope: scope, maxWidth: renderContext.width, ink: resolvedInk)
+        }
     }
 
     /// Re-rasterises inline formulae without reparsing or touching prose.
-    private func refreshInlineMathTypesetting() {
-        guard !isStyling, !parsed.inlineMathSpans.isEmpty, let storage = textStorage else {
+    private func refreshInlineMathTypesetting(scope: NSRange? = nil) {
+        guard !isStyling, !parsed.inlineMathSpans.isEmpty, let storage = textStorage,
+            storage.length > 0
+        else {
             lastInlineMathWidth = renderContext.width
             return
         }
+        let full = NSRange(location: 0, length: storage.length)
+        let target = scope.map { NSIntersectionRange($0, full) } ?? full
+        guard target.length > 0 else { return }
+
         isStyling = true
         storage.beginEditing()
-        applyInlineMathTypesetting(in: storage, scope: nil)
+        applyInlineMathTypesetting(in: storage, scope: target)
         #if !MARKDEV_QUICKLOOK
         // A previous renderer diagnostic may have owned the underline before
         // this refresh. Restore proofreading's later layer after removing it.
-        applyProofreadingUnderlines(in: storage, scope: nil)
+        applyProofreadingUnderlines(in: storage, scope: target)
         #endif
         storage.endEditing()
         isStyling = false
-        invalidateFragments(scope: nil)
+        resolvedInlineMathRanges.insert(integersIn: target.location..<NSMaxRange(target))
+        invalidateFragments(scope: scope == nil ? nil : target)
+    }
+
+    /// Re-resolves inline math only for the currently visible viewport (or the
+    /// whole buffer when detached from a scroll view), avoiding full-document
+    /// invalidation on resize ticks and updating off-screen formulas lazily on
+    /// scroll.
+    private func resolveVisibleInlineMathForCurrentWidth() {
+        guard !isStyling, !parsed.inlineMathSpans.isEmpty, let storage = textStorage,
+            storage.length > 0
+        else { return }
+        let full = NSRange(location: 0, length: storage.length)
+        let target: NSRange
+        if effectiveViewportRect() != nil {
+            guard let visible = visibleCharacterRange() else { return }
+            target = NSIntersectionRange(visible, full)
+        } else {
+            target = full
+        }
+        guard target.length > 0 else { return }
+        let targetRange = target.location..<NSMaxRange(target)
+        guard !resolvedInlineMathRanges.contains(integersIn: targetRange) else { return }
+
+        // Only touch storage and layout if at least one inline math span
+        // actually intersects this viewport slice.
+        let window = parsed.inlineMathSpanIndices(overlapping: target)
+        resolvedInlineMathRanges.insert(integersIn: targetRange)
+        guard !window.isEmpty else { return }
+
+        isStyling = true
+        storage.beginEditing()
+        applyInlineMathTypesetting(in: storage, scope: target)
+        #if !MARKDEV_QUICKLOOK
+        applyProofreadingUnderlines(in: storage, scope: target)
+        #endif
+        storage.endEditing()
+        isStyling = false
+        invalidateFragments(scope: target)
     }
 
     /// Attachments have fixed geometry, so crossing a render-width bucket is
     /// the inline equivalent of re-solving a table's columns.
     private func resolveInlineMathIfWidthChanged() {
         let width = renderContext.width
-        guard abs(width - lastInlineMathWidth) > 0.5 else { return }
-        lastInlineMathWidth = width
-        refreshInlineMathTypesetting()
+        if abs(width - lastInlineMathWidth) > 0.5 {
+            lastInlineMathWidth = width
+            resolvedInlineMathRanges.removeAll()
+            invalidateInlineMathRasters()
+            resolveVisibleInlineMathForCurrentWidth()
+        } else if resolvedInlineMathRanges.isEmpty, !parsed.inlineMathSpans.isEmpty {
+            resolveVisibleInlineMathForCurrentWidth()
+        }
     }
 
     #if !MARKDEV_QUICKLOOK
@@ -1495,7 +1681,7 @@ public final class MarkdownTextView: ScrollingTextView {
         let target = scope ?? full
         let text = storage.string as NSString
 
-        for block in parsed.blocks where block.kind == .codeBlock {
+        for block in parsed.codeBlocksOverlapping(target) where block.kind == .codeBlock {
             guard let language = block.info, !language.isEmpty else { continue }
             let range = NSIntersectionRange(block.range, full)
             guard range.length > 0, NSIntersectionRange(range, target).length > 0 else { continue }
@@ -1992,7 +2178,8 @@ public final class MarkdownTextView: ScrollingTextView {
         } else {
             toggledCallouts.insert(location)
         }
-        restyle()
+        let scope = parsed.block(startingAt: location, kind: .callout)?.range
+        restyle(scope: scope)
     }
 
     /// Toggles a failed rendered block starting at `location` between its
@@ -2003,7 +2190,10 @@ public final class MarkdownTextView: ScrollingTextView {
         } else {
             toggledFailedBlocks.insert(location)
         }
-        restyle()
+        let scope =
+            renderedBlocks.entries.first(where: { $0.range.location == location })?.range
+            ?? parsed.block(startingAt: location)?.range
+        restyle(scope: scope)
     }
 
     /// Whether `point` lands in the gutter the checkbox is drawn into.
@@ -2027,11 +2217,45 @@ public final class MarkdownTextView: ScrollingTextView {
             && point.x >= textStart - MarkdownLayoutFragment.Metrics.checkboxGutter
     }
 
+    /// Restyles only the blocks whose reveal state changes on focus transitions.
+    /// In `.source` and `.reading` modes reveal does not follow the caret, so
+    /// focus transitions require no restyling at all.
+    private func restyleForFocusChange() {
+        guard RevealPolicy.revealFollowsCaret(mode) else { return }
+        let next = RevealPolicy.revealedBlocks(
+            in: parsed, selection: selectedRange(), mode: mode)
+        let affected = revealedBlocks.union(next)
+        revealedBlocks = next
+
+        var scope: NSRange?
+        for index in affected where parsed.blocks.indices.contains(index) {
+            let range = parsed.blocks[index].range
+            scope = scope.map { NSUnionRange($0, range) } ?? range
+        }
+        if scope == nil, let storage = textStorage, storage.length > 0 {
+            let sel = selectedRange()
+            if sel.location != NSNotFound {
+                let clampedLoc = min(max(sel.location, 0), storage.length - 1)
+                let probe = NSRange(
+                    location: clampedLoc,
+                    length: min(max(sel.length, 1), storage.length - clampedLoc))
+                if renderedBlocks.entries.contains(where: {
+                    NSIntersectionRange($0.range, probe).length > 0
+                }) {
+                    scope = probe
+                }
+            }
+        }
+        guard let scope else { return }
+        restyle(scope: scope)
+    }
+
     public override func becomeFirstResponder() -> Bool {
         let became = super.becomeFirstResponder()
-        // Focus changes what is revealed, so the document has to restyle.
+        // Focus changes what is revealed in live preview, so restyle only the
+        // affected blocks (skipping modes where reveal does not follow caret).
         if became {
-            restyle()
+            restyleForFocusChange()
             onFocus?()
         }
         return became
@@ -2039,7 +2263,7 @@ public final class MarkdownTextView: ScrollingTextView {
 
     public override func resignFirstResponder() -> Bool {
         let resigned = super.resignFirstResponder()
-        if resigned { restyle() }
+        if resigned { restyleForFocusChange() }
         return resigned
     }
 
@@ -2459,6 +2683,8 @@ extension MarkdownTextView: @preconcurrency NSTextLayoutManagerDelegate {
         reresolveTableFragments()
         paletteStore.replace(makePalette())
         reresolveRenderedContentInView()
+        invalidateInlineMathRasters()
+        resolvedInlineMathRanges.removeAll()
         refreshInlineMathTypesetting()
         needsDisplay = true
     }
@@ -2491,14 +2717,18 @@ extension MarkdownTextView: @preconcurrency NSTextLayoutManagerDelegate {
         super.setFrameSize(newSize)
         resolveTablesIfWidthChanged()
         resolveInlineMathIfWidthChanged()
-        prefetchRenderedContent()
+        if !inLiveResize {
+            prefetchRenderedContent()
+        }
     }
 
     public override func layout() {
         super.layout()
         resolveTablesIfWidthChanged()
         resolveInlineMathIfWidthChanged()
-        prefetchRenderedContent()
+        if !inLiveResize {
+            prefetchRenderedContent()
+        }
     }
 
     public override func viewWillDraw() {
@@ -2509,6 +2739,17 @@ extension MarkdownTextView: @preconcurrency NSTextLayoutManagerDelegate {
         // is set before the container has tracked it, and the container tracks
         // before TextKit has laid text into it. A warm made against a width
         // that is about to change is a cache full of misses.
+        if !inLiveResize {
+            prefetchRenderedContent()
+        }
+    }
+
+    public override func viewDidEndLiveResize() {
+        super.viewDidEndLiveResize()
+        resolveTablesIfWidthChanged()
+        resolveInlineMathIfWidthChanged()
+        _ = resolveVisibleFragmentsForCurrentWidth(onlyStale: true)
+        resolveVisibleInlineMathForCurrentWidth()
         prefetchRenderedContent()
     }
 
@@ -2542,6 +2783,7 @@ extension MarkdownTextView: @preconcurrency NSTextLayoutManagerDelegate {
         // which is not known until the content above has been resolved.
         resolveControls(for: fragment, at: range)
         fragment.stampedGeneration = paletteStore.generation
+        fragment.stampedWidthGeneration = widthGeneration
         return fragment
     }
 }
@@ -2591,27 +2833,165 @@ extension MarkdownTextView {
             valueColor: resolvedInk.cgColor)
     }
 
-    /// Re-solves the grid of every table row already laid out.
-    ///
-    /// Needed because TextKit caches a fragment against its text *element*,
-    /// and neither a resize nor a change of appearance changes any element —
-    /// so `invalidateLayout` alone re-lays-out the same fragments, holding the
-    /// same grid, solved for a width or a palette that no longer applies. A
-    /// window dragged narrower kept its old columns and drew them straight
-    /// past the margin.
-    ///
-    /// The same shape as the palette hand-out in
-    /// ``viewDidChangeEffectiveAppearance``, and for the same reason.
+    /// Returns the active scroll viewport in this view's coordinates, or `nil`
+    /// when detached from a scroll view (e.g. headless unit tests).
+    private func effectiveViewportRect() -> CGRect? {
+        if !visibleRect.isEmpty { return visibleRect }
+        if let clip = enclosingScrollView?.contentView, !clip.bounds.isEmpty {
+            return convert(clip.bounds, from: clip)
+        }
+        return nil
+    }
+
+    /// Character range intersecting the current viewport, derived from laid-out
+    /// fragments inside ``effectiveViewportRect()`` (falling back to TextKit 2's
+    /// viewport range).
+    private func visibleCharacterRange() -> NSRange? {
+        guard let manager = textLayoutManager else { return nil }
+        let start = manager.documentRange.location
+        if let viewport = effectiveViewportRect() {
+            var range: NSRange?
+            manager.enumerateTextLayoutFragments(
+                from: CGPoint(x: 0, y: max(0, viewport.minY)), options: []
+            ) { fragment in
+                let frame = fragment.layoutFragmentFrame
+                if frame.minY > viewport.maxY { return false }
+                if frame.maxY < viewport.minY { return true }
+                guard let element = fragment.textElement?.elementRange else { return true }
+                let from = manager.offset(from: start, to: element.location)
+                let to = manager.offset(from: start, to: element.endLocation)
+                guard from >= 0, to >= from else { return true }
+                let fragRange = NSRange(location: from, length: to - from)
+                range = range.map { NSUnionRange($0, fragRange) } ?? fragRange
+                return true
+            }
+            if let range { return range }
+        }
+        if let viewportRange = manager.textViewportLayoutController.viewportRange {
+            let from = manager.offset(from: start, to: viewportRange.location)
+            let to = manager.offset(from: start, to: viewportRange.endLocation)
+            if from >= 0, to >= from {
+                return NSRange(location: from, length: to - from)
+            }
+        }
+        return nil
+    }
+
+    /// Re-resolves a single fragment's width-dependent layout (table row,
+    /// frontmatter, HTML flow, or column-filling image) and stamps it with the
+    /// current ``widthGeneration``.
+    @discardableResult
+    func refreshFragmentForCurrentWidth(_ fragment: MarkdownLayoutFragment) -> Bool {
+        defer { fragment.stampedWidthGeneration = widthGeneration }
+        let isTable: Bool
+        if case .tableRow = fragment.decoration { isTable = true } else { isTable = false }
+        let isFrontmatter: Bool
+        if case .frontmatter = fragment.decoration { isFrontmatter = true } else {
+            isFrontmatter = false
+        }
+        let isWidthDependentRendered: Bool
+        switch fragment.decoration.rendered?.kind {
+        case .htmlFlow:
+            isWidthDependentRendered = true
+        case .image where fragment.decoration.rendered?.fillsColumn == true:
+            isWidthDependentRendered = true
+        default:
+            isWidthDependentRendered = false
+        }
+        guard isTable || isFrontmatter || isWidthDependentRendered else { return false }
+
+        if (isTable || isFrontmatter),
+            let manager = textLayoutManager,
+            let element = fragment.textElement?.elementRange
+        {
+            let start = manager.documentRange.location
+            let from = manager.offset(from: start, to: element.location)
+            let to = manager.offset(from: start, to: element.endLocation)
+            if from >= 0, to >= from {
+                let range = NSRange(location: from, length: to - from)
+                if isTable { resolveTableRow(for: fragment, at: range) }
+                if isFrontmatter { resolveFrontmatter(for: fragment, at: range) }
+            }
+        }
+        if isWidthDependentRendered {
+            resolveRenderedContent(for: fragment)
+        }
+        return true
+    }
+
+    /// Re-resolves width-dependent fragments intersecting the active viewport
+    /// (or all laid-out fragments when detached from a scroll view),
+    /// invalidating only the updated fragment ranges and never
+    /// `manager.documentRange`.
+    @discardableResult
+    func resolveVisibleFragmentsForCurrentWidth(
+        onlyStale: Bool = true,
+        sawAnyFragment: UnsafeMutablePointer<Bool>? = nil
+    ) -> Int {
+        guard let manager = textLayoutManager else { return 0 }
+        let hasFrontmatter = parsed.blocks.contains { $0.kind == .frontmatter }
+        let hasHTMLFlow = renderedBlocks.entries.contains {
+            if case .htmlFlow = $0.content.kind { return true }
+            return $0.content.fillsColumn
+        }
+        guard !tableBlocks.isEmpty || hasFrontmatter || hasHTMLFlow else {
+            lastResizeResolvedFragmentCount = 0
+            lastResizeInvalidatedDocumentRange = false
+            return 0
+        }
+
+        var resolved = 0
+        var enumerated = false
+        var rangesToInvalidate: [NSTextRange] = []
+
+        func visit(_ fragment: NSTextLayoutFragment) {
+            enumerated = true
+            guard let fragment = fragment as? MarkdownLayoutFragment else { return }
+            if onlyStale, fragment.stampedWidthGeneration == widthGeneration { return }
+            if refreshFragmentForCurrentWidth(fragment) {
+                resolved += 1
+                rangesToInvalidate.append(fragment.rangeInElement)
+            }
+        }
+
+        if let viewport = effectiveViewportRect() {
+            manager.enumerateTextLayoutFragments(
+                from: CGPoint(x: 0, y: max(0, viewport.minY)), options: []
+            ) { fragment in
+                let frame = fragment.layoutFragmentFrame
+                if frame.minY > viewport.maxY { return false }
+                if frame.maxY < viewport.minY { return true }
+                visit(fragment)
+                return true
+            }
+        } else {
+            manager.enumerateTextLayoutFragments(from: manager.documentRange.location) { fragment in
+                visit(fragment)
+                return true
+            }
+        }
+
+        sawAnyFragment?.pointee = enumerated
+        for range in rangesToInvalidate {
+            manager.invalidateLayout(for: range)
+        }
+        lastResizeResolvedFragmentCount = resolved
+        lastResizeInvalidatedDocumentRange = false
+        return resolved
+    }
+
+    /// Re-solves the grid of every laid-out table row and frontmatter fragment,
+    /// invalidating only the resolved fragment ranges.
     @discardableResult
     func reresolveTableFragments() -> Int {
         guard let manager = textLayoutManager else { return 0 }
         let hasFrontmatter = parsed.blocks.contains { $0.kind == .frontmatter }
         guard !tableBlocks.isEmpty || hasFrontmatter else {
-            manager.invalidateLayout(for: manager.documentRange)
             return 0
         }
         let start = manager.documentRange.location
         var resolved = 0
+        var rangesToInvalidate: [NSTextRange] = []
 
         manager.enumerateTextLayoutFragments(from: start) { fragment in
             guard let fragment = fragment as? MarkdownLayoutFragment,
@@ -2629,18 +3009,21 @@ extension MarkdownTextView {
             guard from >= 0, to >= from else { return true }
             resolveTableRow(for: fragment, at: NSRange(location: from, length: to - from))
             resolveFrontmatter(for: fragment, at: NSRange(location: from, length: to - from))
+            fragment.stampedWidthGeneration = widthGeneration
+            rangesToInvalidate.append(fragment.rangeInElement)
             resolved += 1
             return true
         }
 
-        manager.invalidateLayout(for: manager.documentRange)
+        for range in rangesToInvalidate {
+            manager.invalidateLayout(for: range)
+        }
         return resolved
     }
 
-    /// Re-solves the tables when the width they are solved against changes.
-    ///
-    /// Called from `setFrameSize` rather than watched from the container: the
-    /// frame is what a live resize drives, and the container tracks it.
+    /// Re-solves width-dependent fragments when the column width changes,
+    /// bumping ``widthGeneration`` so off-screen fragments update lazily on
+    /// scroll while visible fragments update immediately.
     func resolveTablesIfWidthChanged() {
         let hasFrontmatter = parsed.blocks.contains { $0.kind == .frontmatter }
         let hasHTMLFlow = renderedBlocks.entries.contains {
@@ -2657,27 +3040,23 @@ extension MarkdownTextView {
         // every table on every frame of a live resize would be a cost paid for
         // nothing.
         guard abs(width - lastTableWidth) > 0.5 else { return }
-        // Recorded only once it has actually been applied. A width noted
-        // before any fragment exists — which is every call during the first
-        // layout pass — would otherwise close the door on the pass that could
-        // have done the work, and the tables would keep the geometry of
-        // whatever size the window happened to open at.
-        let tables = reresolveTableFragments()
-        let flows = reresolveHTMLFlowFragments()
-        guard tables + flows > 0 else { return }
+        widthGeneration &+= 1
+        if widthGeneration == 0 { widthGeneration = 1 }
+        var sawAnyFragment = false
+        let resolved = resolveVisibleFragmentsForCurrentWidth(
+            onlyStale: true, sawAnyFragment: &sawAnyFragment)
+        guard resolved > 0 || sawAnyFragment else { return }
         lastTableWidth = width
     }
 
-    /// Re-lays out README HTML fragments after a resize.
-    ///
-    /// Text wrap and `width="100%"` both depend on the column, and TextKit
-    /// reuses the fragment objects across a frame change — the same reason
-    /// ``reresolveTableFragments()`` exists for grids.
+    /// Re-lays out README HTML fragments after a resize, invalidating only the
+    /// resolved fragment ranges.
     @discardableResult
     func reresolveHTMLFlowFragments() -> Int {
         guard let manager = textLayoutManager else { return 0 }
         let start = manager.documentRange.location
         var resolved = 0
+        var rangesToInvalidate: [NSTextRange] = []
         manager.enumerateTextLayoutFragments(from: start) { fragment in
             guard let fragment = fragment as? MarkdownLayoutFragment else { return true }
             switch fragment.decoration.rendered?.kind {
@@ -2689,11 +3068,13 @@ extension MarkdownTextView {
                 return true
             }
             resolveRenderedContent(for: fragment)
+            fragment.stampedWidthGeneration = widthGeneration
+            rangesToInvalidate.append(fragment.rangeInElement)
             resolved += 1
             return true
         }
-        if resolved > 0 {
-            manager.invalidateLayout(for: manager.documentRange)
+        for range in rangesToInvalidate {
+            manager.invalidateLayout(for: range)
         }
         return resolved
     }
@@ -3109,6 +3490,8 @@ extension MarkdownTextView {
 
     @objc private func viewportDidScroll() {
         refreshHover()
+        _ = resolveVisibleFragmentsForCurrentWidth(onlyStale: true)
+        resolveVisibleInlineMathForCurrentWidth()
     }
 
     /// Re-tests what is under a pointer that has not moved.

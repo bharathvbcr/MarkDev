@@ -629,4 +629,237 @@ final class EditorPerformanceTests: XCTestCase {
             caret.best, Self.frameBudget,
             "caret movement must not cost a full restyle")
     }
+
+    // MARK: - Indexed styling, focus, toggles, live resize, and async inline math
+
+    /// A 10,000-line fixture mixing foldable callouts, tables, and inline math
+    /// so focus, toggle, and live-resize gates exercise every width-dependent
+    /// and reveal-dependent path at full document scale.
+    private static func tableAndMathDocument(lines: Int) -> String {
+        var out: [String] = []
+        out.reserveCapacity(lines)
+        var i = 0
+        while out.count < lines {
+            out.append("## Section \(i)")
+            out.append("")
+            out.append(
+                "Inline math $x_{\(i)}^2 + y_{\(i)}^2 = r_{\(i)}^2$ beside **bold** and `code`.")
+            out.append("")
+            out.append("| Metric | Formula | Value |")
+            out.append("|---|:---:|---:|")
+            out.append("| Row \(i) | $a_{\(i)} + b_{\(i)}$ | \(i) |")
+            out.append("| Status | ok | 100% |")
+            out.append("")
+            out.append("> [!NOTE]- Foldable callout \(i)")
+            out.append("> Body line inside callout \(i).")
+            out.append("")
+            i += 1
+        }
+        return out.prefix(lines).joined(separator: "\n")
+    }
+
+    func testScopedMarkdownStylerApplyScalesSublinearly() {
+        // Scoped `MarkdownStyler.apply` must slice blocks, spans, markers, and
+        // hidden ranges via binary search rather than scanning every array from
+        // index 0. Four times the document should cost nearly the same time for
+        // a single-block scope.
+        func singleBlockCost(lines: Int) -> TimeInterval {
+            let source = Self.largeDocument(lines: lines)
+            let parsed = ParsedDocument.parse(source)
+            let storage = NSTextStorage(string: source)
+            let hidden = HiddenRanges(document: parsed, revealingBlock: 0)
+            let midBlock = parsed.blocks[parsed.blocks.count / 2].range
+            let rounds = 20
+            let batch = measureFastest(iterations: 5) {
+                for _ in 0..<rounds {
+                    _ = MarkdownStyler.apply(
+                        document: parsed, hidden: hidden, to: storage, theme: .standard,
+                        scope: midBlock)
+                }
+            }
+            return batch / Double(rounds)
+        }
+
+        let small = singleBlockCost(lines: 2_500)
+        let large = singleBlockCost(lines: 10_000)
+        let ratio = large / max(small, 1e-9)
+
+        print(
+            "[perf] scoped MarkdownStyler.apply: "
+                + "\(String(format: "%.3f", large * 1000))ms at 10k lines "
+                + "(2.5k: \(String(format: "%.3f", small * 1000))ms, "
+                + "ratio \(String(format: "%.2f", ratio))x)")
+
+        XCTAssertLessThan(
+            ratio, 3.0,
+            "scoped MarkdownStyler.apply is scaling with document size instead of scope size")
+        XCTAssertLessThan(
+            large, 0.010,
+            "single-block scoped styling on 10k lines exceeded 10ms")
+    }
+
+    func testFocusTransitionStaysUnderBudgetAndSkipsNonLiveModes() throws {
+        let (view, window, _) = hostedEditor()
+        defer { withExtendedLifetime(window) {} }
+        let source = Self.largeDocument(lines: 10_000)
+        view.setMarkdown(source)
+        let length = (source as NSString).length
+        view.setSelectedRange(NSRange(location: length / 2, length: 0))
+
+        let focus = measureBest(iterations: 7) {
+            _ = window.makeFirstResponder(view)
+            _ = window.makeFirstResponder(nil)
+        }
+
+        print("[perf] focus transition on 10k lines: \(focus.description)")
+        XCTAssertLessThan(
+            focus.best, 0.050,
+            "focus transition stalled; becomeFirstResponder/resignFirstResponder must scope restyling")
+
+        let scope = try XCTUnwrap(
+            view.lastRestyleScope,
+            "focus transition in live preview must scope its restyle rather than restyling the whole document")
+        XCTAssertLessThan(
+            scope.length, length / 100,
+            "focus transition restyled \(scope.length) of \(length) characters")
+
+        for nonLiveMode in [EditorMode.source, EditorMode.reading] {
+            view.mode = nonLiveMode
+            let before = view.restyleCount
+            _ = window.makeFirstResponder(view)
+            _ = window.makeFirstResponder(nil)
+            XCTAssertEqual(
+                view.restyleCount, before,
+                "focus transition in \(nonLiveMode) mode must skip restyling")
+        }
+    }
+
+    func testBlockTogglesStayUnderBudgetOnTenThousandLines() throws {
+        let header = "$$\n\\notarealcommand{\n$$\n\n"
+        let source = header + Self.tableAndMathDocument(lines: 10_000)
+        let view = MarkdownTextView.make()
+        view.setMarkdown(source)
+        let length = (source as NSString).length
+
+        let callout = try XCTUnwrap(
+            view.parsed.blocks.first(where: {
+                $0.kind == .callout && ($0.calloutFold ?? .fixed) != .fixed
+            }),
+            "fixture must include a foldable callout")
+
+        let toggle = measureBest(iterations: 7) {
+            view.toggleCalloutFold(startingAt: callout.range.location)
+        }
+        print("[perf] callout fold toggle on 10k lines: \(toggle.description)")
+        XCTAssertLessThan(
+            toggle.best, 0.050,
+            "callout fold toggle must stay under 50ms on 10k lines")
+        let calloutScope = try XCTUnwrap(
+            view.lastRestyleScope,
+            "toggleCalloutFold must pass a scoped range")
+        XCTAssertLessThan(
+            calloutScope.length, length / 100,
+            "toggleCalloutFold restyled \(calloutScope.length) of \(length) characters")
+
+        let failedBlockLocation = 0
+        let failedToggle = measureBest(iterations: 7) {
+            view.toggleFailedBlockSource(startingAt: failedBlockLocation)
+        }
+        print("[perf] failed block source toggle on 10k lines: \(failedToggle.description)")
+        XCTAssertLessThan(
+            failedToggle.best, 0.050,
+            "failed block source toggle must stay under 50ms on 10k lines")
+        let failedScope = try XCTUnwrap(
+            view.lastRestyleScope,
+            "toggleFailedBlockSource must pass a scoped range")
+        XCTAssertLessThan(
+            failedScope.length, length / 100,
+            "toggleFailedBlockSource restyled \(failedScope.length) of \(length) characters")
+    }
+
+    func testLiveResizeOnTableAndMathHeavyDocumentIsViewportScopedAndUnderBudget() {
+        let (view, window, _) = hostedEditor()
+        defer { withExtendedLifetime(window) {} }
+        let source = Self.tableAndMathDocument(lines: 10_000)
+        view.setMarkdown(source)
+        window.contentView?.layoutSubtreeIfNeeded()
+        view.textLayoutManager?.textViewportLayoutController.layoutViewport()
+
+        let widths: [CGFloat] = [560, 640, 520, 680, 600]
+        var step = 0
+        let resize = measureBest(iterations: widths.count) {
+            let nextWidth = widths[step % widths.count]
+            step += 1
+            window.setContentSize(NSSize(width: nextWidth, height: 400))
+            window.contentView?.layoutSubtreeIfNeeded()
+            view.textLayoutManager?.textViewportLayoutController.layoutViewport()
+        }
+
+        print(
+            "[perf] live resize tick on 10k table+math lines: \(resize.description), "
+                + "resolvedFragments=\(view.lastResizeResolvedFragmentCount)")
+        XCTAssertLessThan(
+            resize.best, 0.050,
+            "live resize tick on 10k table+math lines must stay under 50ms")
+        XCTAssertFalse(
+            view.lastResizeInvalidatedDocumentRange,
+            "resize must invalidate only updated fragment ranges, never manager.documentRange")
+        XCTAssertLessThan(
+            view.lastResizeResolvedFragmentCount, 100,
+            "resize resolved \(view.lastResizeResolvedFragmentCount) fragments — expected viewport-bounded work")
+
+        view.viewDidEndLiveResize()
+
+        // Scrolling off-screen tables into view must lazily resolve them at the
+        // current width generation without invalidating the whole document.
+        if let scrollView = view.enclosingScrollView {
+            scrollView.contentView.scroll(to: NSPoint(x: 0, y: 2_000))
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+            view.textLayoutManager?.textViewportLayoutController.layoutViewport()
+            XCTAssertFalse(view.lastResizeInvalidatedDocumentRange)
+        }
+    }
+
+    func testRapidEditsDiscardStaleAsyncInlineMathRasters() async {
+        let view = MarkdownTextView.make()
+        view.prefersAsyncInlineMath = true
+        view.setMarkdown("Check $a_1 + b_1 = c_1$ and $d_2 + e_2 = f_2$.")
+
+        // Mutate the document rapidly while async inline-math rasters may still
+        // be in flight, then wait for all pending tasks to drain.
+        for suffix in [" + x", " + y", " + z"] {
+            let text = view.markdown as NSString
+            let target = text.range(of: "c_1")
+            XCTAssertNotEqual(target.location, NSNotFound)
+            view.insertText(
+                suffix,
+                replacementRange: NSRange(location: NSMaxRange(target), length: 0))
+        }
+
+        await view.settleInlineMath()
+
+        XCTAssertFalse(view.hasPendingInlineMathRasters)
+        XCTAssertEqual(
+            view.markdown,
+            "Check $a_1 + b_1 = c_1 + z + y + x$ and $d_2 + e_2 = f_2$.")
+
+        // Every installed InlineMathRun must belong to a valid inline-math span
+        // in the current parse, confirming stale rasters were discarded.
+        guard let storage = view.textStorage else {
+            return XCTFail("missing textStorage")
+        }
+        let validBodies = Set(view.parsed.inlineMathSpans.map(\.body))
+        storage.enumerateAttribute(
+            .inlineMathRun,
+            in: NSRange(location: 0, length: storage.length)
+        ) { value, range, _ in
+            guard value != nil else { return }
+            let belongsToCurrentSpan = validBodies.contains { body in
+                NSIntersectionRange(body, range).length > 0
+            }
+            XCTAssertTrue(
+                belongsToCurrentSpan,
+                "stale InlineMathRun landed outside any current inline-math span at \(range)")
+        }
+    }
 }
