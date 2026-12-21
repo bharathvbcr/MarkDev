@@ -743,6 +743,47 @@ class CiWorkflowTests(unittest.TestCase):
             )
             self.assertEqual(swift_code, 1, "simulated Swift regression must exit 1")
 
+    def test_every_pinned_number_has_a_recorded_measurement(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        manifest = trend_store.read_json(repo_root / "contracts" / "perf" / "baseline.json")
+        runners = {
+            "rust_stages": {"macos-26", "macos-26-intel"},
+            "swift_release_scenarios": {"xcode-27"},
+        }
+        for section, allowed in runners.items():
+            for name, entry in manifest[section].items():
+                with self.subTest(metric=name):
+                    # A number outside `baseline.runs` would have no provenance.
+                    self.assertLessEqual(set(entry), {"description", "budget_ms", "baseline"})
+                    baseline = entry["baseline"]
+                    if baseline["status"] == "awaiting_measurement":
+                        self.assertTrue(baseline["reason"])
+                        self.assertNotIn("runs", baseline)
+                        continue
+                    self.assertTrue(baseline["evidence"])
+                    self.assertLessEqual(set(baseline["runs"]), allowed)
+                    for runner, runs in baseline["runs"].items():
+                        # Raises when a run lacks its run ID, commit, date or value.
+                        self.assertEqual(len(trend_store._pinned_runs(entry, runner)[0]), len(runs))
+                        self.assertEqual(len({run["run_id"] for run in runs}), len(runs))
+
+    def test_repository_baseline_catches_a_slower_highlighter_on_each_runner(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        manifest = trend_store.read_json(repo_root / "contracts" / "perf" / "baseline.json")
+        # The previous pin, 1.85 ms, let the highlighter slow down tenfold unnoticed.
+        for runner, usual in (("macos-26", 0.185), ("macos-26-intel", 0.326)):
+            for factor, expected in ((1.0, "ok"), (2.0, "regression")):
+                snapshot = _make_rust_snapshot("c", "2026-12-22T00:00:00Z", 4.0, runner=runner)
+                snapshot["metrics"] = {
+                    "stage4_highlight": {
+                        "mean_ms": usual * factor, "median_ms": usual * factor,
+                        "min_ms": usual * factor * 0.97, "std_dev_ms": 0.004, "sample_count": 30,
+                    }
+                }
+                with self.subTest(runner=runner, factor=factor):
+                    report = trend_store.compare_snapshot(snapshot, [], manifest)
+                    self.assertEqual(_status(report, "stage4_highlight"), expected)
+
     def test_baseline_manifest_covers_all_swift_bench_scenarios_and_rich_fixture(self) -> None:
         import re
 
