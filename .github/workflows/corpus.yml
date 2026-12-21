@@ -110,32 +110,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
-          if [ ! -f "$GITHUB_WORKSPACE/corpus-snapshot.json" ]; then
-            exit 0
-          fi
-          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')"
-          worktree_dir="$(mktemp -d)"
-          trap 'rm -rf "$worktree_dir"' EXIT
-
-          if git -c "http.extraheader=$auth_header" fetch --depth=1 origin perf-data:refs/remotes/origin/perf-data 2>/dev/null; then
-            git worktree add --detach "$worktree_dir" origin/perf-data
-          else
-            git worktree add --orphan -b perf-data "$worktree_dir"
-          fi
-
-          python3 tools/perf/trend_store.py append \
-            --perf-data-dir "$worktree_dir" \
-            --snapshot "$GITHUB_WORKSPACE/corpus-snapshot.json"
-
-          cd "$worktree_dir"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add snapshots index.json dashboard/index.html
-          if ! git diff --cached --quiet; then
-            git commit -m "perf: append ecosystem corpus snapshot for ${{ github.sha }}"
-            git -c "http.extraheader=$auth_header" push origin HEAD:refs/heads/perf-data
-          fi
+          bash tools/perf/perf_data_branch.sh publish \
+            "perf: append ecosystem corpus snapshot for ${{ github.sha }}" \
+            "$GITHUB_WORKSPACE/corpus-snapshot.json"
 
       - name: Upload corpus JSON report and snapshot
         if: always()

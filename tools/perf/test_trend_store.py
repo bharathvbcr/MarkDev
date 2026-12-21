@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
+import statistics
 import sys
 import tempfile
 import unittest
@@ -56,6 +58,341 @@ def _make_rust_snapshot(
             },
         },
     }
+
+
+def _measured(runner: str, *means: float, **extra) -> dict:
+    """A pinned contract entry backed by one recorded run per mean."""
+    return {
+        "budget_ms": 1000.0,
+        "baseline": {
+            "status": "measured",
+            "runs": {
+                runner: [
+                    {
+                        "run_id": 1000 + i,
+                        "commit": f"{i:040x}",
+                        "measured_at": f"2026-12-{i + 1:02d}T00:00:00Z",
+                        "mean_ms": mean,
+                        **extra,
+                    }
+                    for i, mean in enumerate(means)
+                ]
+            },
+        },
+    }
+
+
+# samples_ms of keystroke_table_heavy_10k_lines and source_mode_keystroke_tables
+# in a real Release MarkDevBench run (2026-12-21, a heavily loaded M5 Pro).
+REAL_TABLE_KEYSTROKE = [4999.295, 390.142, 504.543, 480.849, 663.140, 420.664, 512.406, 438.225]
+REAL_CLAMPED_TO_ZERO = [0.0] * 7
+# parse_10k_lines from that run and from a second one of the same binary, taken
+# while the machine was busier: the median doubled, the fastest sample did not.
+REAL_PARSE = [4.4781, 3.256, 3.206, 3.1871, 3.152, 3.1919, 3.177, 3.526, 3.4699]
+REAL_PARSE_BUSY = [18.464, 4.846, 3.495, 37.169, 6.758, 4.4831, 3.217, 13.024, 17.49]
+
+
+class CompareCli:
+    """Drives collect-swift, append and compare the way CI does."""
+
+    def __init__(self, tmp: Path) -> None:
+        self.tmp = tmp
+        self.history = tmp / "perf-data"
+        self.count = 0
+
+    def run(self, *args: object) -> int:
+        try:
+            return trend_store.main([str(a) for a in args])
+        except Exception as error:  # an uncaught crash is Python's exit code 1
+            self.crash = error
+            return 1
+
+    def collect(self, scenarios: dict[str, list[float]], raw: str | None = None) -> Path:
+        self.count += 1
+        source = self.tmp / f"bench-{self.count}.json"
+        snapshot = self.tmp / f"snapshot-{self.count}.json"
+        payload = {
+            "configuration": "Release",
+            "scenarios": {
+                name: {
+                    "samples_ms": samples,
+                    "mean_ms": statistics.fmean(samples) if samples else 0,
+                    "median_ms": statistics.median(samples) if samples else 0,
+                    "min_ms": min(samples, default=0),
+                    "p95_ms": max(samples, default=0),
+                    "max_ms": max(samples, default=0),
+                }
+                for name, samples in scenarios.items()
+            },
+        }
+        source.write_text(raw or json.dumps(payload), encoding="utf-8")
+        code = self.run(
+            "collect-swift", "--input", source, "--runner", "xcode-27",
+            "--commit", f"commit{self.count:06d}", "--output", snapshot,
+        )
+        if code != 0:
+            return Path("collect-failed")
+        # One run per second at most is distinguishable, so space them out.
+        data = json.loads(snapshot.read_text(encoding="utf-8"))
+        data["timestamp"] = f"2026-12-{self.count:02d}T00:00:00Z"
+        snapshot.write_text(json.dumps(data), encoding="utf-8")
+        return snapshot
+
+    def append(self, snapshot: Path) -> int:
+        return self.run("append", "--perf-data-dir", self.history, "--snapshot", snapshot)
+
+    def compare(self, snapshot: Path, contract: dict | None = None, suite_key: str = "swift_release_scenarios"):
+        """Exit code, report and Markdown of a gating comparison."""
+        report_path, markdown_path = self.tmp / "report.json", self.tmp / "report.md"
+        report_path.unlink(missing_ok=True)
+        markdown_path.unlink(missing_ok=True)
+        args: list[object] = [
+            "compare", "--candidate", snapshot, "--fail-on-regression",
+            "--json-out", report_path, "--markdown-out", markdown_path,
+        ]
+        if self.history.exists():
+            args += ["--perf-data-dir", self.history]
+        if contract is not None:
+            baseline = self.tmp / "baseline.json"
+            baseline.write_text(json.dumps({suite_key: contract}), encoding="utf-8")
+            args += ["--baseline", baseline]
+        code = self.run(*args)
+        report = json.loads(report_path.read_text()) if report_path.is_file() else None
+        markdown = markdown_path.read_text() if markdown_path.is_file() else ""
+        return code, report, markdown
+
+
+def _status(report: dict, metric: str) -> str:
+    return next(row["status"] for row in report["comparisons"] if row["metric"] == metric)
+
+
+class GateTests(unittest.TestCase):
+    """What the CI gate decides, on real sample shapes and hostile input."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.cli = CompareCli(Path(tmp.name))
+
+    def record(self, **scenarios: list[float]) -> None:
+        self.assertEqual(self.cli.append(self.cli.collect(scenarios)), 0)
+
+    def assert_not_ok(self, markdown: str, metric: str) -> None:
+        row = next(line for line in markdown.splitlines() if line.startswith(f"| `{metric}`"))
+        self.assertNotRegex(row, r"\| OK \|$")
+
+    # --- slowdowns -------------------------------------------------------
+
+    def test_huge_slowdown_with_one_cold_outlier_fails(self) -> None:
+        for _ in range(3):
+            self.record(table_keystroke=[6.9, 6.5, 6.6, 6.4, 6.7, 6.5, 6.6, 6.5])
+        code, report, _ = self.cli.compare(self.cli.collect({"table_keystroke": REAL_TABLE_KEYSTROKE}))
+        self.assertEqual((code, _status(report, "table_keystroke")), (1, "regression"))
+
+    def test_tripled_time_fails_even_when_one_sample_was_fast(self) -> None:
+        self.record(s=[5.0, 5.1, 5.2, 5.0, 5.1])
+        code, _, _ = self.cli.compare(self.cli.collect({"s": [5.0, 90.0, 16.0, 40.0, 15.5]}))
+        self.assertEqual(code, 1)
+
+    def test_steady_modest_slowdown_fails(self) -> None:
+        for _ in range(3):
+            self.record(s=[10.0, 10.2, 10.1, 9.9, 10.0])
+        code, _, _ = self.cli.compare(self.cli.collect({"s": [11.6, 11.8, 11.7, 11.5, 11.6]}))
+        self.assertEqual(code, 1)
+
+    def test_one_cold_sample_alone_passes(self) -> None:
+        for _ in range(3):
+            self.record(s=[10.0, 10.2, 10.1, 9.9, 10.0])
+        code, report, _ = self.cli.compare(self.cli.collect({"s": [400.0, 10.1, 10.0, 10.2, 9.9]}))
+        self.assertEqual((code, _status(report, "s")), (0, "ok"))
+
+    def test_busy_machine_is_reported_but_does_not_fail(self) -> None:
+        for _ in range(3):
+            self.record(parse=REAL_PARSE)
+        code, report, markdown = self.cli.compare(self.cli.collect({"parse": REAL_PARSE_BUSY}))
+        self.assertEqual((code, _status(report, "parse")), (0, "unconfirmed"))
+        self.assert_not_ok(markdown, "parse")
+
+    def test_repeated_real_ci_runs_of_unchanged_code_pass(self) -> None:
+        # stage4_highlight on macos-26-intel: runs 50380621222, 50382041191,
+        # 50587307528 and 50588058231 benchmarked an identical highlighter.
+        # The shared Apple silicon runners are noisier: see docs/performance.md.
+        means = [0.326, 0.326, 0.324, 0.347]
+        for i, mean in enumerate(means):
+            candidate = _make_rust_snapshot("c", "2026-12-21T00:00:00Z", mean, 0.004, "macos-26-intel")
+            del candidate["metrics"]["stage1_parse"]
+            path = self.cli.tmp / "rust.json"
+            path.write_text(json.dumps(candidate), encoding="utf-8")
+            others = means[:i] + means[i + 1 :]
+            contract = {"stage3_html": _measured("macos-26-intel", *others)}
+            with self.subTest(candidate=mean):
+                code, report, _ = self.cli.compare(path, contract, "rust_stages")
+                self.assertEqual((code, report["verdict"]), (0, "pass"))
+
+    # --- nothing measured ------------------------------------------------
+
+    def test_scenario_clamped_to_zero_is_not_a_pass(self) -> None:
+        self.record(source_mode=[4.6, 4.7, 4.5], other=[1.0, 1.1, 1.0])
+        candidate = self.cli.collect({"source_mode": REAL_CLAMPED_TO_ZERO, "other": [1.0, 1.1, 1.0]})
+        code, report, markdown = self.cli.compare(candidate)
+        self.assertEqual((code, _status(report, "source_mode")), (3, "not_measured"))
+        self.assertEqual(_status(report, "other"), "ok")
+        self.assert_not_ok(markdown, "source_mode")
+        self.assertNotIn("**PASS**", markdown)
+
+    def test_mostly_zero_samples_are_not_a_pass(self) -> None:
+        self.record(s=[4.6, 4.7, 4.5])
+        code, _, _ = self.cli.compare(self.cli.collect({"s": [0.671, 0, 0, 0, 0, 0, 0, 0, 0]}))
+        self.assertEqual(code, 3)
+
+    def test_scenario_missing_from_the_run_is_not_a_pass(self) -> None:
+        self.record(kept=[1.0, 1.1, 1.0], gone=[2.0, 2.1, 2.0])
+        code, report, markdown = self.cli.compare(self.cli.collect({"kept": [1.0, 1.1, 1.0]}))
+        self.assertEqual((code, _status(report, "gone")), (3, "missing"))
+        self.assertIn("MISSING", markdown)
+
+    def test_scenario_listed_in_the_contract_must_be_reported(self) -> None:
+        contract = {"kept": _measured("xcode-27", 1.0), "gone": _measured("xcode-27", 2.0)}
+        code, report, _ = self.cli.compare(self.cli.collect({"kept": [1.0, 1.0]}), contract)
+        self.assertEqual((code, _status(report, "gone")), (3, "missing"))
+
+    def test_unusable_samples_are_not_a_pass(self) -> None:
+        self.record(s=[4.6, 4.7, 4.5])
+        shapes = {
+            "empty": [],
+            "nan": [4.6, math.nan, 4.5],
+            "infinite": [4.6, math.inf, 4.5],
+            "all infinite": [math.inf, math.inf],
+            "negative": [-1.0, -2.0, -1.0],
+        }
+        for name, samples in shapes.items():
+            with self.subTest(name):
+                code, report, _ = self.cli.compare(self.cli.collect({"s": samples}))
+                self.assertEqual((code, _status(report, "s")), (3, "not_measured"))
+
+    def test_nan_in_a_snapshot_is_not_a_pass(self) -> None:
+        self.record(s=[4.6, 4.7, 4.5])
+        path = self.cli.collect({"s": [4.6, 4.7, 4.5]})
+        snapshot = json.loads(path.read_text())
+        snapshot["metrics"]["s"].update(mean_ms=math.nan, median_ms=math.nan)
+        path.write_text(json.dumps(snapshot), encoding="utf-8")
+        self.assertEqual(self.cli.compare(path)[0], 3)
+
+    def test_single_sample_is_compared(self) -> None:
+        self.record(s=[4.6])
+        self.assertEqual(self.cli.compare(self.cli.collect({"s": [4.7]}))[0], 0)
+        self.assertEqual(self.cli.compare(self.cli.collect({"s": [46.0]}))[0], 1)
+
+    def test_duplicate_scenario_name_is_refused(self) -> None:
+        item = '{"samples_ms":[%s],"mean_ms":%s,"median_ms":%s,"min_ms":%s,"p95_ms":%s,"max_ms":%s}'
+        slow, fast = (item % ((v,) * 6) for v in (900, 1))
+        path = self.cli.collect({}, raw='{"scenarios":{"s":%s,"s":%s}}' % (slow, fast))
+        self.assertEqual(path.name, "collect-failed")
+
+    # --- no trustworthy baseline ----------------------------------------
+
+    def test_metric_without_a_baseline_is_not_a_pass(self) -> None:
+        code, report, markdown = self.cli.compare(self.cli.collect({"s": [4.6, 4.7]}))
+        self.assertEqual((code, _status(report, "s")), (4, "no_baseline"))
+        self.assert_not_ok(markdown, "s")
+        self.assertNotIn("**PASS**", markdown)
+
+    def test_pinned_number_without_a_measurement_is_not_trusted(self) -> None:
+        contract = {"s": {"median_ms": 6.5, "mean_ms": 6.75, "std_dev_ms": 0.5, "budget_ms": 16.6}}
+        for samples in ([6.7, 6.8, 6.6], [700.0, 710.0, 705.0]):
+            code, report, _ = self.cli.compare(self.cli.collect({"s": samples}), contract)
+            self.assertEqual((code, _status(report, "s")), (4, "no_baseline"))
+        self.assertIs(report["comparisons"][0]["over_budget"], True)
+
+    def test_pin_measured_on_another_runner_is_not_used(self) -> None:
+        contract = {"s": _measured("macos-26", 1.0)}
+        code, report, _ = self.cli.compare(self.cli.collect({"s": [50.0, 51.0]}), contract)
+        self.assertEqual((code, _status(report, "s")), (4, "no_baseline"))
+
+    def test_pinned_run_without_provenance_is_refused(self) -> None:
+        for field in ("run_id", "commit", "measured_at"):
+            contract = {"s": _measured("xcode-27", 1.0, 1.0)}
+            contract["s"]["baseline"]["runs"]["xcode-27"][1][field] = None
+            with self.subTest(field):
+                self.assertEqual(self.cli.compare(self.cli.collect({"s": [1.0]}), contract)[0], 2)
+
+    def test_missing_baseline_file_is_an_error(self) -> None:
+        candidate = self.cli.collect({"s": [1.0, 1.0]})
+        code = self.cli.run(
+            "compare", "--candidate", candidate, "--baseline", self.cli.tmp / "absent.json",
+            "--fail-on-regression",
+        )
+        self.assertEqual(code, 2)
+
+    # --- history ---------------------------------------------------------
+
+    def test_first_recorded_run_becomes_the_baseline(self) -> None:
+        first = self.cli.collect({"s": [10.0, 10.1, 10.0]})
+        self.assertEqual(self.cli.compare(first)[0], 4)
+        self.assertEqual(self.cli.append(first), 0)
+        self.assertEqual(self.cli.compare(self.cli.collect({"s": [10.1, 10.0, 10.2]}))[0], 0)
+        self.assertEqual(self.cli.compare(self.cli.collect({"s": [20.0, 20.1, 20.2]}))[0], 1)
+
+    def test_regressed_runs_never_become_the_baseline(self) -> None:
+        for _ in range(3):
+            self.record(s=[10.0, 10.1, 10.0])
+        # More regressed runs than the window holds must not empty it either.
+        for _ in range(12):
+            self.record(s=[20.0, 20.1, 20.2])
+        code, report, _ = self.cli.compare(self.cli.collect({"s": [20.0, 20.1, 20.2]}))
+        self.assertEqual((code, report["comparisons"][0]["delta_window_pct"]), (1, 101.0))
+
+    def test_unconfirmed_slowdowns_do_not_move_the_baseline(self) -> None:
+        for _ in range(3):
+            self.record(parse=REAL_PARSE)
+        for _ in range(12):
+            self.record(parse=REAL_PARSE_BUSY)
+        _, report, _ = self.cli.compare(self.cli.collect({"parse": REAL_PARSE}))
+        self.assertEqual(report["comparisons"][0]["baseline_ms"], statistics.median(REAL_PARSE))
+
+    def test_unmeasured_runs_never_become_the_baseline(self) -> None:
+        self.record(s=REAL_CLAMPED_TO_ZERO)
+        code, report, _ = self.cli.compare(self.cli.collect({"s": [5.0, 5.1, 5.0]}))
+        self.assertEqual((code, _status(report, "s")), (4, "no_baseline"))
+
+    def test_accepted_slowdown_restarts_the_baseline(self) -> None:
+        for _ in range(3):
+            self.record(s=[10.0, 10.1, 10.0])
+        self.record(s=[20.0, 20.1, 20.2])
+        latest = sorted((self.cli.history / "snapshots" / "xcode-27").glob("*.json"))[-1]
+        snapshot = json.loads(latest.read_text())
+        self.assertEqual(snapshot["verdict"]["metrics"]["s"], "regression")
+        snapshot["verdict"]["metrics"]["s"] = "accepted"
+        latest.write_text(json.dumps(snapshot), encoding="utf-8")
+        self.assertEqual(self.cli.compare(self.cli.collect({"s": [20.0, 20.1, 20.2]}))[0], 0)
+
+    def test_unreadable_history_is_an_error(self) -> None:
+        self.record(s=[10.0, 10.1, 10.0])
+        directory = self.cli.history / "snapshots" / "xcode-27"
+        candidate = self.cli.collect({"s": [10.0, 10.1, 10.0]})
+        for name, text in {
+            "truncated": '{"suite": "swift_release", "metr',
+            "wrong shape": "[]",
+            "missing metrics": '{"schema_version": 1, "suite": "swift_release"}',
+        }.items():
+            broken = directory / "zz_broken.json"
+            broken.write_text(text, encoding="utf-8")
+            with self.subTest(name):
+                self.assertEqual(self.cli.compare(candidate)[0], 2)
+
+    def test_missing_history_directory_is_an_error(self) -> None:
+        candidate = self.cli.collect({"s": [1.0, 1.0]})
+        code = self.cli.run(
+            "compare", "--candidate", candidate, "--perf-data-dir", self.cli.tmp / "absent",
+            "--fail-on-regression",
+        )
+        self.assertEqual(code, 2)
+
+    def test_dashboard_shows_a_run_that_was_not_measured(self) -> None:
+        self.record(s=[], other=[0.0003, 0.0003])
+        body = (self.cli.history / "dashboard" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("not_measured", body)
+        self.assertIn("0.0003 ms", body)
 
 
 class TrendStoreTests(unittest.TestCase):
@@ -334,10 +671,25 @@ class CiWorkflowTests(unittest.TestCase):
         )
 
     def test_cli_exits_one_on_simulated_rust_and_swift_regressions(self) -> None:
-        repo_root = Path(__file__).resolve().parents[2]
-        baseline_path = repo_root / "contracts" / "perf" / "baseline.json"
+        # A baseline of its own: this checks the gate, not which of the repository's
+        # metrics happen to have been measured so far.
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
+            baseline_path = tmp_dir / "baseline.json"
+            baseline_path.write_text(
+                json.dumps(
+                    {
+                        "rust_stages": {
+                            "stage1_parse": _measured("macos-26", 2.6, 2.5, 2.6),
+                            "stage3_html": _measured("macos-26", 4.3, 4.2, 4.4),
+                        },
+                        "swift_release_scenarios": {
+                            "open_table_heavy_10k_lines": _measured("xcode-27", 19.0, 18.5, 19.5)
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
             rust_cand = tmp_dir / "rust-cand.json"
             rust_cand.write_text(
                 json.dumps(_make_rust_snapshot("reg0001", "2026-12-18T00:00:00Z", 9.00)),
@@ -406,13 +758,10 @@ class CiWorkflowTests(unittest.TestCase):
             repo_root / "app" / "MarkDevBench" / "MarkDevBench.swift"
         ).read_text(encoding="utf-8")
         scenarios = set(re.findall(r'results\["([a-z0-9_]+)"\]', bench_swift))
-        self.assertEqual(len(scenarios), 11, f"expected 11 MarkDevBench scenarios, got {scenarios}")
-        pinned = set(baseline.get("swift_release_scenarios", {}).keys())
-        self.assertEqual(
-            scenarios - pinned,
-            set(),
-            f"missing Swift baseline entries in contracts/perf/baseline.json: {scenarios - pinned}",
-        )
+        self.assertTrue(scenarios, "no results[...] scenarios found in MarkDevBench.swift")
+        # Equal sets, not a count: a count goes stale with every new scenario, and
+        # an entry with no benchmark behind it would be reported missing forever.
+        self.assertEqual(scenarios, set(baseline["swift_release_scenarios"]))
 
 
 if __name__ == "__main__":
