@@ -62,6 +62,7 @@ build-core-debug:
 
 test-core:
     cd core && cargo test --locked
+    cd core && cargo test --locked -p markdev-corpus
 
 bench-core:
     cd core && cargo bench --locked --bench pipeline_stages
@@ -75,6 +76,7 @@ test-core-features:
 
 lint-core:
     cd core && cargo clippy --locked --all-targets -- -D warnings
+    cd core && cargo clippy --locked -p markdev-corpus --all-targets -- -D warnings
 
 fmt:
     cd core && cargo fmt
