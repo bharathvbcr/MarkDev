@@ -16,6 +16,7 @@ import sys
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MERMAID_LEDGER_PATH = REPO_ROOT / "contracts/conformance/mermaid_capabilities.json"
+COMMANDS_CONTRACT_PATH = REPO_ROOT / "contracts/conformance/workspace_commands.json"
 BASELINE_PATH = REPO_ROOT / "contracts/perf/baseline.json"
 
 
@@ -138,6 +139,43 @@ def render_readme_performance_table(baseline: dict) -> str:
     return "\n".join(lines)
 
 
+def render_user_guide_shortcuts_table(commands_contract: dict) -> str:
+    lines = [
+        "| Shortcut | Action |",
+        "| --- | --- |",
+    ]
+    for cmd in commands_contract["commands"]:
+        if not cmd.get("in_user_guide", False):
+            continue
+        shortcut = cmd.get("user_guide_shortcut") or f"`{cmd['display']}`"
+        action = cmd.get("user_guide_action") or cmd["title"]
+        lines.append(f"| {shortcut} | {action} |")
+    return "\n".join(lines)
+
+
+def render_readme_shortcuts_table(commands_contract: dict) -> str:
+    lines = [
+        "| Shortcut | Action |",
+        "| --- | --- |",
+    ]
+    for cmd in commands_contract["commands"]:
+        if not cmd.get("in_readme", False):
+            continue
+        shortcut = cmd.get("readme_shortcut") or f"`{cmd['spaced_display']}`"
+        action = cmd.get("readme_action") or cmd["title"]
+        lines.append(f"| {shortcut} | {action} |")
+    return "\n".join(lines)
+
+
+def render_website_mermaid_html_export(mermaid_ledger: dict) -> str:
+    html_labels = [
+        d["label"]
+        for d in mermaid_ledger["diagrams"]
+        if d["html_export"] == "supported"
+    ]
+    return _oxford_join(html_labels)
+
+
 def replace_managed_block(content: str, block_name: str, rendered: str) -> str:
     start_marker = f"<!-- BEGIN GENERATED: {block_name} -->"
     end_marker = f"<!-- END GENERATED: {block_name} -->"
@@ -154,12 +192,22 @@ def replace_managed_block(content: str, block_name: str, rendered: str) -> str:
 
 def sync_all(check: bool = False) -> int:
     mermaid_ledger = json.loads(MERMAID_LEDGER_PATH.read_text(encoding="utf-8"))
+    commands_contract = json.loads(COMMANDS_CONTRACT_PATH.read_text(encoding="utf-8"))
     baseline = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))
 
     targets: list[tuple[Path, list[tuple[str, str]]]] = [
         (
             REPO_ROOT / "docs/markdown-support.md",
             [("markdown-support-table", render_markdown_support_table(mermaid_ledger))],
+        ),
+        (
+            REPO_ROOT / "docs/user-guide.md",
+            [
+                (
+                    "user-guide-shortcuts-table",
+                    render_user_guide_shortcuts_table(commands_contract),
+                )
+            ],
         ),
         (
             REPO_ROOT / "docs/performance.md",
@@ -173,7 +221,19 @@ def sync_all(check: bool = False) -> int:
         ),
         (
             REPO_ROOT / "README.md",
-            [("readme-performance-table", render_readme_performance_table(baseline))],
+            [
+                ("readme-performance-table", render_readme_performance_table(baseline)),
+                ("readme-shortcuts-table", render_readme_shortcuts_table(commands_contract)),
+            ],
+        ),
+        (
+            REPO_ROOT / "website/index.html",
+            [
+                (
+                    "website-mermaid-html-export",
+                    render_website_mermaid_html_export(mermaid_ledger),
+                )
+            ],
         ),
         (
             REPO_ROOT / "website/index.html",

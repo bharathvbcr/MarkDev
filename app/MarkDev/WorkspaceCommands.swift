@@ -69,7 +69,7 @@ struct WorkspaceCommands: Commands {
 
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
-            actionButton("New Document", action: .newDocument, key: "n")
+            actionButton(.newDocument, action: .newDocument)
             Button("New Window") {
                 if let handler {
                     handler.perform(.newWindow)
@@ -83,15 +83,14 @@ struct WorkspaceCommands: Commands {
         }
 
         CommandGroup(after: .newItem) {
-            actionButton("Open File…", action: .openFile, key: "o")
-            actionButton(
-                "Open Vault…", action: .openVault, key: "o", modifiers: [.command, .shift])
+            actionButton(.openFile, action: .openFile)
+            actionButton(.openVault, action: .openVault)
             actionButton("Save Current Vault", action: .saveVault)
             actionButton("Show Saved Vaults", action: .showSavedVaults)
         }
 
         CommandGroup(replacing: .saveItem) {
-            Button("Close Tab") {
+            Button(WorkspaceCommandCatalog.descriptor(for: .closeTab).title) {
                 if let handler {
                     handler.perform(.closeTab)
                 } else {
@@ -99,37 +98,32 @@ struct WorkspaceCommands: Commands {
                 }
             }
             .disabled(handler.map { !$0.availability.allows(.closeTab) } ?? (NSApp?.keyWindow == nil))
-            .keyboardShortcut("w", modifiers: .command)
+            .commandShortcut(.closeTab)
 
-            Button("Close Window") {
+            Button(WorkspaceCommandCatalog.descriptor(for: .closeWindow).title) {
                 NSApp?.keyWindow?.performClose(nil)
             }
             .disabled(NSApp?.keyWindow == nil)
-            .keyboardShortcut("w", modifiers: [.command, .shift])
+            .commandShortcut(.closeWindow)
 
             Divider()
 
-            actionButton("Save", action: .save, key: "s")
-            actionButton(
-                "Save As…", action: .saveAs, key: "s", modifiers: [.command, .shift])
+            actionButton(.save, action: .save)
+            actionButton(.saveAs, action: .saveAs)
         }
 
         CommandGroup(after: .saveItem) {
-            actionButton(
-                "Export and Publish…", action: .exportStudio, key: "e",
-                modifiers: [.command, .option])
+            actionButton(.exportStudio, action: .exportStudio)
             actionButton("Export as PDF…", action: .exportPDF)
             actionButton("Export as HTML…", action: .exportHTML)
             actionButton("Export Vault as Website…", action: .exportVaultSite)
-            actionButton(
-                "Preview in Browser", action: .previewInBrowser, key: "p",
-                modifiers: [.command, .option])
+            actionButton(.previewInBrowser, action: .previewInBrowser)
             Divider()
             actionButton("Copy as Rich Text", action: .copyAsRichText)
             actionButton("Copy as HTML", action: .copyAsHTML)
             actionButton("Share…", action: .shareDocument)
             Divider()
-            actionButton("Print…", action: .printDocument, key: "p")
+            actionButton(.printDocument, action: .printDocument)
         }
 
         // Find travels the responder chain to whichever text view is first
@@ -140,23 +134,14 @@ struct WorkspaceCommands: Commands {
         // that exists into one a reader can reach.
         CommandGroup(after: .pasteboard) {
             Divider()
-            Button("Find…") { performFindAction(.showFindInterface) }
-                .keyboardShortcut("f")
-            Button("Find and Replace…") { performFindAction(.showReplaceInterface) }
-                .keyboardShortcut("f", modifiers: [.command, .option])
-            Button("Find Next") { performFindAction(.nextMatch) }
-                .keyboardShortcut("g")
-            Button("Find Previous") { performFindAction(.previousMatch) }
-                .keyboardShortcut("g", modifiers: [.command, .shift])
-            Button("Use Selection for Find") { performFindAction(.setSearchString) }
-                .keyboardShortcut("e")
+            findButton(.find, action: .showFindInterface)
+            findButton(.findAndReplace, action: .showReplaceInterface)
+            findButton(.findNext, action: .nextMatch)
+            findButton(.findPrevious, action: .previousMatch)
+            findButton(.useSelectionForFind, action: .setSearchString)
             Divider()
-            actionButton(
-                "Find in Vault…", action: .findInVault, key: "f",
-                modifiers: [.command, .shift])
-            actionButton(
-                "Replace in Vault…", action: .replaceInVault, key: "f",
-                modifiers: [.command, .option, .shift])
+            actionButton(.findInVault, action: .findInVault)
+            actionButton(.replaceInVault, action: .replaceInVault)
         }
 
         // Added to the View menu AppKit already provides, not declared as a
@@ -166,9 +151,9 @@ struct WorkspaceCommands: Commands {
         // Enter Full Screen in the first. A reader looking for Zoom In has two
         // menus to check and no way to tell which.
         CommandGroup(after: .toolbar) {
-            actionButton("Zoom In", action: .zoomIn, key: "=")
-            actionButton("Zoom Out", action: .zoomOut, key: "-")
-            actionButton("Actual Size", action: .resetZoom, key: "0")
+            actionButton(.zoomIn, action: .zoomIn)
+            actionButton(.zoomOut, action: .zoomOut)
+            actionButton(.resetZoom, action: .resetZoom)
         }
 
         CommandMenu("Format") {
@@ -221,27 +206,18 @@ struct WorkspaceCommands: Commands {
         }
 
         CommandMenu("Editor") {
-            actionButton("Command Palette…", action: .toggleCommandPalette, key: "k")
+            actionButton(.toggleCommandPalette, action: .toggleCommandPalette)
             Divider()
-            actionButton(
-                "Toggle Sidebar", action: .toggleSidebar, key: "\\")
-            actionButton(
-                "Toggle Inspector", action: .toggleInspector, key: "i",
-                modifiers: [.command, .option])
-            actionButton("Toggle Terminal", action: .toggleTerminal, key: "j")
-            actionButton(
-                "Graph View", action: .toggleGraph, key: "g", modifiers: [.command, .option])
+            actionButton(.toggleSidebar, action: .toggleSidebar)
+            actionButton(.toggleInspector, action: .toggleInspector)
+            actionButton(.toggleTerminal, action: .toggleTerminal)
+            actionButton(.toggleGraph, action: .toggleGraph)
             Divider()
             actionButton(SplitEdge.trailing.commandTitle, action: .splitRight)
             actionButton(SplitEdge.bottom.commandTitle, action: .splitDown)
-            actionButton(
-                "Close Pane", action: .closePane, key: "w", modifiers: [.control, .command])
-            actionButton(
-                "Focus Next Pane", action: .focusNextPane, key: .rightArrow,
-                modifiers: [.option, .command])
-            actionButton(
-                "Focus Previous Pane", action: .focusPreviousPane, key: .leftArrow,
-                modifiers: [.option, .command])
+            actionButton(.closePane, action: .closePane)
+            actionButton(.focusNextPane, action: .focusNextPane)
+            actionButton(.focusPreviousPane, action: .focusPreviousPane)
             Divider()
             actionButton(
                 "Focus Next Interactive Element", action: .focusNextInteractiveElement,
@@ -307,13 +283,9 @@ struct WorkspaceCommands: Commands {
         // people go looking for by name, and burying "Proofread" under a menu
         // called Editor is how a feature ships and is never found.
         CommandMenu("Writing Tools") {
-            actionButton(
-                "Rewrite Selection…", action: .writingTools, key: "e",
-                modifiers: [.command, .shift])
+            actionButton(.writingTools, action: .writingTools)
             Divider()
-            actionButton(
-                "Proofread Document", action: .proofreadDocument, key: "p",
-                modifiers: [.command, .shift])
+            actionButton(.proofreadDocument, action: .proofreadDocument)
             actionButton("Clear Proofreading Marks", action: .clearProofreading)
             Divider()
             actionButton("Read This Note", action: .analyzeNote)
@@ -338,6 +310,28 @@ struct WorkspaceCommands: Commands {
     }
 
     @ViewBuilder
+    private func findButton(
+        _ command: WorkspaceCommandID,
+        action: NSTextFinder.Action
+    ) -> some View {
+        Button(WorkspaceCommandCatalog.descriptor(for: command).title) {
+            performFindAction(action)
+        }
+        .commandShortcut(command)
+    }
+
+    @ViewBuilder
+    private func actionButton(
+        _ command: WorkspaceCommandID,
+        action: CommandAction
+    ) -> some View {
+        let descriptor = WorkspaceCommandCatalog.descriptor(for: command)
+        Button(descriptor.title) { handler?.perform(action) }
+            .disabled(handler?.availability.allows(action) != true)
+            .commandShortcut(command)
+    }
+
+    @ViewBuilder
     private func actionButton(
         _ title: String,
         action: CommandAction,
@@ -351,6 +345,17 @@ struct WorkspaceCommands: Commands {
 }
 
 private extension View {
+    @ViewBuilder
+    func commandShortcut(_ command: WorkspaceCommandID) -> some View {
+        if let shortcut = WorkspaceCommandCatalog.shortcut(for: command) {
+            keyboardShortcut(
+                shortcut.key.keyEquivalent,
+                modifiers: shortcut.modifiers.eventModifiers)
+        } else {
+            self
+        }
+    }
+
     @ViewBuilder
     func optionalKeyboardShortcut(
         _ key: KeyEquivalent?, modifiers: EventModifiers
