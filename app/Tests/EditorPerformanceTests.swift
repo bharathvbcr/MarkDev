@@ -122,6 +122,57 @@ final class EditorPerformanceTests: XCTestCase {
         return best
     }
 
+    /// How long each of `iterations` keystrokes at the head of the document
+    /// holds the main actor: the insertion, then applying the finished parse.
+    ///
+    /// A document past `asyncReparseByteThreshold` is parsed on a queue of its
+    /// own and restyled when that comes back, so timing `insertText` alone
+    /// times about a millisecond of storage edit and none of the styling these
+    /// gates are about. The parse is waited out with the clock stopped. That is
+    /// what the reader feels, and it replaces subtracting a separately timed
+    /// debug parse: the difference of two large, noisy numbers came out
+    /// negative on a busy machine, was clamped to zero, and passed.
+    ///
+    /// Always at offset 0, not at the caret: a few characters in, typing takes
+    /// the inert-prose path, and the fastest sample would be of that instead.
+    private func measureKeystroke(
+        in view: MarkdownTextView, iterations: Int = 5,
+        file: StaticString = #filePath, line: UInt = #line,
+        thenShow show: () -> Void = {}
+    ) async throws -> Samples {
+        XCTAssertGreaterThanOrEqual(
+            view.markdown.utf8.count, MarkdownTextView.asyncReparseByteThreshold,
+            "a document this small is parsed inside the insertion, on the clock",
+            file: file, line: line)
+        var samples: [TimeInterval] = []
+        for _ in 0..<iterations {
+            let parses = view.parseStatistics
+            var start = CFAbsoluteTimeGetCurrent()
+            view.insertText("x", replacementRange: NSRange(location: 0, length: 0))
+            var cost = CFAbsoluteTimeGetCurrent() - start
+
+            // Let the parse start, then hold the main actor until it is done,
+            // so its result cannot be applied before the clock is running.
+            await Task.yield()
+            let deadline = start + 60
+            while view.parseStatistics == parses {
+                guard CFAbsoluteTimeGetCurrent() < deadline else {
+                    XCTFail("the keystroke was never reparsed", file: file, line: line)
+                    throw CancellationError()
+                }
+                usleep(500)
+            }
+
+            start = CFAbsoluteTimeGetCurrent()
+            await view.waitForPendingParse()
+            show()
+            cost += CFAbsoluteTimeGetCurrent() - start
+            samples.append(cost)
+        }
+        samples.sort()
+        return Samples(best: samples[0], worst: samples[samples.count - 1])
+    }
+
     /// Parse cost is gated in Rust instead — see `core/tests/performance.rs`,
     /// which runs under `--release`. These tests link a *debug* `libmarkdev.a`,
     /// where the parser measures ~10x slower (25ms vs 2.55ms for 10k lines),
@@ -230,15 +281,12 @@ final class EditorPerformanceTests: XCTestCase {
             "four times the pictures should cost about four times as much, not more")
     }
 
-    func testEditorWorkPerKeystrokeStaysUnderAFrame() {
+    func testEditorWorkPerKeystrokeStaysUnderAFrame() async throws {
         // Gates the part Swift owns: restyle plus relayout.
         //
-        // The full cycle also contains a Rust reparse, which in this *debug*
-        // build costs ~22ms and alone exceeds a frame. That is a build
-        // artifact, not shipping behaviour — the release parser is gated at
-        // 2.55ms by core/tests/performance.rs. Subtracting the measured parse
-        // isolates the editor's own cost, which is what a change to this
-        // target can actually regress.
+        // The Rust reparse in between is not timed: it runs off the main actor,
+        // and this *debug* build of it alone exceeds a frame. The release
+        // parser is gated at 2.55ms by core/tests/performance.rs.
         //
         // The reparse is still whole-document; making it incremental is
         // tracked separately and will take the release cycle well clear of
@@ -249,26 +297,9 @@ final class EditorPerformanceTests: XCTestCase {
         view.flushPendingParse()
         view.setSelectedRange(NSRange(location: 0, length: 0))
 
-        // Fastest rather than median, for both halves of the subtraction:
-        // contention adds time, it never removes it, so the fastest sample is
-        // the closest estimate of the work — and the two figures are then
-        // measured the same way, which is what makes subtracting one from the
-        // other mean anything.
-        //
-        // `measureBest` rather than `measureFastest`: the reporting below
-        // needs the whole `Samples` value, not just the one number.
-        let parse = measureBest { _ = ParsedDocument.parse(source) }
-        let cycle = measureBest {
-            view.insertText("x", replacementRange: view.selectedRange())
-        }
-        // Both terms are best-of-N, so the difference stays a like-for-like
-        // subtraction rather than a fast cycle minus a contended parse.
-        let editorCost = max(0, cycle.best - parse.best)
+        let keystroke = try await measureKeystroke(in: view, iterations: 9)
 
-        print(
-            "[perf] keystroke on 10k lines: \(cycle.description) total, "
-                + "\(String(format: "%.2f", parse.best * 1000))ms debug parse, "
-                + "\(String(format: "%.2f", editorCost * 1000))ms editor")
+        print("[perf] keystroke on 10k lines: \(keystroke.description) on the main actor")
 
         // Deliberately *not* asserted against the 60fps frame budget.
         //
@@ -282,11 +313,11 @@ final class EditorPerformanceTests: XCTestCase {
         // What this does catch is a real regression — the quadratic marker
         // lookup that once cost 5,000ms would fail this immediately.
         XCTAssertLessThan(
-            editorCost, 0.050,
+            keystroke.best, 0.050,
             "per-keystroke styling has regressed badly; check for superlinear work")
     }
 
-    func testFirstKeystrokeCostsNoMoreThanTheOnesAfterIt() {
+    func testFirstKeystrokeCostsNoMoreThanTheOnesAfterIt() async throws {
         // The keystroke that hurts is the first one after a document opens,
         // and it is invisible to any test that averages: measured on its own
         // it cost 955ms against 40ms for the four that followed.
@@ -299,29 +330,22 @@ final class EditorPerformanceTests: XCTestCase {
         let source = Self.largeDocument(lines: 10_000)
         // A fresh document per attempt: a first keystroke can only be typed
         // once, so measuring it again means opening the file again.
-        var view = MarkdownTextView.make()
-        let first = measureColdest {
-            view = MarkdownTextView.make()
+        var first: [TimeInterval] = []
+        var steady: [TimeInterval] = []
+        for _ in 0..<5 {
+            let view = MarkdownTextView.make()
             view.setMarkdown(source)
             view.flushPendingParse()
             view.setSelectedRange(NSRange(location: 0, length: 0))
-        } _: {
-            view.insertText("x", replacementRange: view.selectedRange())
+            first.append(try await measureKeystroke(in: view, iterations: 1).best)
+            steady.append(try await measureKeystroke(in: view, iterations: 2).best)
         }
-        // Measured after the fact so the parse cost being subtracted is a warm
-        // one, exactly like the parse inside the keystroke above.
-        let parseCost = measureFastest { _ = ParsedDocument.parse(source) }
-        let steady = measureFastest {
-            view.insertText("x", replacementRange: view.selectedRange())
-        }
-
-        let firstEditorCost = max(0, first - parseCost)
+        let firstCost = try XCTUnwrap(first.min())
+        let steadyCost = try XCTUnwrap(steady.min())
         print(
             "[perf] first keystroke on 10k lines: "
-                + "\(String(format: "%.2f", first * 1000))ms total, "
-                + "\(String(format: "%.2f", parseCost * 1000))ms debug parse, "
-                + "\(String(format: "%.2f", firstEditorCost * 1000))ms editor "
-                + "(steady state \(String(format: "%.2f", steady * 1000))ms total)")
+                + "\(String(format: "%.2f", firstCost * 1000))ms on the main actor "
+                + "(steady state \(String(format: "%.2f", steadyCost * 1000))ms)")
 
         // Same regression budget as the steady-state gate above, and for the
         // same reason: a debug build cannot be held to a frame, but nothing
@@ -329,7 +353,7 @@ final class EditorPerformanceTests: XCTestCase {
         // edits are what this catches — a full-document restyle lands at
         // roughly 900ms, twenty times over.
         XCTAssertLessThan(
-            firstEditorCost, 0.050,
+            firstCost, 0.050,
             "the first keystroke after opening a document is stalling; a "
                 + "structural edit must not restyle the whole buffer")
     }
@@ -372,11 +396,13 @@ final class EditorPerformanceTests: XCTestCase {
             let view = MarkdownTextView.make()
             view.frame = NSRect(x: 0, y: 0, width: 700, height: 900)
             view.setMarkdown(small)
+            view.flushPendingParse()
         }
         let largeCost = measureColdest { SyntaxHighlighter.shared.removeAllCachedSpans() } _: {
             let view = MarkdownTextView.make()
             view.frame = NSRect(x: 0, y: 0, width: 700, height: 900)
             view.setMarkdown(large)
+            view.flushPendingParse()
         }
 
         print(
@@ -390,31 +416,30 @@ final class EditorPerformanceTests: XCTestCase {
             "opening a table-heavy document is growing faster than its text")
     }
 
-    func testAKeystrokeInATableHeavyDocumentDoesNotTouchEveryTable() {
+    func testAKeystrokeInATableHeavyDocumentDoesNotTouchEveryTable() async throws {
         // The risk the caches exist for: a keystroke drops every solved grid,
         // and re-solving means re-measuring and re-typesetting cells. Only the
         // cells that TextKit actually lays out should be paid for, and only
         // the ones whose text changed should be rebuilt — so the cost must not
         // grow with the number of tables in the file.
-        func cost(lines: Int) -> TimeInterval {
+        func cost(lines: Int) async throws -> TimeInterval {
             let view = MarkdownTextView.make()
             view.frame = NSRect(x: 0, y: 0, width: 700, height: 900)
             view.setMarkdown(Self.tableDocument(lines: lines))
             view.flushPendingParse()
             view.setSelectedRange(NSRange(location: 0, length: 0))
 
-            return measureFastest(iterations: 8) {
-                view.insertText("x", replacementRange: NSRange(location: 0, length: 0))
+            return try await measureKeystroke(in: view, iterations: 8) {
                 // The viewport, not the document. TextKit 2 lays out only what
                 // is on screen, so forcing the whole document measures work
                 // the app never does — and turns a linear cost into a number
                 // that grows with the file for reasons the reader never pays.
                 view.textLayoutManager?.textViewportLayoutController.layoutViewport()
-            }
+            }.best
         }
 
-        let small = cost(lines: 2_500)
-        let large = cost(lines: 10_000)
+        let small = try await cost(lines: 2_500)
+        let large = try await cost(lines: 10_000)
         print(
             "[perf] keystroke in 10k lines of tables: "
                 + "\(String(format: "%.2f", large * 1000))ms "
@@ -436,6 +461,9 @@ final class EditorPerformanceTests: XCTestCase {
         // 4x and quadratic work about 16x, which leaves room for a threshold
         // that neither a busy machine nor a modest inefficiency can reach by
         // accident. The quadratic scan this gates measured 11x here.
+        // Both documents are long enough to be parsed off the main actor and
+        // styled when that comes back, so each run is flushed: without it this
+        // times putting plain text in a view.
         let small = Self.largeDocument(lines: 2_500)
         let large = Self.largeDocument(lines: 10_000)
 
@@ -447,10 +475,14 @@ final class EditorPerformanceTests: XCTestCase {
         // start: 10,000 lines hold more fences than the highlighter caches and
         // 2,500 lines do not, so a warm cache flatters only the smaller one.
         let smallCost = measureColdest { SyntaxHighlighter.shared.removeAllCachedSpans() } _: {
-            MarkdownTextView.make().setMarkdown(small)
+            let view = MarkdownTextView.make()
+            view.setMarkdown(small)
+            view.flushPendingParse()
         }
         let largeCost = measureColdest { SyntaxHighlighter.shared.removeAllCachedSpans() } _: {
-            MarkdownTextView.make().setMarkdown(large)
+            let view = MarkdownTextView.make()
+            view.setMarkdown(large)
+            view.flushPendingParse()
         }
 
         print(
@@ -526,7 +558,7 @@ final class EditorPerformanceTests: XCTestCase {
             "a prose keystroke has regressed; check for work proportional to document size")
     }
 
-    func testTypingInSourceModeIsLinearInTheSizeOfTheDocument() {
+    func testTypingInSourceModeIsLinearInTheSizeOfTheDocument() async throws {
         // Source mode used to cost a keystroke that grew with the square of
         // the document: 1.1s at 2,500 lines, 4.3s at 5,000, 18.5s at 10,000.
         //
@@ -556,21 +588,12 @@ final class EditorPerformanceTests: XCTestCase {
             view.flushPendingParse()
             view.setSelectedRange(NSRange(location: 0, length: 0))
 
-            // Both terms best-of-N so the subtraction stays like-for-like,
-            // exactly as in the keystroke gate above. The debug parse is
-            // subtracted because it is Rust's cost, not this target's, and it
-            // is gated in release by core/tests/performance.rs.
-            let parse = measureBest { _ = ParsedDocument.parse(source) }
-            let cycle = measureBest {
-                view.insertText("x", replacementRange: view.selectedRange())
-            }
-            costs.append(max(0, cycle.best - parse.best))
+            let keystroke = try await measureKeystroke(in: view)
+            costs.append(keystroke.best)
 
             print(
                 "[perf] source-mode keystroke on \(lines) lines of tables: "
-                    + "\(cycle.description) total, "
-                    + "\(String(format: "%.2f", parse.best * 1000))ms debug parse, "
-                    + "\(String(format: "%.2f", costs[costs.count - 1] * 1000))ms editor")
+                    + "\(keystroke.description) on the main actor")
         }
 
         let ratio = costs[1] / costs[0]
