@@ -118,7 +118,7 @@
       "budget_ms": 16.6,
       "baseline": {
         "status": "measured",
-        "evidence": "Mean printed by the compare step of each CI job. Every run tested its commit merged into 6b6bfa05b; the highlighter crate, this benchmark and Cargo.lock are identical there and at 0870c1f. The logs hold no median or fastest sample.",
+        "evidence": "Mean printed by the compare step of each CI job. Every run tested its commit merged into 6b6bfa05b; the highlighter crate, this benchmark and Cargo.lock are identical there and at 0870c1f. The logs hold no median or fastest sample. Intel jobs 155437173887, 156093314349 and 156095629779 were cancelled after this step had finished.",
         "runs": {
           "macos-26": [
             {"run_id": 50380549522, "job_id": 155431784378, "commit": "faf5ae21f1c45c8d25fa8442cf730b2297e0527f", "measured_at": "2026-12-19T05:55:35Z", "mean_ms": 0.181},

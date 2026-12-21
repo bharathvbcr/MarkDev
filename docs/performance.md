@@ -143,9 +143,12 @@ the baseline fails regardless. The fastest-sample check is skipped for a metric
 that records none, such as the corpus totals.
 
 Hosted runners are shared, which limits what one run can show. Across thirteen
-`macos-26` runs of identical highlighter code, the slowest was 1.9 times the
-median. Expect small slowdowns in the shortest Rust stages to show as
-unconfirmed there.
+`macos-26` runs whose highlighter code was identical, the slowest was 1.9 times
+the median. Judging each of those runs by the others, on its mean alone, wrongly
+fails one and marks two unconfirmed. CI also checks the fastest sample, which
+those logs did not record, so whether that clears the failure is not yet known.
+Re-run a failure there before trusting it. The four `macos-26-intel` runs all
+pass the same exercise.
 
 The **Target** column repeats `budget_ms` and is not enforced.
 

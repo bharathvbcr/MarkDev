@@ -162,8 +162,9 @@ class CompareCli:
         return code, report, markdown
 
 
-def _status(report: dict, metric: str) -> str:
-    return next(row["status"] for row in report["comparisons"] if row["metric"] == metric)
+def _status(report: dict | None, metric: str) -> str:
+    rows = report["comparisons"] if report else []
+    return next((row["status"] for row in rows if row["metric"] == metric), "not in the report")
 
 
 class GateTests(unittest.TestCase):
@@ -216,7 +217,8 @@ class GateTests(unittest.TestCase):
     def test_repeated_real_ci_runs_of_unchanged_code_pass(self) -> None:
         # stage4_highlight on macos-26-intel: runs 50380621222, 50382041191,
         # 50587307528 and 50588058231 benchmarked an identical highlighter.
-        # The shared Apple silicon runners are noisier: see docs/performance.md.
+        # Not covered: one of the thirteen macos-26 runs fails this same exercise on
+        # its mean alone, and its log lacks the fastest sample CI also checks.
         means = [0.326, 0.326, 0.324, 0.347]
         for i, mean in enumerate(means):
             candidate = _make_rust_snapshot("c", "2026-12-21T00:00:00Z", mean, 0.004, "macos-26-intel")
@@ -227,7 +229,7 @@ class GateTests(unittest.TestCase):
             contract = {"stage3_html": _measured("macos-26-intel", *others)}
             with self.subTest(candidate=mean):
                 code, report, _ = self.cli.compare(path, contract, "rust_stages")
-                self.assertEqual((code, report["verdict"]), (0, "pass"))
+                self.assertEqual((code, _status(report, "stage3_html")), (0, "ok"))
 
     # --- nothing measured ------------------------------------------------
 
