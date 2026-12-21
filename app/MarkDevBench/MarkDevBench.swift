@@ -278,12 +278,11 @@ private func runAllScenarios() -> BenchReport {
         let cycleSamples = measureSamples(iterations: 9) {
             view.insertText("x", replacementRange: view.selectedRange())
         }
-        let parseBest = parseSamples.min() ?? 0
-        let editorSamples = cycleSamples.map { max(0, $0 - parseBest) }
+        // A document this large reparses in the background, so the keystroke
+        // holds no parse time to subtract: every sample is main-thread work.
         results["keystroke_10k_lines"] = summarize(
             name: "keystroke_10k_lines",
-            samplesSec: editorSamples,
-            metadata: ["total_median_ms": summarize(name: "tmp", samplesSec: cycleSamples).medianMs]
+            samplesSec: cycleSamples
         )
     }
 
@@ -298,12 +297,9 @@ private func runAllScenarios() -> BenchReport {
         }) {
             view.insertText("x", replacementRange: view.selectedRange())
         }
-        let parseBest = parseSamples.min() ?? 0
-        let editorSamples = firstSamples.map { max(0, $0 - parseBest) }
         results["first_keystroke_10k_lines"] = summarize(
             name: "first_keystroke_10k_lines",
-            samplesSec: editorSamples,
-            metadata: ["total_median_ms": summarize(name: "tmp", samplesSec: firstSamples).medianMs]
+            samplesSec: firstSamples
         )
     }
 
@@ -419,15 +415,12 @@ private func runAllScenarios() -> BenchReport {
             _ = view.setMarkdown(source)
             view.flushPendingParse()
             view.setSelectedRange(NSRange(location: 0, length: 0))
-            let localParse = measureSamples(iterations: 5) {
-                _ = ParsedDocument.parse(source)
-            }.min() ?? 0
             let cycle = measureSamples(iterations: 7) {
                 view.insertText("x", replacementRange: view.selectedRange())
             }
             view.flushPendingParse()
             let scopeLength = view.lastRestyleScope?.length ?? -1
-            return (cycle.map { max(0, $0 - localParse) }, scopeLength)
+            return (cycle, scopeLength)
         }
         let (smallSamples, _) = measureSourceKeystroke(lines: 2_500)
         let (largeSamples, scopeLen) = measureSourceKeystroke(lines: 10_000)
