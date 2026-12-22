@@ -1765,12 +1765,12 @@ public final class MarkdownTextView: ScrollingTextView {
             to: current,
             renderedBefore: renderedBefore,
             renderedAfter: renderedBlocks,
-            // Before the edit, by what the last restyle collapsed; after it, by
-            // what the next one will.
-            showsSource: { [hiddenRanges, revealedBlocks, mode] index in
-                hiddenRanges.rangeIndices(overlapping: previous.blocks[index].range).isEmpty
-                    && (mode == .source
-                        || (mode == .livePreview && isEditing && revealedBlocks.contains(index)))
+            // As the restyle this scope is for will leave it. A table that was
+            // drawn until now joins the scope whole afterwards, with every other
+            // block whose syntax appears.
+            showsSource: { [revealedBlocks, mode] index in
+                mode == .source
+                    || (mode == .livePreview && isEditing && revealedBlocks.contains(index))
             },
             edited: edited,
             delta: delta,

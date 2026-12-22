@@ -68,9 +68,8 @@ enum ParseDivergence {
     ///   - documentLength: the post-edit length, which the result is clamped to.
     ///   - renderedBefore: what each parse draws in place of its source.
     ///   - showsSource: whether the table at an index into both parses' blocks
-    ///     was on screen as Markdown before the edit and still is. The default
-    ///     says every table is drawn, which costs a wider scope, never a stale
-    ///     one.
+    ///     is on screen as Markdown after the edit. The default says every table
+    ///     is drawn, which costs a wider scope, never a stale one.
     static func restyleScope(
         from previous: ParsedDocument,
         to current: ParsedDocument,
