@@ -28,7 +28,10 @@ complete source snapshot; do not maintain a second parser in the host.
 
 `just test-core` runs the complete default-feature suite. `just
 test-core-features` runs the remaining three configurations, and `just ci-core`
-includes both. Targets that import optional APIs declare `required-features`;
+includes both. Hosted CI runs `just ci-core` on `macos-26`; on `macos-26-intel`
+it runs `just ci-core-intel`, which differs only in the Python release-tool tests:
+instead of all of `just test-release` it runs those whose result can depend on the
+CPU (`just test-release-native`). Targets that import optional APIs declare `required-features`;
 the default suite still collects them all. This makes a disabled API an explicit
 configuration boundary rather than a compile failure in an unrelated test.
 

@@ -438,11 +438,19 @@ fn block_structure_nests() {
         "<blockquote>\n<p>quoted line one\nline two</p>\n</blockquote>\n"
     );
     let table = html("| a | b |\n|:-|-:|\n| `x` | **y** |");
-    assert!(table.contains("<thead><tr><th style=\"text-align: left\">a</th><th style=\"text-align: right\">b</th></tr></thead>"), "{table}");
+    assert!(
+        table.contains("<div class=\"table-wrap\" tabindex=\"0\">\n<table>"),
+        "{table}"
+    );
+    assert!(
+        table.contains("<thead><tr><th scope=\"col\" style=\"text-align: left\">a</th><th scope=\"col\" style=\"text-align: right\">b</th></tr></thead>"),
+        "{table}"
+    );
     assert!(
         table.contains("<td style=\"text-align: left\"><code>x</code></td>"),
         "{table}"
     );
+    assert!(table.contains("</table>\n</div>"), "{table}");
 }
 
 /// Found by `every_document_renders_safe_balanced_html`: pulldown-latex wrote
@@ -530,7 +538,7 @@ fn code_keeps_its_language_and_drops_fence_and_indent() {
     #[cfg(feature = "highlight")]
     {
         assert!(
-            rust.starts_with("<pre><code class=\"language-rust\">"),
+            rust.starts_with("<pre tabindex=\"0\"><code class=\"language-rust\">"),
             "{rust}"
         );
         assert!(rust.ends_with("\n</code></pre>\n"), "{rust}");
@@ -543,9 +551,12 @@ fn code_keeps_its_language_and_drops_fence_and_indent() {
     #[cfg(not(feature = "highlight"))]
     assert_eq!(
         rust,
-        "<pre><code class=\"language-rust\">fn main() {}\n</code></pre>\n"
+        "<pre tabindex=\"0\"><code class=\"language-rust\">fn main() {}\n</code></pre>\n"
     );
-    assert_eq!(html("    indented"), "<pre><code>indented</code></pre>\n");
+    assert_eq!(
+        html("    indented"),
+        "<pre tabindex=\"0\"><code>indented</code></pre>\n"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1216,4 +1227,71 @@ fn task_checkboxes_emit_accessible_well_nested_labels() {
         highlighted.contains("<label class=\"task-item\"><input disabled=\"\" type=\"checkbox\" checked=\"\"/>\n<mark>done</mark></label>"),
         "{highlighted}"
     );
+}
+
+#[test]
+fn fragment_accessibility_contracts_escape_dynamic_labels_and_stay_balanced() {
+    let md = "\
+# Section <\"unsafe\"> & More
+
+| Col 1 | Col 2 | Col 3 |
+|:------|:-----:|------:|
+| a     | b     | c     |
+
+```text
+plain fenced block
+```
+
+    indented block
+
+Inline $x < y & \"z\"$ and display $$a + b$$
+
+Ref[^1] and again[^1].
+
+[^1]: Footnote body.
+";
+    let out = html(md);
+    assert_eq!(audit(&out), Ok(()), "{out}");
+
+    // Heading anchor escapes untrusted heading text in aria-label.
+    assert!(
+        out.contains(
+            "aria-label=\"Link to section: Section &lt;&quot;unsafe&quot;&gt; &amp; More\""
+        ),
+        "{out}"
+    );
+
+    // Table wrapper and scope="col" on all header cells.
+    assert!(out.contains("<div class=\"table-wrap\" tabindex=\"0\">\n<table>"));
+    assert!(out.contains("<th scope=\"col\" style=\"text-align: left\">Col 1</th>"));
+    assert!(out.contains("<th scope=\"col\" style=\"text-align: center\">Col 2</th>"));
+    assert!(out.contains("<th scope=\"col\" style=\"text-align: right\">Col 3</th>"));
+
+    // All code blocks carry tabindex="0".
+    assert!(out.contains("<pre tabindex=\"0\"><code class=\"language-text\">"));
+    assert!(out.contains("<pre tabindex=\"0\"><code>indented block"));
+
+    // Math wrappers carry escaped LaTeX aria-label; display math also carries tabindex="0".
+    assert!(
+        out.contains("aria-label=\"x &lt; y &amp; &quot;z&quot;\""),
+        "{out}"
+    );
+    assert!(
+        out.contains("class=\"math math-display\" tabindex=\"0\" aria-label=\"a + b\"")
+            || out.contains(
+                "class=\"math math-display math-source\" tabindex=\"0\" aria-label=\"a + b\""
+            ),
+        "{out}"
+    );
+
+    // Repeated footnote references get unique fnref IDs and definition gets a back-link.
+    assert!(out.contains(
+        "<a href=\"#1\" id=\"fnref-1\" role=\"doc-noteref\" aria-label=\"Footnote 1\">1</a>"
+    ));
+    assert!(out.contains(
+        "<a href=\"#1\" id=\"fnref-1-2\" role=\"doc-noteref\" aria-label=\"Footnote 1\">1</a>"
+    ));
+    assert!(out.contains(
+        "<a class=\"footnote-backref\" href=\"#fnref-1\" role=\"doc-backlink\" aria-label=\"Back to footnote 1 reference\">↩</a>"
+    ));
 }

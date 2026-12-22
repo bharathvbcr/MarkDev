@@ -148,6 +148,39 @@ public struct HiddenRanges: Sendable, Equatable {
             && range.location + range.length <= run.location + run.length
     }
 
+    /// The indices into ``ranges`` that overlap `range`, found by binary
+    /// search in O(log N) time.
+    public func rangeIndices(overlapping range: NSRange) -> Range<Int> {
+        guard range.length > 0, !ranges.isEmpty, range.location >= 0 else { return 0..<0 }
+        let (end, overflow) = range.location.addingReportingOverflow(range.length)
+        guard !overflow else { return 0..<0 }
+
+        var low = 0
+        var high = ranges.count
+        while low < high {
+            let mid = low + (high - low) / 2
+            let midEnd = ranges[mid].location + ranges[mid].length
+            if midEnd <= range.location {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        let lower = low
+
+        low = lower
+        high = ranges.count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if ranges[mid].location < end {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        return lower..<low
+    }
+
     /// Whether the line holding `offset` is nothing but hidden syntax.
     ///
     /// The newline that ends the line does not count: it is never part of a

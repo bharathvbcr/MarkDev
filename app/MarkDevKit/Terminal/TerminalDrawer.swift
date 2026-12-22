@@ -53,6 +53,10 @@ public struct TerminalDrawer: View {
     public var onError: ((String) -> Void)?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @AppStorage(EditorPreferences.Key.terminalFontScale)
+    private var storedTerminalFontScale: Double = EditorPreferences.defaultTerminalFontScale
 
     public init(
         sessions: TerminalSessions,
@@ -84,7 +88,10 @@ public struct TerminalDrawer: View {
             Divider().opacity(0.4)
             content
         }
-        .background(.background)
+        .background(Color(nsColor: TerminalTheme.backgroundColor))
+        .onChange(of: storedTerminalFontScale) { _, newValue in
+            sessions.applyFontScaleToAllHosts(CGFloat(newValue))
+        }
         .onAppear {
             // A drawer opened with nothing in it is a black rectangle. The
             // first shell is created here rather than eagerly at launch, so an
@@ -207,7 +214,10 @@ public struct TerminalDrawer: View {
                     sessions: sessions,
                     id: session.id,
                     config: session.config,
-                    generation: session.generation
+                    generation: session.generation,
+                    fontScale: CGFloat(storedTerminalFontScale),
+                    colorScheme: colorScheme,
+                    colorSchemeContrast: colorSchemeContrast
                 )
                 .opacity(session.id == sessions.selection ? 1 : 0)
                 // A hidden shell must not take clicks or keystrokes meant for
@@ -366,6 +376,12 @@ struct TerminalHostView: NSViewRepresentable {
     let config: TerminalSession
     /// Changing this relaunches the shell in place.
     let generation: Int
+    /// Persisted terminal font scale (`0.6...3.0`).
+    let fontScale: CGFloat
+    /// Observed so SwiftUI invokes `updateNSView` on live appearance flips.
+    let colorScheme: ColorScheme
+    /// Observed so SwiftUI invokes `updateNSView` on Increase Contrast toggles.
+    let colorSchemeContrast: ColorSchemeContrast
 
     func makeNSView(context: Context) -> NSView {
         // A container rather than the terminal itself. `makeNSView` may run
@@ -377,12 +393,17 @@ struct TerminalHostView: NSViewRepresentable {
         // have settled.
         let container = PassthroughView()
         attach(to: container)
+        sessions.host(for: id)?.syncAppearanceAndFontScale(fontScale)
         return container
     }
 
     func updateNSView(_ container: NSView, context: Context) {
-        sessions.host(for: id)?.relaunchIfNeeded(config, generation: generation)
+        guard let host = sessions.host(for: id) else { return }
+        if generation > host.generation {
+            host.relaunchIfNeeded(config, generation: generation)
+        }
         attach(to: container)
+        host.syncAppearanceAndFontScale(fontScale)
     }
 
     private func attach(to container: NSView) {

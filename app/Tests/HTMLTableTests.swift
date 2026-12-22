@@ -512,7 +512,22 @@ final class HTMLTableTests: XCTestCase {
             let font = storage.attribute(.font, at: range.location, effectiveRange: nil) as? NSFont
             XCTAssertGreaterThan(font?.pointSize ?? 0, 10, "\(word) stays prose")
         }
-        let spoken = fragments(view).compactMap { $0.accessibilityLabel() }.joined(separator: "\n")
+        func collectAccessibilityLabels(_ elements: [Any]?) -> [String] {
+            var labels: [String] = []
+            for element in elements ?? [] {
+                guard let accessibilityElement = element as? NSAccessibilityElement else { continue }
+                if let label = accessibilityElement.accessibilityLabel(), !label.isEmpty {
+                    labels.append(label)
+                }
+                labels.append(contentsOf: collectAccessibilityLabels(accessibilityElement.accessibilityChildren()))
+            }
+            return labels
+        }
+        let exposedChildren = (view.accessibilityChildren() as? [NSAccessibilityElement]) ?? []
+        let tableElement = try XCTUnwrap(exposedChildren.first { $0.accessibilityRole() == .table })
+        let tableRows = (tableElement.accessibilityChildren() as? [NSAccessibilityElement]) ?? []
+        XCTAssertFalse(tableRows.isEmpty, "HTML table exposes semantic row children")
+        let spoken = collectAccessibilityLabels(exposedChildren).joined(separator: "\n")
         XCTAssertTrue(spoken.contains("Kernels"), spoken)
         XCTAssertTrue(spoken.contains("tessl"), spoken)
 

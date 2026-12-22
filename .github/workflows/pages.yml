@@ -29,6 +29,20 @@ jobs:
         run: python3 tools/release/release_metadata.py render-site
       - name: Validate static website
         run: python3 tools/docs/check_site.py
+      - name: Setup Node.js for accessibility tests
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: tools/docs/a11y/package-lock.json
+      - name: Install Playwright accessibility test dependencies
+        working-directory: tools/docs/a11y
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+      - name: Run Playwright and axe-core accessibility gate
+        working-directory: tools/docs/a11y
+        run: npm test
       - name: Test live website verifier
         run: python3 -m unittest discover -s tools/docs -p 'test_*.py' -v
       - name: Setup Pages

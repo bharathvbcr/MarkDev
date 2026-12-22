@@ -17,13 +17,16 @@
 //! ```
 
 use std::collections::BTreeMap;
-use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use std::sync::OnceLock;
 
 use markdev::highlight::{highlight_bytes_checked, highlight_checked};
 use markdev::html::mermaid::{render_mermaid_svg, DiagramKind};
 use markdev::html::{render_document, render_fragment, ExportOptions};
 use serde::Deserialize;
+
+mod timing;
+
+use timing::{assert_scales_linearly, replay, undisturbed, Body, Run, Timing, Turn, TAIL_SAMPLES};
 
 #[derive(Debug, Deserialize)]
 struct PerfBaselines {
@@ -36,6 +39,7 @@ struct PerfBaselines {
 struct BenchmarkBudget {
     baseline_ms: f64,
     release_budget_ms: f64,
+    release_p95_budget_ms: f64,
     debug_budget_ms: f64,
 }
 
@@ -47,77 +51,88 @@ fn baselines() -> &'static PerfBaselines {
     })
 }
 
-/// Serializes timed benchmark sections so parallel `cargo test` threads do not
-/// contend for CPU cores and distort wall-clock samples.
-static BENCH_LOCK: Mutex<()> = Mutex::new(());
-
-/// The fastest and slowest of a set of timed runs, in milliseconds.
-#[derive(Debug, Clone, Copy)]
-struct Timing {
-    fastest: f64,
-    worst: f64,
-}
-
-/// Times `iterations` runs of `body` after one warm-up.
-///
-/// Gates assert `fastest`: contention is one-directional — a second build
-/// saturating the cores can only make a sample slower — so the fastest run is
-/// the closest estimate of what the code costs. `worst` is printed alongside
-/// it, because a wide spread on a quiet machine is a finding, not noise.
-fn time_millis(iterations: usize, mut body: impl FnMut()) -> Timing {
-    let _guard = BENCH_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    // One warm-up run initializes static grammar tables and thread-local state
-    // so cold-start cost does not skew the sample set.
-    body();
-    let mut samples: Vec<f64> = Vec::with_capacity(iterations);
-    for _ in 0..iterations {
-        let start = Instant::now();
-        body();
-        samples.push(start.elapsed().as_secs_f64() * 1000.0);
-    }
-    samples.sort_by(|a, b| a.partial_cmp(b).expect("no NaN timings"));
-    Timing {
-        fastest: samples[0],
-        worst: samples[samples.len() - 1],
-    }
-}
-
-fn sample_count() -> usize {
-    if cfg!(debug_assertions) {
-        1
-    } else {
-        7
-    }
-}
-
-fn assert_stage_budget(name: &str, body: impl FnMut()) -> f64 {
-    let budget = baselines()
-        .benchmarks
-        .get(name)
-        .unwrap_or_else(|| panic!("missing baseline entry {name:?} in perf_baselines.json"));
-    let Timing { fastest, worst } = time_millis(sample_count(), body);
-    let ceiling = if cfg!(debug_assertions) {
-        budget.debug_budget_ms
-    } else {
-        budget.release_budget_ms
-    };
-    println!(
-        "[export-perf] {name}: fastest {fastest:.3}ms, worst {worst:.3}ms (baseline: {:.3}ms, ceiling: {ceiling:.1}ms)",
-        budget.baseline_ms
-    );
-    assert!(
-        fastest < ceiling,
-        "{name} took {fastest:.3}ms at its fastest (worst {worst:.3}ms), exceeding {} budget of {ceiling:.1}ms (baseline {:.3}ms)",
-        if cfg!(debug_assertions) {
-            "debug"
+impl BenchmarkBudget {
+    /// Why `timing` breaks the shipping budget, if it does.
+    ///
+    /// The CPU median catches a stage that works longer, and the CPU p95 one
+    /// that sometimes does. Neither sees a stage that waits, so the fastest run
+    /// on the wall clock is held to the median budget as well: a wait in every
+    /// run lengthens that one too, while a busy machine rarely disturbs them
+    /// all. A p95 of fewer than [`TAIL_SAMPLES`] samples is only the worst one,
+    /// so it is refused.
+    fn release_breach(&self, timing: &Timing) -> Option<String> {
+        let (median_max, p95_max) = (self.release_budget_ms, self.release_p95_budget_ms);
+        if timing.samples < TAIL_SAMPLES {
+            Some(format!("p95 needs {TAIL_SAMPLES} samples"))
+        } else if timing.cpu.median >= median_max {
+            Some(format!(
+                "CPU median over the median budget of {median_max:.1}ms"
+            ))
+        } else if timing.wall.fastest >= median_max {
+            Some(format!(
+                "every run over the median budget of {median_max:.1}ms"
+            ))
+        } else if timing.cpu.p95 >= p95_max {
+            Some(format!("CPU p95 over the p95 budget of {p95_max:.1}ms"))
         } else {
-            "release"
-        },
-        budget.baseline_ms
-    );
-    fastest
+            None
+        }
+    }
+
+    /// Debug runs each stage once, against a ceiling for pathological cost.
+    fn debug_breach(&self, timing: &Timing) -> Option<String> {
+        let max = self.debug_budget_ms;
+        (timing.wall.median >= max)
+            .then(|| format!("wall median over its debug budget of {max:.1}ms"))
+    }
+}
+
+/// How often a stage of 10ms or more is timed: the fewest runs with a p95, and
+/// once in Debug, where only pathological cost is judged.
+const SLOW_STAGE_RUNS: usize = if cfg!(debug_assertions) {
+    1
+} else {
+    TAIL_SAMPLES
+};
+
+/// Quicker stages can afford more, and two disturbed runs instead of one.
+const QUICK_STAGE_RUNS: usize = if cfg!(debug_assertions) {
+    1
+} else {
+    2 * TAIL_SAMPLES
+};
+
+/// Times `stages` in alternation and holds each to its budget.
+fn assert_stage_budgets<const N: usize>(
+    turn: &Turn,
+    rounds: usize,
+    stages: [(&str, Body<'_>); N],
+) -> [Timing; N] {
+    let names = stages.each_ref().map(|(name, _)| *name);
+    let timings = turn.time_millis(rounds, stages.map(|(_, body)| body));
+    let mut breaches = Vec::new();
+    for (name, timing) in names.iter().zip(&timings) {
+        let budget = baselines()
+            .benchmarks
+            .get(*name)
+            .unwrap_or_else(|| panic!("missing baseline entry {name:?} in perf_baselines.json"));
+        let (breach, limits) = if cfg!(debug_assertions) {
+            let max = budget.debug_budget_ms;
+            (
+                budget.debug_breach(timing),
+                format!("debug ceiling: {max:.1}ms"),
+            )
+        } else {
+            let (median, p95) = (budget.release_budget_ms, budget.release_p95_budget_ms);
+            let limits = format!("median ceiling: {median:.1}ms, p95 ceiling: {p95:.1}ms");
+            (budget.release_breach(timing), limits)
+        };
+        let baseline = budget.baseline_ms;
+        println!("[export-perf] {name}: {timing} (baseline: {baseline:.3}ms, {limits})");
+        breaches.extend(breach.map(|why| format!("{name}: {why} ({timing})")));
+    }
+    assert!(breaches.is_empty(), "{}", breaches.join("\n"));
+    timings
 }
 
 fn mixed_document(lines: usize) -> String {
@@ -134,7 +149,14 @@ fn mixed_document(lines: usize) -> String {
         ));
         out.push(String::new());
         out.push(format!("- [ ] task {i}"));
+        out.push(format!("  - nested detail {i} with **emphasis**"));
+        out.push(format!("    - third-level note {i} and `inline_{i}`"));
         out.push(format!("- item with [a link](https://example.com/{i})"));
+        out.push(String::new());
+        out.push("| Metric | Value | Notes |".to_string());
+        out.push("| --- | :---: | ---: |".to_string());
+        out.push(format!("| row {i} | `{i}` | **ok** |"));
+        out.push(format!("| next {i} | *item* | {} |", i + 1));
         out.push(String::new());
         out.push("```rust".to_string());
         out.push(format!("fn item_{i}(n: usize) -> usize {{ n + {i} }}"));
@@ -414,140 +436,222 @@ fn large_gantt_near_limits() -> String {
 
 #[test]
 fn html_export_10k_mixed_document_and_fragment_within_budget() {
+    let turn = Turn::take();
     let source = mixed_document(10_000);
     let options = ExportOptions::default();
 
-    assert_stage_budget("html_render_document_10k_mixed", || {
-        let html = render_document(&source, "Mixed 10k").expect("mixed document export");
-        assert!(html.contains("<span class=\"hl-"));
-        assert!(html.contains("<math"));
-    });
-
-    assert_stage_budget("html_render_fragment_10k_mixed", || {
-        let fragment = render_fragment(&source, &options).expect("mixed fragment export");
-        assert!(!fragment.headings.is_empty());
-        assert!(fragment.html.contains("<span class=\"hl-"));
-    });
+    assert_stage_budgets(
+        &turn,
+        SLOW_STAGE_RUNS,
+        [
+            (
+                "html_render_document_10k_mixed",
+                Box::new(|| {
+                    let html =
+                        render_document(&source, "Mixed 10k").expect("mixed document export");
+                    assert!(html.contains("<span class=\"hl-"));
+                    assert!(html.contains("<math"));
+                    assert!(html.contains("<table>"));
+                    assert!(html.contains("<ul>"));
+                }),
+            ),
+            (
+                "html_render_fragment_10k_mixed",
+                Box::new(|| {
+                    let fragment =
+                        render_fragment(&source, &options).expect("mixed fragment export");
+                    assert!(!fragment.headings.is_empty());
+                    assert!(fragment.html.contains("<span class=\"hl-"));
+                    assert!(fragment.html.contains("<table>"));
+                    assert!(fragment.html.contains("<ul>"));
+                }),
+            ),
+        ],
+    );
 }
 
 #[test]
 fn html_export_10k_code_heavy_document_and_fragment_within_budget() {
+    let turn = Turn::take();
     let source = code_heavy_document(10_000);
     let options = ExportOptions::default();
 
-    assert_stage_budget("html_render_document_10k_code_heavy", || {
-        let html = render_document(&source, "Code Heavy 10k").expect("code-heavy document export");
-        assert!(html.contains("<span class=\"hl-keyword\">"));
-    });
-
-    assert_stage_budget("html_render_fragment_10k_code_heavy", || {
-        let fragment = render_fragment(&source, &options).expect("code-heavy fragment export");
-        assert!(fragment.html.contains("<span class=\"hl-keyword\">"));
-    });
+    assert_stage_budgets(
+        &turn,
+        SLOW_STAGE_RUNS,
+        [
+            (
+                "html_render_document_10k_code_heavy",
+                Box::new(|| {
+                    let html = render_document(&source, "Code Heavy 10k")
+                        .expect("code-heavy document export");
+                    assert!(html.contains("<span class=\"hl-keyword\">"));
+                }),
+            ),
+            (
+                "html_render_fragment_10k_code_heavy",
+                Box::new(|| {
+                    let fragment =
+                        render_fragment(&source, &options).expect("code-heavy fragment export");
+                    assert!(fragment.html.contains("<span class=\"hl-keyword\">"));
+                }),
+            ),
+        ],
+    );
 }
 
 #[test]
 fn html_export_10k_math_heavy_document_and_fragment_within_budget() {
+    let turn = Turn::take();
     let source = math_heavy_document(10_000);
     let options = ExportOptions::default();
 
-    assert_stage_budget("html_render_document_10k_math_heavy", || {
-        let html = render_document(&source, "Math Heavy 10k").expect("math-heavy document export");
-        assert!(html.contains("<math"));
-    });
-
-    assert_stage_budget("html_render_fragment_10k_math_heavy", || {
-        let fragment = render_fragment(&source, &options).expect("math-heavy fragment export");
-        assert!(fragment.html.contains("<math"));
-    });
+    assert_stage_budgets(
+        &turn,
+        SLOW_STAGE_RUNS,
+        [
+            (
+                "html_render_document_10k_math_heavy",
+                Box::new(|| {
+                    let html = render_document(&source, "Math Heavy 10k")
+                        .expect("math-heavy document export");
+                    assert!(html.contains("<math"));
+                }),
+            ),
+            (
+                "html_render_fragment_10k_math_heavy",
+                Box::new(|| {
+                    let fragment =
+                        render_fragment(&source, &options).expect("math-heavy fragment export");
+                    assert!(fragment.html.contains("<math"));
+                }),
+            ),
+        ],
+    );
 }
 
 #[test]
 fn html_export_20_mermaid_diagrams_document_and_fragment_within_budget() {
+    let turn = Turn::take();
     let source = twenty_mermaid_diagrams_document();
     let options = ExportOptions::default();
 
-    assert_stage_budget("html_render_document_20_mermaid", || {
-        let html = render_document(&source, "Mermaid 20").expect("mermaid document export");
-        assert_eq!(html.matches("class=\"mermaid-diagram\"").count(), 20);
-    });
-
-    assert_stage_budget("html_render_fragment_20_mermaid", || {
-        let fragment = render_fragment(&source, &options).expect("mermaid fragment export");
-        assert_eq!(
-            fragment.html.matches("class=\"mermaid-diagram\"").count(),
-            20
-        );
-    });
+    assert_stage_budgets(
+        &turn,
+        QUICK_STAGE_RUNS,
+        [
+            (
+                "html_render_document_20_mermaid",
+                Box::new(|| {
+                    let html =
+                        render_document(&source, "Mermaid 20").expect("mermaid document export");
+                    assert_eq!(html.matches("class=\"mermaid-diagram\"").count(), 20);
+                }),
+            ),
+            (
+                "html_render_fragment_20_mermaid",
+                Box::new(|| {
+                    let fragment =
+                        render_fragment(&source, &options).expect("mermaid fragment export");
+                    assert_eq!(
+                        fragment.html.matches("class=\"mermaid-diagram\"").count(),
+                        20
+                    );
+                }),
+            ),
+        ],
+    );
 }
 
 #[test]
 fn highlight_100_blocks_across_11_languages_utf8_and_utf16_within_budget() {
+    let turn = Turn::take();
     let blocks = highlight_100_blocks();
 
-    assert_stage_budget("highlight_100_blocks_11_langs_utf8", || {
-        let mut total_spans = 0usize;
-        for (lang, code) in &blocks {
-            let spans = highlight_bytes_checked(lang, code).expect("utf-8 highlight");
-            total_spans += spans.len();
-        }
-        assert!(total_spans > 500);
-    });
-
-    assert_stage_budget("highlight_100_blocks_11_langs_utf16", || {
-        let mut total_spans = 0usize;
-        for (lang, code) in &blocks {
-            let spans = highlight_checked(lang, code).expect("utf-16 highlight");
-            total_spans += spans.len();
-        }
-        assert!(total_spans > 500);
-    });
+    assert_stage_budgets(
+        &turn,
+        QUICK_STAGE_RUNS,
+        [
+            (
+                "highlight_100_blocks_11_langs_utf8",
+                Box::new(|| {
+                    let mut total_spans = 0usize;
+                    for (lang, code) in &blocks {
+                        let spans = highlight_bytes_checked(lang, code).expect("utf-8 highlight");
+                        total_spans += spans.len();
+                    }
+                    assert!(total_spans > 500);
+                }),
+            ),
+            (
+                "highlight_100_blocks_11_langs_utf16",
+                Box::new(|| {
+                    let mut total_spans = 0usize;
+                    for (lang, code) in &blocks {
+                        let spans = highlight_checked(lang, code).expect("utf-16 highlight");
+                        total_spans += spans.len();
+                    }
+                    assert!(total_spans > 500);
+                }),
+            ),
+        ],
+    );
 }
 
 #[test]
 fn highlight_rust_1k_to_4k_lines_scales_linearly() {
+    let turn = Turn::take();
     let small = rust_source_lines(1_000);
     let large = rust_source_lines(4_000);
 
-    let t_small = assert_stage_budget("highlight_rust_1k_lines", || {
-        let spans = highlight_bytes_checked("rust", &small).expect("1k rust highlight");
-        assert!(!spans.is_empty());
-    });
+    let timings = assert_stage_budgets(
+        &turn,
+        // Debug judges the ratio too, and one run of each size is too few.
+        SLOW_STAGE_RUNS.max(3),
+        [
+            ("highlight_rust_1k_lines", &small),
+            ("highlight_rust_4k_lines", &large),
+        ]
+        .map(|(name, source)| {
+            let highlight = move || {
+                let spans = highlight_bytes_checked("rust", source).expect("rust highlight");
+                assert!(!spans.is_empty());
+            };
+            (name, Box::new(highlight) as Body<'_>)
+        }),
+    );
 
-    let t_large = assert_stage_budget("highlight_rust_4k_lines", || {
-        let spans = highlight_bytes_checked("rust", &large).expect("4k rust highlight");
-        assert!(!spans.is_empty());
-    });
-
-    let ratio = t_large / t_small.max(0.0001);
     let ceiling = if cfg!(debug_assertions) {
         baselines().scaling_ratio_debug_max
     } else {
         baselines().scaling_ratio_release_max
     };
-    println!(
-        "[export-perf] highlight_rust_1k_to_4k_scaling: {ratio:.2}x ({t_small:.3}ms -> {t_large:.3}ms, ceiling: {ceiling:.1}x)"
-    );
-    assert!(
-        ratio < ceiling,
-        "4x Rust highlight input cost {ratio:.2}x time ({t_small:.3}ms -> {t_large:.3}ms), exceeding {ceiling:.1}x"
-    );
+    assert_scales_linearly("[export-perf] highlight_rust_1k_to_4k", timings, ceiling);
 }
 
 #[test]
 fn mathml_pulldown_latex_batch_within_budget() {
+    let turn = Turn::take();
     let source = mathml_batch_markdown();
     let options = ExportOptions::default();
 
-    assert_stage_budget("mathml_pulldown_latex_batch", || {
-        let fragment = render_fragment(&source, &options).expect("mathml batch");
-        assert!(fragment.html.matches("<math").count() >= 400);
-    });
+    assert_stage_budgets(
+        &turn,
+        QUICK_STAGE_RUNS,
+        [(
+            "mathml_pulldown_latex_batch",
+            Box::new(|| {
+                let fragment = render_fragment(&source, &options).expect("mathml batch");
+                assert!(fragment.html.matches("<math").count() >= 400);
+            }),
+        )],
+    );
 }
 
 #[test]
 fn mermaid_all_six_diagram_kinds_near_limits_within_budget() {
-    let cases: &[(&str, DiagramKind, String)] = &[
+    let turn = Turn::take();
+    let cases: [(&str, DiagramKind, String); 6] = [
         (
             "mermaid_flowchart_near_limits",
             DiagramKind::Flowchart,
@@ -580,32 +684,106 @@ fn mermaid_all_six_diagram_kinds_near_limits_within_budget() {
         ),
     ];
 
-    for (name, expected_kind, source) in cases {
-        assert_stage_budget(name, || {
+    let stages = cases.each_ref().map(|(name, expected_kind, source)| {
+        let render = move || {
             let (kind, svg) =
                 render_mermaid_svg(source).unwrap_or_else(|err| panic!("{name} failed: {err}"));
             assert_eq!(kind, *expected_kind);
             assert!(svg.starts_with("<svg "));
-        });
+        };
+        (*name, Box::new(render) as Body<'_>)
+    });
+    assert_stage_budgets(&turn, QUICK_STAGE_RUNS, stages);
+}
+
+fn budget(name: &str) -> &'static BenchmarkBudget {
+    &baselines().benchmarks[name]
+}
+
+fn breach_by(budget: &BenchmarkBudget, runs: Vec<Run>) -> String {
+    let [timing] = replay([runs]);
+    budget.release_breach(&timing).unwrap_or_default()
+}
+
+/// The shape CI logs: `mermaid_sequence` usually takes 3.62ms on the Intel
+/// runner, and its worst logged sample took 20.48ms against a 7.5ms p95 budget.
+/// Here the CPU clock charges the stall to the stage, as it does when the host
+/// of a virtual machine takes the processor away.
+#[test]
+fn one_stall_of_any_length_does_not_break_a_budget() {
+    let budget = budget("mermaid_sequence_near_limits");
+    for n in TAIL_SAMPLES..=100 {
+        for stall in [20.48, 10_000.0] {
+            let mut runs = vec![undisturbed(3.62); n];
+            runs[n / 2] = undisturbed(stall);
+            assert_eq!(breach_by(budget, runs), "", "{stall}ms, {n} runs");
+        }
     }
 }
 
-/// Contention only ever makes a sample slower, so the fastest of N is the
-/// closest estimate of what the code costs; a median of N reports whatever
-/// else the machine happened to be doing. One fast sample among slow ones
-/// must therefore be the figure a gate asserts.
+/// The math-heavy stage on a Mac with four times more work than cores: 27ms of
+/// work, 78ms for the fastest run and 146ms for the median one, against budgets
+/// of 85ms and 106ms. The stage was not slow.
 #[test]
-fn gate_figure_is_the_fastest_sample() {
-    let delays = [0u64, 40, 2, 40];
-    let mut call = 0usize;
-    let timing = time_millis(3, || {
-        std::thread::sleep(std::time::Duration::from_millis(delays[call]));
-        call += 1;
+fn being_suspended_in_every_run_does_not_break_a_budget() {
+    let budget = budget("html_render_document_10k_math_heavy");
+    let runs = (0..TAIL_SAMPLES).map(|i| Run {
+        cpu: 27.0,
+        held_up: 51.0 + 7.0 * i as f64,
     });
-    assert!(
-        timing.fastest < 20.0,
-        "gate asserted {:.3}ms, not the fastest sample",
-        timing.fastest
-    );
-    assert!(timing.worst >= 40.0, "worst sample lost: {timing:?}");
+    let [timing] = replay([runs.collect()]);
+    assert!(timing.wall.median > budget.release_budget_ms, "{timing}");
+    assert!(timing.wall.p95 > budget.release_p95_budget_ms, "{timing}");
+    assert_eq!(budget.release_breach(&timing), None);
+}
+
+/// Seven samples were judged by their worst, so one stall decided them.
+#[test]
+fn too_few_samples_for_a_tail_are_refused() {
+    let budget = budget("mermaid_sequence_near_limits");
+    let breach = breach_by(budget, vec![undisturbed(3.62); TAIL_SAMPLES - 1]);
+    assert_eq!(breach, "p95 needs 20 samples");
+}
+
+/// A stage that is slow one call in ten breaks its p95 budget at every sample
+/// count and wherever the slow calls fall, with its median still healthy.
+#[test]
+fn a_slow_tail_breaks_the_p95_budget() {
+    let budget = budget("mermaid_sequence_near_limits");
+    for n in TAIL_SAMPLES..=100 {
+        for phase in 0..10 {
+            let slow = |i| i % 10 == phase;
+            let cost = |i| {
+                if slow(i) {
+                    budget.release_p95_budget_ms
+                } else {
+                    3.62
+                }
+            };
+            let runs = (0..n).map(|i| undisturbed(cost(i))).collect();
+            let breach = breach_by(budget, runs);
+            assert!(breach.starts_with("CPU p95 over"), "{breach:?}, {n} runs");
+        }
+    }
+}
+
+/// Whether the stage works for longer or waits for longer.
+#[test]
+fn a_uniform_slowdown_breaks_every_median_budget() {
+    for (name, budget) in &baselines().benchmarks {
+        let every_run = |held_up: f64| {
+            let cpu = budget.baseline_ms;
+            breach_by(budget, vec![Run { cpu, held_up }; TAIL_SAMPLES])
+        };
+        assert_eq!(every_run(0.0), "", "{name} at its baseline");
+        for ms in [budget.release_budget_ms, 2.0 * budget.release_budget_ms] {
+            let working = breach_by(budget, vec![undisturbed(ms); TAIL_SAMPLES]);
+            let waiting = every_run(ms);
+            assert!(
+                working.starts_with("CPU median over"),
+                "{name}: {working:?}"
+            );
+            assert!(waiting.starts_with("every run over"), "{name}: {waiting:?}");
+        }
+    }
 }

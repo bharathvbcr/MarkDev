@@ -5,6 +5,8 @@ import plistlib
 import re
 import shutil
 import subprocess
+import tempfile
+import textwrap
 import unittest
 
 from release import EXPECTED_PRIVACY_MANIFEST, metadata, run
@@ -179,6 +181,30 @@ class ProjectVersionTests(unittest.TestCase):
                 "release staging must not mutate the dependency graph while locating products",
             )
 
+    def test_release_app_recipes_build_for_any_mac(self):
+        # With no -destination, xcodebuild takes the first match, "My Mac" on
+        # arm64, and builds only that slice: Xcode 27.3 exports
+        # ONLY_ACTIVE_ARCH=YES and ARCHS=arm64 over project.yml's Release
+        # settings, while -showBuildSettings still reports both architectures.
+        # MarkDevBench is not distributed, so only the app scheme is held to it.
+        source = re.sub(r"\\\n\s*", " ", Path("justfile").read_text())
+        commands = [
+            command
+            for command in re.findall(r"xcodebuild -project MarkDev\.xcodeproj[^\n]*", source)
+            if "-scheme MarkDev " in command
+            and "-configuration Release" in command
+            and command.rstrip().endswith(" build")
+        ]
+        self.assertEqual(
+            len(commands), 2, "expected the ad-hoc and signed Release app builds")
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertIn(
+                    "-destination 'generic/platform=macOS'",
+                    command,
+                    "a distributable Release must carry the Intel and Apple Silicon slices",
+                )
+
     def test_release_core_recipe_builds_and_verifies_the_exact_universal_archive(self):
         source = Path("justfile").read_text()
         match = re.search(
@@ -310,9 +336,9 @@ class ProjectVersionTests(unittest.TestCase):
         self.assertTrue(installer.is_file(), "CI needs a canonical pinned-tool installer")
         installer_source = installer.read_text() if installer.is_file() else ""
         for required in (
-            "just 1.58.0",
-            "50ae3e996c974a0bf32ea7d10f495070df33f1b43e0616b2769e3d4821ed8f48",
-            "9a09cfef66aaa79da58203970103a0684307716caaabd3e9844cacc4dc0f4023",
+            "just 1.59.0",
+            "6574cea774ed4cae12e24b6aa11857de33e80dab4667cf628fd5840df96a2a9d",
+            "036ead9df9bc31dbae9934ae3b4236ed124d0bafcffd33439460ae084d5c9cb7",
             "Version: 2.45.4",
             "090ec29491aad50aec10631bf6e62253fed733c50f3aab0f5ffc86bc170bdbef",
         ):
@@ -359,8 +385,8 @@ class ProjectVersionTests(unittest.TestCase):
             with self.subTest(option=option):
                 self.assertIn(option, source)
         for exact_size in (
-            "2146038",
-            "2330963",
+            "2174952",
+            "2357655",
             "4319508",
             "13944744",
             "15285963",
@@ -453,6 +479,100 @@ class ProjectVersionTests(unittest.TestCase):
         )
         self.assertIn("runs-on: ${{ matrix.runner }}", body)
 
+    def test_ci_on_intel_runs_only_the_native_release_tests(self):
+        # `test-release` takes at least ten minutes on Intel, so that leg runs only
+        # the tests whose result can depend on the CPU. An unknown runner label
+        # must get the full set.
+        body = self._workflow_job(Path(".github/workflows/ci.yml").read_text(), "rust-checks")
+        self.assertIsNotNone(body, "missing CI job: rust-checks")
+        step = re.search(
+            r"(?ms)^      - name: Rust, performance, and release checks\n(.*?)(?=^      - |\Z)",
+            body,
+        )
+        self.assertIsNotNone(step, "missing the core check step")
+        self.assertNotRegex(step[1], r"(?m)^        if:", "no runner may skip the whole step")
+        self.assertIn("MARKDEV_CI_RUNNER: ${{ matrix.runner }}", step[1])
+        block = re.search(r"(?ms)^        run: \|\n(.*)", step[1])
+        self.assertIsNotNone(block, "the core check step must choose its recipe in shell")
+        script = textwrap.dedent(block[1])
+
+        def commands(recipe):
+            result = subprocess.run(
+                ["just", "--dry-run", recipe],
+                capture_output=True, text=True, check=True, timeout=60,
+            )
+            return result.stderr.splitlines()
+
+        release_tests = "python3 -m unittest discover -s tools/release -p 'test_*.py' -v"
+        # Named, not matched by pattern: unittest fails on a name it cannot find,
+        # while a pattern that matches nothing runs zero tests.
+        native_tests = [
+            "python3 tools/release/project_contract.py -v "
+            "ProjectVersionTests.test_native_release_tests_all_exist_and_run",
+            "PYTHONPATH=tools/release python3 -m unittest -v test_atomic_install "
+            "test_signing_identity.EmbeddedCertificateTests"
+            ".test_leaf_fingerprint_is_read_from_a_real_signature",
+        ]
+        shared = commands("ci-core-shared")
+        self.assertFalse(
+            [line for line in shared if "tools/release" in line],
+            "release tests in the shared recipe would run twice on Apple silicon",
+        )
+        self.assertEqual(sorted(commands("ci-core")), sorted([*shared, release_tests]))
+        self.assertEqual(sorted(commands("ci-core-intel")), sorted([*shared, *native_tests]))
+
+        with tempfile.TemporaryDirectory() as directory:
+            stub = Path(directory) / "just"
+            stub.write_text('#!/bin/sh\necho "$*" >> "$JUST_CALLS"\n')
+            stub.chmod(0o755)
+            for runner, recipe in (
+                ("macos-26", "ci-core"),
+                ("macos-26-intel", "ci-core-intel"),
+                ("a-runner-added-later", "ci-core"),
+            ):
+                with self.subTest(runner=runner):
+                    calls = Path(directory) / f"{runner}.calls"
+                    result = subprocess.run(
+                        ["bash", "-e", "-c", script],
+                        env={
+                            "PATH": f"{directory}:/usr/bin:/bin",
+                            "MARKDEV_CI_RUNNER": runner,
+                            "JUST_CALLS": str(calls),
+                        },
+                        capture_output=True, text=True, check=True, timeout=60,
+                    )
+                    self.assertEqual(calls.read_text().splitlines(), [recipe])
+                    self.assertEqual(
+                        "left out" in result.stdout, runner == "macos-26-intel",
+                        "the job log must say when release tests were left out",
+                    )
+
+    def test_native_release_tests_all_exist_and_run(self):
+        # The recipe fails when a name it lists is gone, but unittest would accept
+        # a module that had lost most of its tests. Lower this only on purpose.
+        loader = unittest.TestLoader()
+        installer = loader.loadTestsFromName("test_atomic_install")
+        self.assertGreaterEqual(installer.countTestCases(), 37)
+        certificate = loader.loadTestsFromName(
+            "test_signing_identity.EmbeddedCertificateTests"
+            ".test_leaf_fingerprint_is_read_from_a_real_signature"
+        )
+        self.assertEqual(certificate.countTestCases(), 1)
+        self.assertEqual(loader.errors, [])
+
+        def cases(suite):
+            for item in suite:
+                yield from cases(item) if isinstance(item, unittest.TestSuite) else [item]
+
+        for case in [*cases(installer), *cases(certificate)]:
+            method = getattr(case, case._testMethodName)
+            with self.subTest(case.id()):
+                self.assertFalse(
+                    getattr(case, "__unittest_skip__", False)
+                    or getattr(method, "__unittest_skip__", False),
+                    "a skipped test counts as passed, so macOS must run it",
+                )
+
     def test_app_jobs_run_on_an_image_that_ships_the_pinned_xcode(self):
         # `just verify-toolchain` pins Xcode 27.x. The `macos-26`
         # images top out at Xcode 26.x, so an app job there fails at Xcode
@@ -505,6 +625,18 @@ class ProjectVersionTests(unittest.TestCase):
             checkout_count,
             "each release checkout must withhold Git credentials from build and package code",
         )
+
+    def test_release_checkouts_keep_the_annotated_tag(self):
+        # `release.py preflight` refuses a tag that is not annotated. Before v6.0.2,
+        # actions/checkout replaced the pushed tag with the commit it points to.
+        workflow = Path(".github/workflows/release.yml").read_text()
+        checkouts = re.findall(r"uses: actions/checkout@(.*)", workflow)
+        self.assertGreater(len(checkouts), 0)
+        for checkout in checkouts:
+            with self.subTest(checkout):
+                pin = re.fullmatch(r"[0-9a-f]{40} # v(\d+)\.(\d+)\.(\d+)", checkout)
+                self.assertIsNotNone(pin, "pin a commit and name its exact version")
+                self.assertGreaterEqual(tuple(map(int, pin.groups())), (6, 0, 2))
 
     def test_all_ci_build_checkouts_withhold_git_credentials(self):
         for workflow_path in (
@@ -723,17 +855,50 @@ class ProjectVersionTests(unittest.TestCase):
                                 "YES")
 
     def test_main_app_stays_unsandboxed_and_quicklook_is_read_only_sandboxed(self):
-        with Path("app/MarkDevQuickLook/MarkDevQuickLook.entitlements").open("rb") as stream:
-            entitlements = plistlib.load(stream)
-        self.assertEqual(entitlements, {
+        def entitlements(path):
+            with Path(path).open("rb") as stream:
+                return plistlib.load(stream)
+
+        # Ad-hoc builds claim no App Group: a `group.` identifier forces a
+        # provisioning profile that an ad-hoc build cannot have, and Xcode
+        # refuses to build. Identity-signed builds add the Team-ID-prefixed
+        # group, which macOS grants without one.
+        self.assertFalse(Path("app/MarkDev/MarkDev.entitlements").exists())
+        self.assertEqual(entitlements("app/MarkDevQuickLook/MarkDevQuickLook.entitlements"), {
             "com.apple.security.app-sandbox": True,
             "com.apple.security.files.user-selected.read-only": True,
         })
+        self.assertEqual(entitlements("app/MarkDev/MarkDev.app-group.entitlements"), {
+            "com.apple.security.application-groups": ["$(MARKDEV_APP_GROUP)"],
+        })
+        self.assertEqual(entitlements("app/MarkDevQuickLook/MarkDevQuickLook.app-group.entitlements"), {
+            "com.apple.security.app-sandbox": True,
+            "com.apple.security.application-groups": ["$(MARKDEV_APP_GROUP)"],
+            "com.apple.security.files.user-selected.read-only": True,
+        })
 
-        settings = json.loads(run("xcodebuild", "-project", "MarkDev.xcodeproj", "-alltargets",
-                                  *LOCKED_PACKAGE_FLAGS, "-configuration", "Release",
-                                  "-showBuildSettings", "-json").stdout)
-        by_target = {item["target"]: item["buildSettings"] for item in settings}
+        def settings_by_target(*overrides):
+            settings = json.loads(run("xcodebuild", "-project", "MarkDev.xcodeproj", "-alltargets",
+                                      *LOCKED_PACKAGE_FLAGS, "-configuration", "Release",
+                                      *overrides, "-showBuildSettings", "-json").stdout)
+            return {item["target"]: item["buildSettings"] for item in settings}
+
+        signed = settings_by_target("DEVELOPMENT_TEAM=ABCDE12345", "MARKDEV_APP_GROUP_SIGNING=YES")
+        for target, path in (
+            ("MarkDev", "app/MarkDev/MarkDev.app-group.entitlements"),
+            ("MarkDevQuickLook", "app/MarkDevQuickLook/MarkDevQuickLook.app-group.entitlements"),
+        ):
+            self.assertEqual(signed[target].get("CODE_SIGN_ENTITLEMENTS"), path)
+            self.assertEqual(
+                signed[target].get("MARKDEV_APP_GROUP"), "ABCDE12345.dev.markdev.MarkDev")
+        source = Path("project.yml").read_text()
+        self.assertEqual(
+            source.count("MarkDevAppGroupIdentifier: $(MARKDEV_APP_GROUP)"), 2,
+            "MarkDev and Quick Look must both read the group their signature grants")
+        self.assertIn("MARKDEV_APP_GROUP_SIGNING=YES", Path("justfile").read_text())
+
+        by_target = settings_by_target()
+        self.assertEqual(by_target["MarkDev"].get("MARKDEV_APP_GROUP", ""), "")
         self.assertEqual(by_target["MarkDev"].get("ENABLE_APP_SANDBOX"), "NO")
         self.assertEqual(by_target["MarkDev"].get("CODE_SIGN_ENTITLEMENTS", ""), "")
         self.assertEqual(by_target["MarkDevQuickLook"].get("ENABLE_APP_SANDBOX"), "YES")
@@ -807,6 +972,54 @@ class ProjectVersionTests(unittest.TestCase):
             renderer,
             "the renderer must not reach SwiftMath's process-global mutable font manager",
         )
+
+    def test_quicklook_sources_compile_no_app_authority(self):
+        # release.py's verify_quicklook_link_surface refuses these symbols in
+        # the built extension, but only when a release bundle is verified.
+        # Shared MarkDevKit files reach Quick Look through its source list, so
+        # an unguarded use lands silently (#67 compiled EditorPreferences.swift
+        # into Quick Look with an NSWorkspace read outside its guard). This
+        # catches it from source: every use must sit where MARKDEV_QUICKLOOK
+        # compiles it out. `Process` is Foundation's NSTask.
+        authority = re.compile(
+            r"\b(NSWorkspace|NSApplication|NSApp|NSPasteboard|NSTask|Process)\b")
+        quicklook = self._target_block(Path("project.yml").read_text(), "MarkDevQuickLook")
+        files = []
+        for member in re.findall(r"- path: (app/\S+)", quicklook):
+            path = Path(member)
+            if path.is_dir():
+                files.extend(sorted(path.rglob("*.swift")))
+            elif path.suffix == ".swift":
+                files.append(path)
+        self.assertGreater(len(files), 10, "Quick Look's Swift source list was not found")
+
+        offenders = []
+        for path in files:
+            # One frame per open #if: "out" when Quick Look does not compile
+            # the branch, "in" when only Quick Look does, "other" otherwise.
+            frames = []
+            for number, line in enumerate(path.read_text().splitlines(), 1):
+                directive = line.strip()
+                if directive.startswith("#if"):
+                    condition = directive[3:].strip()
+                    frames.append({"!MARKDEV_QUICKLOOK": "out",
+                                   "MARKDEV_QUICKLOOK": "in"}.get(condition, "other"))
+                elif directive.startswith("#elseif"):
+                    if frames:
+                        frames[-1] = "other"
+                elif directive.startswith("#else"):
+                    if frames:
+                        frames[-1] = {"out": "in", "in": "out"}.get(frames[-1], "other")
+                elif directive.startswith("#endif"):
+                    if frames:
+                        frames.pop()
+                elif "out" not in frames:
+                    match = authority.search(line.split("//", 1)[0])
+                    if match:
+                        offenders.append(f"{path}:{number}: {match.group(1)}")
+        self.assertEqual(
+            offenders, [],
+            "Quick Look compiles app-only authority; guard it with #if !MARKDEV_QUICKLOOK")
 
     def test_settings_diagnostic_exports_use_one_exact_native_panel_lease(self):
         source = Path("app/MarkDev/SettingsView.swift").read_text()

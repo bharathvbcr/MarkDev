@@ -41,7 +41,7 @@ Before proposing or implementing changes, you must understand MarkDev's core des
 3. **Rust 1.100.0**: the root `rust-toolchain.toml` selects the exact toolchain,
    components, and universal macOS targets without changing your global Rust
    default.
-4. **Command Tools**: Just 1.58.0 and XcodeGen >= 2.45.4 (CI uses pinned 2.45.4) are required. Release
+4. **Command Tools**: Just 1.59.0 and XcodeGen >= 2.45.4 (CI uses pinned 2.45.4) are required. Release
    publication additionally requires `gh 2.95.0`. CI obtains the audited
    binaries with `tools/ci/install-pinned-tools.sh release`; local contributors
    must put those exact versions on `PATH` and run `just verify-toolchain` (or

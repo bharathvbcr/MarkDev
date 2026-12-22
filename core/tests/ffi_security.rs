@@ -111,6 +111,21 @@ fn ffi_url_classify_matches_rust_policy_and_handles_edge_cases() {
         ("ssh://evil.example", UrlPolicyClass::Disallowed),
         ("foo:bar", UrlPolicyClass::Disallowed),
         ("file://evil.example/share", UrlPolicyClass::Disallowed),
+        (r"file:\\evil.example\share", UrlPolicyClass::Disallowed),
+        (r"file:/\evil.example/share", UrlPolicyClass::Disallowed),
+        (r"file:\/evil.example/share", UrlPolicyClass::Disallowed),
+        (r"\\evil.com/x", UrlPolicyClass::Disallowed),
+        (r"/\evil.com/x", UrlPolicyClass::Disallowed),
+        (r"\/evil.com/x", UrlPolicyClass::Disallowed),
+        (" \t/\\\nevil.com/x", UrlPolicyClass::Disallowed),
+        (" \t\\\\\nevil.com/x", UrlPolicyClass::Disallowed),
+        ("file://evil.example\\share", UrlPolicyClass::Disallowed),
+        ("file:\\\\evil.example\\share", UrlPolicyClass::Disallowed),
+        ("file:/\\evil.example/share", UrlPolicyClass::Disallowed),
+        ("file:\\/evil.example/share", UrlPolicyClass::Disallowed),
+        ("\\\\evil.com/x", UrlPolicyClass::Disallowed),
+        ("/\\evil.com/x", UrlPolicyClass::Disallowed),
+        ("\\/evil.com/x", UrlPolicyClass::Disallowed),
     ];
 
     for (input, expected) in cases {
@@ -184,7 +199,10 @@ proptest! {
 fn ffi_mermaid_render_handles_gantt_dark_light_unsupported_and_errors_safely() {
     use markdev::ffi::{
         md_mermaid_error_bytes, md_mermaid_free, md_mermaid_is_unsupported, md_mermaid_kind,
-        md_mermaid_render, md_mermaid_svg_bytes, MERMAID_KIND_GANTT, MERMAID_KIND_NONE,
+        md_mermaid_render, md_mermaid_render_with_appearance, md_mermaid_svg_bytes,
+        MERMAID_APPEARANCE_DARK, MERMAID_APPEARANCE_HIGH_CONTRAST_DARK,
+        MERMAID_APPEARANCE_HIGH_CONTRAST_LIGHT, MERMAID_APPEARANCE_LIGHT, MERMAID_KIND_GANTT,
+        MERMAID_KIND_NONE,
     };
 
     unsafe {
@@ -192,6 +210,12 @@ fn ffi_mermaid_render_handles_gantt_dark_light_unsupported_and_errors_safely() {
         assert!(md_mermaid_render(ptr::null(), 4, false).is_null());
         let bad_utf8 = [0xFFu8, 0xFE, 0xFD];
         assert!(md_mermaid_render(bad_utf8.as_ptr(), bad_utf8.len(), false).is_null());
+        assert!(md_mermaid_render_with_appearance(
+            ptr::null(),
+            4,
+            MERMAID_APPEARANCE_HIGH_CONTRAST_DARK
+        )
+        .is_null());
 
         // Null handle accessors are safe no-ops.
         let mut count = 99usize;
@@ -203,10 +227,15 @@ fn ffi_mermaid_render_handles_gantt_dark_light_unsupported_and_errors_safely() {
         assert!(!md_mermaid_is_unsupported(ptr::null()));
         md_mermaid_free(ptr::null_mut());
 
-        // Valid Gantt renders cleanly in both light and dark modes with inline theme attrs.
+        // Valid Gantt renders cleanly across all four appearances with inline theme attrs.
         let gantt = b"gantt\n  title Release\n  dateFormat YYYY-MM-DD\n  section S\n  Task :a1, 2024-01-01, 30d";
-        for dark in [false, true] {
-            let handle = md_mermaid_render(gantt.as_ptr(), gantt.len(), dark);
+        for appearance in [
+            MERMAID_APPEARANCE_LIGHT,
+            MERMAID_APPEARANCE_DARK,
+            MERMAID_APPEARANCE_HIGH_CONTRAST_LIGHT,
+            MERMAID_APPEARANCE_HIGH_CONTRAST_DARK,
+        ] {
+            let handle = md_mermaid_render_with_appearance(gantt.as_ptr(), gantt.len(), appearance);
             assert!(!handle.is_null());
             assert_eq!(md_mermaid_kind(handle), MERMAID_KIND_GANTT);
             assert!(!md_mermaid_is_unsupported(handle));
@@ -224,6 +253,14 @@ fn ffi_mermaid_render_handles_gantt_dark_light_unsupported_and_errors_safely() {
             let mut err_len = 99usize;
             assert!(md_mermaid_error_bytes(handle, &mut err_len).is_null());
             assert_eq!(err_len, 0);
+            md_mermaid_free(handle);
+        }
+
+        // Legacy md_mermaid_render wrapper continues to work for light and dark.
+        for dark in [false, true] {
+            let handle = md_mermaid_render(gantt.as_ptr(), gantt.len(), dark);
+            assert!(!handle.is_null());
+            assert_eq!(md_mermaid_kind(handle), MERMAID_KIND_GANTT);
             md_mermaid_free(handle);
         }
 
@@ -252,6 +289,42 @@ fn ffi_mermaid_render_handles_gantt_dark_light_unsupported_and_errors_safely() {
         assert!(!err_ptr.is_null());
         assert!(err_len > 0);
         md_mermaid_free(handle);
+
+        // High-contrast FFI entry point produces distinct sanitized SVGs for light and dark.
+        let flow = b"flowchart LR\n  A[Start] --> B[End]";
+        for dark in [false, true] {
+            let std_handle = markdev::ffi::md_mermaid_render_with_contrast(
+                flow.as_ptr(),
+                flow.len(),
+                dark,
+                false,
+            );
+            let hc_handle = markdev::ffi::md_mermaid_render_with_contrast(
+                flow.as_ptr(),
+                flow.len(),
+                dark,
+                true,
+            );
+            assert!(!std_handle.is_null());
+            assert!(!hc_handle.is_null());
+
+            let mut std_len = 0usize;
+            let std_ptr = md_mermaid_svg_bytes(std_handle, &mut std_len);
+            let mut hc_len = 0usize;
+            let hc_ptr = md_mermaid_svg_bytes(hc_handle, &mut hc_len);
+            assert!(!std_ptr.is_null() && std_len > 0);
+            assert!(!hc_ptr.is_null() && hc_len > 0);
+
+            let std_svg =
+                std::str::from_utf8(std::slice::from_raw_parts(std_ptr, std_len)).unwrap();
+            let hc_svg = std::str::from_utf8(std::slice::from_raw_parts(hc_ptr, hc_len)).unwrap();
+            assert_ne!(std_svg, hc_svg);
+            assert!(hc_svg.starts_with("<svg "));
+            assert!(hc_svg.ends_with("</svg>"));
+
+            md_mermaid_free(std_handle);
+            md_mermaid_free(hc_handle);
+        }
     }
 }
 

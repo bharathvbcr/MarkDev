@@ -20,12 +20,12 @@ settings:
     # interface references CMarkDev, so every dependent target must be able
     # to resolve the module too.
     SWIFT_INCLUDE_PATHS: $(SRCROOT)/core/include
-    MARKETING_VERSION: "0.0.5"
+    MARKETING_VERSION: "1.2.0"
     # Launch Services caches document-icon artwork per bundle *version*, not
     # per build: changing the icon without bumping this leaves Finder showing
     # the old icon indefinitely. Bump when the type declarations or the icon
     # assets change.
-    CURRENT_PROJECT_VERSION: "11"
+    CURRENT_PROJECT_VERSION: "12"
     # The automated base stays off while its identity is ad-hoc. The manual
     # `build-release-signed` recipe overrides both the identity and hardened
     # runtime in one invocation — they remain one decision, not two settings.
@@ -49,6 +49,20 @@ settings:
     CODE_SIGN_IDENTITY: "-"
     CODE_SIGNING_REQUIRED: true
     CODE_SIGNING_ALLOWED: true
+    # The App Group that lets Quick Look read the app's typography travels with
+    # the signing identity, like hardened runtime above. A `group.` identifier
+    # must be registered in a developer account and forces a provisioning
+    # profile, which an ad-hoc build cannot have, so Xcode refuses to build at
+    # all. On macOS a Team-ID-prefixed group needs no registration, but it only
+    # means something when the signature carries that team. So ad-hoc builds
+    # (Debug, tests, automated drafts) claim no group and keep preferences per
+    # process; `build-release-signed` sets MARKDEV_APP_GROUP_SIGNING=YES and the
+    # group becomes `<signing team>.dev.markdev.MarkDev`. The same value reaches
+    # each bundle's Info.plist, so the code opens the group the signature grants.
+    MARKDEV_APP_GROUP_SIGNING: "NO"
+    MARKDEV_APP_GROUP_NO: ""
+    MARKDEV_APP_GROUP_YES: $(DEVELOPMENT_TEAM).dev.markdev.MarkDev
+    MARKDEV_APP_GROUP: $(MARKDEV_APP_GROUP_$(MARKDEV_APP_GROUP_SIGNING))
   configs:
     # Iteration stays fast locally, while every distributable bundle contains
     # the complete Intel and Apple Silicon compatibility surface.
@@ -160,6 +174,8 @@ targets:
         CFBundleDisplayName: MarkDev
         # Embedded at build time; staging rejects bundles from another commit.
         MarkDevSourceCommit: $(MARKDEV_SOURCE_COMMIT)
+        # Empty in ad-hoc builds; see MARKDEV_APP_GROUP in the base settings.
+        MarkDevAppGroupIdentifier: $(MARKDEV_APP_GROUP)
         CFBundlePackageType: APPL
         LSMinimumSystemVersion: "15.0"
         # xcodegen bakes its own CFBundleVersion of "1" unless told otherwise,
@@ -239,6 +255,10 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.markdev.MarkDev
+        # Ad-hoc: no entitlements. Identity-signed: the App Group only.
+        MARKDEV_ENTITLEMENTS_NO: ""
+        MARKDEV_ENTITLEMENTS_YES: app/MarkDev/MarkDev.app-group.entitlements
+        CODE_SIGN_ENTITLEMENTS: $(MARKDEV_ENTITLEMENTS_$(MARKDEV_APP_GROUP_SIGNING))
         ENABLE_APP_SANDBOX: false
         COMBINE_HIDPI_IMAGES: true
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
@@ -267,8 +287,12 @@ targets:
       - path: app/MarkDevKit/Editor/BlockControl.swift
       - path: app/MarkDevKit/Editor/BlockDecoration.swift
       - path: app/MarkDevKit/Editor/CodeBlockSource.swift
+      - path: app/MarkDevKit/Editor/DocumentAccessibilityIndex.swift
+      - path: app/MarkDevKit/Editor/DocumentFocusManager.swift
       - path: app/MarkDevKit/Editor/EditorInk.swift
+      - path: app/MarkDevKit/Editor/EditorPreferences.swift
       - path: app/MarkDevKit/Editor/EditorTheme.swift
+      - path: app/MarkDevKit/Editor/TypographySettingsStore.swift
       - path: app/MarkDevKit/Editor/FrontmatterLayout.swift
       - path: app/MarkDevKit/Editor/HTMLComment.swift
       - path: app/MarkDevKit/Editor/HTMLFlow.swift
@@ -286,6 +310,7 @@ targets:
       - path: app/MarkDevKit/Editor/RevealPolicy.swift
       - path: app/MarkDevKit/Editor/RichContentRenderer.swift
       - path: app/MarkDevKit/Editor/ScrollingTextView.swift
+      - path: app/MarkDevKit/Editor/SemanticPalette.generated.swift
       - path: app/MarkDevKit/Editor/SyntaxHighlighter.swift
       - path: app/MarkDevKit/Editor/TableGrid.swift
       - path: app/MarkDevKit/Editor/TableRowLayout.swift
@@ -301,6 +326,8 @@ targets:
         CFBundleName: MarkDevQuickLook
         CFBundleDisplayName: MarkDev Preview
         CFBundlePackageType: XPC!
+        # Empty in ad-hoc builds; see MARKDEV_APP_GROUP in the base settings.
+        MarkDevAppGroupIdentifier: $(MARKDEV_APP_GROUP)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         CFBundleShortVersionString: $(MARKETING_VERSION)
         NSExtension:
@@ -319,7 +346,10 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.markdev.MarkDev.QuickLook
-        CODE_SIGN_ENTITLEMENTS: app/MarkDevQuickLook/MarkDevQuickLook.entitlements
+        # Read-only sandbox either way; identity-signed builds add the App Group.
+        MARKDEV_ENTITLEMENTS_NO: app/MarkDevQuickLook/MarkDevQuickLook.entitlements
+        MARKDEV_ENTITLEMENTS_YES: app/MarkDevQuickLook/MarkDevQuickLook.app-group.entitlements
+        CODE_SIGN_ENTITLEMENTS: $(MARKDEV_ENTITLEMENTS_$(MARKDEV_APP_GROUP_SIGNING))
         ENABLE_APP_SANDBOX: true
         APPLICATION_EXTENSION_API_ONLY: true
         DEAD_CODE_STRIPPING: true
