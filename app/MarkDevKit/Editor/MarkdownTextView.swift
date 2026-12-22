@@ -643,19 +643,21 @@ public final class MarkdownTextView: ScrollingTextView {
     /// Snapshot of an in-flight async parse so ``flushPendingParse()`` can
     /// settle deterministically for synchronous tests and benchmarks.
     private enum PendingParseRequest {
-        case setMarkdown(text: String, extensions: MarkdownSyntaxExtensions)
+        typealias Edit = IncrementalDocument.QueuedParse<
+            (outcome: IncrementalDocument.ApplyOutcome, snapshot: IncrementalDocument.Snapshot)
+        >
+        typealias Rebuild = IncrementalDocument.QueuedParse<
+            (rebuilt: Bool, snapshot: IncrementalDocument.Snapshot)
+        >
+
+        case setMarkdown(Rebuild)
         case reparseEdit(
-            edit: TextEdit,
+            Edit,
             changed: UnparsedExtent?,
             supersedes: Bool,
-            text: String,
             previous: ParsedDocument,
             wasFallback: Bool)
-        case reparseWhole(
-            text: String,
-            extensions: MarkdownSyntaxExtensions,
-            previous: ParsedDocument,
-            wasFallback: Bool)
+        case reparseWhole(Rebuild, previous: ParsedDocument, wasFallback: Bool)
     }
 
     private var pendingParseRequest: PendingParseRequest?
@@ -681,23 +683,21 @@ public final class MarkdownTextView: ScrollingTextView {
         guard let pending = pendingParseRequest else { return }
         cancelPendingParse()
         switch pending {
-        case .setMarkdown(let text, let targetExtensions):
-            let rebuilt = document.rebuild(from: text, extensions: targetExtensions)
-            finishAsyncSetMarkdown(rebuilt: rebuilt, snapshot: document.snapshot)
+        case .setMarkdown(let parse):
+            let (rebuilt, snapshot) = parse.wait()
+            finishAsyncSetMarkdown(rebuilt: rebuilt, snapshot: snapshot)
         case .reparseEdit(
-            let edit, let changed, let supersedes, let text, let previous, let wasFallback):
-            let outcome = document.apply(
-                range: edit.replacedRange, replacement: edit.replacement, fullText: text)
+            let parse, let changed, let supersedes, let previous, let wasFallback):
+            let (outcome, snapshot) = parse.wait()
             finishReparse(
                 outcome: outcome,
-                parsedDocument: document.parsed,
+                parsedDocument: snapshot.parsed,
                 previous: previous,
                 wasFallback: wasFallback,
                 changed: changed,
                 supersedes: supersedes)
-        case .reparseWhole(let text, let targetExtensions, let previous, let wasFallback):
-            let rebuilt = document.rebuild(from: text, extensions: targetExtensions)
-            let snapshot = document.snapshot
+        case .reparseWhole(let parse, let previous, let wasFallback):
+            let (rebuilt, snapshot) = parse.wait()
             let outcome: IncrementalDocument.ApplyOutcome
             if rebuilt {
                 outcome = .reparsed
@@ -1268,12 +1268,11 @@ public final class MarkdownTextView: ScrollingTextView {
             refreshRevealedBlocks()
 
             let generation = parseGeneration
-            let targetExtensions = resolvedSyntaxExtensions
-            let doc = document
-            pendingParseRequest = .setMarkdown(text: markdown, extensions: targetExtensions)
+            let parse = document.enqueueRebuild(
+                from: markdown, extensions: resolvedSyntaxExtensions)
+            pendingParseRequest = .setMarkdown(parse)
             activeParseTask = Task { @MainActor [weak self] in
-                let (rebuilt, snapshot) = await doc.rebuildAsync(
-                    from: markdown, extensions: targetExtensions)
+                let (rebuilt, snapshot) = await parse.value
                 guard let self, !Task.isCancelled, self.parseGeneration == generation else {
                     return
                 }
@@ -1431,7 +1430,7 @@ public final class MarkdownTextView: ScrollingTextView {
         let hadPendingAsyncParse = activeParseTask != nil
         var changed = edit.map(UnparsedExtent.init)
         if let superseded = pendingParseRequest {
-            if case .reparseEdit(_, var earlier?, _, _, _, _) = superseded, let edit {
+            if case .reparseEdit(_, var earlier?, _, _, _) = superseded, let edit {
                 earlier.add(edit)
                 changed = earlier
             } else {
@@ -1446,15 +1445,13 @@ public final class MarkdownTextView: ScrollingTextView {
                 && (hadPendingAsyncParse || !isLikelyInertProseEdit(edit, in: text as NSString))
             {
                 let generation = parseGeneration
-                let doc = document
+                let parse = document.enqueueApply(
+                    range: edit.replacedRange, replacement: edit.replacement, fullText: text)
                 pendingParseRequest = .reparseEdit(
-                    edit: edit, changed: changed, supersedes: hadPendingAsyncParse, text: text,
+                    parse, changed: changed, supersedes: hadPendingAsyncParse,
                     previous: previous, wasFallback: wasFallback)
                 activeParseTask = Task { @MainActor [weak self, changed] in
-                    let (outcome, snapshot) = await doc.applyAsync(
-                        range: edit.replacedRange,
-                        replacement: edit.replacement,
-                        fullText: text)
+                    let (outcome, snapshot) = await parse.value
                     guard let self, !Task.isCancelled, self.parseGeneration == generation else {
                         return
                     }
@@ -1485,16 +1482,11 @@ public final class MarkdownTextView: ScrollingTextView {
 
         if acceptedUTF8ByteCount >= Self.asyncReparseByteThreshold {
             let generation = parseGeneration
-            let targetExtensions = resolvedSyntaxExtensions
-            let doc = document
+            let parse = document.enqueueRebuild(from: text, extensions: resolvedSyntaxExtensions)
             pendingParseRequest = .reparseWhole(
-                text: text,
-                extensions: targetExtensions,
-                previous: previous,
-                wasFallback: wasFallback)
+                parse, previous: previous, wasFallback: wasFallback)
             activeParseTask = Task { @MainActor [weak self] in
-                let (rebuilt, snapshot) = await doc.rebuildAsync(
-                    from: text, extensions: targetExtensions)
+                let (rebuilt, snapshot) = await parse.value
                 guard let self, !Task.isCancelled, self.parseGeneration == generation else {
                     return
                 }

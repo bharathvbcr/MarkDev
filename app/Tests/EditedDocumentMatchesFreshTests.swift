@@ -637,6 +637,28 @@ final class EditedDocumentMatchesFreshTests: XCTestCase {
         assertStorageMatchesFresh(view, "clicked the block above")
     }
 
+    /// Edits reach the parser in the order they were made. Two that keep the
+    /// length look right to its drift check in either order, so one that was
+    /// overtaken would be missing from the screen. Repeated, because which one
+    /// arrives first was a race.
+    func testEditsReachTheParserInTheOrderTheyWereMade() async {
+        for attempt in 0..<40 {
+            let view = MarkdownTextView.make()
+            view.setMarkdown(Self.long)
+            await view.waitForPendingParse()
+            let bold = range(of: "**bold 5**", in: view)
+            let code = range(of: "`code`, and a [link](page-9.md)", in: view)
+            view.insertText("xx", replacementRange: NSRange(location: bold.location, length: 2))
+            view.insertText("x", replacementRange: NSRange(location: code.location, length: 1))
+            await view.waitForPendingParse()
+            let fresh = IncrementalDocument(
+                text: view.markdown, extensions: view.resolvedSyntaxExtensions)
+            guard view.parsed == fresh.parsed else {
+                return XCTFail("attempt \(attempt): the parse is missing an edit")
+            }
+        }
+    }
+
     /// A click while a parse is running waits for it. Answered from the old parse
     /// it would reveal the wrong text, and the whole file would be restyled to
     /// put that right.
