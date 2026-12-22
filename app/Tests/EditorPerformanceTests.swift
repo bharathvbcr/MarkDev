@@ -392,13 +392,17 @@ final class EditorPerformanceTests: XCTestCase {
 
         MarkdownTextView.make().setMarkdown(Self.tableDocument(lines: 100))
 
-        let smallCost = measureColdest { SyntaxHighlighter.shared.removeAllCachedSpans() } _: {
+        let smallCost = measureColdest(attempts: 9) {
+            SyntaxHighlighter.shared.removeAllCachedSpans()
+        } _: {
             let view = MarkdownTextView.make()
             view.frame = NSRect(x: 0, y: 0, width: 700, height: 900)
             view.setMarkdown(small)
             view.flushPendingParse()
         }
-        let largeCost = measureColdest { SyntaxHighlighter.shared.removeAllCachedSpans() } _: {
+        let largeCost = measureColdest(attempts: 9) {
+            SyntaxHighlighter.shared.removeAllCachedSpans()
+        } _: {
             let view = MarkdownTextView.make()
             view.frame = NSRect(x: 0, y: 0, width: 700, height: 900)
             view.setMarkdown(large)
@@ -461,9 +465,9 @@ final class EditorPerformanceTests: XCTestCase {
         // 4x and quadratic work about 16x, which leaves room for a threshold
         // that neither a busy machine nor a modest inefficiency can reach by
         // accident. The quadratic scan this gates measured 11x here.
-        // Both documents are long enough to be parsed off the main actor and
-        // styled when that comes back, so each run is flushed: without it this
-        // times putting plain text in a view.
+        // The larger document is parsed off the main actor and styled when that
+        // comes back, so each run is flushed: without it this compares styling
+        // the small one with putting the large one's plain text in a view.
         let small = Self.largeDocument(lines: 2_500)
         let large = Self.largeDocument(lines: 10_000)
 
@@ -471,15 +475,22 @@ final class EditorPerformanceTests: XCTestCase {
         // grammar, which is a one-off unrelated to document size.
         MarkdownTextView.make().setMarkdown(Self.largeDocument(lines: 100))
 
+        // Nine attempts: on a busy machine the fastest of three read 6.5x and
+        // 7.6x for work that repeats at 4.5x to 5x.
+        //
         // Cleared per attempt so both sizes are measured from the same cold
         // start: 10,000 lines hold more fences than the highlighter caches and
         // 2,500 lines do not, so a warm cache flatters only the smaller one.
-        let smallCost = measureColdest { SyntaxHighlighter.shared.removeAllCachedSpans() } _: {
+        let smallCost = measureColdest(attempts: 9) {
+            SyntaxHighlighter.shared.removeAllCachedSpans()
+        } _: {
             let view = MarkdownTextView.make()
             view.setMarkdown(small)
             view.flushPendingParse()
         }
-        let largeCost = measureColdest { SyntaxHighlighter.shared.removeAllCachedSpans() } _: {
+        let largeCost = measureColdest(attempts: 9) {
+            SyntaxHighlighter.shared.removeAllCachedSpans()
+        } _: {
             let view = MarkdownTextView.make()
             view.setMarkdown(large)
             view.flushPendingParse()
