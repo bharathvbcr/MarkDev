@@ -664,7 +664,7 @@ public final class MarkdownTextView: ScrollingTextView {
 
     /// Set when something restyled while a parse was running. Its styling came
     /// from a parse older than the text and can be wrong anywhere, so the parse
-    /// that is on its way restyles everything.
+    /// that is on its way restyles everything. Cleared by the restyle that does.
     private var restyledFromAnOldParse = false
 
     private func cancelPendingParse(bumpGeneration: Bool = true) {
@@ -1263,7 +1263,6 @@ public final class MarkdownTextView: ScrollingTextView {
             warmedContents = []
             setFallbackError(nil)
             parsed = .empty
-            restyledFromAnOldParse = false
             toggledFailedBlocks.removeAll()
             refreshRevealedBlocks()
 
@@ -1589,8 +1588,6 @@ public final class MarkdownTextView: ScrollingTextView {
         changed: UnparsedExtent?,
         supersedes: Bool = false
     ) {
-        let stylingIsStale = restyledFromAnOldParse
-        restyledFromAnOldParse = false
         let delta = changed?.delta ?? 0
         let editedRange = changed?.range
         let onlyOffsetsMoved: Bool
@@ -1627,7 +1624,7 @@ public final class MarkdownTextView: ScrollingTextView {
         if followsCaret { refreshRevealedBlocks() }
 
         var scope: NSRange? =
-            wasFallback || stylingIsStale
+            wasFallback || restyledFromAnOldParse
             ? nil
             : incrementalScope(
                 from: previous, to: parsed, renderedBefore: renderedBefore,
@@ -1832,7 +1829,11 @@ public final class MarkdownTextView: ScrollingTextView {
         restyleCount += 1
         lastRestyleScope = scope
         #if !MARKDEV_QUICKLOOK
-        if pendingParseRequest != nil { restyledFromAnOldParse = true }
+        if pendingParseRequest != nil {
+            restyledFromAnOldParse = true
+        } else if scope == nil {
+            restyledFromAnOldParse = false
+        }
         #endif
 
         if isInPlainTextFallback {
