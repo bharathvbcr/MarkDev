@@ -626,6 +626,18 @@ class ProjectVersionTests(unittest.TestCase):
             "each release checkout must withhold Git credentials from build and package code",
         )
 
+    def test_release_checkouts_keep_the_annotated_tag(self):
+        # `release.py preflight` refuses a tag that is not annotated. Before v6.0.2,
+        # actions/checkout replaced the pushed tag with the commit it points to.
+        workflow = Path(".github/workflows/release.yml").read_text()
+        checkouts = re.findall(r"uses: actions/checkout@(.*)", workflow)
+        self.assertGreater(len(checkouts), 0)
+        for checkout in checkouts:
+            with self.subTest(checkout):
+                pin = re.fullmatch(r"[0-9a-f]{40} # v(\d+)\.(\d+)\.(\d+)", checkout)
+                self.assertIsNotNone(pin, "pin a commit and name its exact version")
+                self.assertGreaterEqual(tuple(map(int, pin.groups())), (6, 0, 2))
+
     def test_all_ci_build_checkouts_withhold_git_credentials(self):
         for workflow_path in (
             Path(".github/workflows/ci.yml"),
