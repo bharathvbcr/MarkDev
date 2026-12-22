@@ -225,11 +225,13 @@ private func measureKeystrokes(
         let target = location.map { NSRange(location: $0, length: 0) } ?? view.selectedRange()
         var start = CFAbsoluteTimeGetCurrent()
         view.insertText("x", replacementRange: target)
-        var cost = CFAbsoluteTimeGetCurrent() - start
 
         // Let the parse start, then hold the main actor until it is done, so its
-        // result cannot be applied before the clock is running again.
+        // result cannot be applied before the clock is running again. The yield
+        // itself is timed: a parse quick enough to finish inside it is applied
+        // there too.
         await Task.yield()
+        var cost = CFAbsoluteTimeGetCurrent() - start
         let deadline = start + 60
         while view.parseStatistics == parses {
             require(CFAbsoluteTimeGetCurrent() < deadline, "the keystroke was never reparsed")
@@ -243,6 +245,161 @@ private func measureKeystrokes(
         samples.append(cost)
     }
     return samples
+}
+
+/// Counts the layout fragments TextKit asks an editor for, and passes every
+/// request on to the editor.
+@MainActor
+private final class FragmentCounter: NSObject, @preconcurrency NSTextLayoutManagerDelegate {
+    private let view: MarkdownTextView
+    var made = 0
+
+    init(counting view: MarkdownTextView) {
+        self.view = view
+        super.init()
+        view.textLayoutManager?.delegate = self
+    }
+
+    func textLayoutManager(
+        _ manager: NSTextLayoutManager,
+        textLayoutFragmentFor location: any NSTextLocation,
+        in element: NSTextElement
+    ) -> NSTextLayoutFragment {
+        made += 1
+        return view.textLayoutManager(manager, textLayoutFragmentFor: location, in: element)
+    }
+}
+
+/// One kind of keystroke in a table-heavy document.
+private enum TableEdit: String, CaseIterable {
+    /// A letter at the end of a heading.
+    case text
+    /// A letter inside a cell of a table.
+    case cell
+    /// Return at the end of a row, which adds a row; then deleting it again.
+    case row
+    /// The first letter of a new paragraph; then deleting it again.
+    case paragraph
+}
+
+/// What typing in a table-heavy document holds the main actor for, in a window.
+///
+/// The editor sits in a scroll view on screen, because that is what bounds the
+/// work: without one its visible rect is infinite, TextKit takes the whole file
+/// for the viewport, and the number describes laying out 10,000 lines that no
+/// reader ever sees at once. Each keystroke is timed with the layout, display
+/// and commit it causes, both for the insertion and again when the background
+/// parse is applied.
+///
+/// Keys are `top_text`, `middle_row` and so on. Adding and removing a block are
+/// measured beside typing a letter, because they renumber every block after the
+/// caret, and near the top of the file that is all of them.
+@MainActor
+private func measureTableTyping(
+    lines: Int, iterations: Int
+) async -> (samples: [String: [TimeInterval]], fragments: [String: Int]) {
+    let (view, window, _) = hostedEditor()
+    // On screen as far as AppKit is concerned, or it would skip the display,
+    // but where nobody has to look at it.
+    window.setFrameOrigin(NSPoint(x: -20_000, y: -20_000))
+    window.alphaValue = 0
+    window.orderFrontRegardless()
+    defer { window.orderOut(nil) }
+    _ = window.makeFirstResponder(view)
+    _ = view.setMarkdown(tableDocument(lines: lines))
+    await view.waitForPendingParse()
+
+    func show() {
+        window.layoutIfNeeded()
+        window.displayIfNeeded()
+        CATransaction.flush()
+    }
+    func offset(of needle: String, from start: Int = 0) -> NSRange {
+        let text = view.markdown as NSString
+        let found = text.range(
+            of: needle, range: NSRange(location: start, length: text.length - start))
+        require(found.location != NSNotFound, "table fixture has no \(needle)")
+        return found
+    }
+
+    let counter = FragmentCounter(counting: view)
+    let sections = lines / 8
+    var samples: [String: [TimeInterval]] = [:]
+    var fragments: [String: Int] = [:]
+    for (place, section) in [("top", 0), ("middle", sections / 2), ("end", sections - 1)] {
+        for edit in TableEdit.allCases {
+            let key = "\(place)_\(edit.rawValue)"
+            let heading = offset(of: "## Section \(section)")
+            let lineEnd = offset(of: "\n", from: heading.location).location
+            let target: Int
+            switch edit {
+            case .text: target = lineEnd
+            case .cell: target = offset(of: "podman is", from: lineEnd).location + 3
+            case .row: target = offset(of: "| core |", from: lineEnd).location + 8
+            case .paragraph: target = lineEnd + 1
+            }
+            // Twice: the first arrives at the edge of the drawn table and
+            // reveals its source, the second lands where it was aimed.
+            for _ in 0..<2 { view.setSelectedRange(NSRange(location: target, length: 0)) }
+            require(view.selectedRange().location == target, "the caret missed \(key)")
+            view.scrollRangeToVisible(NSRange(location: target, length: 0))
+            for _ in 0..<3 {
+                show()
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+
+            var added = NSRange(location: target, length: 0)
+            for _ in 0..<iterations {
+                counter.made = 0
+                let parses = view.parseStatistics
+                let length = view.markdown.utf16.count
+                var start = CFAbsoluteTimeGetCurrent()
+                switch edit {
+                case .text, .cell:
+                    view.insertText("x", replacementRange: view.selectedRange())
+                case .row, .paragraph:
+                    if added.length > 0 {
+                        view.insertText("", replacementRange: added)
+                    } else if edit == .row {
+                        view.insertNewline(nil)
+                    } else {
+                        view.insertText("x", replacementRange: added)
+                    }
+                }
+                show()
+                await Task.yield()
+                var cost = CFAbsoluteTimeGetCurrent() - start
+                while view.parseStatistics == parses {
+                    require(
+                        CFAbsoluteTimeGetCurrent() < start + 60, "\(key) was never reparsed")
+                    usleep(500)
+                }
+
+                start = CFAbsoluteTimeGetCurrent()
+                await view.waitForPendingParse()
+                show()
+                cost += CFAbsoluteTimeGetCurrent() - start
+                samples[key, default: []].append(cost)
+                fragments[key] = max(fragments[key] ?? 0, counter.made)
+                added.length = added.length > 0 ? 0 : view.markdown.utf16.count - length
+            }
+            if added.length > 0, edit == .row || edit == .paragraph {
+                view.insertText("", replacementRange: added)
+                await view.waitForPendingParse()
+            }
+
+            // Guards the point of this scenario: a viewport, not the document.
+            if let manager = view.textLayoutManager,
+                let viewport = manager.textViewportLayoutController.viewportRange
+            {
+                let shown = manager.offset(from: viewport.location, to: viewport.endLocation)
+                require(
+                    shown < view.markdown.utf16.count / 10,
+                    "TextKit took \(shown) characters for the viewport")
+            }
+        }
+    }
+    return (samples, fragments)
 }
 
 /// How long a document takes to open from a cold highlighter: setting the text,
@@ -370,25 +527,32 @@ private func runAllScenarios() async -> BenchReport {
         )
     }
 
-    // 7. Keystroke in table-heavy document (2.5k vs 10k)
+    // 7. Typing in a table-heavy document, in a window (2.5k vs 10k)
+    //
+    // The samples are those of the slowest place and edit, so the budget holds
+    // for every one of them; the metadata has the fastest sample, the median and
+    // the most fragments built for each.
     do {
-        func measureTableKeystrokes(lines: Int) async -> [TimeInterval] {
-            let view = MarkdownTextView.make()
-            view.frame = NSRect(x: 0, y: 0, width: 700, height: 900)
-            _ = view.setMarkdown(tableDocument(lines: lines))
-            await view.waitForPendingParse()
-            view.setSelectedRange(NSRange(location: 0, length: 0))
-            return await measureKeystrokes(in: view, iterations: 8, at: 0) {
-                view.textLayoutManager?.textViewportLayoutController.layoutViewport()
-            }
+        let small = await measureTableTyping(lines: 2_500, iterations: 8)
+        let large = await measureTableTyping(lines: 10_000, iterations: 8)
+        var metadata: [String: Double] = [:]
+        for (key, samples) in large.samples {
+            let summary = summarize(name: key, samplesSec: samples)
+            metadata["\(key)_min_ms"] = summary.minMs
+            metadata["\(key)_median_ms"] = summary.medianMs
+            metadata["\(key)_2500_min_ms"] = (small.samples[key]?.min() ?? 0) * 1000
+            metadata["\(key)_fragments"] = Double(large.fragments[key] ?? 0)
         }
-        let smallSamples = await measureTableKeystrokes(lines: 2_500)
-        let largeSamples = await measureTableKeystrokes(lines: 10_000)
-        let ratio = (largeSamples.min() ?? 0) / max(smallSamples.min() ?? 1e-9, 1e-9)
+        let slowest = large.samples.max { ($0.value.min() ?? 0) < ($1.value.min() ?? 0) }
+        guard let slowest, let smallSamples = small.samples[slowest.key] else {
+            fatalError("no table keystrokes were measured")
+        }
+        let ratio = (slowest.value.min() ?? 0) / max(smallSamples.min() ?? 1e-9, 1e-9)
         results["keystroke_table_heavy_10k_lines"] = summarize(
             name: "keystroke_table_heavy_10k_lines",
-            samplesSec: largeSamples,
-            ratio: ratio
+            samplesSec: slowest.value,
+            ratio: ratio,
+            metadata: metadata
         )
     }
 
