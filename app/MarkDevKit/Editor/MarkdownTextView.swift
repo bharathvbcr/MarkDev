@@ -1698,6 +1698,47 @@ public final class MarkdownTextView: ScrollingTextView {
         guard offset >= 0, offset <= text.length else { return nil }
         return text.lineRange(for: NSRange(location: min(offset, max(text.length - 1, 0)), length: 0))
     }
+
+    // MARK: - Assistive-technology actions
+
+    /// The task marker on the caret's line, if the caret is on a task item.
+    private func taskMarkerOnCaretLine() -> StyleSpan? {
+        guard let line = lineRange(containing: selectedRange().location) else { return nil }
+        return parsed.spans.first { span in
+            span.kind == .taskMarker && NSIntersectionRange(line, span.range).length > 0
+        }
+    }
+
+    /// What can be done to the block under the caret without a mouse.
+    ///
+    /// A task's box and a listing's copy chip are *drawn*, not controls, so
+    /// they have no accessibility element of their own: before this, ticking a
+    /// task or copying a listing was reachable only by pointing at it. These
+    /// surface as VoiceOver custom actions (VO-Command-Space), on the same
+    /// code paths the mouse takes, so undo, save and the vault index see the
+    /// same edit.
+    public override func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? {
+        var actions = super.accessibilityCustomActions() ?? []
+        if let marker = taskMarkerOnCaretLine() {
+            let done = (markdown as NSString).substring(with: marker.range)
+                .dropFirst().dropLast().trimmingCharacters(in: .whitespaces).isEmpty == false
+            let location = marker.range.location
+            actions.append(
+                NSAccessibilityCustomAction(
+                    name: done ? "Mark task as not done" : "Mark task as done"
+                ) { [weak self] in
+                    MainActor.assumeIsolated { self?.toggleTask(at: location) ?? false }
+                })
+        }
+        if codeBlock(containing: NSRange(location: selectedRange().location, length: 0)) != nil {
+            let caret = selectedRange().location
+            actions.append(
+                NSAccessibilityCustomAction(name: "Copy code block") { [weak self] in
+                    MainActor.assumeIsolated { self?.copyCodeBlock(at: caret) ?? false }
+                })
+        }
+        return actions.isEmpty ? nil : actions
+    }
     #endif
 
     // MARK: - Overrides

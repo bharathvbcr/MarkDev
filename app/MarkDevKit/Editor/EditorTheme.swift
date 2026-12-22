@@ -238,6 +238,18 @@ public struct EditorTheme {
         SemanticPalette.tableBorder
     }
 
+    /// The user's accent colour as *text* (wikilinks, footnote marks, formula
+    /// source): the accent itself when it reads, otherwise the nearest shade
+    /// that does. The accent proper stays for fills and the caret.
+    public var accentTextColor: NSColor {
+        EditorInk.readable("inkAccentText", .accent)
+    }
+
+    /// Thematic breaks and other structural lines: a graphical object, so 3:1.
+    public var graphicColor: NSColor {
+        SemanticPalette.rule
+    }
+
     /// Fill behind a block's copy or zoom chip.
     ///
     /// Nearly opaque, unlike every other surface here, because this one is not
