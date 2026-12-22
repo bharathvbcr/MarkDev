@@ -320,9 +320,14 @@ class WorkflowTests(unittest.TestCase):
                 self.assertRegex(paths, r"(?m)^            build/perf/\S.*-repeat\.json$")
         self.assertIn("build/perf/criterion-repeat", uploads[0][1])
         self.assertIn("build/perf/swift-bench-repeat.json", uploads[1][1])
-        job = re.search(r"(?ms)^  publish-perf-data:\n(.*?)(?=^  \S)", source)
-        assert job is not None
-        self.assertNotIn("repeat", job[1])
+        # Whichever workflow holds the publishing job.
+        jobs = [
+            job
+            for path in (REPO / ".github/workflows").glob("*.yml")
+            for job in re.findall(r"(?ms)^  publish-perf-data:\n(.*?)(?=^  \S|\Z)", path.read_text())
+        ]
+        self.assertEqual(len(jobs), 1)
+        self.assertNotIn("repeat", jobs[0])
 
 
 if __name__ == "__main__":
