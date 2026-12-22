@@ -296,6 +296,9 @@ final class EditedDocumentMatchesFreshTests: XCTestCase {
                 $0.insertNewline(nil)
             }),
             ("a row added", { self.type("\n| c | d | e |", after: "**strong** words |", in: $0) }),
+            ("a last row added", {
+                self.type("\n| g | h | i |", after: "(https://example.com) |", in: $0)
+            }),
             ("a row removed", {
                 self.type("", over: self.range(
                     of: "| alpha | `one` | **strong** words |\n", in: $0), in: $0)
@@ -541,6 +544,15 @@ final class EditedDocumentMatchesFreshTests: XCTestCase {
             await settleUndo(in: view)
             assertMatchesFresh(view, "\(needle) replaced")
         }
+    }
+
+    /// The caret can end up in a block with the number its old block had.
+    func testABlockThatIsNoLongerRevealedIsCollapsed() async {
+        let view = open("**Opening** words.\n\nMore **words**.\n")
+        view.textStorage?.replaceCharacters(in: NSRange(location: 0, length: 0), with: "New.\n\n")
+        view.setSelectedRange(NSRange(location: 0, length: 0))
+        await settleUndo(in: view)
+        assertMatchesFresh(view, "a block above")
     }
 
     /// A callout the reader clicked open is remembered by where it starts, and
