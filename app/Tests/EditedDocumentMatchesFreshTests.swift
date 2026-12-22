@@ -189,6 +189,13 @@ final class EditedDocumentMatchesFreshTests: XCTestCase {
         }
         if pixels {
             XCTAssertEqual(view.bounds.size, fresh.bounds.size, message, file: file, line: line)
+            // Drawn once more before it counts. Stale drawing stays stale until
+            // something invalidates it, which `settle` never does; a picture that
+            // was not ready yet does not.
+            if difference(between: bitmap(of: view), and: bitmap(of: fresh)) != nil {
+                settle(view)
+                settle(fresh)
+            }
             if let where_ = difference(between: bitmap(of: view), and: bitmap(of: fresh)) {
                 XCTFail("\(message): the drawing differs, \(where_)", file: file, line: line)
             }
@@ -546,13 +553,121 @@ final class EditedDocumentMatchesFreshTests: XCTestCase {
         }
     }
 
-    /// The caret can end up in a block with the number its old block had.
-    func testABlockThatIsNoLongerRevealedIsCollapsed() async {
-        let view = open("**Opening** words.\n\nMore **words**.\n")
-        view.textStorage?.replaceCharacters(in: NSRange(location: 0, length: 0), with: "New.\n\n")
-        view.setSelectedRange(NSRange(location: 0, length: 0))
-        await settleUndo(in: view)
-        assertMatchesFresh(view, "a block above")
+    /// An edit can arrive for a table the caret is not in, and bring the caret
+    /// with it, so the table is drawn before it and source after it.
+    func testAnEditThatBringsTheCaretIntoATableMatchesAFreshlyOpenedDocument() {
+        for (needle, text) in [("alpha", " and wider"), ("| ref", "x"), ("| x", "yz")] {
+            let view = open(Self.source.replacingOccurrences(of: "[ref] |", with: "ref |"))
+            let end = NSMaxRange(range(of: needle, in: view))
+            view.insertText(text, replacementRange: NSRange(location: end, length: 0))
+            assertMatchesFresh(view, "\(text) after \(needle)")
+            place(0, in: view)
+            assertMatchesFresh(view, "\(text) after \(needle), caret away")
+        }
+    }
+
+    // MARK: - Edits the parse has not caught up with
+
+    /// A document past `asyncReparseByteThreshold` is parsed off the main actor,
+    /// and the reader goes on typing and clicking while it is.
+    private static let long: String = {
+        var out = source + "\n\n"
+        var section = 0
+        while out.utf8.count < MarkdownTextView.asyncReparseByteThreshold + 4_096 {
+            out += "## Part \(section)\n\nWords with **bold \(section)** and `code`, "
+            out += "and a [link](page-\(section).md).\n\n"
+            out += "| Name \(section) | Value |\n|---|---|\n| **one** | $x_\(section)$ |\n"
+            out += "| two | three |\n\n- item **\(section)**\n- [ref]\n\n"
+            section += 1
+        }
+        return out
+    }()
+
+    private func assertStorageMatchesFresh(
+        _ view: MarkdownTextView, _ message: String, file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        let fresh = MarkdownTextView.make()
+        fresh.frame = view.frame
+        fresh.setMarkdown(view.markdown)
+        fresh.flushPendingParse()
+        place(view.selectedRange().location, in: fresh)
+        if fresh.selectedRange() != view.selectedRange() {
+            for each in [view, fresh] { place(0, in: each) }
+        }
+        XCTAssertEqual(view.parsed, fresh.parsed, "\(message): the parse", file: file, line: line)
+        assertSameStorage(view, fresh, message, file: file, line: line)
+    }
+
+    /// Letters that arrive while a parse is running cost what one letter does.
+    func testABurstOfLettersRestylesOnlyTheirBlock() async {
+        for needle in ["Words with", "| **one**", "- item **0"] {
+            let view = MarkdownTextView.make()
+            view.setMarkdown(Self.long)
+            await view.waitForPendingParse()
+            place(NSMaxRange(range(of: needle, in: view)), in: view)
+            for _ in 0..<4 { view.insertText("x|", replacementRange: view.selectedRange()) }
+            XCTAssertFalse(view.hasSettledAfterTextChanges, "the parse was not in the way")
+            await view.waitForPendingParse()
+            XCTAssertLessThan(
+                view.lastRestyleScope?.length ?? .max, 400, "typed four times after \(needle)")
+            assertStorageMatchesFresh(view, "after \(needle)")
+        }
+    }
+
+    /// Anything that has to restyle while a parse is running does it from the old
+    /// one, on text that has moved.
+    func testAThemeChangedWhileAParseIsRunningLeavesNothingStale() async {
+        let view = MarkdownTextView.make()
+        view.setMarkdown(Self.long)
+        await view.waitForPendingParse()
+        view.insertText("New words.\n\n", replacementRange: NSRange(location: 0, length: 0))
+        view.insertText("- a\n", replacementRange: NSRange(location: 0, length: 0))
+        view.theme = EditorTheme.standard.scaled(by: 1.5)
+        view.theme = .standard
+        XCTAssertFalse(view.hasSettledAfterTextChanges, "the parse was not in the way")
+        await view.waitForPendingParse()
+        assertStorageMatchesFresh(view, "theme changed")
+    }
+
+    func testBurstsOfTypingAndClickingMatchAFreshlyOpenedDocument() async {
+        let typed = [
+            "x", "y", " ", "\n\n", "**", "|", "New words.\n\n", "`", "| a | b |\n", "#", "",
+        ]
+        for seed in 0..<10 as Range<UInt64> {
+            var generator = SeededGenerator(seed: 0xB0257 + seed)
+            let view = MarkdownTextView.make()
+            view.frame = NSRect(x: 0, y: 0, width: 620, height: 900)
+            view.setMarkdown(Self.long)
+            await view.waitForPendingParse()
+            for burst in 0..<8 {
+                var log: [String] = []
+                let near = Int.random(in: 0..<view.markdown.utf16.count - 400, using: &generator)
+                for _ in 0..<Int.random(in: 2...4, using: &generator) {
+                    let text = view.markdown as NSString
+                    let at = text.rangeOfComposedCharacterSequence(
+                        at: near + Int.random(in: 0..<300, using: &generator)
+                    ).location
+                    if Int.random(in: 0..<4, using: &generator) == 0 {
+                        view.setSelectedRange(NSRange(location: at, length: 0))
+                        log.append("click \(at)")
+                        continue
+                    }
+                    let edit = typed.randomElement(using: &generator)!
+                    let length = edit.isEmpty
+                        ? min(Int.random(in: 1...12, using: &generator), text.length - at) : 0
+                    view.insertText(edit, replacementRange: NSRange(location: at, length: length))
+                    log.append("\(edit.debugDescription) at \(at) for \(length)")
+                    if Bool.random(using: &generator) { await Task.yield() }
+                }
+                for _ in 0..<50 where !view.hasSettledAfterTextChanges { await Task.yield() }
+                await view.waitForPendingParse()
+                let failures = testRun?.totalFailureCount ?? 0
+                assertStorageMatchesFresh(
+                    view, "seed \(seed) burst \(burst) \(log.joined(separator: ", "))")
+                if let run = testRun, run.totalFailureCount > failures { break }
+            }
+        }
     }
 
     /// A callout the reader clicked open is remembered by where it starts, and
@@ -566,9 +681,16 @@ final class EditedDocumentMatchesFreshTests: XCTestCase {
             view.toggleCalloutFold(startingAt: range(of: "> [!NOTE]", in: view).location)
             settle(view)
             type(typed, over: NSRange(location: 0, length: 0), in: view)
+            let callout = range(of: "> [!NOTE]", in: view).location
             assertMatchesFresh(
-                view, "typed \(typed.debugDescription)",
-                unfolding: range(of: "> [!NOTE]", in: view).location)
+                view, "typed \(typed.debugDescription)", unfolding: callout)
+            // The next time the callout is restyled is when a forgotten fold
+            // would close.
+            place(callout + 3, in: view)
+            settle(view)
+            place(0, in: view)
+            assertMatchesFresh(
+                view, "typed \(typed.debugDescription), visited", unfolding: callout)
         }
     }
 
