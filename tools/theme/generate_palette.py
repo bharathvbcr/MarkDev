@@ -179,7 +179,17 @@ def validate_manifest(manifest: dict[str, Any]) -> list[str]:
         if not isinstance(fg_spec, str) or not isinstance(bg_stack, list) or not bg_stack:
             errors.append(f"Assertion {assertion_id!r} has invalid fg/bg specification")
             continue
-        for appearance in APPEARANCES:
+        # A mark drawn in some appearances only (the dark highlight outline) is
+        # checked in those; naming none, or an unknown one, is an error.
+        scope = assertion.get("appearances", list(APPEARANCES))
+        if (
+            not isinstance(scope, list)
+            or not scope
+            or any(name not in APPEARANCES for name in scope)
+        ):
+            errors.append(f"Assertion {assertion_id!r} has invalid appearances {scope!r}")
+            continue
+        for appearance in scope:
             tokens = appearances[appearance]
             try:
                 bg = composite_stack(bg_stack, tokens, manifest)
@@ -470,7 +480,10 @@ def main(argv: list[str] | None = None) -> int:
     swift_content = render_swift(manifest)
     rust_content = render_rust(manifest)
 
-    assertion_count = len(manifest["contrast_assertions"]) * len(APPEARANCES)
+    assertion_count = sum(
+        len(assertion.get("appearances", APPEARANCES))
+        for assertion in manifest["contrast_assertions"]
+    )
 
     if args.check:
         drift: list[str] = []

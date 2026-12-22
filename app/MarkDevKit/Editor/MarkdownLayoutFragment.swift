@@ -41,6 +41,8 @@ struct BlockDecorationPalette: Sendable {
     /// One accent per ``CalloutKind``, indexed by raw value.
     let callouts: [CGColor]
     let highlightFill: CGColor
+    /// Outline of a highlight, or `nil` where the fill stands out on its own.
+    let highlightOutline: CGColor?
     let tagFill: CGColor
     /// Zoom scale factor captured from the theme (1.0 at 100%).
     let scale: CGFloat
@@ -74,6 +76,8 @@ struct BlockDecorationPalette: Sendable {
         checkmark = theme.checkmarkColor.cgColor
         callouts = CalloutKind.allCases.map { theme.calloutAccent($0).cgColor }
         highlightFill = theme.highlightBackground.cgColor
+        let outline = theme.highlightBorder.cgColor
+        highlightOutline = outline.alpha > 0 ? outline : nil
         tagFill = theme.tagBackground.cgColor
     }
 
@@ -1163,25 +1167,101 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
     private func drawInlinePills(in context: CGContext, at point: CGPoint) {
         guard let palette else { return }
         drawPills(inlineCodeRects, fill: palette.inlineCodeFill, in: context, at: point)
-        drawPills(highlightRects, fill: palette.highlightFill, in: context, at: point)
-        drawPills(tagRects, fill: palette.tagFill, in: context, at: point)
+        let highlights = highlightRects
+        if let outline = palette.highlightOutline, !highlights.isEmpty {
+            context.saveGState()
+            clipOutSelection(in: context, at: point)
+            drawPills(highlights, fill: palette.highlightFill, in: context, at: point)
+            context.restoreGState()
+            drawPills(tagRects, fill: palette.tagFill, in: context, at: point)
+            // Last, so a tag that ends the highlight does not cover its edge.
+            for rect in highlights {
+                Self.strokePill(
+                    rect.offsetBy(dx: point.x, dy: point.y), colour: outline, in: context)
+            }
+        } else {
+            drawPills(highlights, fill: palette.highlightFill, in: context, at: point)
+            drawPills(tagRects, fill: palette.tagFill, in: context, at: point)
+        }
     }
 
     private func drawPills(
         _ rects: [CGRect], fill: CGColor, in context: CGContext, at point: CGPoint
     ) {
-        guard !rects.isEmpty else { return }
+        for rect in rects {
+            Self.fillPill(rect.offsetBy(dx: point.x, dy: point.y), colour: fill, in: context)
+        }
+    }
+
+    private static func fillPill(_ rect: CGRect, colour: CGColor, in context: CGContext) {
         context.saveGState()
         defer { context.restoreGState() }
-        context.setFillColor(fill)
-        for rect in rects {
-            context.addPath(
-                CGPath(
-                    roundedRect: rect.offsetBy(dx: point.x, dy: point.y),
-                    cornerWidth: Metrics.inlineCodeRadius,
-                    cornerHeight: Metrics.inlineCodeRadius, transform: nil))
-            context.fillPath()
+        context.setFillColor(colour)
+        context.addPath(pillPath(in: rect, radius: Metrics.inlineCodeRadius))
+        context.fillPath()
+    }
+
+    /// Strokes the inside edge of a pill, so the outline takes no more room than
+    /// the fill does and nothing that clips to the fill can cut it.
+    private static func strokePill(_ rect: CGRect, colour: CGColor, in context: CGContext) {
+        let inset = Metrics.highlightOutlineWidth / 2
+        context.saveGState()
+        defer { context.restoreGState() }
+        context.setStrokeColor(colour)
+        context.setLineWidth(Metrics.highlightOutlineWidth)
+        context.addPath(
+            pillPath(
+                in: rect.insetBy(dx: inset, dy: inset),
+                radius: Metrics.inlineCodeRadius - inset))
+        context.strokePath()
+    }
+
+    /// `CGPath` traps on a corner larger than half a side, so a pill narrower
+    /// than its corners gets smaller ones.
+    private static func pillPath(in rect: CGRect, radius: CGFloat) -> CGPath {
+        let corner = max(min(radius, rect.width / 2, rect.height / 2), 0)
+        return CGPath(
+            roundedRect: rect, cornerWidth: corner, cornerHeight: corner, transform: nil)
+    }
+
+    /// Keeps what is drawn next off the selected characters.
+    ///
+    /// AppKit paints the selection under the fragment, and a dark highlight is
+    /// opaque enough to bury it. Leaving the fill out there makes selected words
+    /// look the same inside a highlight as anywhere else, and the outline still
+    /// says where the highlight is. Without an outline nothing would, so this
+    /// is only for appearances that draw one.
+    ///
+    /// Nothing has to ask for the repaint: the cut-out never leaves the selected
+    /// text, which AppKit redraws whenever the selection changes.
+    private func clipOutSelection(in context: CGContext, at point: CGPoint) {
+        for rect in selectionRects {
+            let hole = rect.offsetBy(dx: point.x, dy: point.y)
+            context.addRect(context.boundingBoxOfClipPath.union(hole))
+            context.addRect(hole)
+            context.clip(using: .evenOdd)
         }
+    }
+
+    /// Where AppKit paints the selection within this fragment, in the same
+    /// space as ``highlightRects``.
+    var selectionRects: [CGRect] {
+        guard let manager = textLayoutManager else { return [] }
+        let frame = layoutFragmentFrame
+        var rects: [CGRect] = []
+        for selected in manager.textSelections.flatMap(\.textRanges) where !selected.isEmpty {
+            // Clamped first: a selection can run the length of the document.
+            guard let here = selected.intersection(rangeInElement), !here.isEmpty else { continue }
+            manager.enumerateTextSegments(
+                in: here, type: .selection, options: [.rangeNotRequired]
+            ) { _, segment, _, _ in
+                if segment.width > 0, segment.height > 0 {
+                    rects.append(segment.offsetBy(dx: -frame.minX, dy: -frame.minY))
+                }
+                return true
+            }
+        }
+        return rects
     }
 
     /// Draws typeset inline formulae over the transparent source runs that
@@ -1817,14 +1897,15 @@ extension MarkdownLayoutFragment {
                     let placed = pill.rect.offsetBy(dx: at.x, dy: at.y)
                         .insetBy(dx: -Metrics.inlineCodePadding, dy: 0)
                     guard placed.width > 0, placed.height > 0 else { continue }
-                    context.setFillColor(fill)
-                    context.addPath(
-                        CGPath(
-                            roundedRect: placed,
-                            cornerWidth: Metrics.inlineCodeRadius,
-                            cornerHeight: Metrics.inlineCodeRadius,
-                            transform: nil))
-                    context.fillPath()
+                    Self.fillPill(placed, colour: fill, in: context)
+                }
+                if let outline = palette.highlightOutline {
+                    for pill in cell.pills where pill.kind == .highlight {
+                        let placed = pill.rect.offsetBy(dx: at.x, dy: at.y)
+                            .insetBy(dx: -Metrics.inlineCodePadding, dy: 0)
+                        guard placed.width > 0, placed.height > 0 else { continue }
+                        Self.strokePill(placed, colour: outline, in: context)
+                    }
                 }
             }
 
@@ -1939,6 +2020,8 @@ extension MarkdownLayoutFragment {
         /// Breathing room either side of an inline code run.
         static let inlineCodePadding: CGFloat = 3
         static let inlineCodeRadius: CGFloat = 4
+        /// Outline of a highlight, in the appearances that draw one.
+        static let highlightOutlineWidth: CGFloat = 1
 
         /// Height of the pill behind a run set in `font`.
         ///

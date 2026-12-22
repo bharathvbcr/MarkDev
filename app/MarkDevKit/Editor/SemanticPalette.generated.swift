@@ -214,6 +214,13 @@ public enum SemanticPalette {
             highContrastLight: RGBA(r: 0.992157, g: 0.878431, b: 0.278431, a: 0.600000),
             highContrastDark: RGBA(r: 0.352941, g: 0.270588, b: 0.000000, a: 0.701961)
         )
+        public static let highlightBorder = Token(
+            name: "highlightBorder",
+            light: RGBA(r: 0.992157, g: 0.901961, b: 0.541176, a: 0.000000),
+            dark: RGBA(r: 0.980392, g: 0.800000, b: 0.082353, a: 0.600000),
+            highContrastLight: RGBA(r: 0.992157, g: 0.878431, b: 0.278431, a: 0.000000),
+            highContrastDark: RGBA(r: 0.980392, g: 0.800000, b: 0.082353, a: 0.800000)
+        )
         public static let tableHeaderBackground = Token(
             name: "tableHeaderBackground",
             light: RGBA(r: 0.000000, g: 0.000000, b: 0.000000, a: 0.070588),
@@ -502,6 +509,7 @@ public enum SemanticPalette {
     public static let tag: NSColor = Tokens.tag.dynamicColor
     public static let tagBackground: NSColor = Tokens.tagBackground.dynamicColor
     public static let highlightBackground: NSColor = Tokens.highlightBackground.dynamicColor
+    public static let highlightBorder: NSColor = Tokens.highlightBorder.dynamicColor
     public static let tableHeaderBackground: NSColor = Tokens.tableHeaderBackground.dynamicColor
     public static let tableStripeBackground: NSColor = Tokens.tableStripeBackground.dynamicColor
     public static let tableBorder: NSColor = Tokens.tableBorder.dynamicColor

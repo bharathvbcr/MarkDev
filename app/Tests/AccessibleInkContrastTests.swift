@@ -592,6 +592,200 @@ final class AccessibleInkContrastTests: XCTestCase {
         }
     }
 
+    // MARK: - The highlight outline
+
+    /// In dark mode a highlight is told apart by its outline, so the outline
+    /// needs 3:1 (SC 1.4.11) against the fill inside it and whatever the
+    /// highlight lies on. In light mode the fill does that and none is drawn.
+    func testDarkHighlightOutlineStandsOutFromBothOfItsSides() throws {
+        let theme = EditorTheme.standard
+        var measured = 0
+        var failures: [String] = []
+        try SemanticPalette.Appearance.forEach { mode in
+            let appearance = try XCTUnwrap(NSAppearance(named: mode.baseName))
+            let (outline, alpha) = resolve(theme.highlightBorder, appearance)
+            guard mode.isDark else {
+                XCTAssertEqual(alpha, 0, "\(mode): light highlights have no outline")
+                return
+            }
+            for (pageName, page) in pages(mode, appearance) {
+                var unders = Surface.allCases.map {
+                    ($0.rawValue, surface($0, theme: theme, appearance: appearance, page: page))
+                }
+                for kind in CalloutKind.allCases {
+                    unders.append((
+                        "callout .\(kind)",
+                        fill(theme.calloutBackground(kind), appearance, over: page)))
+                }
+                for (name, under) in unders {
+                    let mark = fill(theme.highlightBackground, appearance, over: under)
+                    let line = outline.over(mark, alpha: alpha)
+                    for (side, back) in [("outside", under), ("fill", mark)] {
+                        measured += 1
+                        let value = ratio(line, back)
+                        if value < 3 {
+                            failures.append(
+                                "\(mode), \(name) on the \(pageName) page, \(side): "
+                                    + String(format: "%.2f", value))
+                        }
+                    }
+                }
+            }
+        }
+        XCTAssertGreaterThan(measured, 100, "harness: the sweep shrank")
+        XCTAssertEqual(failures, [])
+    }
+
+    /// Highlight pills in view coordinates: the fragments' own and table cells'.
+    private func highlightPills(_ view: MarkdownTextView) -> [CGRect] {
+        let padding = MarkdownLayoutFragment.Metrics.inlineCodePadding
+        var pills: [CGRect] = []
+        for fragment in fragments(view) {
+            let frame = fragment.layoutFragmentFrame
+            let x = view.textContainerOrigin.x + frame.minX
+            let y = view.textContainerOrigin.y + frame.minY
+            pills += fragment.highlightRects.map { $0.offsetBy(dx: x, dy: y) }
+            guard let row = fragment.tableRow else { continue }
+            let panel = fragment.decorationRect
+            for (column, cell) in row.cells.enumerated() {
+                let left = row.grid.rect(forColumn: column, height: cell.height).minX
+                pills += cell.pills.filter { $0.kind == .highlight }.map {
+                    $0.rect.insetBy(dx: -padding, dy: 0).offsetBy(
+                        dx: x + panel.minX + MarkdownLayoutFragment.Metrics.panelInset + left,
+                        dy: y + panel.minY + TableRowLayout.Metrics.verticalPadding)
+                }
+            }
+        }
+        return pills
+    }
+
+    /// The outline in pixels, wherever a highlight is painted: every line of one
+    /// that wraps, a warning callout, whose tint is nearly the fill, and a table
+    /// cell, which has its own drawing. Both ends are read, clear of the letters.
+    func testDarkHighlightsArePaintedWithTheirOutline() throws {
+        let long = String(repeating: "words ", count: 20) + "end"
+        let cases: [(String, String, Int)] = [
+            ("page", "a ==marked== b\n", 1),
+            ("wrapped", "a ==\(long)== b\n", 2),
+            ("tag at the end", "a ==marked #tag== b\n", 1),
+            ("warning", "> [!WARNING]\n> a ==marked== b\n", 1),
+            ("table", "| a | b |\n| --- | --- |\n| x | ==marked== |\n", 1),
+        ]
+        try SemanticPalette.Appearance.forEach { mode in
+            guard mode.isDark else { return }
+            let appearance = try XCTUnwrap(NSAppearance(named: mode.baseName))
+            for (name, markdown, atLeast) in cases {
+                let view = try makeView(markdown, appearance: mode.baseName)
+                let rep = try capture(view, page: resolve(.textBackgroundColor, appearance).0)
+                let pills = highlightPills(view)
+                XCTAssertGreaterThanOrEqual(pills.count, atLeast, "\(mode), \(name): harness")
+                for pill in pills {
+                    let fill = dominantColour(in: rep, rect: pill, bounds: view.bounds)
+                    for x in [pill.minX, pill.maxX - 1.5] {
+                        let edge = CGRect(x: x, y: pill.midY - 2, width: 1.5, height: 4)
+                        let peak = peakContrast(in: rep, rect: edge, bounds: view.bounds, page: fill)
+                        XCTAssertGreaterThanOrEqual(
+                            peak, 2.8, "\(mode), \(name): no outline at x \(x) of \(pill)")
+                    }
+                }
+            }
+        }
+    }
+
+    /// Selected words look the same inside a dark highlight as beside it, and
+    /// the highlight comes back whole when the selection goes.
+    func testSelectedWordsInADarkHighlightShowThePlainSelectionColour() throws {
+        // Two runs of the same narrow letters, so background dominates both.
+        let markdown = "iiiiiiiiiiii ==iiiiiiiiiiii llllllll==\n"
+        for mode in [SemanticPalette.Appearance.dark, .highContrastDark] {
+            try mode.withContrast {
+                let appearance = try XCTUnwrap(NSAppearance(named: mode.baseName))
+                let page = resolve(.textBackgroundColor, appearance).0
+                let view = try makeView(markdown, appearance: mode.baseName)
+                let text = view.string as NSString
+                let plain = text.range(of: "iiiiiiiiiiii")
+                let marked = text.range(of: "iiiiiiiiiiii llll")
+                let pill = try XCTUnwrap(highlightPills(view).first)
+                let before = try capture(view, page: page)
+
+                view.setSelectedRange(NSUnionRange(plain, NSRange(location: marked.location, length: 12)))
+                let selected = try capture(view, page: page)
+                let origin = view.textContainerOrigin
+                // Inside the highlight's first word, then as far into the plain one.
+                let inside = CGRect(x: pill.minX + 6, y: pill.minY + 4, width: 24, height: pill.height - 8)
+                let outside = CGRect(x: origin.x + 6, y: inside.minY, width: 24, height: inside.height)
+                let a = dominantColour(in: selected, rect: inside, bounds: view.bounds)
+                let b = dominantColour(in: selected, rect: outside, bounds: view.bounds)
+                XCTAssertEqual(a.r, b.r, accuracy: 0.012, "\(mode)")
+                XCTAssertEqual(a.g, b.g, accuracy: 0.012, "\(mode)")
+                XCTAssertEqual(a.b, b.b, accuracy: 0.012, "\(mode)")
+                XCTAssertGreaterThan(ratio(b, page), 1.2, "\(mode): harness — a selection is painted")
+
+                // The rest of the highlight keeps its fill.
+                let rest = CGRect(x: pill.maxX - 20, y: inside.minY, width: 14, height: inside.height)
+                let kept = dominantColour(in: selected, rect: rest, bounds: view.bounds)
+                let was = dominantColour(in: before, rect: rest, bounds: view.bounds)
+                XCTAssertEqual(ratio(kept, was), 1, accuracy: 0.001, "\(mode)")
+
+                view.setSelectedRange(NSRange(location: 0, length: 0))
+                let after = dominantColour(
+                    in: try capture(view, page: page), rect: inside, bounds: view.bounds)
+                let first = dominantColour(in: before, rect: inside, bounds: view.bounds)
+                XCTAssertEqual(ratio(after, first), 1, accuracy: 0.001, "\(mode): the fill came back")
+            }
+        }
+    }
+
+    /// What the window has already painted, read from its layers: `capture`
+    /// draws everything afresh and could not notice a missing repaint.
+    private func onScreen(_ view: MarkdownTextView, page: RGB) throws -> NSBitmapImageRep {
+        view.window?.displayIfNeeded()
+        CATransaction.flush()
+        let size = view.bounds.size
+        let rep = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: Int(size.width) * 2, pixelsHigh: Int(size.height) * 2,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        let context = try XCTUnwrap(NSGraphicsContext(bitmapImageRep: rep)).cgContext
+        context.setFillColor(CGColor(srgbRed: page.r, green: page.g, blue: page.b, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: rep.pixelsWide, height: rep.pixelsHigh))
+        context.translateBy(x: 0, y: CGFloat(rep.pixelsHigh))
+        context.scaleBy(x: 2, y: -2)
+        try XCTUnwrap(view.layer, "harness: not layer-backed").render(in: context)
+        return rep
+    }
+
+    /// The fragment leaves its fill out under selected words and relies on AppKit
+    /// to repaint them when the selection changes. This is where that would show.
+    func testChangingTheSelectionRepaintsTheHighlightOnScreen() throws {
+        let view = try makeView("plain ==iiiiiiiiiiii llllllll==\n", appearance: .darkAqua)
+        view.wantsLayer = true
+        let window = NSWindow(
+            contentRect: view.frame, styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.appearance = view.appearance
+        window.contentView = view
+        defer { window.contentView = nil }
+        window.layoutIfNeeded()
+        let page = resolve(.textBackgroundColor, try XCTUnwrap(view.appearance)).0
+        let pill = try XCTUnwrap(highlightPills(view).first)
+        let word = CGRect(x: pill.minX + 6, y: pill.minY + 4, width: 24, height: pill.height - 8)
+        func colour() throws -> RGB {
+            dominantColour(in: try onScreen(view, page: page), rect: word, bounds: view.bounds)
+        }
+        let before = try colour()
+        XCTAssertGreaterThan(before.r - before.b, 0.1, "harness: the amber fill is on screen")
+
+        let words = (view.string as NSString).range(of: "iiiiiiiiiiii")
+        view.setSelectedRanges([NSValue(range: words)], affinity: .downstream, stillSelecting: true)
+        let dragging = try colour()
+        XCTAssertGreaterThan(
+            (before.r - before.b) - (dragging.r - dragging.b), 0.1,
+            "the amber fill is still over the selection")
+        view.setSelectedRange(NSRange(location: 0, length: 0))
+        XCTAssertEqual(ratio(try colour(), before), 1, accuracy: 0.001, "the fill did not come back")
+    }
+
     // MARK: - Font scaling
 
     /// At 200% text a wide marker ("10.") grows leftwards out of its gutter;

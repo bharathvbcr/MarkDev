@@ -261,6 +261,13 @@ public struct EditorTheme {
         SemanticPalette.inlineCodeBackground
     }
 
+    /// Outline around a `==highlight==` pill. Dark mode only, where the fill has
+    /// to be deep enough for every ink on it and so nearly matches an amber
+    /// callout; elsewhere it is fully transparent and nothing is drawn.
+    public var highlightBorder: NSColor {
+        SemanticPalette.highlightBorder
+    }
+
     /// Hairline around a code panel, so it reads as a card rather than a
     /// stretch of tinted paragraph.
     public var codeBorder: NSColor {

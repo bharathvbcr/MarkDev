@@ -69,6 +69,23 @@ class SemanticPaletteGeneratorTests(unittest.TestCase):
             },
         )
 
+    def test_highlight_outline_too_faint_for_its_fill_is_rejected_in_dark_only(self) -> None:
+        broken = copy.deepcopy(self.manifest)
+        for tokens in broken["appearances"].values():
+            tokens["highlightBorder"] = "#FACC1526"
+        failed = {err.split(" (")[0] for err in gp.validate_manifest(broken)}
+        self.assertIn("[dark] border-highlight-on-page", failed)
+        self.assertIn("[dark] border-highlight-on-callout-yellow", failed)
+        self.assertIn("[highContrastDark] border-highlight-on-page", failed)
+        self.assertEqual([f for f in failed if "ight] " in f], [])
+
+    def test_assertion_scoped_to_no_known_appearance_is_rejected(self) -> None:
+        for scope in ([], ["darkk"], ["dark", "sepia"], "dark", None):
+            broken = copy.deepcopy(self.manifest)
+            broken["contrast_assertions"][0]["appearances"] = scope
+            errors = gp.validate_manifest(broken)
+            self.assertTrue(any("invalid appearances" in err for err in errors), scope)
+
     def test_inline_code_pill_that_washes_out_its_surface_is_rejected(self) -> None:
         # The fenced panel's fill, which the pill used to share.
         broken = copy.deepcopy(self.manifest)
