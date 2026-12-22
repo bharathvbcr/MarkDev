@@ -203,9 +203,9 @@ public enum SemanticPalette {
         public static let highlightBackground = Token(
             name: "highlightBackground",
             light: RGBA(r: 0.992157, g: 0.901961, b: 0.541176, a: 0.549020),
-            dark: RGBA(r: 0.980392, g: 0.800000, b: 0.082353, a: 0.258824),
+            dark: RGBA(r: 0.290196, g: 0.223529, b: 0.000000, a: 0.701961),
             highContrastLight: RGBA(r: 0.992157, g: 0.878431, b: 0.278431, a: 0.600000),
-            highContrastDark: RGBA(r: 0.980392, g: 0.800000, b: 0.082353, a: 0.301961)
+            highContrastDark: RGBA(r: 0.352941, g: 0.270588, b: 0.000000, a: 0.701961)
         )
         public static let tableHeaderBackground = Token(
             name: "tableHeaderBackground",
