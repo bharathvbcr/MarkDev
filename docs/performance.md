@@ -132,7 +132,7 @@ A metric's baseline is its last ten usable runs: the measured runs pinned in
 | `OK` | Compared, and not 10% slower than the baseline | passes |
 | `SLOWER, UNCONFIRMED` | At least 10% slower, but within what a busy runner produces | passes, reported |
 | `NO BASELINE` | Nothing trustworthy to compare with, so nothing was checked | passes with a warning |
-| `REGRESSION` | Slower by more than runner noise explains | fails |
+| `REGRESSION` | Slower by more than runner noise explains | repeats the benchmark once, and fails if that confirms it |
 | `NOT MEASURED`, `MISSING` | The benchmark recorded no duration, or left the metric out | fails |
 
 A run is a regression when its **median** sample is at least 10% above the
@@ -146,8 +146,22 @@ Hosted runners are shared, which limits what one run can show. Judging each of
 the 17 recorded jobs by the others, with identical code, wrongly fails three:
 two of thirteen on `macos-26` (`stage4_highlight`, +63% and +71%) and one of
 four on `macos-26-intel` (`stage2_incremental`, +16%). In all three the fastest
-sample was slower too, so the whole job ran on a slow machine. Re-run a failure
-before trusting it. The same exercise with the figures doubled fails every job.
+sample was slower too, so the whole job ran on a slow machine. The same exercise
+with the figures doubled fails every job.
+
+### The repeat
+
+When the comparison finds a regression, CI runs that benchmark once more on the
+same machine, with the same build and baseline. The job fails if the **same
+metric** regresses in both runs, whichever rule it broke: code 3.1 times slower may
+measure 2.9 times slower the second time. Otherwise it passes with a warning, and
+the job summary shows both runs. A metric that either run did not measure, or a
+repeat that did not finish, still fails the job.
+
+A repeat clears a slow spell that has ended, not a machine that stays slow. Two
+limits follow: a real slowdown close to a threshold can pass if one of the two
+runs lands below it, and how many false alarms the repeat prevents on hosted
+runners has not been measured.
 
 The **Target** column repeats `budget_ms` and is not enforced.
 
@@ -156,7 +170,9 @@ The **Target** column repeats `budget_ms` and is not enforced.
 Every push to `main` records its results, even when the comparison failed,
 because the check cannot start without history. A regressed run is recorded and
 never used as a baseline. An unconfirmed one widens the spread but does not move
-the level.
+the level. Only the first run is ever recorded, so a regression that the repeat did
+not confirm is still recorded as one, and the better of two runs never becomes the
+baseline.
 
 To accept a deliberate slowdown, edit that run's snapshot on the `perf-data`
 branch: in `snapshots/<runner>/<file>.json`, change the metric under

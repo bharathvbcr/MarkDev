@@ -8,11 +8,39 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = Path(__file__).resolve().parent / "perf_data_branch.sh"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import trend_store
+
+COMMIT = "c0ffee" * 6 + "c0ff"
+# Plays both benchmarks. $FAKE_MS is how long everything took; $FAKE_STOP makes
+# it stop after one Rust stage, or before the Swift report, with that exit code.
+FAKE_BENCHMARK = """\
+import json, os, pathlib, sys
+with open(os.environ["FAKE_LOG"], "a") as log:
+    log.write(" ".join([pathlib.Path(sys.argv[0]).name, *sys.argv[1:]]) + "\\n")
+ms, stop = float(os.environ["FAKE_MS"]), os.environ.get("FAKE_STOP")
+if "--output" in sys.argv:
+    if stop is None:
+        times = dict.fromkeys(["min_ms", "median_ms", "mean_ms", "p95_ms", "max_ms"], ms)
+        report = {"scenarios": {"keystroke": {"samples_ms": [ms] * 5, **times}}}
+        pathlib.Path(sys.argv[sys.argv.index("--output") + 1]).write_text(json.dumps(report))
+else:
+    for stage in json.loads(os.environ["FAKE_STAGES"]):
+        new = pathlib.Path(os.environ["CRITERION_HOME"], *stage, "new")
+        new.mkdir(parents=True)
+        point = {"point_estimate": ms * 1e6}
+        (new / "estimates.json").write_text(json.dumps({"mean": point, "median": point, "std_dev": point}))
+        (new / "sample.json").write_text(json.dumps({"iters": [1, 1], "times": [ms * 1e6] * 2}))
+        if stop is not None:
+            break
+sys.exit(int(stop or 0))
+"""
 
 
 class PerfDataBranchTests(unittest.TestCase):
@@ -143,7 +171,8 @@ class WorkflowTests(unittest.TestCase):
         """The shell of a compare step, with matrix expressions filled in."""
         blocks = re.findall(r"(?ms)^        run: \|\n(.*?)(?=^      - |^  \S|\Z)", self.workflows["ci.yml"])
         step = next(b for b in blocks if "trend_store.py compare" in b and f"/{suite}-" in b)
-        return re.sub(r"(?m)^ {10}", "", step).replace("${{ matrix.runner }}", "macos-26")
+        script = re.sub(r"(?m)^ {10}", "", step).replace("${{ matrix.runner }}", "macos-26")
+        return script.replace("${{ github.sha }}", COMMIT)
 
     def test_compare_steps_turn_each_exit_code_into_the_right_outcome(self) -> None:
         # exit code of the comparison -> exit code of the step
@@ -165,6 +194,135 @@ class WorkflowTests(unittest.TestCase):
                     )
                     self.assertEqual(result.returncode, expected, result.stderr)
                     self.assertEqual("::warning::" in result.stdout, code == 4)
+
+    def run_compare_step(self, suite: str, first_ms: float, repeat_ms: float, stop: int | None = None):
+        """Run a compare step for real; only the benchmark programs are fake.
+
+        Every metric is pinned at 10 ms and took `first_ms` in the first run.
+        """
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        tmp = Path(directory.name)
+        stages = list(trend_store.RUST_STAGE_BENCH_MAP.items())
+        section, runner, name, metrics = {
+            "rust": ("rust_stages", "macos-26", "rust-macos-26", [stage for stage, _ in stages]),
+            "swift": ("swift_release_scenarios", "xcode-27", "swift-xcode-27", ["keystroke"]),
+        }[suite]
+        (tmp / "tools").symlink_to(REPO / "tools")
+        shutil.copy(REPO / "justfile", tmp)
+        (tmp / "contracts/perf").mkdir(parents=True)
+        (tmp / "contracts/conformance").symlink_to(REPO / "contracts/conformance")
+        pinned = [
+            {"run_id": i, "commit": "a" * 40, "measured_at": f"2026-12-0{i}T00:00:00Z", "median_ms": 10.0}
+            for i in (1, 2, 3)
+        ]
+        baseline = {"status": "measured", "runs": {runner: pinned}}
+        (tmp / "contracts/perf/baseline.json").write_text(
+            json.dumps({section: {metric: {"baseline": baseline} for metric in metrics}})
+        )
+        (tmp / "core").mkdir()
+        (tmp / "build/perf/spec-results").mkdir(parents=True)
+        (tmp / "build/perf/spec-results/gfm-0.29.json").write_text('{"total": 672, "pass": 672}')
+        metric = {"mean_ms": first_ms, "median_ms": first_ms, "min_ms": first_ms, "std_dev_ms": 0.1}
+        first = {
+            "schema_version": 1, "suite": "rust_core" if suite == "rust" else "swift_release",
+            "runner": runner, "commit": COMMIT, "timestamp": "2026-12-21T00:00:00Z",
+            "metrics": dict.fromkeys(metrics, metric),
+        }
+        (tmp / f"build/perf/{name}.json").write_text(json.dumps(first))
+
+        fake = tmp / "fake_benchmark.py"
+        fake.write_text(FAKE_BENCHMARK)
+        products = tmp / "build/DerivedData/Release/Build/Products/Release"
+        for path, body in {
+            tmp / "bin/bash": "exit 0",  # perf_data_branch.sh fetch: no history yet
+            tmp / "bin/python3": f'exec "{sys.executable}" "$@"',
+            tmp / "bin/just": f'exec "{shutil.which("just")}" "$@"',
+            tmp / "bin/cargo": f'exec "{sys.executable}" "{fake}" "$@"',
+            products / "MarkDevBench": f'exec "{sys.executable}" "{fake}" "$@"',
+        }.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"#!/bin/sh\n{body}\n")
+            path.chmod(0o755)
+        env = {
+            "PATH": f"{tmp}/bin:/usr/bin:/bin", "GITHUB_STEP_SUMMARY": f"{tmp}/summary",
+            "HOME": str(tmp), "FAKE_LOG": f"{tmp}/log", "FAKE_MS": str(repeat_ms),
+            "FAKE_STAGES": json.dumps([bench for _, bench in stages]),
+        }
+        if stop is not None:
+            env["FAKE_STOP"] = str(stop)
+        result = subprocess.run(
+            ["/bin/bash", "-e", "-c", self.compare_step(suite)],
+            cwd=tmp, env=env, capture_output=True, text=True, timeout=120,
+        )
+        log = tmp / "log"
+        runs = log.read_text().splitlines() if log.is_file() else []
+        self.assertEqual(json.loads((tmp / f"build/perf/{name}.json").read_text()), first)
+        return result, runs, (tmp / "summary").read_text(), tmp / f"build/perf/{name}"
+
+    def test_compare_steps_repeat_the_benchmark_only_for_a_regression(self) -> None:
+        commands = {
+            "rust": ["fake_benchmark.py bench --locked --bench pipeline_stages"],
+            "swift": ["fake_benchmark.py --output build/perf/swift-bench-repeat.json"],
+        }
+        for suite, command in commands.items():
+            for name, first, repeat, expected in (
+                ("clean", 10.0, 99.0, 0),
+                ("not confirmed", 15.0, 10.0, 0),
+                ("confirmed", 15.0, 15.0, 1),
+            ):
+                with self.subTest(suite=suite, case=name):
+                    result, runs, summary, prefix = self.run_compare_step(suite, first, repeat)
+                    self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                    self.assertEqual(runs, [] if name == "clean" else command)
+                    self.assertEqual("::warning::" in result.stdout, name == "not confirmed")
+                    self.assertEqual("REGRESSION" in summary, name != "clean")
+                    if name != "clean":
+                        self.assertIn("+50.00%", summary)
+                        report = json.loads(Path(f"{prefix}-compare.json").read_text())
+                        self.assertEqual(report["verdict"], "regression")
+                        repeated = json.loads(Path(f"{prefix}-repeat.json").read_text())
+                        medians = {m["median_ms"] for m in repeated["metrics"].values()}
+                        self.assertEqual(medians, {repeat})
+                        if suite == "rust":
+                            self.assertEqual(repeated["conformance"]["gfm_0_29"]["pass"], 672)
+
+    def test_compare_steps_fail_when_the_repeat_stops_early(self) -> None:
+        # Exit 0 as well: a benchmark that quietly measured less is no better.
+        for suite in ("rust", "swift"):
+            for stop in (0, 1, 101):
+                with self.subTest(suite=suite, stop=stop):
+                    result, runs, summary, _ = self.run_compare_step(suite, 15.0, 10.0, stop=stop)
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertEqual(len(runs), 1)
+                    self.assertIn("REPEAT COULD NOT RUN", summary)
+
+    def test_the_corpus_step_leaves_the_benchmark_build_alone(self) -> None:
+        # Both build the same crates. Cargo rebuilds them when this value changes,
+        # which costs an Intel runner two to five minutes before it can repeat.
+        exported = re.search(
+            r'(?m)^export MACOSX_DEPLOYMENT_TARGET := ("[\d.]+")$', (REPO / "justfile").read_text()
+        )
+        assert exported is not None
+        step = re.search(
+            r"(?ms)^      - name: Run Mermaid & Markdown corpus check.*?(?=^      - )",
+            self.workflows["ci.yml"],
+        )
+        assert step is not None
+        self.assertIn(f"          MACOSX_DEPLOYMENT_TARGET: {exported[1]}\n", step[0])
+
+    def test_the_repeat_is_uploaded_but_never_published(self) -> None:
+        source = self.workflows["ci.yml"]
+        uploads = re.findall(r"(?ms)^          name: (perf-[^\n]+)\n          path: \|\n(.*?)(?=^      - |^  \S)", source)
+        self.assertEqual([name for name, _ in uploads], ["perf-rust-${{ matrix.runner }}", "perf-swift-xcode-27"])
+        for name, paths in uploads:
+            with self.subTest(name):
+                self.assertRegex(paths, r"(?m)^            build/perf/\S.*-repeat\.json$")
+        self.assertIn("build/perf/criterion-repeat", uploads[0][1])
+        self.assertIn("build/perf/swift-bench-repeat.json", uploads[1][1])
+        job = re.search(r"(?ms)^  publish-perf-data:\n(.*?)(?=^  \S)", source)
+        assert job is not None
+        self.assertNotIn("repeat", job[1])
 
 
 if __name__ == "__main__":

@@ -68,6 +68,23 @@ test-core:
 bench-core:
     cd core && cargo bench --locked --bench pipeline_stages
 
+# CI repeats a regressed benchmark once (docs/performance.md, section 5). Criterion
+# gets an empty directory, so a repeat that stops early cannot pass off the first
+# run's leftover results as its own.
+#
+# Measure the Rust stages again and collect them into OUTPUT
+bench-core-repeat $RUNNER $COMMIT $OUTPUT:
+    #!/usr/bin/env zsh
+    set -euo pipefail
+    export CRITERION_HOME="$PWD/build/perf/criterion-repeat"
+    rm -rf "$CRITERION_HOME"
+    (cd core && cargo bench --locked --bench pipeline_stages)
+    python3 tools/perf/trend_store.py collect-rust \
+        --criterion-dir "$CRITERION_HOME" \
+        --conformance-dir contracts/conformance \
+        --spec-results-dir build/perf/spec-results \
+        --runner "$RUNNER" --commit "$COMMIT" --output "$OUTPUT"
+
 # Exercise every optional-library configuration used by embedding hosts.
 # Default ffi+highlight is covered by test-core; these cover the other three.
 # markdev-corpus is a scanning tool, not an embedder-facing crate, and it depends
@@ -235,6 +252,19 @@ bench-app-release OUTPUT="build/perf/swift-bench.json": verify-toolchain build-c
     xcodebuild -project MarkDev.xcodeproj -scheme MarkDevBench -configuration Release {{ locked_package_flags }} -skipPackagePluginValidation -derivedDataPath build/DerivedData/Release build
     mkdir -p "$(dirname "{{ OUTPUT }}")"
     build/DerivedData/Release/Build/Products/Release/MarkDevBench --output "{{ OUTPUT }}"
+
+# The Swift counterpart of `bench-core-repeat`. Builds nothing: it runs the
+# MarkDevBench that `bench-app-release` built.
+#
+# Measure the Release Swift editor again and collect it into OUTPUT
+bench-app-repeat $RUNNER $COMMIT $OUTPUT:
+    #!/usr/bin/env zsh
+    set -euo pipefail
+    raw=build/perf/swift-bench-repeat.json
+    rm -f "$raw"
+    build/DerivedData/Release/Build/Products/Release/MarkDevBench --output "$raw"
+    python3 tools/perf/trend_store.py collect-swift --input "$raw" \
+        --runner "$RUNNER" --commit "$COMMIT" --output "$OUTPUT"
 
 # Build the test bundle with Xcode 27 so a macOS 15 runner can execute
 # `xcodebuild test-without-building` and verify runtime compatibility on Sequoia.
