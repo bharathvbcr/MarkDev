@@ -5,6 +5,8 @@ import plistlib
 import re
 import shutil
 import subprocess
+import tempfile
+import textwrap
 import unittest
 
 from release import EXPECTED_PRIVACY_MANIFEST, metadata, run
@@ -476,6 +478,63 @@ class ProjectVersionTests(unittest.TestCase):
             "universal slices are not runtime proof on both CPU families",
         )
         self.assertIn("runs-on: ${{ matrix.runner }}", body)
+
+    def test_release_tests_are_left_out_of_ci_on_intel_only(self):
+        # `test-release` is over a third of the Intel job's time limit, so that
+        # leg alone skips it. An unknown runner label must get the full set.
+        body = self._workflow_job(Path(".github/workflows/ci.yml").read_text(), "rust-checks")
+        self.assertIsNotNone(body, "missing CI job: rust-checks")
+        step = re.search(
+            r"(?ms)^      - name: Rust, performance, and release checks\n(.*?)(?=^      - |\Z)",
+            body,
+        )
+        self.assertIsNotNone(step, "missing the core check step")
+        self.assertNotRegex(step[1], r"(?m)^        if:", "no runner may skip the whole step")
+        self.assertIn("RUNNER_LABEL: ${{ matrix.runner }}", step[1])
+        block = re.search(r"(?ms)^        run: \|\n(.*)", step[1])
+        self.assertIsNotNone(block, "the core check step must choose its recipe in shell")
+        script = textwrap.dedent(block[1])
+
+        def commands(recipe):
+            result = subprocess.run(
+                ["just", "--dry-run", recipe],
+                capture_output=True, text=True, check=True, timeout=60,
+            )
+            return result.stderr.splitlines()
+
+        release_tests = "python3 -m unittest discover -s tools/release -p 'test_*.py' -v"
+        full = commands("ci-core")
+        reduced = commands("ci-core-without-release-tests")
+        self.assertEqual(
+            sorted(full), sorted([*reduced, release_tests]),
+            "ci-core must be the reduced recipe plus the release tests",
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            stub = Path(directory) / "just"
+            stub.write_text('#!/bin/sh\necho "$*" >> "$JUST_CALLS"\n')
+            stub.chmod(0o755)
+            for runner, recipe in (
+                ("macos-26", "ci-core"),
+                ("macos-26-intel", "ci-core-without-release-tests"),
+                ("a-runner-added-later", "ci-core"),
+            ):
+                with self.subTest(runner=runner):
+                    calls = Path(directory) / f"{runner}.calls"
+                    result = subprocess.run(
+                        ["bash", "-e", "-c", script],
+                        env={
+                            "PATH": f"{directory}:/usr/bin:/bin",
+                            "RUNNER_LABEL": runner,
+                            "JUST_CALLS": str(calls),
+                        },
+                        capture_output=True, text=True, check=True, timeout=60,
+                    )
+                    self.assertEqual(calls.read_text().splitlines(), [recipe])
+                    self.assertEqual(
+                        "left out" in result.stdout, runner == "macos-26-intel",
+                        "the job log must say when the release tests were left out",
+                    )
 
     def test_app_jobs_run_on_an_image_that_ships_the_pinned_xcode(self):
         # `just verify-toolchain` pins Xcode 27.x. The `macos-26`

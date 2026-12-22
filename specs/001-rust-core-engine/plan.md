@@ -7,7 +7,7 @@
 - **Features** of the umbrella package: `ffi` (C ABI and cbindgen header), `highlight` (tree-sitter), `mathml` (MathML in HTML export), all default.
 - **Boundary**: `core/src/ffi.rs` (45 `#[no_mangle]` exports), generated header `core/include/markdev.h` plus `core/include/module.modulemap`, ABI version in `md_abi_version`. The editor path crosses as flat structs; vault queries cross as JSON.
 - **Persistence**: none in the core except what the vault scan reads and what rename and site export write; Swift owns every other file.
-- **Gates**: `just test-core`, `just test-core-features` (three non-default feature sets), `just lint-core` (clippy `-D warnings`), `just fmt-check`, `just ci-core` (adds toolchain verification and the release `performance` test); `.github/workflows/ci.yml` runs `just ci-core` on `macos-26` and `macos-26-intel`.
+- **Gates**: `just test-core`, `just test-core-features` (three non-default feature sets), `just lint-core` (clippy `-D warnings`), `just fmt-check`, `just ci-core` (adds toolchain verification and the release `performance` test); `.github/workflows/ci.yml` runs `just ci-core` on `macos-26`, and on `macos-26-intel` the same checks without `just test-release` (`just ci-core-without-release-tests`).
 - **Docs contract**: `core/tests/docs_contract.rs` derives the performance table in `docs/performance.md` from the assertions in code.
 
 ## 2. Constitution Check & Complexity Tracking
