@@ -351,8 +351,13 @@ generate-palette:
 
 check: check-palette check-site check-specs test-release fmt-check lint-core test
 
-# Run full CI suite locally (matches GitHub Actions CI workflow)
-ci-core: verify-core-toolchain check-palette check-site test-release fmt-check lint-core test-core test-core-features build-core
+# The full hosted core job (local runs include the release tests everywhere)
+ci-core: verify-core-toolchain test-release ci-core-without-release-tests
+
+# `test-release` takes over a third of the Intel job's time limit, so the
+# `macos-26-intel` CI leg runs this recipe instead of `ci-core`.
+# `ci-core` without the Python release tests
+ci-core-without-release-tests: verify-core-toolchain check-palette check-site fmt-check lint-core test-core test-core-features build-core
     python3 tools/docs/sync_contracts.py --check
     python3 -m unittest discover -s tools/perf -p 'test_*.py' -v
     host_target=$(rustc -vV | awk -F': ' '/^host:/ {print $2}') && cd core && cargo test --locked --release --target "$host_target" --test performance --test export_performance -- --nocapture
