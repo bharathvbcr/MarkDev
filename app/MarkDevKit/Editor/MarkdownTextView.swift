@@ -1558,14 +1558,9 @@ public final class MarkdownTextView: ScrollingTextView {
         setFallbackError(nil)
         let renderedBefore = renderedBlocks
         parsed = parsedDocument
-        if let editedRange, delta != 0, !toggledFailedBlocks.isEmpty {
-            let replacedEnd = editedRange.location + editedRange.length - delta
-            toggledFailedBlocks = Set(
-                toggledFailedBlocks.compactMap { location in
-                    if location < editedRange.location { return location }
-                    if location >= replacedEnd { return max(0, location + delta) }
-                    return nil
-                })
+        if let editedRange, delta != 0 {
+            toggledFailedBlocks = Self.shift(toggledFailedBlocks, by: delta, at: editedRange)
+            toggledCallouts = Self.shift(toggledCallouts, by: delta, at: editedRange)
         }
 
         var scope: NSRange? =
@@ -1642,6 +1637,21 @@ public final class MarkdownTextView: ScrollingTextView {
             return NSRange(location: max(0, range.location + delta), length: range.length)
         }
         return NSRange(location: range.location, length: max(0, range.length + delta))
+    }
+
+    /// Where blocks the reader toggled start after an edit. One the edit
+    /// replaced the start of is forgotten.
+    private static func shift(
+        _ starts: Set<Int>, by delta: Int, at edited: NSRange
+    ) -> Set<Int> {
+        guard !starts.isEmpty else { return starts }
+        let replacedEnd = edited.location + edited.length - delta
+        return Set(
+            starts.compactMap { location in
+                if location < edited.location { return location }
+                if location >= replacedEnd { return max(0, location + delta) }
+                return nil
+            })
     }
 
     /// The range worth restyling after an edit, or `nil` to restyle it all.

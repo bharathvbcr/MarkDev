@@ -149,7 +149,7 @@ final class EditedDocumentMatchesFreshTests: XCTestCase {
     private func assertMatchesFresh(
         _ view: MarkdownTextView, _ message: String, width: CGFloat = 620, pixels: Bool = true,
         theme: EditorTheme = .standard, directory: URL? = nil,
-        appearance: NSAppearance.Name = .aqua,
+        appearance: NSAppearance.Name = .aqua, unfolding callout: Int? = nil,
         file: StaticString = #filePath, line: UInt = #line
     ) {
         view.flushPendingParse()
@@ -157,6 +157,10 @@ final class EditedDocumentMatchesFreshTests: XCTestCase {
         let fresh = open(
             view.markdown, width: width, caret: view.selectedRange().location, theme: theme,
             directory: directory, appearance: appearance)
+        if let callout {
+            fresh.toggleCalloutFold(startingAt: callout)
+            settle(fresh)
+        }
         if view.selectedRange() != fresh.selectedRange() {
             // The edit left its caret inside syntax it collapsed, where no click
             // can put one. Compare the two with both carets at the top instead.
@@ -491,6 +495,23 @@ final class EditedDocumentMatchesFreshTests: XCTestCase {
             view.textStorage?.replaceCharacters(in: range(of: needle, in: view), with: text)
             await settleUndo(in: view)
             assertMatchesFresh(view, "\(needle) replaced")
+        }
+    }
+
+    /// A callout the reader clicked open is remembered by where it starts, and
+    /// stays open when typing above moves it.
+    func testTypingAboveACalloutTheReaderUnfoldedKeepsItOpen() {
+        for typed in ["x", "New words.\n\n"] {
+            // Farther from the edit than the text is long, so that the caret does
+            // not land in the callout and reveal it.
+            let view = open(
+                "Opening words, and enough of them.\n\n> [!NOTE]- Folded\n> hidden **body**\n")
+            view.toggleCalloutFold(startingAt: range(of: "> [!NOTE]", in: view).location)
+            settle(view)
+            type(typed, over: NSRange(location: 0, length: 0), in: view)
+            assertMatchesFresh(
+                view, "typed \(typed.debugDescription)",
+                unfolding: range(of: "> [!NOTE]", in: view).location)
         }
     }
 
