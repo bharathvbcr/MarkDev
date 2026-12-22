@@ -9,6 +9,8 @@ set shell := ["zsh", "-cu"]
 # xcode-select on this machine points at CommandLineTools, whose SDK cannot
 # build a macOS app. Setting DEVELOPER_DIR per-invocation fixes that without
 # needing sudo.
+# In CI, tools/ci/select-pinned-xcode.sh hands its choice to later steps through
+# this same variable, which this default must not override.
 export DEVELOPER_DIR := env_var_or_default("DEVELOPER_DIR", "/Applications/Xcode.app/Contents/Developer")
 # C-backed tree-sitter grammars inherit the host SDK version unless this is
 # explicit, producing objects that cannot actually run on the app's 15.0
