@@ -38,13 +38,15 @@ jobs:
         with:
           pattern: perf-*
           path: build/downloaded-perf
+      # The Rust artifacts also hold core/target, so theirs keep the build/perf
+      # folder. Every file in the Swift one is in build/perf, which is dropped.
       - name: Append snapshots to perf-data branch
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           bash tools/perf/perf_data_branch.sh publish "perf: append snapshots for ${{ github.sha }}" \
-            build/downloaded-perf/perf-rust-macos-26/rust-macos-26.json \
-            build/downloaded-perf/perf-rust-macos-26-intel/rust-macos-26-intel.json \
-            build/downloaded-perf/perf-rust-macos-26/corpus-macos-26.json \
-            build/downloaded-perf/perf-rust-macos-26-intel/corpus-macos-26-intel.json \
+            build/downloaded-perf/perf-rust-macos-26/build/perf/rust-macos-26.json \
+            build/downloaded-perf/perf-rust-macos-26-intel/build/perf/rust-macos-26-intel.json \
+            build/downloaded-perf/perf-rust-macos-26/build/perf/corpus-macos-26.json \
+            build/downloaded-perf/perf-rust-macos-26-intel/build/perf/corpus-macos-26-intel.json \
             build/downloaded-perf/perf-swift-xcode-27/swift-xcode-27.json

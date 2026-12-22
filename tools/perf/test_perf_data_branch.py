@@ -311,6 +311,28 @@ class WorkflowTests(unittest.TestCase):
         assert step is not None
         self.assertIn(f"          MACOSX_DEPLOYMENT_TARGET: {exported[1]}\n", step[0])
 
+    def test_every_published_snapshot_is_where_its_artifact_puts_it(self) -> None:
+        # upload-artifact drops the folder that all of an artifact's paths share, so
+        # what one job uploads elsewhere decides where another job finds this file.
+        uploaded = set()
+        uploads = re.findall(
+            r"uses: actions/upload-artifact@.*\n        with:\n          name: (perf-\S.*)\n"
+            r"          path: \|\n((?: {12}\S.*\n)+)",
+            self.workflows["ci.yml"],
+        )
+        for name, block in uploads:
+            for runner in ("macos-26", "macos-26-intel"):
+                artifact, *paths = (
+                    line.strip().replace("${{ matrix.runner }}", runner)
+                    for line in (name, *block.splitlines())
+                )
+                shared = os.path.commonpath(paths)
+                uploaded |= {f"{artifact}/{os.path.relpath(path, shared)}" for path in paths}
+
+        published = re.findall(r"build/downloaded-perf/(\S+\.json)", self.workflows["main.yml"])
+        self.assertEqual(len(published), 5)
+        self.assertEqual([path for path in published if path not in uploaded], [])
+
     def test_the_repeat_is_uploaded_but_never_published(self) -> None:
         source = self.workflows["ci.yml"]
         uploads = re.findall(r"(?ms)^          name: (perf-[^\n]+)\n          path: \|\n(.*?)(?=^      - |^  \S)", source)
