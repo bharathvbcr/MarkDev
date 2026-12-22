@@ -30,7 +30,7 @@ final class EditedDocumentMatchesFreshTests: XCTestCase {
         theme: EditorTheme = .standard, directory: URL? = nil,
         appearance: NSAppearance.Name = .aqua
     ) -> MarkdownTextView {
-        let view = MarkdownTextView.make(theme: theme)
+        let view = makeView(theme: theme)
         view.appearance = NSAppearance(named: appearance)
         view.documentDirectory = directory
         view.frame = NSRect(x: 0, y: 0, width: width, height: 900)
@@ -38,6 +38,19 @@ final class EditedDocumentMatchesFreshTests: XCTestCase {
         view.flushPendingParse()
         place(caret, in: view)
         settle(view)
+        return view
+    }
+
+    /// Fixed, so that two views made a moment apart are drawn alike whichever
+    /// display is active at the time.
+    private static let scale: CGFloat = 2
+
+    private func makeView(theme: EditorTheme = .standard) -> MarkdownTextView {
+        let view = MarkdownTextView.make(theme: theme)
+        view.windowlessScale = Self.scale
+        // The system's checker marks words in its own time, in one view and not
+        // yet in the other. Its marks are AppKit's, not what is compared here.
+        view.isContinuousSpellCheckingEnabled = false
         return view
     }
 
@@ -66,7 +79,15 @@ final class EditedDocumentMatchesFreshTests: XCTestCase {
 
     @discardableResult
     private func bitmap(of view: MarkdownTextView) -> NSBitmapImageRep? {
-        guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return nil }
+        let size = view.bounds.size
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: Int((size.width * Self.scale).rounded(.up)),
+            pixelsHigh: Int((size.height * Self.scale).rounded(.up)),
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
+        else { return nil }
+        rep.size = size
         view.cacheDisplay(in: view.bounds, to: rep)
         return rep
     }
@@ -627,7 +648,7 @@ final class EditedDocumentMatchesFreshTests: XCTestCase {
         _ view: MarkdownTextView, _ message: String, file: StaticString = #filePath,
         line: UInt = #line
     ) {
-        let fresh = MarkdownTextView.make()
+        let fresh = makeView()
         fresh.frame = view.frame
         fresh.setMarkdown(view.markdown)
         fresh.flushPendingParse()
@@ -642,7 +663,7 @@ final class EditedDocumentMatchesFreshTests: XCTestCase {
     /// Letters that arrive while a parse is running cost what one letter does.
     func testABurstOfLettersRestylesOnlyTheirBlock() async {
         for needle in ["Words with", "| **one**", "- item **0"] {
-            let view = MarkdownTextView.make()
+            let view = makeView()
             view.setMarkdown(Self.long)
             await view.waitForPendingParse()
             place(NSMaxRange(range(of: needle, in: view)), in: view)
@@ -658,7 +679,7 @@ final class EditedDocumentMatchesFreshTests: XCTestCase {
     /// A block added above moves every number up by one, so a click into the block
     /// above the caret's lands on the number the caret's block had.
     func testAClickIntoABlockWithTheOldBlocksNumberCollapsesTheOldBlock() async {
-        let view = MarkdownTextView.make()
+        let view = makeView()
         view.setMarkdown(Self.long)
         await view.waitForPendingParse()
         let heading = range(of: "## Part 5\n", in: view).location + 5
@@ -683,7 +704,7 @@ final class EditedDocumentMatchesFreshTests: XCTestCase {
     /// arrives first was a race.
     func testEditsReachTheParserInTheOrderTheyWereMade() async {
         for attempt in 0..<40 {
-            let view = MarkdownTextView.make()
+            let view = makeView()
             view.setMarkdown(Self.long)
             await view.waitForPendingParse()
             let bold = range(of: "**bold 5**", in: view)
@@ -703,7 +724,7 @@ final class EditedDocumentMatchesFreshTests: XCTestCase {
     /// it would reveal the wrong text, and the whole file would be restyled to
     /// put that right.
     func testAClickWhileAParseIsRunningWaitsForIt() async {
-        let view = MarkdownTextView.make()
+        let view = makeView()
         view.setMarkdown(Self.long)
         await view.waitForPendingParse()
         place(range(of: "Words with **bold 5**", in: view).location + 3, in: view)
@@ -723,7 +744,7 @@ final class EditedDocumentMatchesFreshTests: XCTestCase {
     /// was given up: a letter in plain prose moves offsets and no more, but the
     /// definition removed just before it was every `[ref]` in the document.
     func testAnEditWhoseParseWasGivenUpStillReachesWhatItChanged() async {
-        let view = MarkdownTextView.make()
+        let view = makeView()
         view.setMarkdown(Self.long)
         await view.waitForPendingParse()
         let prose = NSMaxRange(range(of: "Last wor", in: view))
@@ -747,7 +768,7 @@ final class EditedDocumentMatchesFreshTests: XCTestCase {
     /// A restyle while a file is still opening is made good when it has opened,
     /// and is not held against the first letter typed after that.
     func testAThemeChangedWhileAFileOpensDoesNotCostTheFirstLetter() async {
-        let view = MarkdownTextView.make()
+        let view = makeView()
         view.setMarkdown(Self.long)
         view.theme = EditorTheme.standard.scaled(by: 1.5)
         view.theme = .standard
@@ -763,7 +784,7 @@ final class EditedDocumentMatchesFreshTests: XCTestCase {
     /// Anything that has to restyle while a parse is running does it from the old
     /// one, on text that has moved.
     func testAThemeChangedWhileAParseIsRunningLeavesNothingStale() async {
-        let view = MarkdownTextView.make()
+        let view = makeView()
         view.setMarkdown(Self.long)
         await view.waitForPendingParse()
         view.insertText("New words.\n\n", replacementRange: NSRange(location: 0, length: 0))
@@ -781,7 +802,7 @@ final class EditedDocumentMatchesFreshTests: XCTestCase {
         ]
         for seed in 0..<10 as Range<UInt64> {
             var generator = SeededGenerator(seed: 0xB0257 + seed)
-            let view = MarkdownTextView.make()
+            let view = makeView()
             view.frame = NSRect(x: 0, y: 0, width: 620, height: 900)
             view.setMarkdown(Self.long)
             await view.waitForPendingParse()

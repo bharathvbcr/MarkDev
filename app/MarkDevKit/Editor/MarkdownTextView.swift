@@ -371,6 +371,14 @@ public final class MarkdownTextView: ScrollingTextView {
     }
     #endif
 
+    /// Pixel scale to draw at while the view is in no window, for tests.
+    ///
+    /// Without it such a view takes the scale of the active display, and on a
+    /// Mac with one Retina and one standard display that changes as soon as the
+    /// reader clicks a window on the other. Two views of one document, made a
+    /// second apart, then hold formulas of different pixel sizes.
+    var windowlessScale: CGFloat?
+
     /// Directory the document lives in, for resolving relative image paths.
     ///
     /// Setting it re-renders, since every embedded image resolves against it.
@@ -4557,7 +4565,8 @@ extension MarkdownTextView {
 
     /// The width, appearance, backing scale, and ink content is rendered against.
     public var renderContext: RenderContext {
-        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        let scale = window?.backingScaleFactor ?? windowlessScale
+            ?? NSScreen.main?.backingScaleFactor ?? 2.0
         let appearance = SemanticPalette.Appearance(nsAppearance: effectiveAppearance)
         return RenderContext(
             // The column the content has to fit, minus the panel's own padding,
