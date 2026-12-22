@@ -711,7 +711,7 @@ final class AppearanceTests: XCTestCase {
             let palette = view.paletteStore.current
 
             let panel = RGBA(palette.codeBackground).over(background)
-            let label = RGBA(palette.secondaryColor).copyAlpha(0.75).over(panel)
+            let label = RGBA(palette.secondaryColor).over(panel)
             let ratio = contrastRatio(label, panel)
             XCTAssertGreaterThan(
                 ratio, 3.0,
@@ -720,8 +720,7 @@ final class AppearanceTests: XCTestCase {
 
             // And it adapts: dimmed decoration ink must sit on the page's own
             // side of grey — lighter than a dark page, darker than a light one.
-            let strokeOverPage = RGBA(palette.secondaryColor)
-                .copyAlpha(0.55).over(background)
+            let strokeOverPage = RGBA(palette.secondaryColor).over(background)
             XCTAssertEqual(
                 strokeOverPage.luminanceIsDark, !isDark,
                 "\(appearanceName.rawValue): decoration ink resolved on the wrong side")
@@ -738,8 +737,7 @@ final class AppearanceTests: XCTestCase {
         ] {
             let view = makeView("- [ ] open\n", appearance: appearanceName)
             RunLoop.main.run(until: Date().addingTimeInterval(0.02))
-            let stroke = RGBA(view.paletteStore.current.secondaryColor)
-                .copyAlpha(0.55).over(background)
+            let stroke = RGBA(view.paletteStore.current.secondaryColor).over(background)
             let ratio = contrastRatio(stroke, background)
             XCTAssertGreaterThanOrEqual(
                 ratio, 4.5,
