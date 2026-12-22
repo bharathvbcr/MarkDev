@@ -251,6 +251,16 @@ public struct EditorTheme {
         (lineSpacing * 0.4).rounded()
     }
 
+    /// Fill behind a run of inline code.
+    ///
+    /// Not ``codeBackground``: a fenced panel only ever lies on the page, while
+    /// this pill also lies on table headers and callout tints. In dark mode the
+    /// panel's white wash lifts those far enough to take the code ink under
+    /// 4.5:1, so the pill is a grey that settles near one level instead.
+    public var inlineCodeBackground: NSColor {
+        SemanticPalette.inlineCodeBackground
+    }
+
     /// Hairline around a code panel, so it reads as a card rather than a
     /// stretch of tinted paragraph.
     public var codeBorder: NSColor {

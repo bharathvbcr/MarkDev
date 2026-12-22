@@ -14,6 +14,7 @@ import os
 /// may be nonisolated, so the renderer must not retain NSColor or NSFont.
 struct BlockDecorationPalette: Sendable {
     let codeBackground: CGColor
+    let inlineCodeFill: CGColor
     /// Hairline around a code panel, so it reads as a card.
     let codeBorder: CGColor
     let tableHeader: CGColor
@@ -49,6 +50,7 @@ struct BlockDecorationPalette: Sendable {
         let zoom = BlockControlLayout.clampedScale(theme.scaleFactor)
         scale = zoom
         codeBackground = theme.codeBackground.cgColor
+        inlineCodeFill = theme.inlineCodeBackground.cgColor
         codeBorder = theme.codeBorder.cgColor
         tableHeader = theme.tableHeaderBackground.cgColor
         tableBorder = theme.tableBorder.cgColor
@@ -1160,7 +1162,7 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
     /// occupies rather than one box spanning the gap between them.
     private func drawInlinePills(in context: CGContext, at point: CGPoint) {
         guard let palette else { return }
-        drawPills(inlineCodeRects, fill: palette.codeBackground, in: context, at: point)
+        drawPills(inlineCodeRects, fill: palette.inlineCodeFill, in: context, at: point)
         drawPills(highlightRects, fill: palette.highlightFill, in: context, at: point)
         drawPills(tagRects, fill: palette.tagFill, in: context, at: point)
     }
@@ -1808,7 +1810,7 @@ extension MarkdownLayoutFragment {
                 for pill in cell.pills {
                     let fill: CGColor
                     switch pill.kind {
-                    case .code: fill = palette.codeBackground
+                    case .code: fill = palette.inlineCodeFill
                     case .highlight: fill = palette.highlightFill
                     case .tag: fill = palette.tagFill
                     }

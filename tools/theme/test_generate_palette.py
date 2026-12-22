@@ -52,7 +52,10 @@ class SemanticPaletteGeneratorTests(unittest.TestCase):
         broken = copy.deepcopy(self.manifest)
         broken["appearances"]["dark"]["highlightBackground"] = "#FACC1542"
         broken["appearances"]["highContrastDark"]["highlightBackground"] = "#FACC154D"
-        failed = {err.split(" (")[0] for err in gp.validate_manifest(broken)}
+        # Every highlighted `inline-code-on-*` pair fails too; those have their own test.
+        failed = {
+            err.split(" (")[0] for err in gp.validate_manifest(broken) if "] prose-" in err
+        }
         self.assertEqual(
             failed,
             {
@@ -65,6 +68,24 @@ class SemanticPaletteGeneratorTests(unittest.TestCase):
                 "[highContrastDark] prose-code-on-highlighted-code-surface",
             },
         )
+
+    def test_inline_code_pill_that_washes_out_its_surface_is_rejected(self) -> None:
+        # The fenced panel's fill, which the pill used to share.
+        broken = copy.deepcopy(self.manifest)
+        dark = broken["appearances"]["dark"]
+        dark["inlineCodeBackground"] = dark["codeBackground"]
+        failed = {err.split(" (")[0] for err in gp.validate_manifest(broken)}
+        for surface in ("table-header", "table-header-highlighted", "callout-blue", "callout-yellow"):
+            self.assertIn(f"[dark] inline-code-on-{surface}", failed)
+        self.assertNotIn("[dark] inline-code-on-page", failed)
+
+    def test_inline_code_reads_on_appkits_dark_page_with_increase_contrast(self) -> None:
+        # The contract's highContrastDark page is black, but AppKit's text
+        # background stays #1E1E1E, where every translucent fill is lighter.
+        system = copy.deepcopy(self.manifest)
+        system["appearances"]["highContrastDark"]["page"] = "#1E1E1E"
+        errors = [err for err in gp.validate_manifest(system) if "inline-code-on-" in err]
+        self.assertEqual(errors, [])
 
     def test_high_contrast_dark_mermaid_failure_is_rejected(self) -> None:
         broken = copy.deepcopy(self.manifest)

@@ -175,35 +175,50 @@ final class AccessibleInkContrastTests: XCTestCase {
                         }
                     }
 
-                    // Everything an inline `==mark==` can hold, on the page and
-                    // in a table. The highlight is painted over an inline-code
-                    // pill and under a tag pill, so those two are measured on
-                    // the pair. Code stays off the table surfaces, as above.
-                    let codePill = surface(.codePanel, theme: theme, appearance: appearance, page: page)
-                    var marked: [(String, NSColor, String, RGB)] = [(
-                        "inline code", theme.codeColor, "highlight on codePanel",
-                        fill(theme.highlightBackground, appearance, over: codePill)
-                    )]
+                    // Inline code on its pill, everywhere a pill is drawn, bare
+                    // and under a highlight, which is painted over the pill. A
+                    // table row inside a callout draws no tint, so the two
+                    // never stack.
+                    var codeSurfaces = [Surface.page, .tableHeader, .tableStripe].map {
+                        ($0.rawValue, surface($0, theme: theme, appearance: appearance, page: page))
+                    }
+                    for kind in CalloutKind.allCases {
+                        codeSurfaces.append((
+                            "callout .\(kind)",
+                            fill(theme.calloutBackground(kind), appearance, over: page)))
+                    }
+                    var painted: [(String, NSColor, String, RGB)] = []
+                    for (name, under) in codeSurfaces {
+                        let pill = fill(theme.inlineCodeBackground, appearance, over: under)
+                        painted.append(("inline code", theme.codeColor, "codePill on \(name)", pill))
+                        painted.append((
+                            "inline code in ==mark==", theme.codeColor,
+                            "highlight, codePill on \(name)",
+                            fill(theme.highlightBackground, appearance, over: pill)))
+                    }
+
+                    // Everything else an inline `==mark==` can hold, on the page
+                    // and in a table. A tag's pill is painted over the highlight.
                     for s in [Surface.page, .tableHeader, .tableStripe] {
                         let under = surface(s, theme: theme, appearance: appearance, page: page)
                         let mark = fill(theme.highlightBackground, appearance, over: under)
                         let name = "highlight on \(s.rawValue)"
-                        marked += [
-                            ("text", theme.textColor, name, mark),
-                            ("secondary text", theme.secondaryColor, name, mark),
-                            ("blockquote text", theme.quoteColor, name, mark),
-                            ("revealed syntax marker", theme.markerColor, name, mark),
-                            ("link", theme.linkColor, name, mark),
-                            ("wikilink", theme.accentTextColor, name, mark),
-                            ("#tag", theme.tagColor, "tagPill, \(name)",
+                        painted += [
+                            ("text in ==mark==", theme.textColor, name, mark),
+                            ("secondary text in ==mark==", theme.secondaryColor, name, mark),
+                            ("blockquote text in ==mark==", theme.quoteColor, name, mark),
+                            ("revealed syntax marker in ==mark==", theme.markerColor, name, mark),
+                            ("link in ==mark==", theme.linkColor, name, mark),
+                            ("wikilink in ==mark==", theme.accentTextColor, name, mark),
+                            ("#tag in ==mark==", theme.tagColor, "tagPill, \(name)",
                              fill(theme.tagBackground, appearance, over: mark)),
                         ]
                     }
-                    for (element, ink, surfaceName, back) in marked {
+                    for (element, ink, surfaceName, back) in painted {
                         let (rgb, alpha) = resolve(ink, appearance)
                         all.append(Measurement(
                             theme: themeName, appearance: appearanceLabel,
-                            element: "\(element) in ==mark==", surface: surfaceName,
+                            element: element, surface: surfaceName,
                             ratio: ratio(rgb.over(back, alpha: alpha), back), floor: 4.5))
                     }
 
@@ -253,7 +268,7 @@ final class AccessibleInkContrastTests: XCTestCase {
     /// Every theme × appearance × element × surface reaches its WCAG floor.
     func testEveryElementMeetsWCAGAAInEveryThemeAndAppearance() throws {
         let measurements = try measureEverything()
-        XCTAssertGreaterThan(measurements.count, 2500, "the matrix shrank — a row was dropped")
+        XCTAssertGreaterThan(measurements.count, 3400, "the matrix shrank — a row was dropped")
 
         if let path = ProcessInfo.processInfo.environment["MARKDEV_CONTRAST_REPORT"] {
             let lines = measurements.map {
@@ -500,6 +515,79 @@ final class AccessibleInkContrastTests: XCTestCase {
                     peak, 3.0,
                     "\(label): label \"\(fragment.blockLabel ?? "")\" peaks at "
                         + "\(String(format: "%.2f", peak)):1")
+            }
+        }
+    }
+
+    /// The pill behind inline code is the inline-code fill, not the fenced
+    /// panel's, both where the fragment paints it and where a table cell does.
+    ///
+    /// Compared with the same stack painted into a blank part of the same
+    /// bitmap, so the bitmap's own colour space cannot come into it.
+    func testInlineCodeIsPaintedOnItsOwnPillInCalloutsAndTableHeaders() throws {
+        let theme = EditorTheme.standard
+        let code = "`iiiiiiiiiiiiiiii`"
+        // The view is only as tall as its text; these leave blank page beside
+        // them for the swatches.
+        let below = "\nx\n\nx\n\nx\n\nx\n"
+        let cases: [(String, String, NSColor)] = [
+            ("callout", "> [!NOTE]\n> \(code)\n", theme.calloutBackground(.note)),
+            ("table header", "| \(code) |\n| --- |\n| x |\n", theme.tableHeaderBackground),
+        ]
+        try SemanticPalette.Appearance.forEach { mode in
+            guard mode.isDark else { return }
+            let appearance = try XCTUnwrap(NSAppearance(named: mode.baseName))
+            for (name, markdown, under) in cases {
+                let view = try makeView(markdown + below, appearance: mode.baseName)
+                let rep = try capture(view, page: resolve(.textBackgroundColor, appearance).0)
+
+                var pills: [CGRect] = []
+                for fragment in fragments(view) {
+                    let frame = fragment.layoutFragmentFrame
+                    let shift = CGPoint(
+                        x: view.textContainerOrigin.x + frame.minX,
+                        y: view.textContainerOrigin.y + frame.minY)
+                    pills += fragment.inlineCodeRects.map { $0.offsetBy(dx: shift.x, dy: shift.y) }
+                    guard let row = fragment.tableRow, let cell = row.cells.first else { continue }
+                    let column = row.grid.rect(forColumn: 0, height: cell.height)
+                    let panel = fragment.decorationRect
+                    let x = shift.x + panel.minX + MarkdownLayoutFragment.Metrics.panelInset + column.minX
+                    let y = shift.y + panel.minY + TableRowLayout.Metrics.verticalPadding
+                    pills += cell.pills.map { $0.rect.offsetBy(dx: x, dy: y) }
+                }
+                let pill = try XCTUnwrap(
+                    pills.first { $0.width > 40 }, "\(mode), \(name): harness — a pill is drawn")
+                let painted = dominantColour(in: rep, rect: pill, bounds: view.bounds)
+
+                // The new fill, then the fenced panel's, on blank page.
+                let swatches = [theme.inlineCodeBackground, theme.codeBackground].enumerated().map {
+                    ($0.element, NSRect(x: 300 + $0.offset * 60, y: 20, width: 40, height: 40))
+                }
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = try XCTUnwrap(NSGraphicsContext(bitmapImageRep: rep))
+                appearance.performAsCurrentDrawingAppearance {
+                    for (colour, rect) in swatches {
+                        for layer in [under, colour] {
+                            layer.setFill()
+                            NSBezierPath(rect: rect).fill()
+                        }
+                    }
+                }
+                NSGraphicsContext.restoreGraphicsState()
+                let expected = swatches.map { _, rect in
+                    dominantColour(
+                        in: rep,
+                        rect: CGRect(
+                            x: rect.minX + 5, y: view.bounds.height - rect.maxY + 5,
+                            width: 30, height: 30),
+                        bounds: view.bounds)
+                }
+                XCTAssertEqual(painted.r, expected[0].r, accuracy: 0.012, "\(mode), \(name)")
+                XCTAssertEqual(painted.g, expected[0].g, accuracy: 0.012, "\(mode), \(name)")
+                XCTAssertEqual(painted.b, expected[0].b, accuracy: 0.012, "\(mode), \(name)")
+                XCTAssertGreaterThan(
+                    abs(expected[0].g - expected[1].g), 0.02,
+                    "\(mode), \(name): the pill is the fenced panel's fill again")
             }
         }
     }
