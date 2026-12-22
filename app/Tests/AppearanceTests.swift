@@ -1242,6 +1242,7 @@ final class AppearanceTests: XCTestCase {
         try SemanticPalette.Appearance.forEach { mode in
             let page = page(for: mode)
             let codePanel = try resolveColor(theme.codeBackground, in: mode).over(page)
+            let codePill = try resolveColor(theme.inlineCodeBackground, in: mode).over(page)
             let tagPanel = try resolveColor(theme.tagBackground, in: mode).over(page)
             let highlightPanel = try resolveColor(theme.highlightBackground, in: mode)
                 .over(page)
@@ -1256,6 +1257,7 @@ final class AppearanceTests: XCTestCase {
                 ("markerColor", theme.markerColor, page),
                 ("linkColor", theme.linkColor, page),
                 ("codeColor", theme.codeColor, codePanel),
+                ("codeOnPill", theme.codeColor, codePill),
                 ("tagColor", theme.tagColor, tagPanel),
                 ("textOnHighlight", theme.textColor, highlightPanel),
             ]

@@ -172,6 +172,13 @@ public enum SemanticPalette {
             highContrastLight: RGBA(r: 0.000000, g: 0.000000, b: 0.000000, a: 0.078431),
             highContrastDark: RGBA(r: 1.000000, g: 1.000000, b: 1.000000, a: 0.121569)
         )
+        public static let inlineCodeBackground = Token(
+            name: "inlineCodeBackground",
+            light: RGBA(r: 0.000000, g: 0.000000, b: 0.000000, a: 0.047059),
+            dark: RGBA(r: 0.254902, g: 0.254902, b: 0.254902, a: 0.501961),
+            highContrastLight: RGBA(r: 0.000000, g: 0.000000, b: 0.000000, a: 0.078431),
+            highContrastDark: RGBA(r: 0.321569, g: 0.321569, b: 0.321569, a: 0.419608)
+        )
         public static let codeBorder = Token(
             name: "codeBorder",
             light: RGBA(r: 0.000000, g: 0.000000, b: 0.000000, a: 0.431373),
@@ -489,6 +496,7 @@ public enum SemanticPalette {
     public static let marker: NSColor = Tokens.marker.dynamicColor
     public static let code: NSColor = Tokens.code.dynamicColor
     public static let codeBackground: NSColor = Tokens.codeBackground.dynamicColor
+    public static let inlineCodeBackground: NSColor = Tokens.inlineCodeBackground.dynamicColor
     public static let codeBorder: NSColor = Tokens.codeBorder.dynamicColor
     public static let link: NSColor = Tokens.link.dynamicColor
     public static let tag: NSColor = Tokens.tag.dynamicColor
