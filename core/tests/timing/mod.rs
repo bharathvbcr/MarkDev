@@ -340,21 +340,27 @@ fn timing_reads_the_real_clock_in_milliseconds() {
     assert!(timing.wall.fastest > 1.0, "a 5ms sleep measured {timing}");
 }
 
-/// Work that lasts until 5ms of CPU time have passed has to measure as at least
-/// that, and a thread cannot use more CPU time than has passed on the wall.
+/// A CPU clock that runs slow would pass every gate without a word, so check it
+/// against the wall: working until 1ms has passed there takes 1ms of CPU time,
+/// except in a run that is suspended, which takes less. The most any run took is
+/// therefore the clock's rate, unless every one of 200 is suspended. Under
+/// Rosetta the clock counts about a fortieth, and this fails.
 #[cfg(target_os = "macos")]
 #[test]
-fn cpu_time_is_the_work_done_and_not_the_wait() {
+fn cpu_time_keeps_pace_with_the_wall_while_working_and_stops_while_waiting() {
+    let turn = Turn::take();
     let work = Box::new(|| {
-        let start = thread_cpu_time().expect("macOS has a thread CPU clock");
-        while thread_cpu_time().expect("as above") - start < Duration::from_millis(5) {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(1) {
             std::hint::spin_loop();
         }
     });
+    let [work] = turn.time_millis(200, [work]);
+    assert!(work.cpu.worst > 0.5, "1ms of work measured {work}");
+    assert!(work.cpu.worst <= work.wall.worst * 1.01, "{work}");
+
     let sleep = Box::new(|| std::thread::sleep(Duration::from_millis(50)));
-    let [work, sleep] = Turn::take().time_millis(1, [work, sleep]);
-    assert!(work.cpu.fastest >= 5.0, "5ms of work measured {work}");
-    assert!(work.wall.fastest >= work.cpu.fastest * 0.99, "{work}");
+    let [sleep] = turn.time_millis(1, [sleep]);
     assert!(sleep.cpu.fastest < 5.0, "a 50ms sleep measured {sleep}");
 }
 
