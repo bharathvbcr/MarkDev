@@ -231,7 +231,7 @@ struct WorkspaceCommands: Commands {
                 "Run Block Action", action: .runBlockAction,
                 key: .return, modifiers: [.control, .command])
             actionButton(
-                "Toggle Callout Fold", action: .toggleCalloutFold, key: "f",
+                "Toggle Callout Fold", action: .toggleCalloutFold, key: "l",
                 modifiers: [.control, .command])
             actionButton(
                 "Copy Code Block", action: .copyCodeBlock, key: "c",

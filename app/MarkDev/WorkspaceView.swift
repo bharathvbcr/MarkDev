@@ -3643,7 +3643,7 @@ struct WorkspaceView: View {
                 title: "Toggle Callout Fold",
                 subtitle: "Collapse or expand the foldable callout at the caret",
                 symbol: "chevron.down.square",
-                kind: .action(.toggleCalloutFold), shortcut: "⌃⌘F"),
+                kind: .action(.toggleCalloutFold), shortcut: "⌃⌘L"),
             Command(
                 title: "Copy Code Block",
                 subtitle: "Copy the active code block to the clipboard",

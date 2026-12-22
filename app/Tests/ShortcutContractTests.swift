@@ -295,6 +295,10 @@ final class ShortcutContractTests: XCTestCase {
             workspace.contains("isEditorEditable: focusedMode != .reading"),
             "CommandAvailability must disable formatting in Reading mode"
         )
+        XCTAssertTrue(
+            workspace.contains("kind: .action(.toggleCalloutFold), shortcut: \"⌃⌘L\""),
+            "the command palette must advertise the menu's chord for Toggle Callout Fold"
+        )
 
         // Collect all catalog shortcuts, static literal shortcuts in
         // WorkspaceCommands.swift, and dynamic tab (⌘1..⌘9) / mode (⌃1..⌃3) chords.
@@ -305,6 +309,8 @@ final class ShortcutContractTests: XCTestCase {
         for digit in 1...3 {
             seen["control+\(digit)"] = "EditorMode \(digit)"
         }
+        // Not MarkDev's to give out: Apple lists it as full screen.
+        seen["command+control+f"] = "Enter Full Screen (macOS)"
         for descriptor in WorkspaceCommandCatalog.all {
             guard let shortcut = descriptor.shortcut else { continue }
             let chord =
