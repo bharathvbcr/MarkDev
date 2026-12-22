@@ -1,8 +1,9 @@
 name: CI
 
+# Pushes to main run these jobs through main.yml, and releases through release.yml.
+# Every job here gets the caller's read-only token: a job that asks for more than
+# release.yml grants stops the release from starting, even if its `if:` skips it.
 on:
-  push:
-    branches: [ "main" ]
   pull_request:
     branches: [ "main" ]
   workflow_call:
@@ -200,38 +201,6 @@ jobs:
           name: macos15-release-app
           path: build/DerivedData/Release/Build/Products/Release/MarkDev.app
           retention-days: 1
-
-  publish-perf-data:
-    name: Append Main Performance & Conformance Snapshots
-    # Runs even when a benchmark job failed: comparisons need this history, so
-    # requiring them to pass first would keep the branch from ever starting.
-    # `append` records each run's verdict and a regressed run is never used as a
-    # baseline. A job that failed before benchmarking uploads no snapshot.
-    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-    needs: [rust-checks, macos-app]
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          persist-credentials: false
-      - name: Download benchmark snapshots
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          pattern: perf-*
-          path: build/downloaded-perf
-      - name: Append snapshots to perf-data branch
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          bash tools/perf/perf_data_branch.sh publish "perf: append snapshots for ${{ github.sha }}" \
-            build/downloaded-perf/perf-rust-macos-26/rust-macos-26.json \
-            build/downloaded-perf/perf-rust-macos-26-intel/rust-macos-26-intel.json \
-            build/downloaded-perf/perf-rust-macos-26/corpus-macos-26.json \
-            build/downloaded-perf/perf-rust-macos-26-intel/corpus-macos-26-intel.json \
-            build/downloaded-perf/perf-swift-xcode-27/swift-xcode-27.json
 
   # Verify runtime compatibility on macOS 15 (Sequoia). Hosted macos-15 runners
   # do not carry Xcode 27, so this job consumes the test products built by
