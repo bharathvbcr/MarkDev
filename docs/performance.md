@@ -94,11 +94,37 @@ just test-app MarkDevKitTests/EditorPerformanceTests
 The Rust and Swift gates deliberately use different sampling rules, and neither
 rule should be generalized to the whole suite:
 
-- `core/tests/performance.rs` asserts the **median** of seven full-parse samples (and five samples for the scaling ratio).
+- `core/tests/performance.rs` asserts the **median** wall-clock time of seven full-parse samples. Its two scaling gates time 4x the input against the original size, in alternation, and compare the **fastest CPU time** of each.
+- `core/tests/export_performance.rs` times each Release stage 20 times, or 40 for the quicker ones, and holds the **median** and the **95th percentile** of CPU time to the budgets in `core/tests/perf_baselines.json`. The **fastest wall-clock** run must meet the median budget too. Its highlighting scaling gate uses the same rule as the two above.
 - `EditorPerformanceTests` asserts the **fastest** of several deterministic Swift samples and prints the worst sample. Background contention can add latency, so the fastest sample is used as the closest estimate of code cost for those debug-only gates.
 
+The Rust gates share one sampler, `core/tests/timing/mod.rs`, which times one
+test at a time and reads two clocks around every sample. A busy machine suspends
+a thread for 10 to 20ms, several times what most stages take, and CPU time does
+not advance while it does. On a Mac with four times more work than cores, both the
+wall-clock median and the wall-clock 95th percentile went over budget on unchanged
+code.
+
+| Slowdown | Caught by |
+|---|---|
+| Every call works longer | CPU median |
+| One call in ten works longer | CPU 95th percentile |
+| Every call waits longer, on a lock or a disk | Fastest wall-clock run |
+| Only some calls wait longer | Nothing. The gated stages use no locks, files or threads |
+
+Twenty is the fewest samples whose 95th percentile is not simply the worst one.
+At 20, one outlier is tolerated and the second fails; at 40, two are tolerated.
+A stage that is slow on every tenth call therefore always fails. If each call has
+a 10% chance of being slow, one run of the suite catches it with a probability of
+61% at 20 samples and 78% at 40.
+
+The gates still fail when a runner stays slow for as long as a stage is being
+sampled, because that looks the same as slow code. It happened in two logged
+Intel CI jobs, where even the fastest of seven samples was over the median budget
+for some stages.
+
 > [!TIP]
-> For Swift tests, inspect the printed `worst` latency alongside the asserted fastest latency. A large divergence on an otherwise idle machine can indicate first-keystroke cache misses or allocation spikes. For Rust, inspect the printed median and scaling ratio.
+> For Swift tests, inspect the printed `worst` latency alongside the asserted fastest latency. A large divergence on an otherwise idle machine can indicate first-keystroke cache misses or allocation spikes. For Rust, compare the wall-clock and CPU figures: a wide gap between them means the machine was busy.
 
 ---
 
