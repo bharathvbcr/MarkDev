@@ -6,7 +6,7 @@
 //! 5. `stage5_mermaid`: pure-Rust Mermaid SVG layout and sanitization across all 6 HTML types
 //!
 //! Warm-up and measurement durations are bounded so CI `rust-checks` stays well
-//! under its 30-minute timeout while still capturing stable distributions.
+//! under its time limit while still capturing stable distributions.
 
 use std::time::Duration;
 
