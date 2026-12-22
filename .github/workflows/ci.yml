@@ -23,7 +23,8 @@ jobs:
       matrix:
         runner: [macos-26, macos-26-intel]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    # Slow Intel runners need an estimated 36 to 38 minutes; most jobs take 18 to 30.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -46,16 +47,20 @@ jobs:
         env:
           MARKDEV_SPEC_RESULTS_DIR: ${{ github.workspace }}/build/perf/spec-results
           MARKDEV_CI_RUNNER: ${{ matrix.runner }}
-        # The Python release tests run on Apple silicon only, to keep the Intel
-        # job inside its time limit. Any other runner label gets the full set.
+        # Intel runs only the release tests that depend on the CPU, to keep the job
+        # inside its time limit. Any other runner label gets the full set.
         run: |
           if [ "$MARKDEV_CI_RUNNER" = "macos-26-intel" ]; then
-            echo "::notice::Release tests (just test-release) are left out on macos-26-intel; they run on macos-26."
-            just ci-core-without-release-tests
+            echo "::notice::Only the native release tests (just test-release-native) run on macos-26-intel; the rest of just test-release is left out here and runs on macos-26."
+            just ci-core-intel
           else
             just ci-core
           fi
       - name: Run Mermaid & Markdown corpus check (MarkDev + vendored fixtures)
+        env:
+          # As in the justfile. With another value cargo rebuilds what the
+          # benchmark is made of, and a repeat would have to build it once more.
+          MACOSX_DEPLOYMENT_TARGET: "15.0"
         run: |
           mkdir -p build/perf
           cd core && cargo run --locked --release -p markdev-corpus -- \
@@ -93,6 +98,8 @@ jobs:
             --window 10 \
             --markdown-out "build/perf/rust-${{ matrix.runner }}-summary.md" \
             --json-out "build/perf/rust-${{ matrix.runner }}-compare.json" \
+            --repeat-candidate "build/perf/rust-${{ matrix.runner }}-repeat.json" \
+            --repeat-command "just bench-core-repeat ${{ matrix.runner }} ${{ github.sha }} build/perf/rust-${{ matrix.runner }}-repeat.json" \
             --fail-on-regression || status=$?
           if [ -f "build/perf/rust-${{ matrix.runner }}-summary.md" ]; then
             cat "build/perf/rust-${{ matrix.runner }}-summary.md" >> "$GITHUB_STEP_SUMMARY"
@@ -114,6 +121,8 @@ jobs:
             build/perf/rust-${{ matrix.runner }}-summary.md
             build/perf/corpus-report-${{ matrix.runner }}.json
             build/perf/corpus-${{ matrix.runner }}.json
+            build/perf/rust-${{ matrix.runner }}-repeat.json
+            build/perf/criterion-repeat
             core/target/criterion
 
   # The app needs Xcode 27.0 (27A266a), which `just verify-toolchain` pins and
@@ -169,6 +178,8 @@ jobs:
             --window 10 \
             --markdown-out build/perf/swift-xcode-27-summary.md \
             --json-out build/perf/swift-xcode-27-compare.json \
+            --repeat-candidate build/perf/swift-xcode-27-repeat.json \
+            --repeat-command "just bench-app-repeat xcode-27 ${{ github.sha }} build/perf/swift-xcode-27-repeat.json" \
             --fail-on-regression || status=$?
           if [ -f build/perf/swift-xcode-27-summary.md ]; then
             cat build/perf/swift-xcode-27-summary.md >> "$GITHUB_STEP_SUMMARY"
@@ -189,6 +200,8 @@ jobs:
             build/perf/swift-xcode-27.json
             build/perf/swift-xcode-27-compare.json
             build/perf/swift-xcode-27-summary.md
+            build/perf/swift-xcode-27-repeat.json
+            build/perf/swift-bench-repeat.json
       - name: Upload Test Products for macOS 15
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

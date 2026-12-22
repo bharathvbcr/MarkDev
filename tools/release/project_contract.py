@@ -479,9 +479,10 @@ class ProjectVersionTests(unittest.TestCase):
         )
         self.assertIn("runs-on: ${{ matrix.runner }}", body)
 
-    def test_release_tests_are_left_out_of_ci_on_intel_only(self):
-        # `test-release` is over a third of the Intel job's time limit, so that
-        # leg alone skips it. An unknown runner label must get the full set.
+    def test_ci_on_intel_runs_only_the_native_release_tests(self):
+        # `test-release` takes at least ten minutes on Intel, so that leg runs only
+        # the tests whose result can depend on the CPU. An unknown runner label
+        # must get the full set.
         body = self._workflow_job(Path(".github/workflows/ci.yml").read_text(), "rust-checks")
         self.assertIsNotNone(body, "missing CI job: rust-checks")
         step = re.search(
@@ -503,12 +504,22 @@ class ProjectVersionTests(unittest.TestCase):
             return result.stderr.splitlines()
 
         release_tests = "python3 -m unittest discover -s tools/release -p 'test_*.py' -v"
-        full = commands("ci-core")
-        reduced = commands("ci-core-without-release-tests")
-        self.assertEqual(
-            sorted(full), sorted([*reduced, release_tests]),
-            "ci-core must be the reduced recipe plus the release tests",
+        # Named, not matched by pattern: unittest fails on a name it cannot find,
+        # while a pattern that matches nothing runs zero tests.
+        native_tests = [
+            "python3 tools/release/project_contract.py -v "
+            "ProjectVersionTests.test_native_release_tests_all_exist_and_run",
+            "PYTHONPATH=tools/release python3 -m unittest -v test_atomic_install "
+            "test_signing_identity.EmbeddedCertificateTests"
+            ".test_leaf_fingerprint_is_read_from_a_real_signature",
+        ]
+        shared = commands("ci-core-shared")
+        self.assertFalse(
+            [line for line in shared if "tools/release" in line],
+            "release tests in the shared recipe would run twice on Apple silicon",
         )
+        self.assertEqual(sorted(commands("ci-core")), sorted([*shared, release_tests]))
+        self.assertEqual(sorted(commands("ci-core-intel")), sorted([*shared, *native_tests]))
 
         with tempfile.TemporaryDirectory() as directory:
             stub = Path(directory) / "just"
@@ -516,7 +527,7 @@ class ProjectVersionTests(unittest.TestCase):
             stub.chmod(0o755)
             for runner, recipe in (
                 ("macos-26", "ci-core"),
-                ("macos-26-intel", "ci-core-without-release-tests"),
+                ("macos-26-intel", "ci-core-intel"),
                 ("a-runner-added-later", "ci-core"),
             ):
                 with self.subTest(runner=runner):
@@ -533,8 +544,34 @@ class ProjectVersionTests(unittest.TestCase):
                     self.assertEqual(calls.read_text().splitlines(), [recipe])
                     self.assertEqual(
                         "left out" in result.stdout, runner == "macos-26-intel",
-                        "the job log must say when the release tests were left out",
+                        "the job log must say when release tests were left out",
                     )
+
+    def test_native_release_tests_all_exist_and_run(self):
+        # The recipe fails when a name it lists is gone, but unittest would accept
+        # a module that had lost most of its tests. Lower this only on purpose.
+        loader = unittest.TestLoader()
+        installer = loader.loadTestsFromName("test_atomic_install")
+        self.assertGreaterEqual(installer.countTestCases(), 37)
+        certificate = loader.loadTestsFromName(
+            "test_signing_identity.EmbeddedCertificateTests"
+            ".test_leaf_fingerprint_is_read_from_a_real_signature"
+        )
+        self.assertEqual(certificate.countTestCases(), 1)
+        self.assertEqual(loader.errors, [])
+
+        def cases(suite):
+            for item in suite:
+                yield from cases(item) if isinstance(item, unittest.TestSuite) else [item]
+
+        for case in [*cases(installer), *cases(certificate)]:
+            method = getattr(case, case._testMethodName)
+            with self.subTest(case.id()):
+                self.assertFalse(
+                    getattr(case, "__unittest_skip__", False)
+                    or getattr(method, "__unittest_skip__", False),
+                    "a skipped test counts as passed, so macOS must run it",
+                )
 
     def test_app_jobs_run_on_an_image_that_ships_the_pinned_xcode(self):
         # `just verify-toolchain` pins Xcode 27.x. The `macos-26`

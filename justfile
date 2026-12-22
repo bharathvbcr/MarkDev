@@ -68,6 +68,23 @@ test-core:
 bench-core:
     cd core && cargo bench --locked --bench pipeline_stages
 
+# CI repeats a regressed benchmark once (docs/performance.md, section 5). Criterion
+# gets an empty directory, so a repeat that stops early cannot pass off the first
+# run's leftover results as its own.
+#
+# Measure the Rust stages again and collect them into OUTPUT
+bench-core-repeat $RUNNER $COMMIT $OUTPUT:
+    #!/usr/bin/env zsh
+    set -euo pipefail
+    export CRITERION_HOME="$PWD/build/perf/criterion-repeat"
+    rm -rf "$CRITERION_HOME"
+    (cd core && cargo bench --locked --bench pipeline_stages)
+    python3 tools/perf/trend_store.py collect-rust \
+        --criterion-dir "$CRITERION_HOME" \
+        --conformance-dir contracts/conformance \
+        --spec-results-dir build/perf/spec-results \
+        --runner "$RUNNER" --commit "$COMMIT" --output "$OUTPUT"
+
 # Exercise every optional-library configuration used by embedding hosts.
 # Default ffi+highlight is covered by test-core; these cover the other three.
 # markdev-corpus is a scanning tool, not an embedder-facing crate, and it depends
@@ -236,6 +253,19 @@ bench-app-release OUTPUT="build/perf/swift-bench.json": verify-toolchain build-c
     mkdir -p "$(dirname "{{ OUTPUT }}")"
     build/DerivedData/Release/Build/Products/Release/MarkDevBench --output "{{ OUTPUT }}"
 
+# The Swift counterpart of `bench-core-repeat`. Builds nothing: it runs the
+# MarkDevBench that `bench-app-release` built.
+#
+# Measure the Release Swift editor again and collect it into OUTPUT
+bench-app-repeat $RUNNER $COMMIT $OUTPUT:
+    #!/usr/bin/env zsh
+    set -euo pipefail
+    raw=build/perf/swift-bench-repeat.json
+    rm -f "$raw"
+    build/DerivedData/Release/Build/Products/Release/MarkDevBench --output "$raw"
+    python3 tools/perf/trend_store.py collect-swift --input "$raw" \
+        --runner "$RUNNER" --commit "$COMMIT" --output "$OUTPUT"
+
 # Build the test bundle with Xcode 27 so a macOS 15 runner can execute
 # `xcodebuild test-without-building` and verify runtime compatibility on Sequoia.
 build-tests-for-macos15: build-core-debug generate
@@ -336,6 +366,15 @@ release-cask $TAG:
 test-release:
     python3 -m unittest discover -s tools/release -p 'test_*.py' -v
 
+# The release tests that exercise the system itself: atomic renames, file locks
+# and codesign. Naming them makes a renamed test an error instead of zero tests,
+# and the first command fails when tests have gone missing from the module.
+#
+# The part of `test-release` whose result can depend on the CPU
+test-release-native:
+    python3 tools/release/project_contract.py -v ProjectVersionTests.test_native_release_tests_all_exist_and_run
+    PYTHONPATH=tools/release python3 -m unittest -v test_atomic_install test_signing_identity.EmbeddedCertificateTests.test_leaf_fingerprint_is_read_from_a_real_signature
+
 # --- Housekeeping ----------------------------------------------------------
 
 clean:
@@ -352,12 +391,16 @@ generate-palette:
 check: check-palette check-site check-specs test-release fmt-check lint-core test
 
 # The full hosted core job (local runs include the release tests everywhere)
-ci-core: verify-core-toolchain test-release ci-core-without-release-tests
+ci-core: verify-core-toolchain test-release ci-core-shared
 
-# `test-release` takes over a third of the Intel job's time limit, so the
-# `macos-26-intel` CI leg runs this recipe instead of `ci-core`.
-# `ci-core` without the Python release tests
-ci-core-without-release-tests: verify-core-toolchain check-palette check-site fmt-check lint-core test-core test-core-features build-core
+# All of `test-release` takes 10 to 17 minutes on a hosted Intel runner; the native
+# part takes seconds.
+#
+# `ci-core` for the macos-26-intel CI leg, with only the native release tests
+ci-core-intel: verify-core-toolchain test-release-native ci-core-shared
+
+# What `ci-core` and `ci-core-intel` have in common
+ci-core-shared: verify-core-toolchain check-palette check-site fmt-check lint-core test-core test-core-features build-core
     python3 tools/docs/sync_contracts.py --check
     python3 -m unittest discover -s tools/perf -p 'test_*.py' -v
     host_target=$(rustc -vV | awk -F': ' '/^host:/ {print $2}') && cd core && cargo test --locked --release --target "$host_target" --test performance --test export_performance -- --nocapture

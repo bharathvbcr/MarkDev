@@ -13,6 +13,10 @@ history (the last 10 of them), and generates a static HTML trend dashboard.
     2  the comparison could not run (bad arguments, unreadable input or history)
     3  a metric was not measured, or disappeared from the candidate
     4  a metric has no trustworthy baseline, so nothing vouches for it
+
+With `--repeat-command`, a comparison that would exit 1 measures once more first
+and exits 1 only if the same metric regressed in both runs. The codes above then
+describe the two runs together, and 2 also covers a repeat that did not run.
 """
 
 from __future__ import annotations
@@ -23,7 +27,9 @@ import html
 import json
 import math
 from pathlib import Path
+import shlex
 import statistics
+import subprocess
 import sys
 from typing import Any
 
@@ -44,6 +50,9 @@ MIN_RUNS_FOR_SPREAD = 3
 # Corpus totals are only comparable while the corpus stays about the same size.
 CORPUS_SIZE_TOLERANCE = 0.02
 
+# A repeat takes seconds, or a few minutes if it has to be rebuilt first.
+REPEAT_TIMEOUT_SECONDS = 600.0
+
 EXIT_PASS = 0
 EXIT_REGRESSION = 1
 EXIT_COULD_NOT_RUN = 2
@@ -57,6 +66,15 @@ VERDICTS = {
     "no_baseline": (EXIT_NO_BASELINE, "NOT VERIFIED: some metrics have no trustworthy baseline"),
     "unconfirmed": (EXIT_PASS, "NO CONFIRMED REGRESSION: some metrics were slower but within noise"),
     "pass": (EXIT_PASS, "PASS"),
+    # Only a repeated benchmark can end in these two (see `settle_with_repeat`).
+    "not_repeated": (
+        EXIT_COULD_NOT_RUN,
+        "REPEAT COULD NOT RUN: the regression is neither confirmed nor cleared",
+    ),
+    "not_confirmed": (
+        EXIT_PASS,
+        "REGRESSION NOT CONFIRMED: slower in only one of two runs",
+    ),
 }
 ROW_BADGES = {
     "ok": "OK",
@@ -723,6 +741,61 @@ def compare_snapshot(
     }
 
 
+def settle_with_repeat(first: dict[str, Any], repeat: dict[str, Any]) -> dict[str, Any]:
+    """Decide a regression by a second run compared with the same baseline.
+
+    Only a metric that regressed in both runs is a regression. Which rule it
+    broke does not matter: code that is 3.1 times slower can measure 2.9 times
+    slower the second time, and that must count as the same finding. The runs
+    are never averaged, nor the faster one picked, so no threshold moves.
+
+    Everything that would fail a single run still fails from either one. That
+    includes a gap in the first run, which its "regression" verdict outranks.
+    """
+    before, after = (
+        {row["metric"]: row["status"] for row in report["comparisons"]} for report in (first, repeat)
+    )
+    names = sorted(set(before) | set(after))
+    statuses = {name: (before.get(name, "missing"), after.get(name, "missing")) for name in names}
+    flagged = [name for name in names if "regression" in statuses[name]]
+    confirmed = [name for name in flagged if statuses[name] == ("regression", "regression")]
+    unmeasured = [name for name in names if {"missing", "not_measured"} & set(statuses[name])]
+    if confirmed:
+        verdict = "regression"
+    elif unmeasured:
+        verdict = "not_measured"
+    elif any("no_baseline" in pair for pair in statuses.values()):
+        verdict = "no_baseline"
+    else:
+        verdict = "not_confirmed"
+    return {
+        "verdict": verdict,
+        "confirmed": confirmed,
+        "not_confirmed": [name for name in flagged if name not in confirmed],
+        "unmeasured": unmeasured,
+        "error": None,
+        "report": repeat,
+    }
+
+
+def measure_repeat(
+    command: list[str], output: Path, timeout: float, first: dict[str, Any]
+) -> dict[str, Any]:
+    """Run the benchmark `command` once and return the snapshot it wrote to `output`.
+
+    Raises unless the command succeeded and measured what `first` did: a repeat
+    that failed must never read as one that found nothing.
+    """
+    output.unlink(missing_ok=True)
+    subprocess.run(command, check=True, timeout=timeout)
+    repeat = read_json(output)
+    validate_snapshot(repeat)
+    for field in ("suite", "runner", "commit"):
+        if repeat[field] != first[field]:
+            raise ValueError(f"the repeat measured {field} {repeat[field]!r}, not {first[field]!r}")
+    return repeat
+
+
 def _format_ms(value: float | None) -> str:
     # Stages span 0.0003 ms to seconds, so fixed decimals would print "0.000 ms".
     return "—" if value is None else f"{value:.4g} ms" if value < 1 else f"{value:.3f} ms"
@@ -801,6 +874,58 @@ def format_comparison_markdown(report: dict[str, Any]) -> str:
         )
 
     return "\n".join(lines) + "\n"
+
+
+def _compared_runs(name: str, reports: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The row for `name` in each report, blank where the report has none."""
+    blank = {"status": "missing", "candidate_ms": None, "baseline_ms": None, "delta_window_pct": None}
+    return [
+        next((row for row in report["comparisons"] if row["metric"] == name), blank)
+        for report in reports
+    ]
+
+
+def repeat_warning(first: dict[str, Any], settled: dict[str, Any]) -> str | None:
+    """What to say about slowdowns that only one of the two runs showed."""
+    details = []
+    for name in settled["not_confirmed"]:
+        rows = _compared_runs(name, [first, settled["report"]])
+        deltas = [_format_pct(row["delta_window_pct"]) for row in rows]
+        details.append(f"`{name}` (first run {deltas[0]}, repeat {deltas[1]})")
+    if not details:
+        return None
+    return f"slower in only one of two benchmark runs, so not confirmed: {', '.join(details)}"
+
+
+def format_repeated_markdown(first: dict[str, Any], settled: dict[str, Any]) -> str:
+    """The outcome of a repeated benchmark, followed by both runs in full."""
+    lines = [
+        f"### Benchmark Repeated Once ({first['suite']} / `{first['runner']}`)",
+        "",
+        f"- Outcome: **{VERDICTS[settled['verdict']][1]}**",
+    ]
+    repeat = settled["report"]
+    if settled["error"]:
+        lines.append(f"- Why: {settled['error']}")
+    if settled["unmeasured"]:
+        lines.append(f"- Not measured in both runs: {', '.join(f'`{n}`' for n in settled['unmeasured'])}")
+    flagged = sorted(settled["confirmed"] + settled["not_confirmed"])
+    if flagged:
+        lines += [
+            "",
+            "| Metric | Baseline | First run | Repeat | Outcome |",
+            "| --- | ---: | ---: | ---: | --- |",
+        ]
+        for name in flagged:
+            rows = _compared_runs(name, [first, repeat])
+            baseline = next(row["baseline_ms"] for row in rows if row["status"] == "regression")
+            runs = [f"{_format_ms(r['candidate_ms'])} ({_format_pct(r['delta_window_pct'])})" for r in rows]
+            outcome = "REGRESSION CONFIRMED" if name in settled["confirmed"] else "NOT CONFIRMED"
+            lines.append(f"| `{name}` | {_format_ms(baseline)} | {runs[0]} | {runs[1]} | {outcome} |")
+    lines += ["", "#### First run", "", format_comparison_markdown(first)]
+    if repeat:
+        lines += ["#### Repeat", "", format_comparison_markdown(repeat)]
+    return "\n".join(lines)
 
 
 def render_dashboard_html(perf_data_dir: Path) -> str:
@@ -968,6 +1093,15 @@ def main(argv: list[str] | None = None) -> int:
         help="exit with the verdict's code (see the module docstring) instead of 0",
     )
 
+    p_cmp.add_argument(
+        "--repeat-command",
+        type=shlex.split,
+        default=None,
+        help="on a regression, run this once to measure again; it must write --repeat-candidate",
+    )
+    p_cmp.add_argument("--repeat-candidate", type=Path, default=None)
+    p_cmp.add_argument("--repeat-timeout", type=_positive_float, default=REPEAT_TIMEOUT_SECONDS)
+
     p_app = sub.add_parser("append", help="Append validated snapshot to perf-data directory")
     p_app.add_argument("--perf-data-dir", type=Path, required=True)
     p_app.add_argument("--snapshot", type=Path, required=True)
@@ -994,6 +1128,68 @@ def _positive_float(text: str) -> float:
     if not math.isfinite(value) or value <= 0:
         raise argparse.ArgumentTypeError(f"must be a positive number, got {text}")
     return value
+
+
+def _run_compare(args: argparse.Namespace) -> int:
+    if (args.repeat_command is None) != (args.repeat_candidate is None) or args.repeat_command == []:
+        raise ValueError("--repeat-command and --repeat-candidate need each other")
+    if args.repeat_candidate and args.repeat_candidate.resolve() == args.candidate.resolve():
+        raise ValueError("the repeat must not overwrite the run it is checking")
+
+    candidate = read_json(args.candidate)
+    validate_snapshot(candidate)
+    # Read once, so that a repeat is held to exactly the baseline of the first run.
+    history = load_rolling_window(
+        args.perf_data_dir, candidate["runner"], candidate["suite"], window=None
+    )
+    pinned = read_json(args.baseline) if args.baseline else None
+
+    def compare(snapshot: dict[str, Any]) -> dict[str, Any]:
+        return compare_snapshot(
+            snapshot,
+            history,
+            pinned_baseline=pinned,
+            window=args.window,
+            step_regression_pct=args.step_threshold_pct,
+            cumulative_drift_pct=args.cumulative_threshold_pct,
+        )
+
+    def write_report(report: dict[str, Any], markdown: str) -> None:
+        print(markdown, flush=True)
+        if args.markdown_out:
+            args.markdown_out.parent.mkdir(parents=True, exist_ok=True)
+            args.markdown_out.write_text(markdown, encoding="utf-8")
+        if args.json_out:
+            write_json(args.json_out, report)
+
+    report = compare(candidate)
+    verdict = report["verdict"]
+    # Written before any repeat, so a job that is killed meanwhile still shows it.
+    write_report(report, format_comparison_markdown(report))
+
+    if verdict == "regression" and args.repeat_command:
+        print("a metric regressed; measuring once more to confirm it", flush=True)
+        try:
+            repeat = measure_repeat(
+                args.repeat_command, args.repeat_candidate, args.repeat_timeout, candidate
+            )
+            settled = settle_with_repeat(report, compare(repeat))
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            settled = {
+                "verdict": "not_repeated",
+                "confirmed": [],
+                "not_confirmed": [],
+                "unmeasured": [],
+                "error": f"{type(error).__name__}: {error}",
+                "report": None,
+            }
+        verdict = settled["verdict"]
+        write_report({**report, "repeat": settled}, format_repeated_markdown(report, settled))
+        warning = repeat_warning(report, settled)
+        if warning:
+            print(f"::warning::{warning}", flush=True)
+
+    return VERDICTS[verdict][0] if args.fail_on_regression else EXIT_PASS
 
 
 def _run(args: argparse.Namespace) -> int:
@@ -1023,28 +1219,7 @@ def _run(args: argparse.Namespace) -> int:
         return 0
 
     if args.command == "compare":
-        candidate = read_json(args.candidate)
-        validate_snapshot(candidate)
-        history = load_rolling_window(
-            args.perf_data_dir, candidate["runner"], candidate["suite"], window=None
-        )
-        pinned = read_json(args.baseline) if args.baseline else None
-        report = compare_snapshot(
-            candidate,
-            history,
-            pinned_baseline=pinned,
-            window=args.window,
-            step_regression_pct=args.step_threshold_pct,
-            cumulative_drift_pct=args.cumulative_threshold_pct,
-        )
-        md = format_comparison_markdown(report)
-        print(md)
-        if args.markdown_out:
-            args.markdown_out.parent.mkdir(parents=True, exist_ok=True)
-            args.markdown_out.write_text(md, encoding="utf-8")
-        if args.json_out:
-            write_json(args.json_out, report)
-        return VERDICTS[report["verdict"]][0] if args.fail_on_regression else EXIT_PASS
+        return _run_compare(args)
 
     if args.command == "append":
         snap = read_json(args.snapshot)

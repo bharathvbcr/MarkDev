@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import math
 from pathlib import Path
+import shlex
 import statistics
 import sys
 import tempfile
@@ -395,6 +398,279 @@ class GateTests(unittest.TestCase):
         body = (self.cli.history / "dashboard" / "index.html").read_text(encoding="utf-8")
         self.assertIn("not_measured", body)
         self.assertIn("0.0003 ms", body)
+
+
+# Stands in for the benchmark: records that it ran, then does as it is told.
+FAKE_BENCHMARK = """\
+import pathlib, shutil, sys, time
+log, action, source, output = sys.argv[1:]
+with open(log, "a") as stream:
+    stream.write("ran\\n")
+if action == "hang":
+    time.sleep(60)
+if action != "nothing":
+    shutil.copy(source, output)
+sys.exit(7 if action == "crash" else 0)
+"""
+
+
+class RepeatTests(unittest.TestCase):
+    """`compare --repeat-command`: a regression fails only when it shows twice."""
+
+    USUAL = [10.0, 10.2, 10.1, 9.9, 10.0]
+    SLOWER = [11.6, 11.8, 11.7, 11.5, 11.6]
+    TRIPLED = [30.5, 30.9, 30.6, 30.4, 30.7]
+    ZEROS = [0.0, 0.0, 0.0]
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.cli = CompareCli(self.tmp)
+        self.fake = self.tmp / "fake_benchmark.py"
+        self.fake.write_text(FAKE_BENCHMARK, encoding="utf-8")
+        self.log = self.tmp / "benchmark-runs"
+        self.repeat_path = self.tmp / "repeat.json"
+
+    def record(self, **scenarios: list[float]) -> None:
+        self.assertEqual(self.cli.append(self.cli.collect(scenarios)), 0)
+
+    def history(self, **scenarios: list[float]) -> None:
+        for _ in range(3):
+            self.record(**scenarios)
+
+    def gate(self, first: dict, repeat: dict, action: str = "succeed", timeout: float = 30, **changes):
+        """Exit code, JSON report, Markdown and stdout of a comparison that may repeat."""
+        self.first_path = self.cli.collect(first)
+        source = self.cli.collect(repeat)
+        snapshot = json.loads(source.read_text())
+        snapshot["commit"] = json.loads(self.first_path.read_text())["commit"]
+        snapshot.update(changes)
+        source.write_text(json.dumps(snapshot), encoding="utf-8")
+        command = [sys.executable, self.fake, self.log, action, source, self.repeat_path]
+        report, markdown = self.tmp / "report.json", self.tmp / "report.md"
+        args = [
+            "compare", "--candidate", self.first_path, "--fail-on-regression",
+            "--json-out", report, "--markdown-out", markdown,
+            "--repeat-command", shlex.join(map(str, command)),
+            "--repeat-candidate", self.repeat_path, "--repeat-timeout", timeout,
+        ]
+        if self.cli.history.exists():
+            args += ["--perf-data-dir", self.cli.history]
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            code = self.cli.run(*args)
+        return (
+            code,
+            json.loads(report.read_text()) if report.is_file() else None,
+            markdown.read_text() if markdown.is_file() else "",
+            stdout.getvalue(),
+        )
+
+    def runs(self) -> int:
+        return len(self.log.read_text().splitlines()) if self.log.is_file() else 0
+
+    # --- the first run decides -------------------------------------------
+
+    def test_clean_first_run_is_not_repeated(self) -> None:
+        self.history(s=self.USUAL)
+        code, report, markdown, stdout = self.gate({"s": self.USUAL}, {"s": self.TRIPLED})
+        self.assertEqual((code, self.runs()), (0, 0))
+        self.assertNotIn("repeat", report)
+        self.assertNotIn("::warning::", stdout)
+        self.assertNotIn("epeat", markdown)
+
+    def test_slower_within_noise_is_not_repeated(self) -> None:
+        self.history(parse=REAL_PARSE)
+        code, report, _, _ = self.gate({"parse": REAL_PARSE_BUSY}, {"parse": REAL_PARSE})
+        self.assertEqual((code, report["verdict"], self.runs()), (0, "unconfirmed", 0))
+
+    def test_unmeasured_first_run_fails_without_a_repeat(self) -> None:
+        self.history(s=self.USUAL, t=self.USUAL)
+        for name, first in {"zeros": {"s": self.ZEROS, "t": self.USUAL}, "absent": {"t": self.USUAL}}.items():
+            with self.subTest(name):
+                code, _, _, _ = self.gate(first, {"s": self.USUAL, "t": self.USUAL})
+                self.assertEqual((code, self.runs()), (3, 0))
+
+    def test_first_run_without_a_baseline_is_not_repeated(self) -> None:
+        code, _, _, _ = self.gate({"s": self.USUAL}, {"s": self.USUAL})
+        self.assertEqual((code, self.runs()), (4, 0))
+
+    def test_first_comparison_that_could_not_run_is_not_repeated(self) -> None:
+        self.record(s=self.USUAL)
+        (self.cli.history / "snapshots" / "xcode-27" / "zz_broken.json").write_text("[]", encoding="utf-8")
+        code, _, _, _ = self.gate({"s": self.TRIPLED}, {"s": self.USUAL})
+        self.assertEqual((code, self.runs()), (2, 0))
+
+    # --- the repeat decides ----------------------------------------------
+
+    def test_regression_in_both_runs_fails(self) -> None:
+        self.history(s=self.USUAL)
+        code, report, markdown, _ = self.gate({"s": self.SLOWER}, {"s": self.SLOWER})
+        self.assertEqual((code, self.runs()), (1, 1))
+        self.assertEqual((report["repeat"]["verdict"], report["repeat"]["confirmed"]), ("regression", ["s"]))
+        self.assertIn("CONFIRMED", markdown)
+
+    def test_regression_the_repeat_does_not_show_passes_with_a_warning(self) -> None:
+        self.history(s=self.USUAL)
+        code, report, markdown, stdout = self.gate({"s": self.SLOWER}, {"s": self.USUAL})
+        self.assertEqual((code, self.runs()), (0, 1))
+        self.assertEqual(report["repeat"]["verdict"], "not_confirmed")
+        self.assertEqual(report["repeat"]["not_confirmed"], ["s"])
+        # The first run's own findings stay in the report next to the repeat's.
+        self.assertEqual((report["verdict"], report["repeat"]["report"]["verdict"]), ("regression", "pass"))
+        warnings = [line for line in stdout.splitlines() if line.startswith("::warning::")]
+        self.assertEqual(len(warnings), 1)
+        for text in ("`s`", "+16.00%", "+0.00%"):
+            self.assertIn(text, warnings[0])
+        for text in ("REGRESSION NOT CONFIRMED", "First run", "Repeat", "11.600 ms", "10.000 ms"):
+            self.assertIn(text, markdown)
+
+    def test_repeat_within_noise_does_not_confirm(self) -> None:
+        self.history(parse=REAL_PARSE)
+        slow = [sample * 1.5 for sample in REAL_PARSE]
+        code, report, _, _ = self.gate({"parse": slow}, {"parse": REAL_PARSE_BUSY})
+        self.assertEqual((code, report["repeat"]["report"]["verdict"]), (0, "unconfirmed"))
+
+    def test_different_metrics_regressing_do_not_confirm_each_other(self) -> None:
+        self.history(a=self.USUAL, b=self.USUAL)
+        code, report, _, stdout = self.gate(
+            {"a": self.SLOWER, "b": self.USUAL}, {"a": self.USUAL, "b": self.SLOWER}
+        )
+        # Nor does the one that is new in the repeat earn a third run.
+        self.assertEqual((code, self.runs()), (0, 1))
+        self.assertEqual(report["repeat"]["not_confirmed"], ["a", "b"])
+        self.assertIn("`b`", stdout)
+
+    def test_one_confirmed_metric_fails_whatever_the_others_did(self) -> None:
+        self.history(a=self.USUAL, b=self.USUAL)
+        code, report, _, _ = self.gate(
+            {"a": self.SLOWER, "b": self.SLOWER}, {"a": self.USUAL, "b": self.SLOWER}
+        )
+        self.assertEqual((code, report["repeat"]["confirmed"]), (1, ["b"]))
+        self.assertEqual(report["repeat"]["not_confirmed"], ["a"])
+
+    def test_tripled_time_is_confirmed_by_any_kind_of_regression(self) -> None:
+        self.history(s=self.USUAL)
+        nearly = [sample * 0.95 for sample in self.TRIPLED]  # below the 3x limit
+        for name, first, repeat, expected in (
+            ("both over 3x", self.TRIPLED, self.TRIPLED, 1),
+            ("over, then just under", self.TRIPLED, nearly, 1),
+            ("just under, then over", nearly, self.TRIPLED, 1),
+            ("over, then as usual", self.TRIPLED, self.USUAL, 0),
+        ):
+            with self.subTest(name):
+                self.assertEqual(self.gate({"s": first}, {"s": repeat})[0], expected)
+
+    def test_cumulative_drift_must_show_in_both_runs(self) -> None:
+        # Each run is about 3% slower than the last, so no single step reaches 10%.
+        for i in range(4):
+            self.record(s=[4.0 * 1.03**i] * 5)
+        drifted, usual = [4.0 * 1.03**4] * 5, [4.0 * 1.03**2] * 5
+        code, report, _, _ = self.gate({"s": drifted}, {"s": drifted})
+        row = report["comparisons"][0]
+        self.assertLess(row["delta_window_pct"], 10)
+        self.assertGreater(row["cumulative_drift_pct"], 12)
+        self.assertEqual(code, 1)
+        self.assertEqual(self.gate({"s": drifted}, {"s": usual})[0], 0)
+
+    # --- a repeat that proves nothing ------------------------------------
+
+    def test_repeat_missing_a_metric_fails(self) -> None:
+        self.history(a=self.USUAL, b=self.USUAL)
+        first = {"a": self.SLOWER, "b": self.USUAL}
+        for name, repeat in {
+            "the regressed one is absent": {"b": self.USUAL},
+            "the regressed one is unmeasured": {"a": self.ZEROS, "b": self.USUAL},
+            "another one is absent": {"a": self.USUAL},
+            "another one is unmeasured": {"a": self.USUAL, "b": self.ZEROS},
+        }.items():
+            with self.subTest(name):
+                code, report, _, _ = self.gate(first, repeat)
+                self.assertEqual((code, report["repeat"]["verdict"]), (3, "not_measured"))
+
+    def test_metric_only_the_first_run_knows_must_be_repeated(self) -> None:
+        # Not in the history yet, so nothing but the first run expects it.
+        self.history(a=self.USUAL)
+        code, report, _, _ = self.gate({"a": self.SLOWER, "new": self.USUAL}, {"a": self.USUAL})
+        self.assertEqual((code, report["repeat"]["unmeasured"]), (3, ["new"]))
+
+    def test_repeat_cannot_excuse_a_metric_the_first_run_did_not_measure(self) -> None:
+        # Exit 1 outranks exit 3, so the first run's gap is easy to lose here.
+        self.history(a=self.USUAL, b=self.USUAL)
+        code, report, _, _ = self.gate(
+            {"a": self.SLOWER, "b": self.ZEROS}, {"a": self.USUAL, "b": self.USUAL}
+        )
+        self.assertEqual((code, report["repeat"]["unmeasured"]), (3, ["b"]))
+
+    def test_metric_without_a_baseline_still_warns_after_a_repeat(self) -> None:
+        self.history(a=self.USUAL)
+        runs = {"a": self.USUAL, "new": self.USUAL}
+        code, _, _, stdout = self.gate({**runs, "a": self.SLOWER}, runs)
+        self.assertEqual(code, 4)
+        self.assertIn("::warning::", stdout)
+
+    def test_repeat_that_did_not_run_fails(self) -> None:
+        self.history(s=self.USUAL)
+        # What an earlier attempt left behind must not be read as this repeat.
+        self.repeat_path.write_text(self.cli.collect({"s": self.USUAL}).read_text(), encoding="utf-8")
+        for name, options in {
+            "crashed after writing": {"action": "crash"},
+            "wrote nothing": {"action": "nothing"},
+            "timed out": {"action": "hang", "timeout": 1},
+            "another runner": {"runner": "macos-26"},
+            "another commit": {"commit": "f" * 40},
+            "another suite": {"suite": "rust_core"},
+            "unusable": {"metrics": {}},
+        }.items():
+            with self.subTest(name):
+                code, report, markdown, _ = self.gate({"s": self.SLOWER}, {"s": self.USUAL}, **options)
+                self.assertEqual((code, report["repeat"]["verdict"]), (2, "not_repeated"))
+                self.assertIn("REPEAT COULD NOT RUN", markdown)
+                self.assertIn("11.600 ms", markdown)
+
+    def test_missing_repeat_command_fails(self) -> None:
+        self.history(s=self.USUAL)
+        code = self.cli.run(
+            "compare", "--candidate", self.cli.collect({"s": self.SLOWER}), "--fail-on-regression",
+            "--perf-data-dir", self.cli.history, "--repeat-command", self.tmp / "no-such-program",
+            "--repeat-candidate", self.repeat_path,
+        )
+        self.assertEqual(code, 2)
+
+    def test_incomplete_repeat_arguments_are_refused(self) -> None:
+        self.history(s=self.USUAL)
+        candidate = self.cli.collect({"s": self.USUAL})
+        for extra in (
+            ["--repeat-command", "true"],
+            ["--repeat-candidate", self.repeat_path],
+            ["--repeat-command", ""],
+            ["--repeat-command", "", "--repeat-candidate", self.repeat_path],
+            ["--repeat-command", "true", "--repeat-candidate", candidate],
+        ):
+            with self.subTest(extra):
+                code = self.cli.run(
+                    "compare", "--candidate", candidate, "--perf-data-dir", self.cli.history,
+                    "--fail-on-regression", *extra,
+                )
+                self.assertEqual(code, 2)
+                self.assertTrue(candidate.is_file())
+
+    # --- what reaches the history ----------------------------------------
+
+    def test_repeat_never_reaches_the_baseline(self) -> None:
+        self.history(s=self.USUAL)
+        faster = [9.0, 9.1, 9.0, 9.2, 9.1]
+        self.assertEqual(self.gate({"s": self.SLOWER}, {"s": faster})[0], 0)
+        # CI publishes the first run's file, which the repeat must leave alone.
+        published = json.loads(self.first_path.read_text())
+        self.assertEqual(published["metrics"]["s"]["median_ms"], 11.6)
+        self.assertEqual(self.cli.append(self.first_path), 0)
+        index = json.loads((self.cli.history / "index.json").read_text())
+        self.assertEqual(index["entries"][-1]["status"], "regression")
+        _, report, _ = self.cli.compare(self.cli.collect({"s": self.USUAL}))
+        row = report["comparisons"][0]
+        self.assertEqual((row["baseline_ms"], row["baseline_runs"]), (10.0, 3))
 
 
 class TrendStoreTests(unittest.TestCase):
