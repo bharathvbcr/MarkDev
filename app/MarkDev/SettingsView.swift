@@ -137,7 +137,7 @@ public struct SettingsView: View {
                 Toggle("Follow System Text Size (Dynamic Type)", isOn: $typography.useDynamicType)
                     .accessibilityIdentifier("settings.typography.dynamicType")
 
-                Text("Applies identically across editor panes, Peek panels, and Finder Quick Look previews.")
+                Text(EditorPreferences.typographyScopeDescription())
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

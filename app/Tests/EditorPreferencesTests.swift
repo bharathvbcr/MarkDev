@@ -150,6 +150,20 @@ final class EditorPreferencesTests: XCTestCase {
         XCTAssertEqual(opened, [], "a build without an App Group must not open any group suite")
     }
 
+    /// The caption must not promise Finder previews something the build cannot do.
+    func testTypographyScopeIncludesFinderPreviewsOnlyWithAnAppGroup() {
+        let shared = EditorPreferences.typographyScopeDescription(
+            suiteName: "ABCDE12345.dev.markdev.MarkDev")
+        XCTAssertTrue(shared.contains("Finder Quick Look previews"), shared)
+        XCTAssertFalse(shared.contains("keep the standard"), shared)
+
+        for suiteName in [nil, ""] {
+            let separate = EditorPreferences.typographyScopeDescription(suiteName: suiteName)
+            XCTAssertTrue(
+                separate.contains("Finder previews keep the standard text settings"), separate)
+        }
+    }
+
     func testMigrationCopiesLegacyPreferencesOnceWithoutOverwritingExistingSuiteValues() {
         let legacySuite = "markdev.legacy.\(UUID().uuidString)"
         let groupSuite = "markdev.group.\(UUID().uuidString)"

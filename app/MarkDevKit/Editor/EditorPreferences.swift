@@ -82,6 +82,20 @@ public enum EditorPreferences {
         return suite
     }
 
+    /// Where the typography settings take effect, for the caption beside them.
+    ///
+    /// Finder previews run in their own process and can read the settings only
+    /// through the App Group, which an ad-hoc build does not have.
+    public static func typographyScopeDescription(
+        suiteName: String? = appGroupIdentifier
+    ) -> String {
+        guard let suiteName, !suiteName.isEmpty else {
+            return "Applies to editor panes and Peek panels. Finder previews keep the standard "
+                + "text settings in this build."
+        }
+        return "Applies identically across editor panes, Peek panels, and Finder Quick Look previews."
+    }
+
     /// The canonical shared `UserDefaults` store for MarkDev and MarkDevQuickLook.
     public static var sharedDefaults: UserDefaults {
         resolveSharedDefaults()
