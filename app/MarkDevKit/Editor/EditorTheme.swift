@@ -53,19 +53,19 @@ public struct EditorTheme {
         contentWidth: 720,
         insets: NSSize(width: 32, height: 28),
         textColor: .labelColor,
-        secondaryColor: .secondaryLabelColor,
+        secondaryColor: EditorInk.secondary,
         accentColor: .controlAccentColor,
-        codeColor: EditorTheme.defaultCodeColor,
+        codeColor: EditorInk.pink,
         // Not derived from `quaternaryLabelColor`: that colour is already
         // heavily transparent, so tinting it again lands around 2% ink — a
         // panel too faint to read as a surface at all, which is most of why
         // code blocks looked like plain indented text.
         codeBackground: EditorTheme.defaultCodeBackground,
-        linkColor: .linkColor,
-        tagColor: EditorTheme.defaultTagColor,
+        linkColor: EditorInk.readable("inkLink", .link),
+        tagColor: EditorInk.teal,
         highlightBackground: NSColor.systemYellow.withAlphaComponent(0.28),
-        quoteColor: .secondaryLabelColor,
-        markerColor: EditorTheme.defaultMarkerColor
+        quoteColor: EditorInk.secondary,
+        markerColor: EditorInk.secondary
     )
 
     public static let serif = EditorTheme(
@@ -77,15 +77,15 @@ public struct EditorTheme {
         contentWidth: 720,
         insets: NSSize(width: 32, height: 28),
         textColor: .labelColor,
-        secondaryColor: .secondaryLabelColor,
+        secondaryColor: EditorInk.secondary,
         accentColor: .controlAccentColor,
-        codeColor: EditorTheme.defaultCodeColor,
+        codeColor: EditorInk.pink,
         codeBackground: EditorTheme.defaultCodeBackground,
-        linkColor: .linkColor,
-        tagColor: EditorTheme.defaultTagColor,
+        linkColor: EditorInk.readable("inkLink", .link),
+        tagColor: EditorInk.teal,
         highlightBackground: NSColor.systemYellow.withAlphaComponent(0.28),
-        quoteColor: .secondaryLabelColor,
-        markerColor: EditorTheme.defaultMarkerColor
+        quoteColor: EditorInk.secondary,
+        markerColor: EditorInk.secondary
     )
 
     public static let mono = EditorTheme(
@@ -97,15 +97,15 @@ public struct EditorTheme {
         contentWidth: 780,
         insets: NSSize(width: 32, height: 28),
         textColor: .labelColor,
-        secondaryColor: .secondaryLabelColor,
+        secondaryColor: EditorInk.secondary,
         accentColor: .controlAccentColor,
-        codeColor: EditorTheme.defaultCodeColor,
+        codeColor: EditorInk.pink,
         codeBackground: EditorTheme.defaultCodeBackground,
-        linkColor: .linkColor,
-        tagColor: EditorTheme.defaultTagColor,
+        linkColor: EditorInk.readable("inkLink", .link),
+        tagColor: EditorInk.teal,
         highlightBackground: NSColor.systemYellow.withAlphaComponent(0.28),
-        quoteColor: .secondaryLabelColor,
-        markerColor: EditorTheme.defaultMarkerColor
+        quoteColor: EditorInk.secondary,
+        markerColor: EditorInk.secondary
     )
 
     public init(
@@ -219,33 +219,6 @@ public struct EditorTheme {
             highContrastDark: NSColor(white: 1, alpha: 0.09))
     }
 
-    private nonisolated static var defaultCodeColor: NSColor {
-        adaptive(
-            "codeInk",
-            light: NSColor(srgbRed: 0.690, green: 0.063, blue: 0.314, alpha: 1),
-            dark: NSColor(srgbRed: 1.000, green: 0.420, blue: 0.576, alpha: 1),
-            highContrastLight: NSColor(srgbRed: 0.541, green: 0.043, blue: 0.243, alpha: 1),
-            highContrastDark: NSColor(srgbRed: 1.000, green: 0.561, blue: 0.690, alpha: 1))
-    }
-
-    private nonisolated static var defaultTagColor: NSColor {
-        adaptive(
-            "tagInk",
-            light: NSColor(srgbRed: 0.039, green: 0.400, blue: 0.439, alpha: 1),
-            dark: NSColor(srgbRed: 0.298, green: 0.831, blue: 0.910, alpha: 1),
-            highContrastLight: NSColor(srgbRed: 0.024, green: 0.302, blue: 0.329, alpha: 1),
-            highContrastDark: NSColor(srgbRed: 0.486, green: 0.910, blue: 0.973, alpha: 1))
-    }
-
-    private nonisolated static var defaultMarkerColor: NSColor {
-        adaptive(
-            "markerInk",
-            light: NSColor(srgbRed: 0.349, green: 0.349, blue: 0.349, alpha: 1),
-            dark: NSColor(srgbRed: 0.651, green: 0.651, blue: 0.682, alpha: 1),
-            highContrastLight: NSColor(srgbRed: 0.220, green: 0.220, blue: 0.220, alpha: 1),
-            highContrastDark: NSColor(srgbRed: 0.816, green: 0.816, blue: 0.847, alpha: 1))
-    }
-
     /// Leading between the lines of a code block.
     ///
     /// Tighter than prose, and derived rather than stored for the same reason
@@ -290,22 +263,24 @@ public struct EditorTheme {
 
     /// The grid's own lines.
     public var tableBorder: NSColor {
-        Self.adaptive(
-            "tableBorder",
-            light: NSColor(white: 0, alpha: 0.45),
-            dark: NSColor(white: 1, alpha: 0.44),
-            highContrastLight: NSColor(white: 0, alpha: 0.72),
-            highContrastDark: NSColor(white: 1, alpha: 0.72))
+        EditorInk.graphic
+    }
+
+    /// The user's accent colour as *text* (wikilinks, footnote marks, formula
+    /// source): the accent itself when it reads, otherwise the nearest shade
+    /// that does. The accent proper stays for fills and the caret.
+    public var accentTextColor: NSColor {
+        EditorInk.readable("inkAccentText", .accent)
+    }
+
+    /// Thematic breaks and other structural lines: a graphical object, so 3:1.
+    public var graphicColor: NSColor {
+        EditorInk.graphic
     }
 
     /// Thematic break (`---`) stroke meeting WCAG 2.2 SC 1.4.11 (3:1).
     public var ruleColor: NSColor {
-        Self.adaptive(
-            "thematicRule",
-            light: NSColor(white: 0, alpha: 0.44),
-            dark: NSColor(white: 1, alpha: 0.42),
-            highContrastLight: NSColor(white: 0, alpha: 0.70),
-            highContrastDark: NSColor(white: 1, alpha: 0.70))
+        graphicColor
     }
 
     /// Subtle fill behind an embedded note card.
@@ -389,15 +364,7 @@ public struct EditorTheme {
                     resolved = srgb
                 }
             }
-            func linear(_ channel: CGFloat) -> Double {
-                let v = Double(min(max(channel, 0), 1))
-                return v <= 0.03928 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)
-            }
-            let luminance =
-                0.2126 * linear(resolved.redComponent)
-                + 0.7152 * linear(resolved.greenComponent)
-                + 0.0722 * linear(resolved.blueComponent)
-            return luminance > 0.28 ? .black : .white
+            return NSColor(cgColor: EditorInk.legibleInk(on: resolved.cgColor)) ?? .white
         }
     }
 

@@ -18,9 +18,10 @@ struct BlockDecorationPalette: Sendable {
     let codeBorder: CGColor
     let tableHeader: CGColor
     let tableBorder: CGColor
-    let ruleColor: CGColor
     let quoteColor: CGColor
     let secondaryColor: CGColor
+    /// Structural lines — a thematic break — held to WCAG's 3:1 for graphics.
+    let graphic: CGColor
     let labelFont: CTFont
     /// Font for the explanation shown where content could not be rendered.
     /// Larger than ``labelFont``: this is a sentence the reader has to read and
@@ -47,9 +48,9 @@ struct BlockDecorationPalette: Sendable {
         codeBorder = theme.codeBorder.cgColor
         tableHeader = theme.tableHeaderBackground.cgColor
         tableBorder = theme.tableBorder.cgColor
-        ruleColor = theme.ruleColor.cgColor
         quoteColor = theme.quoteColor.cgColor
         secondaryColor = theme.secondaryColor.cgColor
+        graphic = theme.graphicColor.cgColor
         labelFont = CTFontCreateUIFontForLanguage(.smallSystem, 9, nil)
             ?? CTFontCreateWithName("Helvetica" as CFString, 9, nil)
         failureFont = CTFontCreateUIFontForLanguage(.smallSystem, 11, nil)
@@ -61,7 +62,7 @@ struct BlockDecorationPalette: Sendable {
         controlHighlight = theme.controlHighlight.cgColor
         controlBorder = theme.controlBorder.cgColor
         accent = theme.accentColor.cgColor
-        checkmark = theme.checkmarkColor.cgColor
+        checkmark = EditorInk.legibleInk(on: accent)
         callouts = CalloutKind.allCases.map { theme.calloutAccent($0).cgColor }
         highlightFill = theme.highlightBackground.cgColor
         tagFill = theme.tagBackground.cgColor
@@ -410,13 +411,22 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
     var gutterRect: CGRect? {
         let gutter: CGFloat
         let inset: CGFloat
+        // How far past the gutter's leading edge the marker's own glyphs
+        // reach. The marker is right-aligned in a fixed gutter, so a wide one
+        // ("10." — or any number once the text is scaled to 200%) grows
+        // leftwards, and a surface that stops at the gutter clips it.
+        var overhang: CGFloat = 0
         switch (decoration.taskChecked, listMarker) {
         case (.some, _):
             gutter = Metrics.checkboxGutter
             inset = Metrics.checkboxInset
-        case (nil, .some):
+        case (nil, .some(let marker)):
             gutter = Metrics.listMarkerGutter
             inset = 0
+            if let palette {
+                let width = measuredLine(text: marker, font: palette.listMarkerFont, kern: 0).width
+                overhang = max(0, width + Metrics.listMarkerGap - gutter)
+            }
         default:
             return nil
         }
@@ -425,7 +435,9 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
             textIndent: textIndent, indentCarriedByFragment: indentCarriedByFragment,
             gutter: gutter, inset: inset)
         guard x.isFinite else { return nil }
-        return CGRect(x: x, y: 0, width: gutter, height: max(layoutFragmentFrame.height, 1))
+        return CGRect(
+            x: x - overhang, y: 0, width: gutter + overhang,
+            height: max(layoutFragmentFrame.height, 1))
     }
 
     /// The chips this fragment draws, with the rects they occupy in the space
@@ -630,7 +642,7 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
             // offset that depends on how long the language happens to be —
             // `javascript` would have run into the chip.
             drawBlockLabel(
-                in: context, at: point, colour: palette?.secondaryColor.copy(alpha: 0.75),
+                in: context, at: point, colour: palette?.secondaryColor,
                 alignment: .leading)
         case .callout(let kind, let edge):
             let accent = palette?.calloutAccent(kind)
@@ -847,11 +859,12 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
     /// A fragment repaints often — hover ticks, copy confirmations, scroll
     /// damage — and every pass used to build an attributed string, a Core
     /// Text line, and its metrics again. Colour is deliberately absent from
-    /// the key: the cached line carries none, and ``CTLineDraw`` falls back
-    /// to the context's fill colour, so one line serves every tint the
-    /// palette can produce. It lives on the fragment and dies with it, so
-    /// nothing here needs a bound of its own. Draw-time only; layout metrics
-    /// never consult it.
+    /// the key: the cached line asks for the context's fill colour with
+    /// `kCTForegroundColorFromContextAttributeName` (without it Core Text
+    /// draws black), so one line serves every tint the palette can produce. It
+    /// lives on the fragment and dies with it, so nothing here needs a bound
+    /// of its own. Consulted at draw time and for
+    /// the painted surface (`gutterRect`); line layout never reads it.
     var measuredLines: [LineKey: MeasuredLine] = [:]
 
     /// The line for `text`, measuring it on first use.
@@ -863,7 +876,15 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
             kern: kern)
         if let cached = measuredLines[key] { return cached }
 
-        var attributes: [CFString: Any] = [kCTFontAttributeName: font]
+        // Colour from the context, stated outright. Core Text does *not* fall
+        // back to the context's fill colour for an attributed string that has
+        // no foreground attribute: it paints opaque black, which is invisible
+        // on a dark page. (Measured: a white fill and no attribute draws black
+        // pixels; with this attribute it draws white.)
+        var attributes: [CFString: Any] = [
+            kCTFontAttributeName: font,
+            kCTForegroundColorFromContextAttributeName: true,
+        ]
         if kern != 0 { attributes[kCTKernAttributeName] = kern as CFNumber }
         guard
             let attributed = CFAttributedStringCreate(
@@ -1665,8 +1686,7 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
             context.strokePath()
         } else {
             context.addPath(path)
-            context.setStrokeColor(
-                palette.secondaryColor.copy(alpha: 0.55) ?? palette.secondaryColor)
+            context.setStrokeColor(palette.secondaryColor)
             context.setLineWidth(1.2)
             context.strokePath()
         }
@@ -1793,7 +1813,7 @@ extension MarkdownLayoutFragment {
         let y = rect.midY
         context.saveGState()
         defer { context.restoreGState() }
-        guard let color = palette?.ruleColor else { return }
+        guard let color = palette?.graphic else { return }
         context.setStrokeColor(color)
         context.setLineWidth(1)
         context.move(to: CGPoint(x: rect.minX, y: y))
@@ -1867,76 +1887,20 @@ extension EditorTheme {
     /// semantic hues.
     public nonisolated func calloutAccent(_ kind: CalloutKind) -> NSColor {
         switch kind {
-        case .note, .info, .todo:
-            Self.adaptive(
-                "calloutBlue",
-                light: NSColor(srgbRed: 0.000, green: 0.333, blue: 0.722, alpha: 1),
-                dark: NSColor(srgbRed: 0.345, green: 0.651, blue: 1.000, alpha: 1),
-                highContrastLight: NSColor(srgbRed: 0.000, green: 0.239, blue: 0.541, alpha: 1),
-                highContrastDark: NSColor(srgbRed: 0.522, green: 0.761, blue: 1.000, alpha: 1))
-        case .tip, .success:
-            Self.adaptive(
-                "calloutGreen",
-                light: NSColor(srgbRed: 0.067, green: 0.420, blue: 0.176, alpha: 1),
-                dark: NSColor(srgbRed: 0.298, green: 0.851, blue: 0.392, alpha: 1),
-                highContrastLight: NSColor(srgbRed: 0.039, green: 0.314, blue: 0.125, alpha: 1),
-                highContrastDark: NSColor(srgbRed: 0.486, green: 0.922, blue: 0.557, alpha: 1))
-        case .important:
-            Self.adaptive(
-                "calloutPurple",
-                light: NSColor(srgbRed: 0.431, green: 0.157, blue: 0.659, alpha: 1),
-                dark: NSColor(srgbRed: 0.780, green: 0.522, blue: 1.000, alpha: 1),
-                highContrastLight: NSColor(srgbRed: 0.322, green: 0.102, blue: 0.510, alpha: 1),
-                highContrastDark: NSColor(srgbRed: 0.867, green: 0.690, blue: 1.000, alpha: 1))
-        case .warning:
-            Self.adaptive(
-                "calloutOrange",
-                light: NSColor(srgbRed: 0.604, green: 0.290, blue: 0.000, alpha: 1),
-                dark: NSColor(srgbRed: 1.000, green: 0.659, blue: 0.204, alpha: 1),
-                highContrastLight: NSColor(srgbRed: 0.459, green: 0.212, blue: 0.000, alpha: 1),
-                highContrastDark: NSColor(srgbRed: 1.000, green: 0.769, blue: 0.439, alpha: 1))
-        case .caution, .failure, .danger:
-            Self.adaptive(
-                "calloutRed",
-                light: NSColor(srgbRed: 0.718, green: 0.110, blue: 0.110, alpha: 1),
-                dark: NSColor(srgbRed: 1.000, green: 0.439, blue: 0.400, alpha: 1),
-                highContrastLight: NSColor(srgbRed: 0.557, green: 0.000, blue: 0.000, alpha: 1),
-                highContrastDark: NSColor(srgbRed: 1.000, green: 0.608, blue: 0.580, alpha: 1))
-        case .abstract:
-            Self.adaptive(
-                "calloutTeal",
-                light: NSColor(srgbRed: 0.039, green: 0.400, blue: 0.439, alpha: 1),
-                dark: NSColor(srgbRed: 0.298, green: 0.831, blue: 0.910, alpha: 1),
-                highContrastLight: NSColor(srgbRed: 0.024, green: 0.302, blue: 0.329, alpha: 1),
-                highContrastDark: NSColor(srgbRed: 0.486, green: 0.910, blue: 0.973, alpha: 1))
-        case .question:
-            Self.adaptive(
-                "calloutYellow",
-                light: NSColor(srgbRed: 0.490, green: 0.341, blue: 0.000, alpha: 1),
-                dark: NSColor(srgbRed: 1.000, green: 0.839, blue: 0.267, alpha: 1),
-                highContrastLight: NSColor(srgbRed: 0.369, green: 0.251, blue: 0.000, alpha: 1),
-                highContrastDark: NSColor(srgbRed: 1.000, green: 0.898, blue: 0.502, alpha: 1))
-        case .bug:
-            Self.adaptive(
-                "calloutPink",
-                light: NSColor(srgbRed: 0.678, green: 0.078, blue: 0.341, alpha: 1),
-                dark: NSColor(srgbRed: 1.000, green: 0.420, blue: 0.576, alpha: 1),
-                highContrastLight: NSColor(srgbRed: 0.533, green: 0.055, blue: 0.310, alpha: 1),
-                highContrastDark: NSColor(srgbRed: 1.000, green: 0.580, blue: 0.698, alpha: 1))
-        case .example:
-            Self.adaptive(
-                "calloutIndigo",
-                light: NSColor(srgbRed: 0.224, green: 0.231, blue: 0.690, alpha: 1),
-                dark: NSColor(srgbRed: 0.580, green: 0.596, blue: 1.000, alpha: 1),
-                highContrastLight: NSColor(srgbRed: 0.153, green: 0.161, blue: 0.522, alpha: 1),
-                highContrastDark: NSColor(srgbRed: 0.710, green: 0.722, blue: 1.000, alpha: 1))
-        case .quote:
-            Self.adaptive(
-                "calloutGray",
-                light: NSColor(srgbRed: 0.322, green: 0.345, blue: 0.376, alpha: 1),
-                dark: NSColor(srgbRed: 0.635, green: 0.667, blue: 0.706, alpha: 1),
-                highContrastLight: NSColor(srgbRed: 0.204, green: 0.227, blue: 0.251, alpha: 1),
-                highContrastDark: NSColor(srgbRed: 0.784, green: 0.816, blue: 0.855, alpha: 1))
+        case .note: EditorInk.blue
+        case .tip: EditorInk.green
+        case .important: EditorInk.purple
+        case .warning: EditorInk.orange
+        case .caution: EditorInk.red
+        // Obsidian's own palette for its built-in types.
+        case .abstract: EditorInk.teal
+        case .info, .todo: EditorInk.blue
+        case .success: EditorInk.green
+        case .question: EditorInk.yellow
+        case .failure, .danger: EditorInk.red
+        case .bug: EditorInk.pink
+        case .example: EditorInk.indigo
+        case .quote: EditorInk.secondary
         }
     }
 }
