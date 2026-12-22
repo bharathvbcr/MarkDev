@@ -46,12 +46,12 @@ jobs:
         env:
           MARKDEV_SPEC_RESULTS_DIR: ${{ github.workspace }}/build/perf/spec-results
           MARKDEV_CI_RUNNER: ${{ matrix.runner }}
-        # The Python release tests run on Apple silicon only, to keep the Intel
-        # job inside its time limit. Any other runner label gets the full set.
+        # Intel runs only the release tests that depend on the CPU, to keep the job
+        # inside its time limit. Any other runner label gets the full set.
         run: |
           if [ "$MARKDEV_CI_RUNNER" = "macos-26-intel" ]; then
-            echo "::notice::Release tests (just test-release) are left out on macos-26-intel; they run on macos-26."
-            just ci-core-without-release-tests
+            echo "::notice::Only the native release tests (just test-release-native) run on macos-26-intel; the rest of just test-release is left out here and runs on macos-26."
+            just ci-core-intel
           else
             just ci-core
           fi

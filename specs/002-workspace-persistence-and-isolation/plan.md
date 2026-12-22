@@ -7,7 +7,7 @@
 - **Dependencies** (Swift packages, locked by `Package.resolved` and consumed with `-onlyUsePackageVersionsFromResolvedFile`): `SwiftMath`, `BeautifulMermaid`, `SwiftTerm`.
 - **Persistence**: documents and vault files on disk; `RecoveryJournal` (bounded two-copy journal, up to 256 entries), `SessionState` (bounded JSON), `SavedVaultStore`, diagnostics in a bounded ring with OS and rotating-JSONL sinks. No database.
 - **Concurrency model**: `LocalDocumentIO` is an actor that admits a finite number of reads, authorisations, creates and save transactions; `WorkspaceIOLifecycle` tokens reject superseded completions (`app/MarkDevKit/Workspace/`).
-- **Gates**: `just check` and `just ci-local` in `justfile`; `.github/workflows/ci.yml` runs `just ci-core` on `macos-26` (on `macos-26-intel`, without `just test-release`) and the Swift suite on an `xcode-27` runner. Release contracts: `tools/release/project_contract.py` and the `tools/release/test_*.py` unit tests (`just test-release`).
+- **Gates**: `just check` and `just ci-local` in `justfile`; `.github/workflows/ci.yml` runs `just ci-core` on `macos-26` (on `macos-26-intel`, `just ci-core-intel`, which runs `just test-release-native` instead of all of `just test-release`) and the Swift suite on an `xcode-27` runner. Release contracts: `tools/release/project_contract.py` and the `tools/release/test_*.py` unit tests (`just test-release`).
 
 ## 2. Constitution Check & Complexity Tracking
 
