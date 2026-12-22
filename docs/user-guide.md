@@ -2,7 +2,7 @@
 
 [Documentation](README.md) / User guide
 
-This guide describes the current source tree. For downloads, architecture requirements, and signing status, see [releases](releases/README.md). The app requires macOS 26 or later.
+This guide describes the current source tree. For downloads, architecture requirements, and signing status, see [releases](releases/README.md). The app requires macOS 15 or later.
 
 ## Your first note
 

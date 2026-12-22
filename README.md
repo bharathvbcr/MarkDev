@@ -25,12 +25,12 @@ The application is built with SwiftUI, AppKit, TextKit 2, and a Rust core. The p
 
 ## Get MarkDev
 
-MarkDev requires **macOS 26 or later**. Check the architecture and signing notes attached to the artifact you download.
+MarkDev requires **macOS 15 or later**. Check the architecture and signing notes attached to the artifact you download.
 
 | Channel | What it contains |
 | --- | --- |
-| [Published v0.0.3](https://github.com/bharathvbcr/MarkDev/releases/tag/v0.0.3) | Apple silicon only; ad-hoc signed and not notarized. Latest published release verified on 2026-09-13. |
-| Current source | App version **0.0.5, build 11** in `project.yml`; Release recipes build `arm64` and `x86_64` slices. Source changes may not be in a published download. |
+| [Latest published release](https://github.com/bharathvbcr/MarkDev/releases/latest) | A universal app, ad-hoc signed and not notarized. The [release index](docs/releases/README.md) lists every version. |
+| Current source | App version **1.2.0, build 12** in `project.yml`; Release recipes build `arm64` and `x86_64` slices. Source changes may not be in a published download. |
 
 See the [release index](docs/releases/README.md) for version history and the [user guide](docs/user-guide.md) for first steps. A successful local build or Quick Look registration does not establish Gatekeeper acceptance or Finder preview delivery on another Mac.
 
