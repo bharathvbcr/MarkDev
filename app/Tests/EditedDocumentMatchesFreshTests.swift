@@ -117,6 +117,47 @@ final class EditedDocumentMatchesFreshTests: XCTestCase {
         return out
     }
 
+    private func pictureFragments(of view: MarkdownTextView) -> [MarkdownLayoutFragment] {
+        guard let manager = view.textLayoutManager else { return [] }
+        var out: [MarkdownLayoutFragment] = []
+        manager.enumerateTextLayoutFragments(
+            from: manager.documentRange.location, options: .ensuresLayout
+        ) { fragment in
+            if let fragment = fragment as? MarkdownLayoutFragment,
+                fragment.decoration.rendered != nil
+            {
+                out.append(fragment)
+            }
+            return true
+        }
+        return out
+    }
+
+    /// Waits for the pictures drawn off the main actor, and for nothing else: a
+    /// drawing that differs with no picture on its way is stale.
+    private func waitForPictures(in views: [MarkdownTextView]) {
+        let deadline = Date(timeIntervalSinceNow: 20)
+        for view in views {
+            var waited = false
+            while pictureFragments(of: view).contains(where: \.renderPending), Date() < deadline {
+                RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.01))
+                waited = true
+            }
+            if waited { settle(view) }
+        }
+    }
+
+    private func pictures(in view: MarkdownTextView) -> String {
+        pictureFragments(of: view).map { fragment in
+            let image = fragment.renderedContent?.cgImage
+            let bytes = image?.dataProvider?.data as Data?
+            return "[\(fragment.layoutFragmentFrame) pending \(fragment.renderPending)"
+                + " size \(fragment.renderedContent?.size ?? .zero)"
+                + " pixels \(image?.width ?? 0)x\(image?.height ?? 0)"
+                + " bytes \(bytes.map { $0.reduce(5381) { ($0 &* 33) ^ Int($1) } } ?? 0)]"
+        }.joined(separator: " ")
+    }
+
     private func assertSameStorage(
         _ edited: MarkdownTextView, _ fresh: MarkdownTextView, _ message: String,
         file: StaticString, line: UInt
@@ -189,15 +230,14 @@ final class EditedDocumentMatchesFreshTests: XCTestCase {
         }
         if pixels {
             XCTAssertEqual(view.bounds.size, fresh.bounds.size, message, file: file, line: line)
-            // Drawn once more before it counts. Stale drawing stays stale until
-            // something invalidates it, which `settle` never does; a picture that
-            // was not ready yet does not.
-            if difference(between: bitmap(of: view), and: bitmap(of: fresh)) != nil {
-                settle(view)
-                settle(fresh)
-            }
+            waitForPictures(in: [view, fresh])
             if let where_ = difference(between: bitmap(of: view), and: bitmap(of: fresh)) {
-                XCTFail("\(message): the drawing differs, \(where_)", file: file, line: line)
+                XCTFail(
+                    """
+                    \(message): the drawing differs, \(where_)
+                     edited: \(pictures(in: view))
+                      fresh: \(pictures(in: fresh))
+                    """, file: file, line: line)
             }
         }
     }
@@ -702,6 +742,22 @@ final class EditedDocumentMatchesFreshTests: XCTestCase {
         XCTAssertGreaterThan(
             view.parseStatistics.shifted, shifted, "the letter was not taken for plain prose")
         assertStorageMatchesFresh(view, "a definition broken, then a letter")
+    }
+
+    /// A restyle while a file is still opening is made good when it has opened,
+    /// and is not held against the first letter typed after that.
+    func testAThemeChangedWhileAFileOpensDoesNotCostTheFirstLetter() async {
+        let view = MarkdownTextView.make()
+        view.setMarkdown(Self.long)
+        view.theme = EditorTheme.standard.scaled(by: 1.5)
+        view.theme = .standard
+        XCTAssertFalse(view.hasSettledAfterTextChanges, "the parse was not in the way")
+        await view.waitForPendingParse()
+        place(NSMaxRange(range(of: "Words with", in: view)), in: view)
+        view.insertText("|", replacementRange: view.selectedRange())
+        await view.waitForPendingParse()
+        XCTAssertLessThan(view.lastRestyleScope?.length ?? .max, 400)
+        assertStorageMatchesFresh(view, "typed after opening")
     }
 
     /// Anything that has to restyle while a parse is running does it from the old
