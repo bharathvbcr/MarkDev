@@ -615,6 +615,73 @@ final class EditedDocumentMatchesFreshTests: XCTestCase {
         }
     }
 
+    /// A block added above moves every number up by one, so a click into the block
+    /// above the caret's lands on the number the caret's block had.
+    func testAClickIntoABlockWithTheOldBlocksNumberCollapsesTheOldBlock() async {
+        let view = MarkdownTextView.make()
+        view.setMarkdown(Self.long)
+        await view.waitForPendingParse()
+        let heading = range(of: "## Part 5\n", in: view).location + 5
+        let paragraph = range(of: "Words with **bold 5**", in: view).location + 3
+        place(paragraph, in: view)
+        let before = RevealPolicy.revealedBlocks(
+            in: view.parsed, selection: view.selectedRange())
+        let added = "New words.\n\n"
+        view.insertText(added, replacementRange: NSRange(location: 0, length: 0))
+        view.setSelectedRange(NSRange(location: heading + added.utf16.count, length: 0))
+        XCTAssertFalse(view.hasSettledAfterTextChanges, "the parse was not in the way")
+        await view.waitForPendingParse()
+        XCTAssertEqual(
+            RevealPolicy.revealedBlocks(in: view.parsed, selection: view.selectedRange()), before,
+            "the fixture no longer gives the two blocks one number")
+        assertStorageMatchesFresh(view, "clicked the block above")
+    }
+
+    /// A click while a parse is running waits for it. Answered from the old parse
+    /// it would reveal the wrong text, and the whole file would be restyled to
+    /// put that right.
+    func testAClickWhileAParseIsRunningWaitsForIt() async {
+        let view = MarkdownTextView.make()
+        view.setMarkdown(Self.long)
+        await view.waitForPendingParse()
+        place(range(of: "Words with **bold 5**", in: view).location + 3, in: view)
+        let target = range(of: "Words with **bold 9**", in: view).location + 3
+        let added = "New words.\n\n"
+        view.insertText(added, replacementRange: NSRange(location: 0, length: 0))
+        let restyles = view.restyleCount
+        view.setSelectedRange(NSRange(location: target + added.utf16.count, length: 0))
+        XCTAssertFalse(view.hasSettledAfterTextChanges, "the parse was not in the way")
+        XCTAssertEqual(view.restyleCount, restyles, "restyled from the old parse")
+        await view.waitForPendingParse()
+        XCTAssertNotNil(view.lastRestyleScope, "the click made the whole file restyle")
+        assertStorageMatchesFresh(view, "clicked four parts down")
+    }
+
+    /// What the last edit did says nothing about the one before it, whose parse
+    /// was given up: a letter in plain prose moves offsets and no more, but the
+    /// definition removed just before it was every `[ref]` in the document.
+    func testAnEditWhoseParseWasGivenUpStillReachesWhatItChanged() async {
+        let view = MarkdownTextView.make()
+        view.setMarkdown(Self.long)
+        await view.waitForPendingParse()
+        let prose = NSMaxRange(range(of: "Last wor", in: view))
+        let links = view.parsed.spans.filter { $0.kind == .link }.count
+        let shifted = view.parseStatistics.shifted
+        view.insertText(
+            "x", replacementRange: NSRange(
+                location: range(of: "ref]: https://example.com/reference", in: view).location - 1,
+                length: 0))
+        view.insertText("d", replacementRange: NSRange(location: prose + 1, length: 0))
+        XCTAssertFalse(view.hasSettledAfterTextChanges, "the parse was not in the way")
+        await view.waitForPendingParse()
+        XCTAssertLessThan(
+            view.parsed.spans.filter { $0.kind == .link }.count, links - 50,
+            "the fixture's links do not depend on the definition")
+        XCTAssertGreaterThan(
+            view.parseStatistics.shifted, shifted, "the letter was not taken for plain prose")
+        assertStorageMatchesFresh(view, "a definition broken, then a letter")
+    }
+
     /// Anything that has to restyle while a parse is running does it from the old
     /// one, on text that has moved.
     func testAThemeChangedWhileAParseIsRunningLeavesNothingStale() async {
