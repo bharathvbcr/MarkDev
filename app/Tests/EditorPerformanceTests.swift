@@ -135,9 +135,11 @@ final class EditorPerformanceTests: XCTestCase {
     ///
     /// Always at offset 0, not at the caret: a few characters in, typing takes
     /// the inert-prose path, and the fastest sample would be of that instead.
+    /// `press` stands in for that letter where a test is about another key.
     private func measureKeystroke(
         in view: MarkdownTextView, iterations: Int = 5,
         file: StaticString = #filePath, line: UInt = #line,
+        press: ((Int) -> Void)? = nil,
         thenShow show: () -> Void = {}
     ) async throws -> Samples {
         XCTAssertGreaterThanOrEqual(
@@ -145,15 +147,22 @@ final class EditorPerformanceTests: XCTestCase {
             "a document this small is parsed inside the insertion, on the clock",
             file: file, line: line)
         var samples: [TimeInterval] = []
-        for _ in 0..<iterations {
+        for iteration in 0..<iterations {
             let parses = view.parseStatistics
             var start = CFAbsoluteTimeGetCurrent()
-            view.insertText("x", replacementRange: NSRange(location: 0, length: 0))
-            var cost = CFAbsoluteTimeGetCurrent() - start
+            if let press {
+                press(iteration)
+                show()
+            } else {
+                view.insertText("x", replacementRange: NSRange(location: 0, length: 0))
+            }
 
             // Let the parse start, then hold the main actor until it is done,
-            // so its result cannot be applied before the clock is running.
+            // so its result cannot be applied before the clock is running. The
+            // yield is timed: a parse quick enough to finish inside it is
+            // applied there too.
             await Task.yield()
+            var cost = CFAbsoluteTimeGetCurrent() - start
             let deadline = start + 60
             while view.parseStatistics == parses {
                 guard CFAbsoluteTimeGetCurrent() < deadline else {
@@ -421,39 +430,168 @@ final class EditorPerformanceTests: XCTestCase {
             "opening a table-heavy document is growing faster than its text")
     }
 
-    func testAKeystrokeInATableHeavyDocumentDoesNotTouchEveryTable() async throws {
-        // The risk the caches exist for: a keystroke drops every solved grid,
-        // and re-solving means re-measuring and re-typesetting cells. Only the
-        // cells that TextKit actually lays out should be paid for, and only
-        // the ones whose text changed should be rebuilt — so the cost must not
-        // grow with the number of tables in the file.
-        func cost(lines: Int) async throws -> TimeInterval {
-            let view = MarkdownTextView.make()
-            view.frame = NSRect(x: 0, y: 0, width: 700, height: 900)
-            view.setMarkdown(Self.tableDocument(lines: lines))
-            view.flushPendingParse()
-            view.setSelectedRange(NSRange(location: 0, length: 0))
+    /// Counts the layout fragments TextKit asks an editor for.
+    @MainActor
+    private final class FragmentCounter: NSObject, @preconcurrency NSTextLayoutManagerDelegate {
+        private let view: MarkdownTextView
+        var made = 0
+        /// Of those, rows laid out against a solved grid.
+        var drawnRows = 0
 
-            return try await measureKeystroke(in: view, iterations: 8) {
-                // The viewport, not the document. TextKit 2 lays out only what
-                // is on screen, so forcing the whole document measures work
-                // the app never does — and turns a linear cost into a number
-                // that grows with the file for reasons the reader never pays.
-                view.textLayoutManager?.textViewportLayoutController.layoutViewport()
-            }.best
+        init(counting view: MarkdownTextView) {
+            self.view = view
+            super.init()
+            view.textLayoutManager?.delegate = self
         }
 
-        let small = try await cost(lines: 2_500)
-        let large = try await cost(lines: 10_000)
-        print(
-            "[perf] keystroke in 10k lines of tables: "
-                + "\(String(format: "%.2f", large * 1000))ms "
-                + "(2.5k lines: \(String(format: "%.2f", small * 1000))ms, "
-                + "ratio \(String(format: "%.2f", large / small))x for 4x the text)")
+        func textLayoutManager(
+            _ manager: NSTextLayoutManager,
+            textLayoutFragmentFor location: any NSTextLocation,
+            in element: NSTextElement
+        ) -> NSTextLayoutFragment {
+            made += 1
+            let fragment = view.textLayoutManager(
+                manager, textLayoutFragmentFor: location, in: element)
+            if (fragment as? MarkdownLayoutFragment)?.tableRow != nil { drawnRows += 1 }
+            return fragment
+        }
+    }
 
+    /// What one kind of keystroke cost, in time and in work.
+    private struct TypingCost {
+        var best: TimeInterval
+        /// The most of each that any one keystroke took.
+        var restyled = 0
+        var fragments = 0
+        var drawnRows = 0
+        var viewport = 0
+    }
+
+    /// Types into `source` in a window, `press` deciding what, with the caret on
+    /// `needle`, or `offset` past its start.
+    ///
+    /// In a window because a view without one has an infinite visible rect:
+    /// TextKit then takes the whole document for the viewport and walks all of it
+    /// on every keystroke, which no reader's editor does.
+    private func typingCost(
+        in source: String, at needle: String, offset: Int = 0,
+        press: @escaping (MarkdownTextView, Int, Int) -> Void
+    ) async throws -> TypingCost {
+        let (view, window, _) = hostedEditor()
+        defer { withExtendedLifetime(window) {} }
+        window.makeFirstResponder(view)
+        view.setMarkdown(source)
+        await view.waitForPendingParse()
+        let found = (view.markdown as NSString).range(of: needle)
+        XCTAssertNotEqual(found.location, NSNotFound, "the fixture has no \(needle)")
+        let target = found.location + offset
+        // Twice: the first reveals a drawn table, the second lands inside it.
+        for _ in 0..<2 { view.setSelectedRange(NSRange(location: target, length: 0)) }
+        XCTAssertEqual(view.selectedRange().location, target, "the caret missed \(needle)")
+        view.scrollRangeToVisible(NSRange(location: target, length: 0))
+        func show() {
+            window.layoutIfNeeded()
+            view.textLayoutManager?.textViewportLayoutController.layoutViewport()
+        }
+        show()
+
+        let counter = FragmentCounter(counting: view)
+        var cost = TypingCost(best: 0)
+        func record() {
+            cost.restyled = max(cost.restyled, view.lastRestyleScope?.length ?? .max)
+            cost.fragments = max(cost.fragments, counter.made)
+            cost.drawnRows = max(cost.drawnRows, counter.drawnRows)
+            counter.made = 0
+            counter.drawnRows = 0
+        }
+        cost.best = try await measureKeystroke(
+            in: view, iterations: 8,
+            press: { iteration in
+                if iteration > 0 { record() }
+                press(view, iteration, target)
+            }, thenShow: show
+        ).best
+        record()
+        if let manager = view.textLayoutManager,
+            let viewport = manager.textViewportLayoutController.viewportRange
+        {
+            cost.viewport = manager.offset(from: viewport.location, to: viewport.endLocation)
+        }
+        XCTAssertGreaterThan(cost.viewport, 0, "nothing was laid out")
         XCTAssertLessThan(
-            large / small, 8.0,
-            "a keystroke is doing work for tables it never draws")
+            cost.viewport, view.markdown.utf16.count / 10,
+            "TextKit took most of the document for the viewport, which is not what a window shows")
+        return cost
+    }
+
+    func testAKeystrokeInATableHeavyDocumentDoesNotTouchEveryTable() async throws {
+        // Near the top, where everything an edit renumbers is still to come. The
+        // letters change one block; the row and the paragraph add one, and take
+        // it away again, which moves the number of every block after them.
+        func toggle(_ text: String) -> (MarkdownTextView, Int, Int) -> Void {
+            { view, iteration, at in
+                let added = NSRange(location: at, length: (text as NSString).length)
+                if iteration % 2 == 0 {
+                    view.insertText(text, replacementRange: NSRange(location: at, length: 0))
+                } else {
+                    view.insertText("", replacementRange: added)
+                }
+            }
+        }
+        let letter: (MarkdownTextView, Int, Int) -> Void = { view, _, _ in
+            view.insertText("x", replacementRange: view.selectedRange())
+        }
+        let edits: [(String, String, Int, (MarkdownTextView, Int, Int) -> Void)] = [
+            ("a letter in a heading", "## Section 1\n", 12, letter),
+            ("a letter in a cell", "podman is", 3, letter),
+            ("a new row", "| Secrets", 0, toggle("| a | b | c |\n")),
+            ("a new paragraph", "\n| Concern", 0, toggle("x\n")),
+        ]
+        let small = Self.tableDocument(lines: 2_500)
+        let large = Self.tableDocument(lines: 10_000)
+        for (name, needle, offset, press) in edits {
+            let few = try await typingCost(in: small, at: needle, offset: offset, press: press)
+            let many = try await typingCost(in: large, at: needle, offset: offset, press: press)
+            print(
+                "[perf] \(name) in 10k lines of tables: "
+                    + "\(String(format: "%.2f", many.best * 1000))ms "
+                    + "(2.5k lines: \(String(format: "%.2f", few.best * 1000))ms, "
+                    + "ratio \(String(format: "%.2f", many.best / few.best))x for 4x the text), "
+                    + "restyled \(many.restyled) characters, built \(many.fragments) fragments")
+
+            // The work, which a busy machine cannot blur: the same for four
+            // times the text, and no more than the blocks around the caret.
+            XCTAssertEqual(
+                many.restyled, few.restyled, "\(name) restyles more of a longer document")
+            XCTAssertLessThan(many.restyled, 1_000, "\(name) restyled far beyond its blocks")
+            XCTAssertLessThanOrEqual(
+                many.fragments, 30, "\(name) rebuilt lines that did not change")
+            XCTAssertLessThanOrEqual(
+                many.drawnRows, 10, "\(name) laid out tables it did not change")
+            XCTAssertLessThan(
+                many.best / few.best, 8.0,
+                "\(name) is doing work for tables it never draws")
+        }
+    }
+
+    func testALetterInOneLongTableRestylesItsRow() async throws {
+        func table(rows: Int) -> String {
+            "# Title\n\n| Concern | Details |\n|---|---|\n"
+                + (0..<rows).map { "| Dependency \($0) | provides **Postgres** \($0) |" }
+                .joined(separator: "\n") + "\n\nEnd.\n"
+        }
+        for rows in [2_000, 6_000] {
+            // Inside a word and at the end of the cell's text, which is where a
+            // cell grows without its range having held the caret.
+            for offset in [6, 12] {
+                let cost = try await typingCost(
+                    in: table(rows: rows), at: "Dependency 5 |", offset: offset
+                ) { view, _, _ in view.insertText("x", replacementRange: view.selectedRange()) }
+                XCTAssertLessThan(
+                    cost.restyled, 200, "a letter restyled more than its row of \(rows)")
+                XCTAssertLessThanOrEqual(cost.fragments, 30, "\(rows) rows")
+            }
+        }
     }
 
     func testOpeningADocumentStylesItInLinearTime() {
