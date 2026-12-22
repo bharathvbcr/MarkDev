@@ -175,12 +175,37 @@ final class AccessibleInkContrastTests: XCTestCase {
                         }
                     }
 
-                    // Text on a highlighted `==mark==`.
-                    let mark = fill(theme.highlightBackground, appearance, over: page)
-                    let (txt, ta) = resolve(theme.textColor, appearance)
-                    all.append(Measurement(
-                        theme: themeName, appearance: appearanceLabel, element: "text in ==mark==",
-                        surface: "highlight", ratio: ratio(txt.over(mark, alpha: ta), mark), floor: 4.5))
+                    // Everything an inline `==mark==` can hold, on the page and
+                    // in a table. The highlight is painted over an inline-code
+                    // pill and under a tag pill, so those two are measured on
+                    // the pair. Code stays off the table surfaces, as above.
+                    let codePill = surface(.codePanel, theme: theme, appearance: appearance, page: page)
+                    var marked: [(String, NSColor, String, RGB)] = [(
+                        "inline code", theme.codeColor, "highlight on codePanel",
+                        fill(theme.highlightBackground, appearance, over: codePill)
+                    )]
+                    for s in [Surface.page, .tableHeader, .tableStripe] {
+                        let under = surface(s, theme: theme, appearance: appearance, page: page)
+                        let mark = fill(theme.highlightBackground, appearance, over: under)
+                        let name = "highlight on \(s.rawValue)"
+                        marked += [
+                            ("text", theme.textColor, name, mark),
+                            ("secondary text", theme.secondaryColor, name, mark),
+                            ("blockquote text", theme.quoteColor, name, mark),
+                            ("revealed syntax marker", theme.markerColor, name, mark),
+                            ("link", theme.linkColor, name, mark),
+                            ("wikilink", theme.accentTextColor, name, mark),
+                            ("#tag", theme.tagColor, "tagPill, \(name)",
+                             fill(theme.tagBackground, appearance, over: mark)),
+                        ]
+                    }
+                    for (element, ink, surfaceName, back) in marked {
+                        let (rgb, alpha) = resolve(ink, appearance)
+                        all.append(Measurement(
+                            theme: themeName, appearance: appearanceLabel,
+                            element: "\(element) in ==mark==", surface: surfaceName,
+                            ratio: ratio(rgb.over(back, alpha: alpha), back), floor: 4.5))
+                    }
 
                     // A #tag on its own pill.
                     let pill = fill(theme.tagBackground, appearance, over: page)
@@ -228,7 +253,7 @@ final class AccessibleInkContrastTests: XCTestCase {
     /// Every theme × appearance × element × surface reaches its WCAG floor.
     func testEveryElementMeetsWCAGAAInEveryThemeAndAppearance() throws {
         let measurements = try measureEverything()
-        XCTAssertGreaterThan(measurements.count, 1200, "the matrix shrank — a row was dropped")
+        XCTAssertGreaterThan(measurements.count, 2500, "the matrix shrank — a row was dropped")
 
         if let path = ProcessInfo.processInfo.environment["MARKDEV_CONTRAST_REPORT"] {
             let lines = measurements.map {
@@ -252,12 +277,11 @@ final class AccessibleInkContrastTests: XCTestCase {
 
     /// The accent is the reader's choice, so its text ink has to hold for all
     /// of them, not only for the one this Mac is set to — and on a callout's
-    /// tint too, where a wikilink is as likely as anywhere.
+    /// tint too, where a wikilink is as likely as anywhere, and on a
+    /// `==highlight==` laid over any of these.
     ///
-    /// Not on a `==highlight==`: in dark mode that fill is bright enough to put
-    /// the palette's own link and inline-code inks under 4.5:1 as well, and an
-    /// accent moved far enough to read there turns white on every page. That is
-    /// for the fill to fix, not for each ink laid over it.
+    /// When a highlight goes red here, the fill is what has to change: an accent
+    /// moved far enough to read on a bright one turns white on every page.
     func testAccentTextReadsForEveryAccentColourAMacOffers() throws {
         let accents: [(String, NSColor)] = [
             ("blue", .systemBlue), ("purple", .systemPurple), ("pink", .systemPink),
@@ -277,10 +301,19 @@ final class AccessibleInkContrastTests: XCTestCase {
                     var backs = Surface.allCases.map {
                         ($0.rawValue, surface($0, theme: theme, appearance: appearance, page: page))
                     }
-                    for kind in CalloutKind.allCases {
+                    backs.append(("highlight", fill(theme.highlightBackground, appearance, over: page)))
+                    for s in [Surface.tableHeader, .tableStripe] {
+                        let cell = surface(s, theme: theme, appearance: appearance, page: page)
                         backs.append((
-                            "callout .\(kind)",
-                            fill(theme.calloutBackground(kind), appearance, over: page)))
+                            "highlight on \(s.rawValue)",
+                            fill(theme.highlightBackground, appearance, over: cell)))
+                    }
+                    for kind in CalloutKind.allCases {
+                        let tint = fill(theme.calloutBackground(kind), appearance, over: page)
+                        backs.append(("callout .\(kind)", tint))
+                        backs.append((
+                            "highlight on callout .\(kind)",
+                            fill(theme.highlightBackground, appearance, over: tint)))
                     }
                     for (surfaceName, back) in backs {
                         measured += 1
@@ -294,7 +327,7 @@ final class AccessibleInkContrastTests: XCTestCase {
                 }
             }
         }
-        XCTAssertGreaterThan(measured, 1000, "harness: the sweep shrank")
+        XCTAssertGreaterThan(measured, 2000, "harness: the sweep shrank")
         XCTAssertTrue(
             failures.isEmpty,
             "\(failures.count) of \(measured) below 4.5:1:\n" + failures.prefix(60).joined(separator: "\n"))

@@ -47,6 +47,25 @@ class SemanticPaletteGeneratorTests(unittest.TestCase):
             f"Expected syntaxAttribute failure, got: {errors}",
         )
 
+    def test_highlight_fill_too_bright_for_the_inks_on_it_is_rejected(self) -> None:
+        # The original dark fills: body text read on them, the other inks did not.
+        broken = copy.deepcopy(self.manifest)
+        broken["appearances"]["dark"]["highlightBackground"] = "#FACC1542"
+        broken["appearances"]["highContrastDark"]["highlightBackground"] = "#FACC154D"
+        failed = {err.split(" (")[0] for err in gp.validate_manifest(broken)}
+        self.assertEqual(
+            failed,
+            {
+                "[dark] prose-secondary-on-highlight",
+                "[dark] prose-quote-on-highlight",
+                "[dark] prose-marker-on-highlight",
+                "[dark] prose-link-on-highlight",
+                "[dark] prose-code-on-highlighted-code-surface",
+                "[dark] prose-tag-on-highlighted-tag-surface",
+                "[highContrastDark] prose-code-on-highlighted-code-surface",
+            },
+        )
+
     def test_high_contrast_dark_mermaid_failure_is_rejected(self) -> None:
         broken = copy.deepcopy(self.manifest)
         broken["appearances"]["highContrastDark"]["mermaidBorder"] = "#222226"
