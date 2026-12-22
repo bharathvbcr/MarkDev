@@ -124,7 +124,7 @@ class WorkflowTests(unittest.TestCase):
     def setUp(self) -> None:
         self.workflows = {
             name: (REPO / ".github/workflows" / name).read_text(encoding="utf-8")
-            for name in ("ci.yml", "corpus.yml")
+            for name in ("ci.yml", "main.yml", "corpus.yml")
         }
 
     def test_history_is_only_reached_through_the_shared_script(self) -> None:
@@ -134,9 +134,9 @@ class WorkflowTests(unittest.TestCase):
                 self.assertIn("perf_data_branch.sh", source)
 
     def test_publishing_does_not_wait_for_a_passing_comparison(self) -> None:
-        job = re.search(r"(?ms)^  publish-perf-data:\n(.*?)(?=^  \S)", self.workflows["ci.yml"])
+        job = re.search(r"(?ms)^  publish-perf-data:\n(.*?)(?=^  \S|\Z)", self.workflows["main.yml"])
         assert job is not None
-        self.assertIn("needs: [rust-checks, macos-app]", job[1])
+        self.assertIn("needs: checks", job[1])
         self.assertRegex(job[1], r"(?m)^    if: \$\{\{ !cancelled\(\) && github\.event_name == 'push'")
 
     def compare_step(self, suite: str) -> str:
