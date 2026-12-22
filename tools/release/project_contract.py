@@ -490,7 +490,7 @@ class ProjectVersionTests(unittest.TestCase):
         )
         self.assertIsNotNone(step, "missing the core check step")
         self.assertNotRegex(step[1], r"(?m)^        if:", "no runner may skip the whole step")
-        self.assertIn("RUNNER_LABEL: ${{ matrix.runner }}", step[1])
+        self.assertIn("MARKDEV_CI_RUNNER: ${{ matrix.runner }}", step[1])
         block = re.search(r"(?ms)^        run: \|\n(.*)", step[1])
         self.assertIsNotNone(block, "the core check step must choose its recipe in shell")
         script = textwrap.dedent(block[1])
@@ -525,7 +525,7 @@ class ProjectVersionTests(unittest.TestCase):
                         ["bash", "-e", "-c", script],
                         env={
                             "PATH": f"{directory}:/usr/bin:/bin",
-                            "RUNNER_LABEL": runner,
+                            "MARKDEV_CI_RUNNER": runner,
                             "JUST_CALLS": str(calls),
                         },
                         capture_output=True, text=True, check=True, timeout=60,
