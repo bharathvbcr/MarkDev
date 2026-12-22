@@ -217,8 +217,8 @@ class GateTests(unittest.TestCase):
     def test_repeated_real_ci_runs_of_unchanged_code_pass(self) -> None:
         # stage4_highlight on macos-26-intel: runs 50380621222, 50382041191,
         # 50587307528 and 50588058231 benchmarked an identical highlighter.
-        # Not covered: one of the thirteen macos-26 runs fails this same exercise on
-        # its mean alone, and its log lacks the fastest sample CI also checks.
+        # Not covered: two of the thirteen macos-26 runs fail this same exercise,
+        # because the whole job was slow (see docs/performance.md).
         means = [0.326, 0.326, 0.324, 0.347]
         for i, mean in enumerate(means):
             candidate = _make_rust_snapshot("c", "2026-12-21T00:00:00Z", mean, 0.004, "macos-26-intel")

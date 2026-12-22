@@ -142,13 +142,12 @@ them. The run's own scatter never counts in its favour, and a median three times
 the baseline fails regardless. The fastest-sample check is skipped for a metric
 that records none, such as the corpus totals.
 
-Hosted runners are shared, which limits what one run can show. Across thirteen
-`macos-26` runs whose highlighter code was identical, the slowest was 1.9 times
-the median. Judging each of those runs by the others, on its mean alone, wrongly
-fails one and marks two unconfirmed. CI also checks the fastest sample, which
-those logs did not record, so whether that clears the failure is not yet known.
-Re-run a failure there before trusting it. The four `macos-26-intel` runs all
-pass the same exercise.
+Hosted runners are shared, which limits what one run can show. Judging each of
+the 17 recorded jobs by the others, with identical code, wrongly fails three:
+two of thirteen on `macos-26` (`stage4_highlight`, +63% and +71%) and one of
+four on `macos-26-intel` (`stage2_incremental`, +16%). In all three the fastest
+sample was slower too, so the whole job ran on a slow machine. Re-run a failure
+before trusting it. The same exercise with the figures doubled fails every job.
 
 The **Target** column repeats `budget_ms` and is not enforced.
 
