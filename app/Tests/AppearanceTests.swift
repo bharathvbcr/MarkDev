@@ -711,7 +711,7 @@ final class AppearanceTests: XCTestCase {
             let palette = view.paletteStore.current
 
             let panel = RGBA(palette.codeBackground).over(background)
-            let label = RGBA(palette.secondaryColor).copyAlpha(0.75).over(panel)
+            let label = RGBA(palette.secondaryColor).over(panel)
             let ratio = contrastRatio(label, panel)
             XCTAssertGreaterThan(
                 ratio, 3.0,

@@ -2260,6 +2260,46 @@ public final class MarkdownTextView: ScrollingTextView {
         guard offset >= 0, offset <= text.length else { return nil }
         return text.lineRange(for: NSRange(location: min(offset, max(text.length - 1, 0)), length: 0))
     }
+
+    // MARK: - Assistive-technology actions
+
+    /// The task marker on the caret's line, if the caret is on a task item.
+    private func taskMarkerOnCaretLine() -> StyleSpan? {
+        guard let line = lineRange(containing: selectedRange().location) else { return nil }
+        return parsed.spans.first { span in
+            span.kind == .taskMarker && NSIntersectionRange(line, span.range).length > 0
+        }
+    }
+
+    /// What can be done to the block under the caret without a mouse.
+    ///
+    /// ``DocumentAccessibilityIndex`` gives a task's box and a listing's copy
+    /// chip elements of their own, which VoiceOver reaches by moving to them.
+    /// These custom actions (VO-Command-Space) are for a reader who is already
+    /// in the text and should not have to leave it. Both take the code paths
+    /// the mouse takes, so undo, save and the vault index see the same edit.
+    public override func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? {
+        var actions = super.accessibilityCustomActions() ?? []
+        if let marker = taskMarkerOnCaretLine() {
+            let done = (markdown as NSString).substring(with: marker.range)
+                .dropFirst().dropLast().trimmingCharacters(in: .whitespaces).isEmpty == false
+            let location = marker.range.location
+            actions.append(
+                NSAccessibilityCustomAction(
+                    name: done ? "Mark task as not done" : "Mark task as done"
+                ) { [weak self] in
+                    MainActor.assumeIsolated { self?.toggleTask(at: location) ?? false }
+                })
+        }
+        if codeBlock(containing: NSRange(location: selectedRange().location, length: 0)) != nil {
+            let caret = selectedRange().location
+            actions.append(
+                NSAccessibilityCustomAction(name: "Copy code block") { [weak self] in
+                    MainActor.assumeIsolated { self?.copyCodeBlock(at: caret) ?? false }
+                })
+        }
+        return actions.isEmpty ? nil : actions
+    }
     #endif
 
     // MARK: - Overrides

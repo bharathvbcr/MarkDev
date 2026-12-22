@@ -432,13 +432,22 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
     var gutterRect: CGRect? {
         let gutter: CGFloat
         let inset: CGFloat
+        // How far past the gutter's leading edge the marker's own glyphs
+        // reach. The marker is right-aligned in a fixed gutter, so a wide one
+        // ("10." — or any number once the text is scaled to 200%) grows
+        // leftwards, and a surface that stops at the gutter clips it.
+        var overhang: CGFloat = 0
         switch (decoration.taskChecked, listMarker) {
         case (.some, _):
             gutter = Metrics.checkboxGutter(scale: decorationScale)
             inset = Metrics.checkboxInset(scale: decorationScale)
-        case (nil, .some):
+        case (nil, .some(let marker)):
             gutter = Metrics.listMarkerGutter
             inset = 0
+            if let palette {
+                let width = Self.typographicWidth(of: marker, font: palette.listMarkerFont)
+                overhang = max(0, (width ?? 0) + Metrics.listMarkerGap - gutter)
+            }
         default:
             return nil
         }
@@ -447,7 +456,9 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
             textIndent: textIndent, indentCarriedByFragment: indentCarriedByFragment,
             gutter: gutter, inset: inset)
         guard x.isFinite else { return nil }
-        return CGRect(x: x, y: 0, width: gutter, height: max(layoutFragmentFrame.height, 1))
+        return CGRect(
+            x: x - overhang, y: 0, width: gutter + overhang,
+            height: max(layoutFragmentFrame.height, 1))
     }
 
     /// The drawn checkbox rectangle in fragment-local coordinates, if this
@@ -1465,17 +1476,18 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
     /// draw time.
     private var sourceToggleChipWidth: CGFloat {
         let font = palette?.labelFont ?? Self.fallbackLabelFont
-        let attributes: [CFString: Any] = [kCTFontAttributeName: font]
-        let textWidth: CGFloat
-        if let attributed = CFAttributedStringCreate(
-            nil, sourceToggleTitle as CFString, attributes as CFDictionary)
-        {
-            let line = CTLineCreateWithAttributedString(attributed)
-            textWidth = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
-        } else {
-            textWidth = 64
-        }
+        let textWidth = Self.typographicWidth(of: sourceToggleTitle, font: font) ?? 64
         return ceil(textWidth) + BlockControlLayout.toggleHorizontalPadding(scale: decorationScale) * 2
+    }
+
+    /// Width of `text` set in `font`, measured without `measuredLines` so
+    /// geometry read outside draw time can use it.
+    private static func typographicWidth(of text: String, font: CTFont) -> CGFloat? {
+        guard let attributed = CFAttributedStringCreate(
+            nil, text as CFString, [kCTFontAttributeName: font] as CFDictionary)
+        else { return nil }
+        let line = CTLineCreateWithAttributedString(attributed)
+        return CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
     }
 
     /// The full diagnostic text shown in a failure banner.

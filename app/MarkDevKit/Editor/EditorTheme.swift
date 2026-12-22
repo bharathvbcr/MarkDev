@@ -36,7 +36,14 @@ public struct EditorTheme {
     // Colour
     public var textColor: NSColor
     public var secondaryColor: NSColor
-    public var accentColor: NSColor
+    public var accentColor: NSColor {
+        didSet { accentTextColor = EditorInk.readable(accentColor) }
+    }
+    /// The accent as *text* (wikilinks, footnote marks, formula source): the
+    /// accent itself where it reads, otherwise the nearest shade that does.
+    /// ``accentColor`` stays for fills and the caret. Stored, so every run
+    /// styled from one theme shares one colour object and compares equal.
+    public private(set) var accentTextColor: NSColor
     public var codeColor: NSColor
     public var codeBackground: NSColor
     public var linkColor: NSColor
@@ -138,6 +145,7 @@ public struct EditorTheme {
         self.textColor = textColor
         self.secondaryColor = secondaryColor
         self.accentColor = accentColor
+        self.accentTextColor = EditorInk.readable(accentColor)
         self.codeColor = codeColor
         self.codeBackground = codeBackground
         self.linkColor = linkColor
