@@ -53,9 +53,9 @@ public struct EditorTheme {
         contentWidth: 720,
         insets: NSSize(width: 32, height: 28),
         textColor: .labelColor,
-        secondaryColor: .secondaryLabelColor,
+        secondaryColor: EditorInk.secondary,
         accentColor: .controlAccentColor,
-        codeColor: .systemPink,
+        codeColor: EditorInk.pink,
         // Not derived from `quaternaryLabelColor`: that colour is already
         // heavily transparent, so tinting it again lands around 2% ink — a
         // panel too faint to read as a surface at all, which is most of why
@@ -64,11 +64,11 @@ public struct EditorTheme {
             "codeSurface",
             light: NSColor(white: 0, alpha: 0.045),
             dark: NSColor(white: 1, alpha: 0.075)),
-        linkColor: .linkColor,
-        tagColor: .systemTeal,
+        linkColor: EditorInk.readable("inkLink", .link),
+        tagColor: EditorInk.teal,
         highlightBackground: NSColor.systemYellow.withAlphaComponent(0.28),
-        quoteColor: .secondaryLabelColor,
-        markerColor: .tertiaryLabelColor
+        quoteColor: EditorInk.secondary,
+        markerColor: EditorInk.secondary
     )
 
     public static let serif = EditorTheme(
@@ -80,18 +80,18 @@ public struct EditorTheme {
         contentWidth: 720,
         insets: NSSize(width: 32, height: 28),
         textColor: .labelColor,
-        secondaryColor: .secondaryLabelColor,
+        secondaryColor: EditorInk.secondary,
         accentColor: .controlAccentColor,
-        codeColor: .systemPink,
+        codeColor: EditorInk.pink,
         codeBackground: EditorTheme.adaptive(
             "codeSurface",
             light: NSColor(white: 0, alpha: 0.045),
             dark: NSColor(white: 1, alpha: 0.075)),
-        linkColor: .linkColor,
-        tagColor: .systemTeal,
+        linkColor: EditorInk.readable("inkLink", .link),
+        tagColor: EditorInk.teal,
         highlightBackground: NSColor.systemYellow.withAlphaComponent(0.28),
-        quoteColor: .secondaryLabelColor,
-        markerColor: .tertiaryLabelColor
+        quoteColor: EditorInk.secondary,
+        markerColor: EditorInk.secondary
     )
 
     public static let mono = EditorTheme(
@@ -103,18 +103,18 @@ public struct EditorTheme {
         contentWidth: 780,
         insets: NSSize(width: 32, height: 28),
         textColor: .labelColor,
-        secondaryColor: .secondaryLabelColor,
+        secondaryColor: EditorInk.secondary,
         accentColor: .controlAccentColor,
-        codeColor: .systemPink,
+        codeColor: EditorInk.pink,
         codeBackground: EditorTheme.adaptive(
             "codeSurface",
             light: NSColor(white: 0, alpha: 0.045),
             dark: NSColor(white: 1, alpha: 0.075)),
-        linkColor: .linkColor,
-        tagColor: .systemTeal,
+        linkColor: EditorInk.readable("inkLink", .link),
+        tagColor: EditorInk.teal,
         highlightBackground: NSColor.systemYellow.withAlphaComponent(0.28),
-        quoteColor: .secondaryLabelColor,
-        markerColor: .tertiaryLabelColor
+        quoteColor: EditorInk.secondary,
+        markerColor: EditorInk.secondary
     )
 
     public init(
@@ -263,12 +263,19 @@ public struct EditorTheme {
 
     /// The grid's own lines.
     public var tableBorder: NSColor {
-        Self.adaptive(
-            "tableBorder",
-            light: NSColor(white: 0, alpha: 0.14),
-            dark: NSColor(white: 1, alpha: 0.17),
-            highContrastLight: NSColor(white: 0, alpha: 0.48),
-            highContrastDark: NSColor(white: 1, alpha: 0.55))
+        EditorInk.graphic
+    }
+
+    /// The user's accent colour as *text* (wikilinks, footnote marks, formula
+    /// source): the accent itself when it reads, otherwise the nearest shade
+    /// that does. The accent proper stays for fills and the caret.
+    public var accentTextColor: NSColor {
+        EditorInk.readable("inkAccentText", .accent)
+    }
+
+    /// Thematic breaks and other structural lines: a graphical object, so 3:1.
+    public var graphicColor: NSColor {
+        EditorInk.graphic
     }
 
     /// Fill behind a block's copy or zoom chip.
