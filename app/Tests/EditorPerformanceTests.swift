@@ -779,7 +779,7 @@ final class EditorPerformanceTests: XCTestCase {
     }
 
     func testBlockTogglesStayUnderBudgetOnTenThousandLines() throws {
-        let header = "$$\n\\notarealcommand{\n$$\n\n"
+        let header = "$$\n\\notarealcommand{x}\n$$\n\n"
         let source = header + Self.tableAndMathDocument(lines: 10_000)
         let view = MarkdownTextView.make()
         view.setMarkdown(source)
@@ -807,6 +807,9 @@ final class EditorPerformanceTests: XCTestCase {
             "toggleCalloutFold restyled \(calloutScope.length) of \(length) characters")
 
         let failedBlockLocation = 0
+        XCTAssertTrue(
+            view.renderedBlocks.entries.contains { $0.range.location == failedBlockLocation },
+            "the fixture must open with a rendered block, or the toggle has nothing to do")
         let failedToggle = measureBest(iterations: 7) {
             view.toggleFailedBlockSource(startingAt: failedBlockLocation)
         }
