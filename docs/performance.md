@@ -94,11 +94,11 @@ just test-app MarkDevKitTests/EditorPerformanceTests
 The Rust and Swift gates deliberately use different sampling rules, and neither
 rule should be generalized to the whole suite:
 
-- `core/tests/performance.rs` asserts the **median** of seven full-parse samples (and five samples for the scaling ratio).
+- `core/tests/performance.rs` asserts the **median** wall-clock time of seven full-parse samples. Its two scaling gates time 4x the input against the original size, in alternation, and compare the **fastest CPU time** of each.
 - `EditorPerformanceTests` asserts the **fastest** of several deterministic Swift samples and prints the worst sample. Background contention can add latency, so the fastest sample is used as the closest estimate of code cost for those debug-only gates.
 
 > [!TIP]
-> For Swift tests, inspect the printed `worst` latency alongside the asserted fastest latency. A large divergence on an otherwise idle machine can indicate first-keystroke cache misses or allocation spikes. For Rust, inspect the printed median and scaling ratio.
+> For Swift tests, inspect the printed `worst` latency alongside the asserted fastest latency. A large divergence on an otherwise idle machine can indicate first-keystroke cache misses or allocation spikes. For Rust, compare the wall-clock and CPU figures: a wide gap between them means the machine was busy.
 
 ---
 

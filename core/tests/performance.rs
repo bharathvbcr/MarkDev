@@ -12,9 +12,13 @@
 //! document. Incremental reparse will make the common case far cheaper, but
 //! the full parse still runs on open and must not stall the window.
 
-use std::time::Instant;
+use std::hint::black_box;
 
 use markdev::parse_checked;
+
+mod timing;
+
+use timing::{assert_scales_linearly, Turn};
 
 /// A document shaped like real writing rather than one repeated line, since
 /// headings, code fences, and inline spans all cost differently.
@@ -54,25 +58,18 @@ fn large_document(lines: usize) -> String {
     out.join("\n")
 }
 
-fn median_millis(iterations: usize, mut body: impl FnMut()) -> f64 {
-    let mut samples: Vec<f64> = Vec::with_capacity(iterations);
-    for _ in 0..iterations {
-        let start = Instant::now();
-        body();
-        samples.push(start.elapsed().as_secs_f64() * 1000.0);
-    }
-    samples.sort_by(|a, b| a.partial_cmp(b).expect("no NaN timings"));
-    samples[samples.len() / 2]
-}
-
 #[test]
 fn full_parse_of_ten_thousand_lines_fits_in_a_frame() {
+    let turn = Turn::take();
     let source = large_document(10_000);
-    let median = median_millis(7, || {
+    let parse = Box::new(|| {
         let result = parse_checked(&source).expect("benchmark source must satisfy parser contract");
         // Consume the result so the optimiser cannot elide the parse.
         assert!(!result.blocks.is_empty());
     });
+    let [timing] = turn.time_millis(7, [parse]);
+    // On the wall clock: a frame is late whatever delayed it.
+    let median = timing.wall.median;
 
     println!("[perf] full parse of 10k lines: {median:.2}ms");
 
@@ -91,36 +88,35 @@ fn full_parse_of_ten_thousand_lines_fits_in_a_frame() {
     }
 }
 
+/// The most that 4x the input may cost, for every scaling gate here.
+///
+/// True quadratic behaviour costs ~16x for 4x input, in either profile.
+/// Release holds the tight line — it is the shipping configuration and
+/// measures ~4x. An unoptimised build amplifies constant factors
+/// (allocator thresholds, cache pressure from fat stack frames) well
+/// before complexity does; measured ~10.5x here on an idle machine,
+/// while release measures the same document pair at ~4x. The debug
+/// ceiling therefore sits above that noise floor but far below 16x, so a
+/// genuine quadratic path still trips it in both profiles.
+const SCALING_CEILING: f64 = if cfg!(debug_assertions) { 13.0 } else { 8.0 };
+
 #[test]
 fn parse_scales_linearly_not_quadratically() {
-    // Doubling the input must not quadruple the time. This is the guard that
-    // would have caught the quadratic marker lookup early.
+    // Quadrupling the input must not cost sixteen times as much. This is the
+    // guard that would have caught the quadratic marker lookup early.
+    let turn = Turn::take();
     let small = large_document(2_000);
     let large = large_document(8_000);
 
-    let t_small = median_millis(5, || {
-        parse_checked(&small).expect("small benchmark source must satisfy parser contract");
-    });
-    let t_large = median_millis(5, || {
-        parse_checked(&large).expect("large benchmark source must satisfy parser contract");
-    });
-
-    let ratio = t_large / t_small.max(0.0001);
-    println!("[perf] 4x input cost {ratio:.2}x time ({t_small:.2}ms -> {t_large:.2}ms)");
-
-    // True quadratic behaviour costs ~16x for 4x input, in either profile.
-    // Release holds the tight line — it is the shipping configuration and
-    // measures ~4x. An unoptimised build amplifies constant factors
-    // (allocator thresholds, cache pressure from fat stack frames) well
-    // before complexity does; measured ~10.5x here on an idle machine,
-    // while release measures the same document pair at ~4x. The debug
-    // ceiling therefore sits above that noise floor but far below 16x, so a
-    // genuine quadratic path still trips it in both profiles.
-    let ceiling = if cfg!(debug_assertions) { 13.0 } else { 8.0 };
-    assert!(
-        ratio < ceiling,
-        "4x the input cost {ratio:.1}x the time — that is superlinear"
+    let timings = turn.time_millis(
+        if cfg!(debug_assertions) { 5 } else { 15 },
+        [&small, &large].map(|source| {
+            Box::new(move || {
+                black_box(parse_checked(source).expect("benchmark source satisfies the parser"));
+            }) as timing::Body<'_>
+        }),
     );
+    assert_scales_linearly("[perf] parse", timings, SCALING_CEILING);
 }
 
 /// A note dense with `\(…\)` formulae and `==highlights==` that cross inline
@@ -142,33 +138,25 @@ fn math_and_highlight_document(paragraphs: usize) -> String {
 fn html_preparation_scales_linearly_in_math_and_highlight_candidates() {
     use markdev::html::{render_fragment, ExportOptions};
 
+    let turn = Turn::take();
     let small = math_and_highlight_document(5_000);
     let large = math_and_highlight_document(20_000);
     let options = ExportOptions::default();
-    let fastest = |source: &str| {
-        let mut best = f64::INFINITY;
-        let mut worst: f64 = 0.0;
-        for _ in 0..3 {
-            let start = Instant::now();
-            let fragment = render_fragment(source, &options).expect("benchmark source renders");
-            assert!(fragment.html.contains("<mark>"));
-            let ms = start.elapsed().as_secs_f64() * 1000.0;
-            best = best.min(ms);
-            worst = worst.max(ms);
-        }
-        (best, worst)
-    };
-    let (t_small, w_small) = fastest(&small);
-    let (t_large, w_large) = fastest(&large);
-    let ratio = t_large / t_small.max(0.0001);
-    println!(
-        "[perf] html prep, 4x math+highlight candidates cost {ratio:.2}x time \
-         ({t_small:.2}ms -> {t_large:.2}ms; worst {w_small:.2}ms -> {w_large:.2}ms)"
+
+    let timings = turn.time_millis(
+        // A pair takes seconds in Debug, and measures 4x against a 13x ceiling.
+        if cfg!(debug_assertions) { 2 } else { 5 },
+        [&small, &large].map(|source| {
+            let options = &options;
+            Box::new(move || {
+                let fragment = render_fragment(source, options).expect("benchmark source renders");
+                assert!(fragment.html.contains("<mark>"));
+            }) as timing::Body<'_>
+        }),
     );
-    // Same ceilings as the parse gate above, for the same reasons.
-    let ceiling = if cfg!(debug_assertions) { 13.0 } else { 8.0 };
-    assert!(
-        ratio < ceiling,
-        "4x the candidates cost {ratio:.1}x the time — that is superlinear"
+    assert_scales_linearly(
+        "[perf] html prep of math+highlight candidates",
+        timings,
+        SCALING_CEILING,
     );
 }
