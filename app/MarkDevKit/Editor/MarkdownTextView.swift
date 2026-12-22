@@ -31,6 +31,35 @@ public struct TextEdit: Sendable, Equatable {
     }
 }
 
+/// Where the text has changed since the last parse that was applied, and by how
+/// much, as one change however many edits it took.
+struct UnparsedExtent: Equatable {
+    /// What the edits touched, in the coordinates of the text as it is now.
+    private(set) var range: NSRange
+    private(set) var delta: Int
+
+    init(_ edit: TextEdit) {
+        range = edit.range
+        delta = edit.delta
+    }
+
+    /// Adds an edit made to the text this already describes.
+    mutating func add(_ edit: TextEdit) {
+        let replaced = edit.replacedRange
+        let end: Int
+        if NSMaxRange(range) <= replaced.location {
+            end = NSMaxRange(range)
+        } else if NSMaxRange(range) >= NSMaxRange(replaced) {
+            end = NSMaxRange(range) + edit.delta
+        } else {
+            end = NSMaxRange(edit.range)
+        }
+        let start = min(range.location, edit.range.location)
+        range = NSRange(location: start, length: max(end, NSMaxRange(edit.range)) - start)
+        delta += edit.delta
+    }
+}
+
 /// A Markdown editor built on TextKit 2 with live preview.
 ///
 /// The TextKit 2 object graph is assembled explicitly —
@@ -614,16 +643,29 @@ public final class MarkdownTextView: ScrollingTextView {
     /// Snapshot of an in-flight async parse so ``flushPendingParse()`` can
     /// settle deterministically for synchronous tests and benchmarks.
     private enum PendingParseRequest {
-        case setMarkdown(text: String, extensions: MarkdownSyntaxExtensions)
-        case reparseEdit(edit: TextEdit, text: String, previous: ParsedDocument, wasFallback: Bool)
-        case reparseWhole(
-            text: String,
-            extensions: MarkdownSyntaxExtensions,
+        typealias Edit = IncrementalDocument.QueuedParse<
+            (outcome: IncrementalDocument.ApplyOutcome, snapshot: IncrementalDocument.Snapshot)
+        >
+        typealias Rebuild = IncrementalDocument.QueuedParse<
+            (rebuilt: Bool, snapshot: IncrementalDocument.Snapshot)
+        >
+
+        case setMarkdown(Rebuild)
+        case reparseEdit(
+            Edit,
+            changed: UnparsedExtent?,
+            supersedes: Bool,
             previous: ParsedDocument,
             wasFallback: Bool)
+        case reparseWhole(Rebuild, previous: ParsedDocument, wasFallback: Bool)
     }
 
     private var pendingParseRequest: PendingParseRequest?
+
+    /// Set when something restyled while a parse was running. Its styling came
+    /// from a parse older than the text and can be wrong anywhere, so the parse
+    /// that is on its way restyles everything. Cleared by the restyle that does.
+    private var restyledFromAnOldParse = false
 
     private func cancelPendingParse(bumpGeneration: Bool = true) {
         if bumpGeneration {
@@ -641,21 +683,21 @@ public final class MarkdownTextView: ScrollingTextView {
         guard let pending = pendingParseRequest else { return }
         cancelPendingParse()
         switch pending {
-        case .setMarkdown(let text, let targetExtensions):
-            let rebuilt = document.rebuild(from: text, extensions: targetExtensions)
-            finishAsyncSetMarkdown(rebuilt: rebuilt, snapshot: document.snapshot)
-        case .reparseEdit(let edit, let text, let previous, let wasFallback):
-            let outcome = document.apply(
-                range: edit.replacedRange, replacement: edit.replacement, fullText: text)
+        case .setMarkdown(let parse):
+            let (rebuilt, snapshot) = parse.wait()
+            finishAsyncSetMarkdown(rebuilt: rebuilt, snapshot: snapshot)
+        case .reparseEdit(
+            let parse, let changed, let supersedes, let previous, let wasFallback):
+            let (outcome, snapshot) = parse.wait()
             finishReparse(
                 outcome: outcome,
-                parsedDocument: document.parsed,
+                parsedDocument: snapshot.parsed,
                 previous: previous,
                 wasFallback: wasFallback,
-                edit: edit)
-        case .reparseWhole(let text, let targetExtensions, let previous, let wasFallback):
-            let rebuilt = document.rebuild(from: text, extensions: targetExtensions)
-            let snapshot = document.snapshot
+                changed: changed,
+                supersedes: supersedes)
+        case .reparseWhole(let parse, let previous, let wasFallback):
+            let (rebuilt, snapshot) = parse.wait()
             let outcome: IncrementalDocument.ApplyOutcome
             if rebuilt {
                 outcome = .reparsed
@@ -669,7 +711,7 @@ public final class MarkdownTextView: ScrollingTextView {
                 parsedDocument: snapshot.parsed,
                 previous: previous,
                 wasFallback: wasFallback,
-                edit: nil)
+                changed: nil)
         }
     }
 
@@ -1225,12 +1267,11 @@ public final class MarkdownTextView: ScrollingTextView {
             refreshRevealedBlocks()
 
             let generation = parseGeneration
-            let targetExtensions = resolvedSyntaxExtensions
-            let doc = document
-            pendingParseRequest = .setMarkdown(text: markdown, extensions: targetExtensions)
+            let parse = document.enqueueRebuild(
+                from: markdown, extensions: resolvedSyntaxExtensions)
+            pendingParseRequest = .setMarkdown(parse)
             activeParseTask = Task { @MainActor [weak self] in
-                let (rebuilt, snapshot) = await doc.rebuildAsync(
-                    from: markdown, extensions: targetExtensions)
+                let (rebuilt, snapshot) = await parse.value
                 guard let self, !Task.isCancelled, self.parseGeneration == generation else {
                     return
                 }
@@ -1381,7 +1422,20 @@ public final class MarkdownTextView: ScrollingTextView {
         fallbackRecovery?.cancel()
         fallbackRecovery = nil
 
+        // A parse still running is given up, but not what it was for: `previous`
+        // is the parse from before *its* edit too. Measured from this edit alone,
+        // every offset after the caret would disagree by the length of the lost
+        // one, and a burst of letters would restyle the rest of the file.
         let hadPendingAsyncParse = activeParseTask != nil
+        var changed = edit.map(UnparsedExtent.init)
+        if let superseded = pendingParseRequest {
+            if case .reparseEdit(_, var earlier?, _, _, _) = superseded, let edit {
+                earlier.add(edit)
+                changed = earlier
+            } else {
+                changed = nil
+            }
+        }
         cancelPendingParse()
 
         if let edit {
@@ -1390,14 +1444,13 @@ public final class MarkdownTextView: ScrollingTextView {
                 && (hadPendingAsyncParse || !isLikelyInertProseEdit(edit, in: text as NSString))
             {
                 let generation = parseGeneration
-                let doc = document
+                let parse = document.enqueueApply(
+                    range: edit.replacedRange, replacement: edit.replacement, fullText: text)
                 pendingParseRequest = .reparseEdit(
-                    edit: edit, text: text, previous: previous, wasFallback: wasFallback)
-                activeParseTask = Task { @MainActor [weak self] in
-                    let (outcome, snapshot) = await doc.applyAsync(
-                        range: edit.replacedRange,
-                        replacement: edit.replacement,
-                        fullText: text)
+                    parse, changed: changed, supersedes: hadPendingAsyncParse,
+                    previous: previous, wasFallback: wasFallback)
+                activeParseTask = Task { @MainActor [weak self, changed] in
+                    let (outcome, snapshot) = await parse.value
                     guard let self, !Task.isCancelled, self.parseGeneration == generation else {
                         return
                     }
@@ -1408,7 +1461,8 @@ public final class MarkdownTextView: ScrollingTextView {
                         parsedDocument: snapshot.parsed,
                         previous: previous,
                         wasFallback: wasFallback,
-                        edit: edit)
+                        changed: changed,
+                        supersedes: hadPendingAsyncParse)
                 }
                 return
             }
@@ -1420,22 +1474,18 @@ public final class MarkdownTextView: ScrollingTextView {
                 parsedDocument: document.parsed,
                 previous: previous,
                 wasFallback: wasFallback,
-                edit: edit)
+                changed: changed,
+                supersedes: hadPendingAsyncParse)
             return
         }
 
         if acceptedUTF8ByteCount >= Self.asyncReparseByteThreshold {
             let generation = parseGeneration
-            let targetExtensions = resolvedSyntaxExtensions
-            let doc = document
+            let parse = document.enqueueRebuild(from: text, extensions: resolvedSyntaxExtensions)
             pendingParseRequest = .reparseWhole(
-                text: text,
-                extensions: targetExtensions,
-                previous: previous,
-                wasFallback: wasFallback)
+                parse, previous: previous, wasFallback: wasFallback)
             activeParseTask = Task { @MainActor [weak self] in
-                let (rebuilt, snapshot) = await doc.rebuildAsync(
-                    from: text, extensions: targetExtensions)
+                let (rebuilt, snapshot) = await parse.value
                 guard let self, !Task.isCancelled, self.parseGeneration == generation else {
                     return
                 }
@@ -1454,7 +1504,7 @@ public final class MarkdownTextView: ScrollingTextView {
                     parsedDocument: snapshot.parsed,
                     previous: previous,
                     wasFallback: wasFallback,
-                    edit: nil)
+                    changed: nil)
             }
             return
         }
@@ -1472,7 +1522,7 @@ public final class MarkdownTextView: ScrollingTextView {
             parsedDocument: document.parsed,
             previous: previous,
             wasFallback: wasFallback,
-            edit: nil)
+            changed: nil)
     }
 
     /// Cheap O(log B) pre-check matching the Rust core's `.shifted` fast path:
@@ -1525,19 +1575,25 @@ public final class MarkdownTextView: ScrollingTextView {
             && NSMaxRange(block.range) > target
     }
 
+    /// - Parameters:
+    ///   - changed: how the text differs from the one `previous` describes, or
+    ///     `nil` where that is not known.
+    ///   - supersedes: whether an earlier edit's parse was given up for this one.
+    ///     `outcome` is about the last edit alone.
     private func finishReparse(
         outcome: IncrementalDocument.ApplyOutcome,
         parsedDocument: ParsedDocument,
         previous: ParsedDocument,
         wasFallback: Bool,
-        edit: TextEdit?
+        changed: UnparsedExtent?,
+        supersedes: Bool = false
     ) {
-        let delta = edit?.delta ?? 0
-        let editedRange = edit?.range
+        let delta = changed?.delta ?? 0
+        let editedRange = changed?.range
         let onlyOffsetsMoved: Bool
         switch outcome {
         case .shifted:
-            onlyOffsetsMoved = true
+            onlyOffsetsMoved = !supersedes
         case .reparsed:
             onlyOffsetsMoved = false
         case .rejected(let rejectionError):
@@ -1556,23 +1612,23 @@ public final class MarkdownTextView: ScrollingTextView {
         }
 
         setFallbackError(nil)
+        let renderedBefore = renderedBlocks
         parsed = parsedDocument
-        if let editedRange, delta != 0, !toggledFailedBlocks.isEmpty {
-            let replacedEnd = editedRange.location + editedRange.length - delta
-            toggledFailedBlocks = Set(
-                toggledFailedBlocks.compactMap { location in
-                    if location < editedRange.location { return location }
-                    if location >= replacedEnd { return max(0, location + delta) }
-                    return nil
-                })
+        if let editedRange, delta != 0 {
+            toggledFailedBlocks = Self.shift(toggledFailedBlocks, by: delta, at: editedRange)
+            toggledCallouts = Self.shift(toggledCallouts, by: delta, at: editedRange)
         }
 
+        let followsCaret = RevealPolicy.revealFollowsCaret(mode)
+        let indicesBefore = revealedBlocks
+        if followsCaret { refreshRevealedBlocks() }
+
         var scope: NSRange? =
-            wasFallback
+            wasFallback || restyledFromAnOldParse
             ? nil
             : incrementalScope(
-                from: previous, to: parsed, edited: editedRange, delta: delta,
-                onlyOffsetsMoved: onlyOffsetsMoved)
+                from: previous, to: parsed, renderedBefore: renderedBefore,
+                edited: editedRange, delta: delta, onlyOffsetsMoved: onlyOffsetsMoved)
 
         // The blocks whose syntax appeared or disappeared join the scope. An
         // edit that moves the caret into another block changes how that block
@@ -1592,10 +1648,17 @@ public final class MarkdownTextView: ScrollingTextView {
         // 14.5s for one keystroke, against 80ms for the same keystroke in live
         // preview, of which the styling was only ~200ms and the rest was
         // TextKit laying the file out again.
-        if RevealPolicy.revealFollowsCaret(mode) {
-            let revealedBefore = revealedRanges(of: revealedBlocks, in: previous)
+        //
+        // Nor where the same blocks are revealed as before and none came or went.
+        // A block typed into at its very end grows, and shifting its old range
+        // cannot tell that from the text after it growing, so the ranges differ
+        // for a caret that never left its cell — and a caret in a table reveals
+        // all of it.
+        let sameBlocksRevealed =
+            previous.blocks.count == parsed.blocks.count && indicesBefore == revealedBlocks
+        if followsCaret, !sameBlocksRevealed {
+            let revealedBefore = revealedRanges(of: indicesBefore, in: previous)
                 .map { shift($0, by: delta, at: editedRange) }
-            refreshRevealedBlocks()
             let revealedAfter = revealedRanges(of: revealedBlocks, in: parsed)
             if scope != nil, revealedBefore != revealedAfter {
                 for range in revealedBefore + revealedAfter {
@@ -1643,6 +1706,21 @@ public final class MarkdownTextView: ScrollingTextView {
         return NSRange(location: range.location, length: max(0, range.length + delta))
     }
 
+    /// Where blocks the reader toggled start after an edit. One the edit
+    /// replaced the start of is forgotten.
+    private static func shift(
+        _ starts: Set<Int>, by delta: Int, at edited: NSRange
+    ) -> Set<Int> {
+        guard !starts.isEmpty else { return starts }
+        let replacedEnd = edited.location + edited.length - delta
+        return Set(
+            starts.compactMap { location in
+                if location < edited.location { return location }
+                if location >= replacedEnd { return max(0, location + delta) }
+                return nil
+            })
+    }
+
     /// The range worth restyling after an edit, or `nil` to restyle it all.
     ///
     /// Delegates to ``ParseDivergence``, which compares the two parses and
@@ -1664,14 +1742,25 @@ public final class MarkdownTextView: ScrollingTextView {
     private func incrementalScope(
         from previous: ParsedDocument,
         to current: ParsedDocument,
+        renderedBefore: RenderedBlocks,
         edited: NSRange?,
         delta: Int,
         onlyOffsetsMoved: Bool
     ) -> NSRange? {
         guard let edited, !previous.blocks.isEmpty, !current.blocks.isEmpty else { return nil }
+        let isEditing = hasKeyboardFocus
         return ParseDivergence.restyleScope(
             from: previous,
             to: current,
+            renderedBefore: renderedBefore,
+            renderedAfter: renderedBlocks,
+            // As the restyle this scope is for will leave it. A table that was
+            // drawn until now joins the scope whole afterwards, with every other
+            // block whose syntax appears.
+            showsSource: { [revealedBlocks, mode] index in
+                mode == .source
+                    || (mode == .livePreview && isEditing && revealedBlocks.contains(index))
+            },
             edited: edited,
             delta: delta,
             documentLength: textStorage?.length ?? NSMaxRange(edited),
@@ -1739,6 +1828,13 @@ public final class MarkdownTextView: ScrollingTextView {
         defer { isStyling = false }
         restyleCount += 1
         lastRestyleScope = scope
+        #if !MARKDEV_QUICKLOOK
+        if pendingParseRequest != nil {
+            restyledFromAnOldParse = true
+        } else if scope == nil {
+            restyledFromAnOldParse = false
+        }
+        #endif
 
         if isInPlainTextFallback {
             hiddenRanges = .none
@@ -2040,7 +2136,10 @@ public final class MarkdownTextView: ScrollingTextView {
         // the catch-up it scheduled is still on its way, and that catch-up
         // finds nothing to do. Waiting for it as well would drop this reveal
         // change on the floor.
-        guard unparsedChange == nil else { return }
+        //
+        // A large document's parse is still running once the change has been
+        // handed to it, and `parsed` is no newer for that.
+        guard unparsedChange == nil, pendingParseRequest == nil else { return }
         // Nothing a caret move can change in source or reading mode: what is
         // revealed there is decided by the mode, not by where the caret is.
         guard RevealPolicy.revealFollowsCaret(mode) else { return }

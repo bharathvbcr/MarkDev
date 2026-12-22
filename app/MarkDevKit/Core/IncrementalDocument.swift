@@ -32,10 +32,10 @@ import Foundation
 /// Ownership of the underlying Rust `OpaquePointer` handle lives inside a
 /// dedicated serial background `DispatchQueue` (`HandleBox`). Synchronous
 /// methods serialize through that queue for deterministic callers and Quick
-/// Look, while ``rebuildAsync(from:extensions:)`` and
-/// ``applyAsync(range:replacement:fullText:)`` execute FFI work off
+/// Look, while ``enqueueRebuild(from:extensions:)`` and
+/// ``enqueueApply(range:replacement:fullText:)`` execute FFI work off
 /// `@MainActor` without ever touching the handle concurrently from two
-/// threads.
+/// threads, in the order the calls were made.
 public final class IncrementalDocument: @unchecked Sendable {
     /// Result of applying an incremental edit to the document.
     public enum ApplyOutcome: Equatable, Sendable {
@@ -299,33 +299,66 @@ public final class IncrementalDocument: @unchecked Sendable {
             }
         }
 
-        func applyAsync(
+        func enqueueApply(
             range: NSRange,
             replacement: String,
             fullText: String
-        ) async -> (outcome: ApplyOutcome, snapshot: Snapshot) {
-            await withCheckedContinuation { continuation in
-                queue.async {
-                    let outcome = self.applyLocked(
-                        range: range,
-                        replacement: replacement,
-                        fullText: fullText
-                    )
-                    continuation.resume(returning: (outcome, self.snapshotLocked()))
+        ) -> QueuedParse<(outcome: ApplyOutcome, snapshot: Snapshot)> {
+            QueuedParse(on: queue) {
+                let outcome = self.applyLocked(
+                    range: range,
+                    replacement: replacement,
+                    fullText: fullText
+                )
+                return (outcome, self.snapshotLocked())
+            }
+        }
+
+        func enqueueRebuild(
+            from text: String,
+            extensions newExtensions: MarkdownSyntaxExtensions?
+        ) -> QueuedParse<(rebuilt: Bool, snapshot: Snapshot)> {
+            QueuedParse(on: queue) {
+                let rebuilt = self.rebuildLocked(from: text, extensions: newExtensions)
+                return (rebuilt, self.snapshotLocked())
+            }
+        }
+    }
+
+    /// Work the parser has been given and may not have done yet.
+    ///
+    /// It has its place in the parser's queue from the moment it is created.
+    /// An edit only makes sense after the ones before it, and a task that asked
+    /// for it later, from whichever thread it woke on, could be overtaken.
+    public final class QueuedParse<Value: Sendable>: @unchecked Sendable {
+        private let queue: DispatchQueue
+        /// Read and written on `queue` alone, which is what makes this sendable.
+        private var result: Value?
+
+        fileprivate init(on queue: DispatchQueue, _ work: @escaping @Sendable () -> Value) {
+            self.queue = queue
+            queue.async { self.result = work() }
+        }
+
+        /// The result. `queue` is serial and the work went in first, so anything
+        /// queued from here on finds it done.
+        private var finished: Value {
+            guard let result else { preconditionFailure("the parse queue is not serial") }
+            return result
+        }
+
+        /// The result, once the parser has it.
+        public var value: Value {
+            get async {
+                await withCheckedContinuation { continuation in
+                    queue.async { continuation.resume(returning: self.finished) }
                 }
             }
         }
 
-        func rebuildAsync(
-            from text: String,
-            extensions newExtensions: MarkdownSyntaxExtensions?
-        ) async -> (rebuilt: Bool, snapshot: Snapshot) {
-            await withCheckedContinuation { continuation in
-                queue.async {
-                    let rebuilt = self.rebuildLocked(from: text, extensions: newExtensions)
-                    continuation.resume(returning: (rebuilt, self.snapshotLocked()))
-                }
-            }
+        /// Blocks until the parser has the result.
+        public func wait() -> Value {
+            queue.sync { finished }
         }
     }
 
@@ -396,14 +429,24 @@ public final class IncrementalDocument: @unchecked Sendable {
         box.apply(range: range, replacement: replacement, fullText: fullText)
     }
 
-    /// Applies an edit on the dedicated background serial queue, keeping heavy
-    /// non-shifted reparses off `@MainActor`.
+    /// Hands an edit to the dedicated background serial queue, keeping heavy
+    /// non-shifted reparses off `@MainActor`. Edits are applied in the order
+    /// they are handed over, whether or not anything waits for them.
+    public func enqueueApply(
+        range: NSRange,
+        replacement: String,
+        fullText: String
+    ) -> QueuedParse<(outcome: ApplyOutcome, snapshot: Snapshot)> {
+        box.enqueueApply(range: range, replacement: replacement, fullText: fullText)
+    }
+
+    /// ``enqueueApply(range:replacement:fullText:)``, and waits for it.
     public func applyAsync(
         range: NSRange,
         replacement: String,
         fullText: String
     ) async -> (outcome: ApplyOutcome, snapshot: Snapshot) {
-        await box.applyAsync(range: range, replacement: replacement, fullText: fullText)
+        await enqueueApply(range: range, replacement: replacement, fullText: fullText).value
     }
 
     /// Discards the incremental state and parses `text` from scratch.
@@ -415,12 +458,20 @@ public final class IncrementalDocument: @unchecked Sendable {
         box.rebuild(from: text, extensions: newExtensions)
     }
 
-    /// Discards the incremental state and parses `text` from scratch on the
-    /// dedicated background serial queue, off `@MainActor`.
+    /// Hands a parse of `text` from scratch to the dedicated background serial
+    /// queue, off `@MainActor`.
+    public func enqueueRebuild(
+        from text: String,
+        extensions newExtensions: MarkdownSyntaxExtensions? = nil
+    ) -> QueuedParse<(rebuilt: Bool, snapshot: Snapshot)> {
+        box.enqueueRebuild(from: text, extensions: newExtensions)
+    }
+
+    /// ``enqueueRebuild(from:extensions:)``, and waits for it.
     public func rebuildAsync(
         from text: String,
         extensions newExtensions: MarkdownSyntaxExtensions? = nil
     ) async -> (rebuilt: Bool, snapshot: Snapshot) {
-        await box.rebuildAsync(from: text, extensions: newExtensions)
+        await enqueueRebuild(from: text, extensions: newExtensions).value
     }
 }
