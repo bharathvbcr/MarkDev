@@ -61,7 +61,7 @@ final class AccessibilityIndexTests: XCTestCase {
             if case .task = $0.kind { return true }
             return false
         }
-        XCTAssertEqual(tasks.count, 2)
+        try requireCount(tasks, 2)
         XCTAssertEqual(tasks[0].accessibilityRole, .checkBox)
         XCTAssertEqual(tasks[0].value, "unchecked")
         XCTAssertTrue(tasks[0].isInteractive)
@@ -76,7 +76,7 @@ final class AccessibilityIndexTests: XCTestCase {
             if case .callout = $0.kind { return true }
             return false
         }
-        XCTAssertEqual(callouts.count, 2)
+        try requireCount(callouts, 2)
         XCTAssertEqual(callouts[0].accessibilityRole, .disclosureTriangle)
         XCTAssertTrue(callouts[0].isInteractive)
         XCTAssertTrue(callouts[0].isActionable)
@@ -131,20 +131,38 @@ final class AccessibilityIndexTests: XCTestCase {
             if case .htmlTableRow = $0.kind { return true }
             return false
         }
-        XCTAssertEqual(rowNodes.count, 2)
-        XCTAssertEqual(rowNodes[0].children.count, 2)
+        try requireCount(rowNodes, 2)
+        try requireCount(rowNodes[0].children, 2)
         XCTAssertEqual(rowNodes[0].children[0].accessibilityRole, .cell)
-        let linkNodes = tableNode.children.filter {
+        // The link belongs to the cell that holds it, so VoiceOver reaches it
+        // in that column; the keyboard reaches it through the flat list.
+        try requireCount(rowNodes[1].children, 2)
+        let linkCell = rowNodes[1].children[1]
+        XCTAssertEqual(linkCell.label, "Docs")
+        let linkNodes = linkCell.children.filter {
             if case .htmlLink = $0.kind { return true }
             return false
         }
-        XCTAssertEqual(linkNodes.count, 1)
+        try requireCount(linkNodes, 1)
+        XCTAssertEqual(linkNodes[0].label, "Docs")
+        XCTAssertEqual(linkNodes[0].value, "https://example.com")
         XCTAssertEqual(linkNodes[0].accessibilityRole, .link)
         XCTAssertTrue(linkNodes[0].isInteractive)
+        XCTAssertEqual(
+            index.interactiveNodes.filter { $0.accessibilityRole == .link }, linkNodes,
+            "the table's one link must be reachable by keyboard, once")
 
         // Live NSAccessibility projection matches the index.
         let children = try XCTUnwrap(view.accessibilityChildren() as? [NSAccessibilityElement])
-        XCTAssertEqual(children.count, index.nodes.count)
+        XCTAssertEqual(
+            children.compactMap { ($0 as? DocumentAccessibilityElement)?.node.id },
+            index.nodes.map(\.id))
+        // What is left is AppKit's: the text view reports its own links, here
+        // the one the embed's source line carries.
+        XCTAssertEqual(
+            children.filter { !($0 is DocumentAccessibilityElement) }
+                .map { $0.accessibilityRole() },
+            [.link])
         let tableElement = try XCTUnwrap(children.first { $0.accessibilityRole() == .table })
         let exposedRows = (tableElement.accessibilityChildren() as? [NSAccessibilityElement]) ?? []
         XCTAssertGreaterThanOrEqual(exposedRows.count, 2)

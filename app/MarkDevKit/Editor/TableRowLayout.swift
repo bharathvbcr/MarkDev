@@ -444,13 +444,7 @@ final class TableLayoutResolver {
 
     private static func appearanceKey(for appearance: NSAppearance?) -> String {
         let resolved = appearance ?? NSAppearance.currentDrawing()
-        let match = resolved.bestMatch(from: [
-            .accessibilityHighContrastAqua,
-            .accessibilityHighContrastDarkAqua,
-            .aqua,
-            .darkAqua,
-        ])
-        return (match ?? resolved.name).rawValue
+        return "\(SemanticPalette.Appearance(nsAppearance: resolved))"
     }
 
     private func flushIfThemeChanged(

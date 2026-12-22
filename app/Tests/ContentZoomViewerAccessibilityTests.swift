@@ -99,12 +99,21 @@ final class ContentZoomViewerAccessibilityTests: XCTestCase {
         XCTAssertEqual(fitButton.accessibilityLabel(), "Fit to Window")
         XCTAssertEqual(actualSizeButton.accessibilityLabel(), "Actual Size")
         XCTAssertEqual(sourceButton.accessibilityLabel(), "Source Description")
-        XCTAssertTrue(scrollView.nextKeyView === zoomOutButton)
-        XCTAssertTrue(zoomOutButton.nextKeyView === zoomInButton)
-        XCTAssertTrue(zoomInButton.nextKeyView === fitButton)
-        XCTAssertTrue(fitButton.nextKeyView === actualSizeButton)
-        XCTAssertTrue(actualSizeButton.nextKeyView === sourceButton)
-        XCTAssertTrue(sourceButton.nextKeyView === scrollView)
+        let loop: [NSView] = [
+            scrollView, zoomOutButton, zoomInButton, fitButton, actualSizeButton, sourceButton,
+        ]
+        assertKeyViewLoop(loop, in: scrollView)
+
+        // The viewer is reused: a second block and a reopened window keep it.
+        XCTAssertTrue(
+            viewer.present(
+                RenderedBlock(kind: .math, source: "x"), documentDirectory: nil,
+                textColor: .labelColor, dark: false))
+        assertKeyViewLoop(loop, in: scrollView)
+        viewer.dismiss()
+        XCTAssertTrue(
+            viewer.present(block, documentDirectory: nil, textColor: .labelColor, dark: false))
+        assertKeyViewLoop(loop, in: scrollView)
 
         // Toolbar buttons adjust magnification, update readout, and announce to VoiceOver.
         actualSizeButton.performClick(nil)
@@ -136,6 +145,65 @@ final class ContentZoomViewerAccessibilityTests: XCTestCase {
         XCTAssertTrue(scrollView.handleKeyCharacters("1"))
         XCTAssertEqual(scrollView.magnification, 1.0, accuracy: 0.01)
         XCTAssertEqual(readout.stringValue, "100%")
+    }
+
+    /// Asserts that `views` follow one another in the window's key view loop
+    /// and that the last leads back to the first.
+    ///
+    /// AppKit threads a scroll view's own clip view and document between it and
+    /// the view set as its `nextKeyView`, so those are stepped over; anything
+    /// else in between means the order is not the one the viewer asked for.
+    private func assertKeyViewLoop(
+        _ views: [NSView], in scrollView: NSScrollView,
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
+        for (index, view) in views.enumerated() {
+            let expected = views[(index + 1) % views.count]
+            var next = view.nextKeyView
+            while let inner = next, inner !== scrollView, inner.isDescendant(of: scrollView) {
+                next = inner.nextKeyView
+            }
+            XCTAssertTrue(
+                next === expected,
+                "key view \(index) leads to \(String(describing: next)), not \(expected)",
+                file: file, line: line)
+        }
+    }
+
+    /// What the reader sees and types into: a window with room for the picture
+    /// and every button, holding the keyboard.
+    func testViewerWindowShowsItsContentAndTakesTheKeyboard() throws {
+        for block in [
+            RenderedBlock(kind: .math, source: "a^2 + b^2 = c^2"),
+            RenderedBlock(kind: .diagram, source: "flowchart LR\n  A --> B"),
+            RenderedBlock(kind: .diagram, source: "not a diagram !!!"),
+        ] {
+            let viewer = ContentZoomViewer()
+            defer { viewer.dismiss() }
+            _ = viewer.present(
+                block, documentDirectory: nil, textColor: .labelColor, dark: false)
+
+            let scrollView = try XCTUnwrap(viewer.scrollViewForTesting)
+            let window = try XCTUnwrap(scrollView.window)
+            let content = try XCTUnwrap(window.contentView)
+            XCTAssertGreaterThanOrEqual(content.frame.width, 420, block.source)
+            XCTAssertGreaterThanOrEqual(scrollView.frame.width, 420, block.source)
+            XCTAssertGreaterThanOrEqual(scrollView.frame.height, 150, block.source)
+            for button in [
+                viewer.zoomOutButtonForTesting, viewer.zoomInButtonForTesting,
+                viewer.fitButtonForTesting, viewer.actualSizeButtonForTesting,
+                viewer.sourceButtonForTesting,
+            ] {
+                let button = try XCTUnwrap(button)
+                XCTAssertTrue(
+                    content.bounds.contains(button.convert(button.bounds, to: content)),
+                    "\(button.title) is cut off by the window for \(block.source)")
+            }
+            XCTAssertTrue(
+                window.firstResponder === scrollView,
+                "bare zoom keys reach the scroll view only while it is first responder; "
+                    + "it is \(String(describing: window.firstResponder))")
+        }
     }
 
     func testSourcePopoverExposesFullLatexAndMermaidSource() throws {

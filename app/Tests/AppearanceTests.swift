@@ -684,27 +684,14 @@ final class AppearanceTests: XCTestCase {
         return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
     }
 
-    private var allFourAppearances: [(NSAppearance.Name, SemanticPalette.Appearance, RGBA)] {
-        [
-            (.aqua, .light, RGBA(SemanticPalette.Tokens.page.color(for: .light).cgColor)),
-            (.darkAqua, .dark, RGBA(SemanticPalette.Tokens.page.color(for: .dark).cgColor)),
-            (
-                .accessibilityHighContrastAqua,
-                .highContrastLight,
-                RGBA(SemanticPalette.Tokens.page.color(for: .highContrastLight).cgColor)
-            ),
-            (
-                .accessibilityHighContrastDarkAqua,
-                .highContrastDark,
-                RGBA(SemanticPalette.Tokens.page.color(for: .highContrastDark).cgColor)
-            ),
-        ]
+    private func page(for mode: SemanticPalette.Appearance) -> RGBA {
+        RGBA(SemanticPalette.Tokens.page.color(for: mode).cgColor)
     }
 
     /// Resolves a dynamic `NSColor` against a specific `NSAppearance` without
     /// relying on ambient process appearance.
-    private func resolveColor(_ color: NSColor, in appearanceName: NSAppearance.Name) throws -> RGBA {
-        let appearance = try XCTUnwrap(NSAppearance(named: appearanceName))
+    private func resolveColor(_ color: NSColor, in mode: SemanticPalette.Appearance) throws -> RGBA {
+        let appearance = try XCTUnwrap(NSAppearance(named: mode.baseName))
         var resolved = color.cgColor
         appearance.performAsCurrentDrawingAppearance {
             resolved = color.cgColor
@@ -715,8 +702,9 @@ final class AppearanceTests: XCTestCase {
     /// The language label must read on its own code panel in all four
     /// appearances — WCAG's non-text floor of 3:1.
     func testCodeLabelReadsOnItsOwnPanel() throws {
-        for (appearanceName, mode, background) in allFourAppearances {
-            let view = makeView("```sh\nx\n```\n", appearance: appearanceName)
+        try SemanticPalette.Appearance.forEach { mode in
+            let background = page(for: mode)
+            let view = makeView("```sh\nx\n```\n", appearance: mode.baseName)
             // Effective-appearance propagation for a windowless view lands
             // on a later runloop pass; every reader of the store pumps first.
             RunLoop.main.run(until: Date().addingTimeInterval(0.02))
@@ -727,7 +715,7 @@ final class AppearanceTests: XCTestCase {
             let ratio = contrastRatio(label, panel)
             XCTAssertGreaterThan(
                 ratio, 3.0,
-                "\(appearanceName.rawValue): the language label reads at "
+                "\(mode): the language label reads at "
                     + "\(String(format: "%.2f", ratio)):1 on its own code panel")
 
             // And it adapts: dimmed decoration ink must sit on the page's own
@@ -735,21 +723,22 @@ final class AppearanceTests: XCTestCase {
             let strokeOverPage = RGBA(palette.checkboxUncheckedBorder).over(background)
             XCTAssertEqual(
                 strokeOverPage.luminanceIsDark, !mode.isDark,
-                "\(appearanceName.rawValue): decoration ink resolved on the wrong side")
+                "\(mode): decoration ink resolved on the wrong side")
         }
     }
 
     /// An unticked checkbox must keep an edge against the page across all four
     /// appearances.
     func testUntickedCheckboxKeepsAnEdge() throws {
-        for (appearanceName, _, background) in allFourAppearances {
-            let view = makeView("- [ ] open\n", appearance: appearanceName)
+        SemanticPalette.Appearance.forEach { mode in
+            let background = page(for: mode)
+            let view = makeView("- [ ] open\n", appearance: mode.baseName)
             RunLoop.main.run(until: Date().addingTimeInterval(0.02))
             let stroke = RGBA(view.paletteStore.current.checkboxUncheckedBorder).over(background)
             let ratio = contrastRatio(stroke, background)
             XCTAssertGreaterThanOrEqual(
                 ratio, 4.5,
-                "\(appearanceName.rawValue): an open task's box reads at "
+                "\(mode): an open task's box reads at "
                     + "\(String(format: "%.2f", ratio)):1 against the page")
         }
     }
@@ -843,23 +832,18 @@ final class AppearanceTests: XCTestCase {
 
         let lightPage = NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)
         let darkPage = NSColor(srgbRed: 0.118, green: 0.118, blue: 0.118, alpha: 1)
-        let appearances: [(NSAppearance.Name, NSColor)] = [
-            (.aqua, lightPage),
-            (.darkAqua, darkPage),
-            (.accessibilityHighContrastAqua, lightPage),
-            (.accessibilityHighContrastDarkAqua, darkPage),
-        ]
 
         let scale: CGFloat = 2
-        for (appearanceName, pageColor) in appearances {
-            let view = makeView(doc, appearance: appearanceName)
+        try await SemanticPalette.Appearance.forEachAsync { mode in
+            let pageColor = mode.isDark ? darkPage : lightPage
+            let view = makeView(doc, appearance: mode.baseName)
             try await Task.sleep(for: .milliseconds(50))
             await view.settleRasters()
             layout(view)
 
             XCTAssertEqual(
-                view.effectiveAppearance.name, appearanceName,
-                "harness: view must adopt \(appearanceName.rawValue)")
+                SemanticPalette.Appearance(nsAppearance: view.effectiveAppearance), mode,
+                "harness: view must adopt \(mode)")
 
             let rep = try capture(view, pageColor: pageColor, scale: scale)
             let pageRGBA = RGBA(pageColor.cgColor)
@@ -868,7 +852,7 @@ final class AppearanceTests: XCTestCase {
             // 1. Ordered list number (`drawListMarker`)
             let ordered = try XCTUnwrap(
                 fragments.first { $0.listMarker == "1." },
-                "\(appearanceName.rawValue): expected ordered list marker fragment")
+                "\(mode): expected ordered list marker fragment")
             let orderedGutter = try XCTUnwrap(ordered.gutterRect)
             let orderedBox = CGRect(
                 x: orderedGutter.minX,
@@ -882,13 +866,13 @@ final class AppearanceTests: XCTestCase {
                 against: pageRGBA)
             XCTAssertGreaterThanOrEqual(
                 orderedContrast, 4.5,
-                "\(appearanceName.rawValue): ordered number contrast "
+                "\(mode): ordered number contrast "
                     + "\(String(format: "%.2f", orderedContrast)):1 is below 4.5:1")
 
             // 2. Unordered list bullet (`drawListMarker`)
             let bullet = try XCTUnwrap(
                 fragments.first { $0.listMarker != nil && $0.listMarker != "1." },
-                "\(appearanceName.rawValue): expected bullet list marker fragment")
+                "\(mode): expected bullet list marker fragment")
             let bulletGutter = try XCTUnwrap(bullet.gutterRect)
             let bulletBox = CGRect(
                 x: bulletGutter.minX,
@@ -902,13 +886,13 @@ final class AppearanceTests: XCTestCase {
                 against: pageRGBA)
             XCTAssertGreaterThanOrEqual(
                 bulletContrast, 4.5,
-                "\(appearanceName.rawValue): bullet contrast "
+                "\(mode): bullet contrast "
                     + "\(String(format: "%.2f", bulletContrast)):1 is below 4.5:1")
 
             // 3. Code block language label (`drawBlockLabel`)
             let labelled = try XCTUnwrap(
                 fragments.first { $0.blockLabel != nil },
-                "\(appearanceName.rawValue): expected code block label fragment")
+                "\(mode): expected code block label fragment")
             let codeRect = labelled.decorationRect
             let stripHeight =
                 MarkdownLayoutFragment.Metrics.labelHeight
@@ -924,7 +908,7 @@ final class AppearanceTests: XCTestCase {
                     + labelled.layoutFragmentFrame.minY + view.textContainerOrigin.y)
             let panelBg = try XCTUnwrap(
                 sampleRGBA(in: rep, at: panelBgPoint, scale: scale),
-                "\(appearanceName.rawValue): could not sample code panel background")
+                "\(mode): could not sample code panel background")
             let labelContrast = peakContrast(
                 in: rep,
                 rect: viewRect(labelBox, in: labelled, view: view),
@@ -932,23 +916,23 @@ final class AppearanceTests: XCTestCase {
                 against: panelBg)
             XCTAssertGreaterThanOrEqual(
                 labelContrast, 4.5,
-                "\(appearanceName.rawValue): block label contrast "
+                "\(mode): block label contrast "
                     + "\(String(format: "%.2f", labelContrast)):1 is below 4.5:1")
 
             // 4. Failed diagram `.toggleSource` control chip (`drawControls`)
             let toggleFragment = try XCTUnwrap(
                 fragments.first { $0.offersSourceToggle },
-                "\(appearanceName.rawValue): expected failed diagram with toggleSource chip")
+                "\(mode): expected failed diagram with toggleSource chip")
             let chipRect = try XCTUnwrap(
                 toggleFragment.controlRects.first { $0.control == .toggleSource }?.rect,
-                "\(appearanceName.rawValue): expected toggleSource control rect")
+                "\(mode): expected toggleSource control rect")
             let chipViewRect = viewRect(chipRect, in: toggleFragment, view: view)
             let chipBg = try XCTUnwrap(
                 sampleRGBA(
                     in: rep,
                     at: CGPoint(x: chipViewRect.minX + 2.5, y: chipViewRect.midY),
                     scale: scale),
-                "\(appearanceName.rawValue): could not sample toggleSource chip background")
+                "\(mode): could not sample toggleSource chip background")
             let chipContrast = peakContrast(
                 in: rep,
                 rect: chipViewRect.insetBy(dx: 3, dy: 2),
@@ -956,13 +940,13 @@ final class AppearanceTests: XCTestCase {
                 against: chipBg)
             XCTAssertGreaterThanOrEqual(
                 chipContrast, 4.5,
-                "\(appearanceName.rawValue): toggleSource chip contrast "
+                "\(mode): toggleSource chip contrast "
                     + "\(String(format: "%.2f", chipContrast)):1 is below 4.5:1")
 
             // 5. Custom task status glyph (`drawCheckbox`)
             let taskFragment = try XCTUnwrap(
                 fragments.first { $0.taskStatus == "/" },
-                "\(appearanceName.rawValue): expected custom task status fragment")
+                "\(mode): expected custom task status fragment")
             let side = MarkdownLayoutFragment.Metrics.checkboxSide
             let boxRect = CGRect(
                 x: MarkdownLayoutFragment.checkboxX(
@@ -979,7 +963,7 @@ final class AppearanceTests: XCTestCase {
                     in: rep,
                     at: CGPoint(x: boxViewRect.minX + 2.5, y: boxViewRect.minY + 2.5),
                     scale: scale),
-                "\(appearanceName.rawValue): could not sample checkbox accent background")
+                "\(mode): could not sample checkbox accent background")
             let taskContrast = peakContrast(
                 in: rep,
                 rect: boxViewRect.insetBy(dx: 2, dy: 2),
@@ -987,7 +971,7 @@ final class AppearanceTests: XCTestCase {
                 against: boxBg)
             XCTAssertGreaterThanOrEqual(
                 taskContrast, 4.5,
-                "\(appearanceName.rawValue): custom task status glyph contrast "
+                "\(mode): custom task status glyph contrast "
                     + "\(String(format: "%.2f", taskContrast)):1 is below 4.5:1")
         }
     }
@@ -1025,17 +1009,12 @@ final class AppearanceTests: XCTestCase {
     func testFourAppearanceWCAGContrastMatrix() throws {
         let lightPage = RGBA(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
         let darkPage = RGBA(CGColor(red: 0.118, green: 0.118, blue: 0.118, alpha: 1))
-        let appearances: [(NSAppearance.Name, RGBA)] = [
-            (.aqua, lightPage),
-            (.darkAqua, darkPage),
-            (.accessibilityHighContrastAqua, lightPage),
-            (.accessibilityHighContrastDarkAqua, darkPage),
-        ]
 
         let theme = EditorTheme.standard
-        for (name, page) in appearances {
-            let appearance = try XCTUnwrap(NSAppearance(named: name))
-            let label = name.rawValue
+        try SemanticPalette.Appearance.forEach { mode in
+            let page = mode.isDark ? darkPage : lightPage
+            let appearance = try XCTUnwrap(NSAppearance(named: mode.baseName))
+            let label = "\(mode)"
 
             let codePanel = resolveRGBA(theme.codeBackground, under: appearance).over(page)
             let controlSurface = resolveRGBA(theme.controlBackground, under: appearance).over(page)
@@ -1167,22 +1146,17 @@ final class AppearanceTests: XCTestCase {
         let view = makeView(tableDoc, appearance: .aqua)
         view.mode = .reading
         layout(view)
-        for (name, expectDarkInk) in [
-            (NSAppearance.Name.aqua, true),
-            (NSAppearance.Name.darkAqua, false),
-            (NSAppearance.Name.accessibilityHighContrastAqua, true),
-            (NSAppearance.Name.accessibilityHighContrastDarkAqua, false),
-        ] {
-            view.appearance = NSAppearance(named: name)
+        try SemanticPalette.Appearance.forEach { mode in
+            view.appearance = NSAppearance(named: mode.baseName)
             RunLoop.main.run(until: Date().addingTimeInterval(0.05))
             layout(view)
             let line = try XCTUnwrap(
                 allFragments(view).compactMap(\.tableRow).first?.cells.first?.lines.first?.line,
-                "\(name.rawValue): expected table cell line")
+                "\(mode): expected table cell line")
             let rgba = try XCTUnwrap(firstRunForegroundRGBA(line))
             XCTAssertEqual(
-                rgba.luminanceIsDark, expectDarkInk,
-                "\(name.rawValue): table cell kept stale ink after appearance switch")
+                rgba.luminanceIsDark, !mode.isDark,
+                "\(mode): table cell kept stale ink after appearance switch")
         }
 
         // HTML flow links resolve against the passed appearance, not ambient.
@@ -1230,15 +1204,14 @@ final class AppearanceTests: XCTestCase {
         XCTAssertFalse(view.renderContext.dark)
         XCTAssertFalse(view.renderContext.highContrast)
 
-        view.appearance = NSAppearance(named: .accessibilityHighContrastAqua)
-        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
-        XCTAssertFalse(view.renderContext.dark)
-        XCTAssertTrue(view.renderContext.highContrast)
-
-        view.appearance = NSAppearance(named: .accessibilityHighContrastDarkAqua)
-        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
-        XCTAssertTrue(view.renderContext.dark)
-        XCTAssertTrue(view.renderContext.highContrast)
+        for mode in [SemanticPalette.Appearance.highContrastLight, .highContrastDark] {
+            mode.withContrast {
+                view.appearance = NSAppearance(named: mode.baseName)
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+                XCTAssertEqual(view.renderContext.dark, mode.isDark, "\(mode)")
+                XCTAssertTrue(view.renderContext.highContrast, "\(mode)")
+            }
+        }
 
         let source = "flowchart LR\n  A[Start] --> B[End]"
         let block = RenderedBlock(kind: .diagram, source: source)
@@ -1266,12 +1239,13 @@ final class AppearanceTests: XCTestCase {
     func testSemanticPaletteMeetsWCAGFloorsAcrossAllFourAppearances() throws {
         let theme = EditorTheme.standard
 
-        for (appearanceName, mode, page) in allFourAppearances {
-            let codePanel = try resolveColor(theme.codeBackground, in: appearanceName).over(page)
-            let tagPanel = try resolveColor(theme.tagBackground, in: appearanceName).over(page)
-            let highlightPanel = try resolveColor(theme.highlightBackground, in: appearanceName)
+        try SemanticPalette.Appearance.forEach { mode in
+            let page = page(for: mode)
+            let codePanel = try resolveColor(theme.codeBackground, in: mode).over(page)
+            let tagPanel = try resolveColor(theme.tagBackground, in: mode).over(page)
+            let highlightPanel = try resolveColor(theme.highlightBackground, in: mode)
                 .over(page)
-            let controlPanel = try resolveColor(theme.controlBackground, in: appearanceName)
+            let controlPanel = try resolveColor(theme.controlBackground, in: mode)
                 .over(page)
 
             // Editor text tokens (>= 4.5:1)
@@ -1286,31 +1260,31 @@ final class AppearanceTests: XCTestCase {
                 ("textOnHighlight", theme.textColor, highlightPanel),
             ]
             for (label, color, backdrop) in textPairs {
-                let fg = try resolveColor(color, in: appearanceName).over(backdrop)
+                let fg = try resolveColor(color, in: mode).over(backdrop)
                 let ratio = contrastRatio(fg, backdrop)
                 XCTAssertGreaterThanOrEqual(
                     ratio, 4.5,
-                    "\(appearanceName.rawValue) \(label): \(String(format: "%.2f", ratio)):1 < 4.5:1")
+                    "\(mode) \(label): \(String(format: "%.2f", ratio)):1 < 4.5:1")
             }
 
             // All 11 syntax highlight kinds on code panel (>= 4.5:1)
             for kind in HighlightKind.allCases {
-                let fg = try resolveColor(theme.color(for: kind), in: appearanceName).over(codePanel)
+                let fg = try resolveColor(theme.color(for: kind), in: mode).over(codePanel)
                 let ratio = contrastRatio(fg, codePanel)
                 XCTAssertGreaterThanOrEqual(
                     ratio, 4.5,
-                    "\(appearanceName.rawValue) syntax.\(kind): \(String(format: "%.2f", ratio)):1 < 4.5:1")
+                    "\(mode) syntax.\(kind): \(String(format: "%.2f", ratio)):1 < 4.5:1")
             }
 
             // All 14 callout accents on their callout panel (>= 4.5:1)
             for kind in CalloutKind.allCases {
-                let panel = try resolveColor(theme.calloutBackground(kind), in: appearanceName)
+                let panel = try resolveColor(theme.calloutBackground(kind), in: mode)
                     .over(page)
-                let fg = try resolveColor(theme.calloutAccent(kind), in: appearanceName).over(panel)
+                let fg = try resolveColor(theme.calloutAccent(kind), in: mode).over(panel)
                 let ratio = contrastRatio(fg, panel)
                 XCTAssertGreaterThanOrEqual(
                     ratio, 4.5,
-                    "\(appearanceName.rawValue) callout.\(kind): \(String(format: "%.2f", ratio)):1 < 4.5:1")
+                    "\(mode) callout.\(kind): \(String(format: "%.2f", ratio)):1 < 4.5:1")
             }
 
             // UI borders, rules, and chrome fallback borders (>= 3.0:1)
@@ -1323,11 +1297,11 @@ final class AppearanceTests: XCTestCase {
                 ("chromeOpaqueBorder", SemanticPalette.chromeOpaqueBorder, page),
             ]
             for (label, color, backdrop) in borderPairs {
-                let fg = try resolveColor(color, in: appearanceName).over(backdrop)
+                let fg = try resolveColor(color, in: mode).over(backdrop)
                 let ratio = contrastRatio(fg, backdrop)
                 XCTAssertGreaterThanOrEqual(
                     ratio, 3.0,
-                    "\(appearanceName.rawValue) \(label): \(String(format: "%.2f", ratio)):1 < 3.0:1")
+                    "\(mode) \(label): \(String(format: "%.2f", ratio)):1 < 3.0:1")
             }
 
             // Note card tokens resolved for each appearance
@@ -1355,40 +1329,57 @@ final class AppearanceTests: XCTestCase {
         let yellowAccent = NSColor(srgbRed: 1.0, green: 0.84, blue: 0.04, alpha: 1.0)
         let darkBlueAccent = NSColor(srgbRed: 0.04, green: 0.34, blue: 0.76, alpha: 1.0)
 
-        for (appearanceName, _, _) in allFourAppearances {
+        try SemanticPalette.Appearance.forEach { mode in
             let yellowCheck = try resolveColor(
-                EditorTheme.checkmarkColor(for: yellowAccent), in: appearanceName)
+                EditorTheme.checkmarkColor(for: yellowAccent), in: mode)
             let yellowRatio = contrastRatio(yellowCheck, RGBA(yellowAccent.cgColor))
             XCTAssertTrue(
                 yellowCheck.luminanceIsDark,
-                "\(appearanceName.rawValue): checkmark on Yellow accent must choose dark ink")
+                "\(mode): checkmark on Yellow accent must choose dark ink")
             XCTAssertGreaterThanOrEqual(
                 yellowRatio, 4.5,
-                "\(appearanceName.rawValue): checkmark on Yellow accent ratio \(String(format: "%.2f", yellowRatio)):1 < 4.5:1")
+                "\(mode): checkmark on Yellow accent ratio \(String(format: "%.2f", yellowRatio)):1 < 4.5:1")
 
             let blueCheck = try resolveColor(
-                EditorTheme.checkmarkColor(for: darkBlueAccent), in: appearanceName)
+                EditorTheme.checkmarkColor(for: darkBlueAccent), in: mode)
             let blueRatio = contrastRatio(blueCheck, RGBA(darkBlueAccent.cgColor))
             XCTAssertFalse(
                 blueCheck.luminanceIsDark,
-                "\(appearanceName.rawValue): checkmark on dark blue accent must choose light ink")
+                "\(mode): checkmark on dark blue accent must choose light ink")
             XCTAssertGreaterThanOrEqual(
                 blueRatio, 4.5,
-                "\(appearanceName.rawValue): checkmark on dark blue accent ratio \(String(format: "%.2f", blueRatio)):1 < 4.5:1")
+                "\(mode): checkmark on dark blue accent ratio \(String(format: "%.2f", blueRatio)):1 < 4.5:1")
+        }
+    }
+
+    /// The one place Increase Contrast enters the app: every palette, the
+    /// terminal's and the table cache's included, goes through it. AppKit
+    /// answers only from the names it is offered, so both halves matter.
+    func testClassifierAsksForAndReadsTheHighContrastMatches() {
+        let answers: [(NSAppearance.Name, SemanticPalette.Appearance)] = [
+            (.aqua, .light),
+            (.darkAqua, .dark),
+            (.accessibilityHighContrastAqua, .highContrastLight),
+            (.accessibilityHighContrastDarkAqua, .highContrastDark),
+        ]
+        XCTAssertEqual(
+            Set(SemanticPalette.Appearance.matchCandidates), Set(answers.map(\.0)))
+        for (answer, expected) in answers {
+            XCTAssertEqual(SemanticPalette.Appearance(match: answer), expected)
         }
     }
 
     /// `renderContext` propagates both `dark` and `highContrast` from the
     /// view's `effectiveAppearance`.
     func testRenderContextPropagatesHighContrastAcrossAllFourAppearances() {
-        for (appearanceName, expected, _) in allFourAppearances {
-            let view = makeView("Hello\n", appearance: appearanceName)
+        SemanticPalette.Appearance.forEach { mode in
+            let view = makeView("Hello\n", appearance: mode.baseName)
             RunLoop.main.run(until: Date().addingTimeInterval(0.02))
             let ctx = view.renderContext
-            XCTAssertEqual(ctx.dark, expected.isDark, "\(appearanceName.rawValue) dark mismatch")
+            XCTAssertEqual(ctx.dark, mode.isDark, "\(mode) dark mismatch")
             XCTAssertEqual(
-                ctx.highContrast, expected.isHighContrast,
-                "\(appearanceName.rawValue) highContrast mismatch")
+                ctx.highContrast, mode.isHighContrast,
+                "\(mode) highContrast mismatch")
         }
     }
 }

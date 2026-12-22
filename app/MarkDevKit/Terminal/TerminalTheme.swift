@@ -27,15 +27,6 @@ public struct TerminalTheme {
         case dark
         case highContrastLight
         case highContrastDark
-
-        public var appearanceName: NSAppearance.Name {
-            switch self {
-            case .light: .aqua
-            case .dark: .darkAqua
-            case .highContrastLight: .accessibilityHighContrastAqua
-            case .highContrastDark: .accessibilityHighContrastDarkAqua
-            }
-        }
     }
 
     public struct RGB8: Equatable, Sendable {
@@ -99,23 +90,13 @@ public struct TerminalTheme {
         highContrastDark: highContrastDarkSpec.foreground.nsColor)
 
     /// Matches an `NSAppearance` to one of the four curated terminal variants,
-    /// using the same appearance matching order as ``EditorTheme/adaptive(_:light:dark:highContrastLight:highContrastDark:)``.
+    /// as the editor's own palette does.
     public static func variant(for appearance: NSAppearance) -> AppearanceVariant {
-        let match = appearance.bestMatch(from: [
-            .accessibilityHighContrastAqua,
-            .accessibilityHighContrastDarkAqua,
-            .aqua,
-            .darkAqua,
-        ])
-        switch match {
-        case .accessibilityHighContrastAqua:
-            return .highContrastLight
-        case .accessibilityHighContrastDarkAqua:
-            return .highContrastDark
-        case .darkAqua:
-            return .dark
-        default:
-            return .light
+        switch SemanticPalette.Appearance(nsAppearance: appearance) {
+        case .light: .light
+        case .dark: .dark
+        case .highContrastLight: .highContrastLight
+        case .highContrastDark: .highContrastDark
         }
     }
 

@@ -635,8 +635,13 @@ public final class ContentZoomViewer {
         scroll.minMagnification = 0.05
         scroll.maxMagnification = 12
 
+        // A filled box rather than `.separator`: that one reads its direction
+        // from its frame, and an empty frame makes it a vertical rule whose
+        // one-point width the constraints below would give to the window.
         let divider = NSBox()
-        divider.boxType = .separator
+        divider.boxType = .custom
+        divider.borderWidth = 0
+        divider.fillColor = .separatorColor
         divider.translatesAutoresizingMaskIntoConstraints = false
 
         let toolbarBackground = NSBox()
@@ -718,11 +723,21 @@ public final class ContentZoomViewer {
         stack.alignment = .centerY
         stack.spacing = 8
         stack.edgeInsets = NSEdgeInsets(top: 6, left: 12, bottom: 6, right: 12)
-        toolbarBackground.contentView = stack
+        stack.translatesAutoresizingMaskIntoConstraints = false
 
         container.addSubview(scroll)
         container.addSubview(divider)
         container.addSubview(toolbarBackground)
+        // Beside the bar's background and pinned to it, not its content view:
+        // a box does not pass its content's size on, so the window could be
+        // narrower than the buttons it has to show.
+        container.addSubview(stack)
+
+        // The bar is as tall as its buttons need and no taller; without this
+        // it and the scroll view share the window however layout likes.
+        let toolbarHeight = toolbarBackground.heightAnchor.constraint(
+            equalToConstant: Self.toolbarHeight)
+        toolbarHeight.priority = .defaultHigh
 
         NSLayoutConstraint.activate([
             scroll.topAnchor.constraint(equalTo: container.topAnchor),
@@ -739,6 +754,12 @@ public final class ContentZoomViewer {
             toolbarBackground.trailingAnchor.constraint(equalTo: container.trailingAnchor),
             toolbarBackground.bottomAnchor.constraint(equalTo: container.bottomAnchor),
             toolbarBackground.heightAnchor.constraint(greaterThanOrEqualToConstant: Self.toolbarHeight),
+            toolbarHeight,
+
+            stack.topAnchor.constraint(equalTo: toolbarBackground.topAnchor),
+            stack.leadingAnchor.constraint(equalTo: toolbarBackground.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: toolbarBackground.trailingAnchor),
+            stack.bottomAnchor.constraint(equalTo: toolbarBackground.bottomAnchor),
         ])
 
         scroll.nextKeyView = zoomOut
@@ -759,6 +780,9 @@ public final class ContentZoomViewer {
         // resurrects a freed window.
         host.isReleasedWhenClosed = false
         host.contentView = container
+        // Without one, AppKit works out its own key view loop the first time
+        // the window is ordered in and discards the order wired above.
+        host.initialFirstResponder = scroll
         host.tabbingMode = .disallowed
 
         scroll.onClose = { [weak host] in host?.close() }
@@ -835,6 +859,12 @@ final class ZoomScrollView: NSScrollView {
     var onAppearanceChange: (() -> Void)?
 
     override var acceptsFirstResponder: Bool { true }
+    override var canBecomeKeyView: Bool { true }
+
+    /// `NSScrollView` offers the keyboard to its document and reports failure
+    /// when the document declines it, as a picture does. The window would then
+    /// keep the keyboard, and `+`, `-`, `0`, `1` and Escape would do nothing.
+    override func becomeFirstResponder() -> Bool { true }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()

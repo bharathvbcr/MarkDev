@@ -131,6 +131,8 @@ public struct DocumentAccessibilityIndex: Sendable, Equatable {
     ///   - hidden: Collapsed ranges, determining whether rendered blocks are active.
     ///   - toggledCallouts: Starting offsets of callouts whose fold state was toggled.
     ///   - toggledFailedBlocks: Starting offsets of failed rendered blocks showing source.
+    ///   - failedBlocks: Starting offsets of rendered blocks currently showing a
+    ///     failure banner in place of their picture.
     ///   - isQuickLook: True when compiling or previewing under Quick Look's read-only boundary.
     public init(
         document: ParsedDocument,
@@ -140,6 +142,7 @@ public struct DocumentAccessibilityIndex: Sendable, Equatable {
         hidden: HiddenRanges,
         toggledCallouts: Set<Int> = [],
         toggledFailedBlocks: Set<Int> = [],
+        failedBlocks: Set<Int> = [],
         isQuickLook: Bool = false
     ) {
         let length = text?.length ?? 0
@@ -197,7 +200,7 @@ public struct DocumentAccessibilityIndex: Sendable, Equatable {
                 if let node = Self.makeRenderedNode(
                     entry: entry,
                     range: range,
-                    toggledFailedBlocks: toggledFailedBlocks,
+                    hasFailed: failedBlocks.contains(entry.range.location),
                     isQuickLook: isQuickLook)
                 {
                     built.append((2, node))
@@ -300,7 +303,7 @@ public struct DocumentAccessibilityIndex: Sendable, Equatable {
     private static func makeRenderedNode(
         entry: RenderedBlocks.Entry,
         range: NSRange,
-        toggledFailedBlocks: Set<Int>,
+        hasFailed: Bool,
         isQuickLook: Bool
     ) -> Node? {
         let block = entry.content
@@ -308,17 +311,9 @@ public struct DocumentAccessibilityIndex: Sendable, Equatable {
         case .htmlComment:
             return nil
         case .math:
-            var children: [Node] = []
-            if !isQuickLook {
-                children.append(
-                    Node(
-                        id: NodeID("control:zoom:\(range.location)"),
-                        kind: .blockControl(control: .zoom, blockRange: range),
-                        range: range,
-                        label: "Zoom math formula",
-                        isInteractive: true,
-                        isActionable: true))
-            }
+            let children = renderedControls(
+                range: range, zoomLabel: "Zoom math formula",
+                hasFailed: hasFailed, isQuickLook: isQuickLook)
             return Node(
                 id: NodeID("math:\(range.location)"),
                 kind: .math(source: block.source),
@@ -326,27 +321,9 @@ public struct DocumentAccessibilityIndex: Sendable, Equatable {
                 label: "Math formula: \(block.source)",
                 children: children)
         case .diagram:
-            var children: [Node] = []
-            if !isQuickLook {
-                children.append(
-                    Node(
-                        id: NodeID("control:zoom:\(range.location)"),
-                        kind: .blockControl(control: .zoom, blockRange: range),
-                        range: range,
-                        label: "Zoom Mermaid diagram",
-                        isInteractive: true,
-                        isActionable: true))
-                if toggledFailedBlocks.contains(range.location) {
-                    children.append(
-                        Node(
-                            id: NodeID("control:toggleSource:\(range.location)"),
-                            kind: .blockControl(control: .toggleSource, blockRange: range),
-                            range: range,
-                            label: "Hide source",
-                            isInteractive: true,
-                            isActionable: true))
-                }
-            }
+            let children = renderedControls(
+                range: range, zoomLabel: "Zoom Mermaid diagram",
+                hasFailed: hasFailed, isQuickLook: isQuickLook)
             return Node(
                 id: NodeID("diagram:\(range.location)"),
                 kind: .diagram(source: block.source),
@@ -381,6 +358,26 @@ public struct DocumentAccessibilityIndex: Sendable, Equatable {
         case .htmlFlow(let flow):
             return makeHTMLFlowNode(flow: flow, range: range, isQuickLook: isQuickLook)
         }
+    }
+
+    /// The chip a formula or diagram offers, matching what the fragment draws:
+    /// Zoom on a picture, Show source on the banner that stands in for one.
+    /// Once the source is showing the block is indexed as a code block, which
+    /// carries the Hide source half under the same identifier.
+    private static func renderedControls(
+        range: NSRange, zoomLabel: String, hasFailed: Bool, isQuickLook: Bool
+    ) -> [Node] {
+        guard !isQuickLook else { return [] }
+        let control: BlockControl = hasFailed ? .toggleSource : .zoom
+        return [
+            Node(
+                id: NodeID("control:\(hasFailed ? "toggleSource" : "zoom"):\(range.location)"),
+                kind: .blockControl(control: control, blockRange: range),
+                range: range,
+                label: hasFailed ? "Show source" : zoomLabel,
+                isInteractive: true,
+                isActionable: true)
+        ]
     }
 
     private static func makeHTMLFlowNode(
@@ -601,13 +598,20 @@ public final class DocumentAccessibilityElement: NSAccessibilityElement {
     }
 
     public override func accessibilityLabel() -> String? {
-        node.label
+        switch node.kind {
+        // These labels name a state ("collapsed callout", "Hide source") that
+        // pressing the element flips.
+        case .callout, .blockControl:
+            return currentNode.label
+        default:
+            return node.label
+        }
     }
 
     public override func accessibilityTitle() -> String? {
         switch node.kind {
         case .task, .callout, .htmlLink, .blockControl:
-            return node.label
+            return accessibilityLabel()
         default:
             return nil
         }

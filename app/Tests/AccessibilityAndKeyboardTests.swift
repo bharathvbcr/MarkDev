@@ -101,7 +101,7 @@ final class AccessibilityAndKeyboardTests: XCTestCase {
         let checkboxes = accessibilityProxies(in: view).filter {
             $0.accessibilityRole() == .checkBox
         }
-        XCTAssertEqual(checkboxes.count, 2)
+        try requireCount(checkboxes, 2)
 
         let first = checkboxes[0]
         let second = checkboxes[1]
@@ -182,7 +182,7 @@ final class AccessibilityAndKeyboardTests: XCTestCase {
         XCTAssertTrue(labels.contains { $0.contains("A --> B") }, "diagram label missing: \(labels)")
     }
 
-    func testFailedRenderedBlockExposesSourceToggleButton() throws {
+    func testFailedRenderedBlockExposesSourceToggleButton() async throws {
         let markdown = """
             Intro.
 
@@ -193,10 +193,20 @@ final class AccessibilityAndKeyboardTests: XCTestCase {
         let (view, _) = makeView(markdown, mode: .livePreview)
         view.setSelectedRange(NSRange(location: 0, length: 0))
         ensureLayout(view)
+        // Read once before the diagram has been drawn, as VoiceOver may: the
+        // failure that lands afterwards has to reach the same tree.
+        XCTAssertFalse(
+            allAccessibilityElements(in: view).contains {
+                $0.accessibilityLabel() == "Show source"
+            }, "a diagram still being drawn has not failed")
+        await view.settleRasters()
 
         let buttons = allAccessibilityElements(in: view).filter {
             $0.accessibilityRole() == .button
         }
+        XCTAssertFalse(
+            buttons.contains { $0.accessibilityLabel()?.hasPrefix("Zoom") == true },
+            "a failure banner has no picture to zoom, and draws no Zoom chip")
         let toggle = try XCTUnwrap(
             buttons.first { $0.accessibilityLabel() == "Show source" },
             "failed diagram should expose a 'Show source' accessibility button")
@@ -210,6 +220,44 @@ final class AccessibilityAndKeyboardTests: XCTestCase {
         XCTAssertTrue(
             updatedButtons.contains { $0.accessibilityLabel() == "Hide source" },
             "pressing Show source should switch the chip to Hide source")
+        XCTAssertEqual(
+            toggle.accessibilityLabel(), "Hide source",
+            "the element VoiceOver is still focused on must name what it does now")
+
+        XCTAssertTrue(toggle.accessibilityPerformPress())
+        await view.settleRasters()
+        XCTAssertTrue(
+            allAccessibilityElements(in: view).contains {
+                $0.accessibilityLabel() == "Show source"
+            }, "hiding the source brings the banner and its button back")
+    }
+
+    func testFailedFormulaExposesSourceToggleAndDrawnBlocksExposeZoom() async throws {
+        let markdown = """
+            Intro.
+
+            $$
+            \\notarealcommand{x}
+            $$
+
+            $$
+            E = mc^2
+            $$
+
+            ```mermaid
+            graph TD
+                A --> B
+            ```
+            """
+        let (view, _) = makeView(markdown, mode: .reading)
+        await view.settleRasters()
+
+        let controls = allAccessibilityElements(in: view)
+            .filter { $0.accessibilityRole() == .button }
+            .compactMap { $0.accessibilityLabel() }
+        XCTAssertEqual(
+            controls, ["Show source", "Zoom math formula", "Zoom Mermaid diagram"],
+            "each block offers the one chip it draws")
     }
 
     // MARK: - Accessibility tree: HTML table hierarchy
@@ -230,13 +278,13 @@ final class AccessibilityAndKeyboardTests: XCTestCase {
             accessibilityProxies(in: view).first { $0.accessibilityRole() == .table },
             "HTML table should expose a .table accessibility element")
         let rows = (table.accessibilityRows() ?? []).compactMap { $0 as? NSAccessibilityElement }
-        XCTAssertEqual(rows.count, 2)
+        try requireCount(rows, 2)
         XCTAssertTrue(rows.allSatisfy { $0.accessibilityRole() == .row })
 
         let firstRowCells = (rows[0].accessibilityChildren() ?? []).compactMap {
             $0 as? NSAccessibilityElement
         }
-        XCTAssertEqual(firstRowCells.count, 2)
+        try requireCount(firstRowCells, 2)
         XCTAssertTrue(firstRowCells.allSatisfy { $0.accessibilityRole() == .cell })
         XCTAssertEqual(firstRowCells[0].accessibilityLabel(), "Alpha")
         XCTAssertEqual(firstRowCells[1].accessibilityLabel(), "Beta")
@@ -308,7 +356,7 @@ final class AccessibilityAndKeyboardTests: XCTestCase {
         XCTAssertEqual(copied?.trimmingCharacters(in: .whitespacesAndNewlines), "print(\"hello\")")
     }
 
-    func testToggleFailedBlockSourceAtCaret() {
+    func testToggleFailedBlockSourceAtCaret() async {
         let markdown = """
             Intro.
 
@@ -329,7 +377,7 @@ final class AccessibilityAndKeyboardTests: XCTestCase {
         ensureLayout(view)
         // Switch back to reading so the failure banner is active while caret is inside.
         view.mode = .reading
-        ensureLayout(view)
+        await view.settleRasters()
         XCTAssertTrue(view.toggleFailedBlockSourceAtCaret())
         XCTAssertTrue(view.toggleFailedBlockSourceAtCaret())
     }

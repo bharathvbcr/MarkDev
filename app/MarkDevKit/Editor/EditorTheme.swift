@@ -224,20 +224,12 @@ public struct EditorTheme {
             // Resolve from the view's appearance rather than the process-wide
             // NSWorkspace singleton. Besides being correct for a window whose
             // appearance differs from the system, this API is extension-safe.
-            let match = appearance.bestMatch(from: [
-                .accessibilityHighContrastAqua,
-                .accessibilityHighContrastDarkAqua,
-                .aqua,
-                .darkAqua,
-            ])
-            let isDark = match == .darkAqua || match == .accessibilityHighContrastDarkAqua
-            let isHighContrast = match == .accessibilityHighContrastAqua
-                || match == .accessibilityHighContrastDarkAqua
-            if isHighContrast {
-                if isDark, let hc = highContrastDark { return hc }
-                if !isDark, let hc = highContrastLight { return hc }
+            switch SemanticPalette.Appearance(nsAppearance: appearance) {
+            case .light: light
+            case .dark: dark
+            case .highContrastLight: highContrastLight ?? light
+            case .highContrastDark: highContrastDark ?? dark
             }
-            return isDark ? dark : light
         }
     }
 
