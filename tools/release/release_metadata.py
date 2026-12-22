@@ -19,6 +19,7 @@ MACOS_VERSION_RE = re.compile(r"^[1-9][0-9]*\.[0-9]+$")
 VALID_ARCHITECTURES = ("arm64", "x86_64")
 WORKSPACE_CRATE_NAMES = (
     "markdev",
+    "markdev-corpus",
     "markdev-highlight",
     "markdev-html",
     "markdev-md",
