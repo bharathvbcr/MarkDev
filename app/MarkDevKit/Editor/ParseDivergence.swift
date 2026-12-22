@@ -43,6 +43,11 @@ import Foundation
 /// a thousand lines above it, and nothing about the blocks moves. Comparing
 /// the spans and markers as well makes the guarantee a simple one: **the scope
 /// covers every element the two parses disagree about**, wherever it is.
+///
+/// Two things are drawn from more than the elements under them, and are looked
+/// at as well: a block of rendered content, which can be several blocks of the
+/// parse stitched together, and a table, whose every row is laid out in columns
+/// that all of its rows decide.
 enum ParseDivergence {
     /// How much of the parse can have changed.
     enum Depth {
@@ -61,9 +66,12 @@ enum ParseDivergence {
     ///   - edited: the range the new text occupies, after the edit.
     ///   - delta: how much longer the document became.
     ///   - documentLength: the post-edit length, which the result is clamped to.
+    ///   - renderedBefore: what each parse draws in place of its source.
     static func restyleScope(
         from previous: ParsedDocument,
         to current: ParsedDocument,
+        renderedBefore: RenderedBlocks = .none,
+        renderedAfter: RenderedBlocks = .none,
         edited: NSRange,
         delta: Int,
         documentLength: Int,
@@ -75,12 +83,14 @@ enum ParseDivergence {
         var lower = Int.max
         var upper = Int.min
 
-        /// Narrows the scope to include one list's disagreement, if it has any.
+        /// Narrows the scope to include one list's disagreement, if it has any,
+        /// and returns how many elements the two lists share at each end.
+        @discardableResult
         func consider<Element: ParseElement>(
             _ old: [Element],
             _ new: [Element],
             _ matches: (Element, Element, Int) -> Bool
-        ) {
+        ) -> (head: Int, tail: Int) {
             // Leading run: elements that end before the edit and came through
             // it unchanged. An edit at offset `n` moves no offset below `n`,
             // so these are compared as they are.
@@ -102,7 +112,7 @@ enum ParseDivergence {
             }
 
             // Every element accounted for: this list has no opinion.
-            guard head + tail < old.count || head + tail < new.count else { return }
+            guard head + tail < old.count || head + tail < new.count else { return (head, tail) }
 
             // What is left in the middle is what changed, and the scope has to
             // reach around all of it — *extent*, not merely start offset.
@@ -122,24 +132,68 @@ enum ParseDivergence {
                 lower = min(lower, min(range.location, range.location + delta))
                 upper = max(upper, max(NSMaxRange(range), NSMaxRange(range) + delta))
             }
+            return (head, tail)
         }
 
-        consider(previous.blocks, current.blocks) { old, new, delta in
+        let blocks = consider(previous.blocks, current.blocks) { old, new, delta in
             matches(old, new, shiftedBy: delta)
         }
         if depth == .reparsed {
             consider(previous.spans, current.spans) { old, new, delta in
                 matches(old, new, shiftedBy: delta, from: previous, to: current)
             }
+            let added = current.blocks.count - previous.blocks.count
+            let trailing = previous.blocks.count - blocks.tail
             consider(previous.markers, current.markers) { old, new, delta in
-                matches(old, new, shiftedBy: delta)
+                // Where the marker's block is in the new parse. A block added or
+                // removed renumbers every one after it, so comparing the numbers
+                // themselves would call every later marker changed and restyle
+                // the rest of the file for one new paragraph.
+                let block: Int?
+                if added == 0 || old.block < blocks.head {
+                    block = old.block
+                } else if old.block >= trailing {
+                    block = old.block + added
+                } else {
+                    block = nil
+                }
+                return old.range.location + delta == new.range.location
+                    && old.range.length == new.range.length
+                    && block == new.block
+            }
+            // Typing `<table>` above rows that were HTML blocks already draws
+            // them all as one table, without changing a thing about their parse.
+            consider(renderedBefore.entries, renderedAfter.entries) { old, new, delta in
+                old.range.location + delta == new.range.location
+                    && old.range.length == new.range.length
+                    && old.content == new.content
             }
         }
 
         guard lower <= upper else { return edited }
         let start = max(0, min(lower, documentLength))
         let end = min(max(upper, start), documentLength)
-        return NSUnionRange(edited, NSRange(location: start, length: end - start))
+        let scope = NSUnionRange(edited, NSRange(location: start, length: end - start))
+        return depth == .reparsed ? coveringWholeTables(scope, in: current) : scope
+    }
+
+    /// `scope`, reaching around the whole of a table it begins or ends in.
+    ///
+    /// A column is as wide as its widest cell, and a row keeps the columns it was
+    /// laid out with. A cell restyled from outside its table — its link lost the
+    /// definition it named — can therefore move the columns of rows that did not
+    /// change at all.
+    private static func coveringWholeTables(
+        _ scope: NSRange, in document: ParsedDocument
+    ) -> NSRange {
+        guard scope.length > 0 else { return scope }
+        var whole = scope
+        for edge in [scope.location, NSMaxRange(scope) - 1] {
+            if let table = document.table(containing: NSRange(location: edge, length: 1)) {
+                whole = NSUnionRange(whole, table.range)
+            }
+        }
+        return whole
     }
 
     // MARK: - Matching
@@ -153,14 +207,6 @@ enum ParseDivergence {
             && old.depth == new.depth
             && old.data == new.data
             && old.info == new.info
-    }
-
-    private static func matches(
-        _ old: SyntaxMarker, _ new: SyntaxMarker, shiftedBy delta: Int
-    ) -> Bool {
-        old.range.location + delta == new.range.location
-            && old.range.length == new.range.length
-            && old.block == new.block
     }
 
     private static func matches(
@@ -194,6 +240,7 @@ protocol ParseElement {
     var range: NSRange { get }
 }
 
+extension RenderedBlocks.Entry: ParseElement {}
 extension BlockDescriptor: ParseElement {}
 extension StyleSpan: ParseElement {}
 extension SyntaxMarker: ParseElement {}

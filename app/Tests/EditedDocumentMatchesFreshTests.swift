@@ -1,0 +1,565 @@
+//
+//  EditedDocumentMatchesFreshTests.swift
+//  MarkDevKitTests
+//
+//  An edit restyles part of the document. Whatever part that is, the result has
+//  to be the document a reader would get by closing the note and opening it
+//  again.
+//
+
+import AppKit
+import XCTest
+
+@testable import MarkDevKit
+
+/// Compares an edited view with one that has just opened the same text.
+///
+/// The comparison covers the whole storage, every layout fragment and the
+/// pixels, because an edit whose scope is too small leaves its damage *outside*
+/// the scope, where nothing that looks at the edited block would see it. The
+/// edited view is laid out before each edit and never invalidated by hand:
+/// `invalidateLayout(for: documentRange)` would throw away the stale fragments
+/// these tests are looking for.
+@MainActor
+final class EditedDocumentMatchesFreshTests: XCTestCase {
+
+    // MARK: - Harness
+
+    private func open(
+        _ markdown: String, width: CGFloat = 620, caret: Int = 0,
+        theme: EditorTheme = .standard, directory: URL? = nil,
+        appearance: NSAppearance.Name = .aqua
+    ) -> MarkdownTextView {
+        let view = MarkdownTextView.make(theme: theme)
+        view.appearance = NSAppearance(named: appearance)
+        view.documentDirectory = directory
+        view.frame = NSRect(x: 0, y: 0, width: width, height: 900)
+        XCTAssertTrue(view.setMarkdown(markdown))
+        view.flushPendingParse()
+        place(caret, in: view)
+        settle(view)
+        return view
+    }
+
+    /// Twice: a caret aimed into collapsed source lands on its edge, which
+    /// reveals it, and then lands where it was aimed.
+    private func place(_ caret: Int, in view: MarkdownTextView) {
+        for _ in 0..<2 { view.setSelectedRange(NSRange(location: caret, length: 0)) }
+    }
+
+    /// The layout and display a window would give the view, and no more.
+    ///
+    /// Repeated until the view stops growing: laying the text out is what sets
+    /// its height, and the part below the old height is only drawn after that.
+    private func settle(_ view: MarkdownTextView) {
+        for _ in 0..<4 {
+            let height = view.frame.height
+            view.needsLayout = true
+            view.layoutSubtreeIfNeeded()
+            if let manager = view.textLayoutManager {
+                manager.ensureLayout(for: manager.documentRange)
+            }
+            bitmap(of: view)
+            if view.frame.height == height { break }
+        }
+    }
+
+    @discardableResult
+    private func bitmap(of view: MarkdownTextView) -> NSBitmapImageRep? {
+        guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return nil }
+        view.cacheDisplay(in: view.bounds, to: rep)
+        return rep
+    }
+
+    /// The rows of pixels, in points, where two drawings differ, or `nil` where
+    /// they are the same.
+    private func difference(
+        between left: NSBitmapImageRep?, and right: NSBitmapImageRep?
+    ) -> String? {
+        guard let left, let right, let mine = left.bitmapData, let theirs = right.bitmapData,
+            left.pixelsHigh == right.pixelsHigh, left.bytesPerRow == right.bytesPerRow
+        else { return "not comparable" }
+        let stride = left.bytesPerRow
+        let rows = (0..<left.pixelsHigh).filter {
+            memcmp(mine + $0 * stride, theirs + $0 * stride, stride) != 0
+        }
+        guard let first = rows.first, let last = rows.last else { return nil }
+        let scale = CGFloat(left.pixelsHigh) / max(left.size.height, 1)
+        return "\(rows.count) rows between y \(CGFloat(first) / scale) and \(CGFloat(last) / scale)"
+    }
+
+    /// Everything a fragment draws from that is not in the storage.
+    private func fragments(of view: MarkdownTextView) -> [String] {
+        guard let manager = view.textLayoutManager else { return [] }
+        let start = manager.documentRange.location
+        var out: [String] = []
+        manager.enumerateTextLayoutFragments(from: start, options: .ensuresLayout) { fragment in
+            guard let fragment = fragment as? MarkdownLayoutFragment,
+                let element = fragment.textElement?.elementRange
+            else { return true }
+            let at = manager.offset(from: start, to: element.location)
+            let end = manager.offset(from: start, to: element.endLocation)
+            var line = "\(at)..<\(end) \(fragment.decoration) frame \(fragment.layoutFragmentFrame)"
+            line += " label \(fragment.blockLabel ?? "-") marker \(fragment.listMarker ?? "-")"
+            if let row = fragment.tableRow {
+                line += " grid \(row.grid.offsets) \(row.grid.columns.map(\.width))"
+                line += " height \(row.height) header \(row.isHeader) last \(row.isLast)"
+                for cell in row.cells {
+                    line += " [\(cell.height)"
+                    line += " \(cell.lines.map { "\($0.x),\($0.baseline)" })"
+                    line += " \(cell.pills.map(\.rect)) \(cell.formulas.map(\.rect))"
+                    line += " \(cell.pictures.map(\.rect))]"
+                }
+            }
+            out.append(line)
+            return true
+        }
+        return out
+    }
+
+    private func assertSameStorage(
+        _ edited: MarkdownTextView, _ fresh: MarkdownTextView, _ message: String,
+        file: StaticString, line: UInt
+    ) {
+        guard let left = edited.textStorage, let right = fresh.textStorage else {
+            return XCTFail("\(message): no storage", file: file, line: line)
+        }
+        XCTAssertEqual(left.string, right.string, message, file: file, line: line)
+        guard left.length == right.length, !left.isEqual(to: right) else { return }
+        let text = left.string as NSString
+        for index in 0..<left.length {
+            let mine = left.attributes(at: index, effectiveRange: nil) as NSDictionary
+            let theirs = right.attributes(at: index, effectiveRange: nil) as NSDictionary
+            guard !mine.isEqual(theirs) else { continue }
+            let near = text.substring(
+                with: text.lineRange(for: NSRange(location: index, length: 0)))
+            let keys = Set(mine.allKeys as? [NSAttributedString.Key] ?? [])
+                .union(theirs.allKeys as? [NSAttributedString.Key] ?? [])
+                .filter { !(mine[$0] as AnyObject).isEqual(theirs[$0]) }
+            let detail = keys.map {
+                "\($0.rawValue): \(mine[$0].map { "\($0)" } ?? "none") | \(theirs[$0].map { "\($0)" } ?? "none")"
+            }
+            return XCTFail(
+                "\(message): stale styling at \(index) in \(near.debugDescription): \(detail)",
+                file: file, line: line)
+        }
+    }
+
+    /// - Parameter pixels: off where a check runs hundreds of times.
+    private func assertMatchesFresh(
+        _ view: MarkdownTextView, _ message: String, width: CGFloat = 620, pixels: Bool = true,
+        theme: EditorTheme = .standard, directory: URL? = nil,
+        appearance: NSAppearance.Name = .aqua,
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
+        view.flushPendingParse()
+        settle(view)
+        let fresh = open(
+            view.markdown, width: width, caret: view.selectedRange().location, theme: theme,
+            directory: directory, appearance: appearance)
+        if view.selectedRange() != fresh.selectedRange() {
+            // The edit left its caret inside syntax it collapsed, where no click
+            // can put one. Compare the two with both carets at the top instead.
+            for each in [view, fresh] {
+                place(0, in: each)
+                settle(each)
+            }
+        }
+        assertSameStorage(view, fresh, message, file: file, line: line)
+
+        // Without the last: TextKit gives the empty line that ends a file the
+        // height of the typing attributes, which are the caret's and not the
+        // document's.
+        let mine = fragments(of: view).dropLast()
+        let theirs = fragments(of: fresh).dropLast()
+        XCTAssertEqual(mine.count, theirs.count, "\(message): fragments", file: file, line: line)
+        for (left, right) in zip(mine, theirs) where left != right {
+            XCTFail(
+                "\(message): a stale fragment\n edited: \(left)\n  fresh: \(right)",
+                file: file, line: line)
+            break
+        }
+        if pixels {
+            XCTAssertEqual(view.bounds.size, fresh.bounds.size, message, file: file, line: line)
+            if let where_ = difference(between: bitmap(of: view), and: bitmap(of: fresh)) {
+                XCTFail("\(message): the drawing differs, \(where_)", file: file, line: line)
+            }
+        }
+    }
+
+    private func range(
+        of needle: String, in view: MarkdownTextView, file: StaticString = #filePath,
+        line: UInt = #line
+    ) -> NSRange {
+        let found = (view.markdown as NSString).range(of: needle)
+        XCTAssertNotEqual(
+            found.location, NSNotFound, "the fixture has no \(needle)", file: file, line: line)
+        return found
+    }
+
+    /// Types `text` over `target` with the caret already there, as a reader does.
+    private func type(_ text: String, over target: NSRange, in view: MarkdownTextView) {
+        place(target.location, in: view)
+        settle(view)
+        view.insertText(text, replacementRange: target)
+        view.flushPendingParse()
+    }
+
+    private func type(_ text: String, after needle: String, in view: MarkdownTextView) {
+        type(text, over: NSRange(
+            location: NSMaxRange(range(of: needle, in: view)), length: 0), in: view)
+    }
+
+    // MARK: - Fixture
+
+    /// Two tables with nothing but a blank line between them, every inline
+    /// construct a cell can hold, and one of each block below them, so that an
+    /// edit near the top renumbers all of it.
+    private static let source = """
+        # Title
+
+        Opening with **bold** and $x^2$.
+
+        | Name | Value | Notes |
+        |---|:---:|---:|
+        | alpha | `one` | **strong** words |
+        | beta | $a_1 + b$ | [link](https://example.com) |
+
+        | Second | Table |
+        |---|---|
+        | left | ![dot](dot.png) |
+        | [ref] | ==marked== #tag |
+
+        - first
+        - second
+          - nested
+
+        1. one
+        2. two
+
+        > quoted *text*
+        > > deeper
+
+        > [!NOTE]- Folded
+        > hidden body
+
+        ```swift
+        let value = 1
+        ```
+
+        - [ ] open task
+        - [x] done task
+
+        Between <!-- a comment --> words.
+
+        $$
+        y = 2
+        $$
+
+        ---
+
+        | Third | Last |
+        |---|---|
+        | x | y |
+
+        Closing [[Wiki]] and [ref].
+
+        [ref]: https://example.com/reference
+
+        Last words.
+        """
+
+    // MARK: - Edits to a table
+
+    func testEditsInAndAroundTablesMatchAFreshlyOpenedDocument() {
+        let edits: [(String, (MarkdownTextView) -> Void)] = [
+            ("a letter in a cell", { self.type("x", after: "| alp", in: $0) }),
+            ("a longer word that moves the columns", {
+                self.type(" considerably wider than before", after: "alpha", in: $0)
+            }),
+            ("a letter before the table", { self.type("x", after: "Opening", in: $0) }),
+            ("a new paragraph before the table", {
+                self.type("New words.\n\n", over: NSRange(
+                    location: self.range(of: "| Name", in: $0).location, length: 0), in: $0)
+            }),
+            ("Return at the end of a row", {
+                self.place(NSMaxRange(self.range(of: "**strong** words |", in: $0)), in: $0)
+                self.settle($0)
+                $0.insertNewline(nil)
+            }),
+            ("a row added", { self.type("\n| c | d | e |", after: "**strong** words |", in: $0) }),
+            ("a row removed", {
+                self.type("", over: self.range(
+                    of: "| alpha | `one` | **strong** words |\n", in: $0), in: $0)
+            }),
+            ("a column added", {
+                self.type(" Extra |", after: "| Name | Value | Notes |", in: $0)
+                self.type("---|", after: "|---|:---:|---:|", in: $0)
+                self.type(" more |", after: "**strong** words |", in: $0)
+            }),
+            ("a column removed", {
+                self.type("", over: self.range(of: " Notes |", in: $0), in: $0)
+                self.type("", over: self.range(of: "---:|", in: $0), in: $0)
+            }),
+            ("a new alignment", {
+                self.type(":---:|---:|:---|", over: self.range(of: "---|:---:|---:|", in: $0), in: $0)
+            }),
+            ("a delimiter row that no longer is one", {
+                self.type("", over: self.range(of: "|---|:---:|---:|\n", in: $0), in: $0)
+            }),
+            ("a delimiter row broken and mended", {
+                self.type("x", after: "|---|:---:", in: $0)
+                self.settle($0)
+                self.type("", over: self.range(of: "x|---:|", in: $0).prefix(1), in: $0)
+            }),
+            ("a pasted table", {
+                self.type("| P | Q |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n\n", over: NSRange(
+                    location: self.range(of: "| Second", in: $0).location, length: 0), in: $0)
+            }),
+            ("two tables joined", {
+                self.type("", over: self.range(of: "com) |\n\n", in: $0).suffix(1), in: $0)
+            }),
+            ("a table split in two", {
+                self.type("\n", over: NSRange(
+                    location: self.range(of: "| beta", in: $0).location, length: 0), in: $0)
+            }),
+            ("a whole table deleted", {
+                let from = self.range(of: "| Name", in: $0).location
+                let to = self.range(of: "| Second", in: $0).location
+                self.type("", over: NSRange(location: from, length: to - from), in: $0)
+            }),
+            ("math in a cell", { self.type(" + c^2", after: "$a_1 + b", in: $0) }),
+            ("code in a cell", { self.type("two", after: "`one", in: $0) }),
+            ("a link's destination in a cell", { self.type("/page", after: "(https://example.com", in: $0) }),
+            ("an image's destination in a cell", {
+                self.type("missing", over: self.range(of: "dot.png", in: $0).prefix(3), in: $0)
+            }),
+            ("the definition a cell refers to, removed", {
+                self.type("", over: self.range(
+                    of: "[ref]: https://example.com/reference\n", in: $0), in: $0)
+            }),
+        ]
+
+        let directory = Self.directoryWithAnImage()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        for (name, edit) in edits {
+            let view = open(Self.source, directory: directory)
+            edit(view)
+            assertMatchesFresh(view, name, directory: directory)
+            // And drawn, once the caret has gone back to the top.
+            place(0, in: view)
+            assertMatchesFresh(view, "\(name), caret away", directory: directory)
+        }
+    }
+
+    func testUndoAndRedoMatchAFreshlyOpenedDocument() async {
+        let view = open(Self.source)
+        let manager = UndoManager()
+        let delegate = UndoingDelegate(manager)
+        view.delegate = delegate
+        for (text, needle) in [
+            ("\n| c | d | e |", "**strong** words |"), ("x", "| alp"), ("Added.\n\n", "$x^2$.\n\n"),
+        ] {
+            manager.beginUndoGrouping()
+            type(text, after: needle, in: view)
+            manager.endUndoGrouping()
+            assertMatchesFresh(view, "typed \(text.debugDescription)")
+        }
+        let edited = view.markdown
+        for step in 0..<3 {
+            XCTAssertTrue(manager.canUndo)
+            manager.undo()
+            await settleUndo(in: view)
+            assertMatchesFresh(view, "undo \(step)")
+        }
+        XCTAssertEqual(view.markdown, Self.source)
+        for step in 0..<3 {
+            XCTAssertTrue(manager.canRedo)
+            manager.redo()
+            await settleUndo(in: view)
+            assertMatchesFresh(view, "redo \(step)")
+        }
+        XCTAssertEqual(view.markdown, edited)
+        withExtendedLifetime(delegate) {}
+    }
+
+    /// AppKit replays an undo straight into the storage, and the editor parses
+    /// it a turn of the main actor later.
+    private func settleUndo(in view: MarkdownTextView) async {
+        for _ in 0..<50 where !view.hasSettledAfterTextChanges { await Task.yield() }
+        await view.waitForPendingParse()
+        XCTAssertTrue(view.hasSettledAfterTextChanges)
+    }
+
+    private final class UndoingDelegate: NSObject, NSTextViewDelegate {
+        let manager: UndoManager
+        init(_ manager: UndoManager) {
+            manager.groupsByEvent = false
+            self.manager = manager
+        }
+        func undoManager(for view: NSTextView) -> UndoManager? { manager }
+    }
+
+    // MARK: - Geometry and appearance after an edit
+
+    func testAWidthChangeAfterAnEditMatchesAFreshlyOpenedDocument() {
+        let view = open(Self.source)
+        type("\n| wide words in a new row | d | e |", after: "**strong** words |", in: view)
+        place(0, in: view)
+        settle(view)
+        for width in [420, 900, 300] as [CGFloat] {
+            view.setFrameSize(NSSize(width: width, height: view.frame.height))
+            settle(view)
+            assertMatchesFresh(view, "at \(width)pt", width: width, pixels: false)
+        }
+    }
+
+    func testAThemeChangeAfterAnEditMatchesAFreshlyOpenedDocument() {
+        let view = open(Self.source)
+        type("\n| c | d | e |", after: "**strong** words |", in: view)
+        place(0, in: view)
+        settle(view)
+        let larger = EditorTheme.standard.scaled(by: 1.5)
+        view.theme = larger
+        assertMatchesFresh(view, "larger theme", theme: larger)
+    }
+
+    func testAnAppearanceChangeAfterAnEditMatchesAFreshlyOpenedDocument() {
+        let view = open(Self.source)
+        type("\n| c | d | e |", after: "**strong** words |", in: view)
+        place(0, in: view)
+        settle(view)
+        view.appearance = NSAppearance(named: .darkAqua)
+        assertMatchesFresh(view, "dark", appearance: .darkAqua)
+    }
+
+    // MARK: - Blocks an edit changes without touching
+
+    /// Column widths come from every row, so a cell that changes width moves the
+    /// columns of rows the edit never reached.
+    func testACellRestyledFromOutsideItsTableMovesEveryRow() {
+        let source = """
+            Opening.
+
+            | A | B |
+            |---|---|
+            | plain | row |
+            | [a cell that names a reference][ref] | end |
+            | last | row |
+
+            Between.
+
+            [ref]: https://example.com/reference
+
+            Last words.
+            """
+        let view = open(source)
+        type("", over: range(of: "[ref]: https://example.com/reference\n", in: view), in: view)
+        assertMatchesFresh(view, "definition removed")
+        type("[ref]: other\n", after: "Between.\n\n", in: view)
+        assertMatchesFresh(view, "definition restored")
+    }
+
+    /// CommonMark ends an HTML block at a blank line, so a table with blank lines
+    /// between its rows is several blocks drawn as one. Typing its first tag
+    /// changes how the later blocks are drawn and nothing about their parse.
+    func testAnHTMLTableOpenedAboveItsRowsMatchesAFreshlyOpenedDocument() async {
+        let rows = "<tr><td>one</td><td>two</td></tr>\n\n<tr><td>three</td></tr>\n\n</table>\n"
+        for opening in ["<table>\n\n", "<table>\n<tr><td>zero</td></tr>\n\n"] {
+            let view = open(
+                "Opening.\n\n\(rows)\nAfter **it**.\n\n| a | b |\n|---|---|\n| c | d |\n")
+            let start = range(of: "<tr>", in: view).location
+            view.textStorage?.replaceCharacters(
+                in: NSRange(location: start, length: 0), with: opening)
+            await settleUndo(in: view)
+            assertMatchesFresh(view, "opened with \(opening.debugDescription)")
+            view.textStorage?.replaceCharacters(in: range(of: opening, in: view), with: "")
+            await settleUndo(in: view)
+            assertMatchesFresh(view, "closed again")
+        }
+    }
+
+    /// Undo and other programs write to the storage with the caret elsewhere,
+    /// so the block they change can be drawn while it changes.
+    func testAnEditBehindTheCaretMatchesAFreshlyOpenedDocument() async {
+        let html = "<table>\n<tr><td>one</td></tr>\n\n<tr><td>two</td></tr>\n</table>\n"
+        let view = open("Opening.\n\n\(html)\n| a | b |\n|---|---|\n| c | d |\n\nAfter.\n")
+        for (needle, text) in [
+            ("two", "a much longer second row"), ("| c", "| a wider cell"),
+            ("After", "New paragraph.\n\nAfter"),
+        ] {
+            view.textStorage?.replaceCharacters(in: range(of: needle, in: view), with: text)
+            await settleUndo(in: view)
+            assertMatchesFresh(view, "\(needle) replaced")
+        }
+    }
+
+    // MARK: - Random edits
+
+    func testRandomEditsMatchAFreshlyOpenedDocument() {
+        let insertions = [
+            "x", " ", "\n", "\n\n", "|", "| a | b |\n|---|---|\n| c | d |\n", "- item\n", "> ",
+            "# ", "```\n", "$$\n", "**", "`", "---\n", "1. ", "    ", "<!--", "-->",
+            "<table>\n", "<tr><td>cell</td></tr>\n\n", "</table>\n", "[ref]: other\n", "%%",
+        ]
+        seeds: for seed in 0..<40 as Range<UInt64> {
+            let failures = testRun?.totalFailureCount ?? 0
+            var generator = SeededGenerator(seed: 0x7AB1E + seed)
+            let view = open(Self.source)
+            for step in 0..<10 {
+                let text = view.markdown as NSString
+                let at = text.rangeOfComposedCharacterSequence(
+                    at: Int.random(in: 0..<text.length, using: &generator)).location
+                let edit: String
+                var target = NSRange(location: at, length: 0)
+                if Int.random(in: 0..<4, using: &generator) == 0 {
+                    edit = ""
+                    target.length = min(
+                        Int.random(in: 1...30, using: &generator), text.length - at)
+                } else {
+                    edit = insertions.randomElement(using: &generator)!
+                }
+                let before = text as String
+                type(edit, over: target, in: view)
+                assertMatchesFresh(
+                    view, "seed \(seed) step \(step) \(edit.debugDescription) at \(target)",
+                    pixels: false)
+                if let run = testRun, run.totalFailureCount > failures {
+                    print("[fresh] seed \(seed) before the failing edit:\n\(before)\n[fresh] end")
+                    continue seeds
+                }
+            }
+        }
+    }
+
+    /// A directory holding `dot.png`, the picture the fixture's cell names.
+    private static func directoryWithAnImage() -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("markdev-fresh-\(UUID().uuidString)")
+        do {
+            try FileManager.default.createDirectory(
+                at: directory, withIntermediateDirectories: true)
+            let rep = NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: 24, pixelsHigh: 12, bitsPerSample: 8,
+                samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
+            for x in 0..<24 { for y in 0..<12 { rep?.setColor(.systemRed, atX: x, y: y) } }
+            try rep?.representation(using: .png, properties: [:])?
+                .write(to: directory.appendingPathComponent("dot.png"))
+        } catch {
+            XCTFail("could not write the image fixture: \(error)")
+        }
+        return directory
+    }
+}
+
+extension NSRange {
+    fileprivate func prefix(_ count: Int) -> NSRange {
+        NSRange(location: location, length: Swift.min(count, length))
+    }
+
+    fileprivate func suffix(_ count: Int) -> NSRange {
+        let kept = Swift.min(count, length)
+        return NSRange(location: NSMaxRange(self) - kept, length: kept)
+    }
+}

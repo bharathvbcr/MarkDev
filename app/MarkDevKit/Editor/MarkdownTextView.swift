@@ -1556,6 +1556,7 @@ public final class MarkdownTextView: ScrollingTextView {
         }
 
         setFallbackError(nil)
+        let renderedBefore = renderedBlocks
         parsed = parsedDocument
         if let editedRange, delta != 0, !toggledFailedBlocks.isEmpty {
             let replacedEnd = editedRange.location + editedRange.length - delta
@@ -1571,8 +1572,8 @@ public final class MarkdownTextView: ScrollingTextView {
             wasFallback
             ? nil
             : incrementalScope(
-                from: previous, to: parsed, edited: editedRange, delta: delta,
-                onlyOffsetsMoved: onlyOffsetsMoved)
+                from: previous, to: parsed, renderedBefore: renderedBefore,
+                edited: editedRange, delta: delta, onlyOffsetsMoved: onlyOffsetsMoved)
 
         // The blocks whose syntax appeared or disappeared join the scope. An
         // edit that moves the caret into another block changes how that block
@@ -1664,6 +1665,7 @@ public final class MarkdownTextView: ScrollingTextView {
     private func incrementalScope(
         from previous: ParsedDocument,
         to current: ParsedDocument,
+        renderedBefore: RenderedBlocks,
         edited: NSRange?,
         delta: Int,
         onlyOffsetsMoved: Bool
@@ -1672,6 +1674,8 @@ public final class MarkdownTextView: ScrollingTextView {
         return ParseDivergence.restyleScope(
             from: previous,
             to: current,
+            renderedBefore: renderedBefore,
+            renderedAfter: renderedBlocks,
             edited: edited,
             delta: delta,
             documentLength: textStorage?.length ?? NSMaxRange(edited),
