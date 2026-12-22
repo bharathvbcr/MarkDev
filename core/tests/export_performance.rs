@@ -16,9 +16,10 @@
 //! cargo test --locked --release --test export_performance -- --nocapture
 //! ```
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use markdev::highlight::{highlight_bytes_checked, highlight_checked};
 use markdev::html::mermaid::{render_mermaid_svg, DiagramKind};
@@ -53,7 +54,7 @@ fn baselines() -> &'static PerfBaselines {
 static BENCH_LOCK: Mutex<()> = Mutex::new(());
 
 /// Summary statistics of a set of timed runs, in milliseconds.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Timing {
     fastest: f64,
     median: f64,
@@ -66,18 +67,29 @@ struct Timing {
 /// Release gates assert both `median` and `p95` across the 7 release samples so
 /// regressions in typical latency or tail latency fail CI instead of hiding
 /// behind a single lucky fast sample.
-fn time_millis(iterations: usize, mut body: impl FnMut()) -> Timing {
+fn time_millis(iterations: usize, body: impl FnMut()) -> Timing {
     let _guard = BENCH_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let origin = Instant::now();
+    time_millis_by(|| origin.elapsed(), iterations, body)
+}
+
+fn millis(duration: Duration) -> f64 {
+    duration.as_secs_f64() * 1000.0
+}
+
+/// [`time_millis`] against any monotonic clock, so its own tests can state how
+/// long each run took instead of sleeping and hoping the machine is idle.
+fn time_millis_by(now: impl Fn() -> Duration, iterations: usize, mut body: impl FnMut()) -> Timing {
     // One warm-up run initializes static grammar tables and thread-local state
     // so cold-start cost does not skew the sample set.
     body();
     let mut samples: Vec<f64> = Vec::with_capacity(iterations);
     for _ in 0..iterations {
-        let start = Instant::now();
+        let start = now();
         body();
-        samples.push(start.elapsed().as_secs_f64() * 1000.0);
+        samples.push(millis(now() - start));
     }
     samples.sort_by(|a, b| a.partial_cmp(b).expect("no NaN timings"));
     let len = samples.len();
@@ -629,49 +641,69 @@ fn mermaid_all_six_diagram_kinds_near_limits_within_budget() {
     }
 }
 
-/// Contention only ever makes a sample slower, so the fastest of N is the
-/// closest estimate of what the code costs; a median of N reports whatever
-/// else the machine happened to be doing. One fast sample among slow ones
-/// must therefore be the figure a gate asserts.
-#[test]
-fn gate_figure_is_the_fastest_sample() {
-    let delays = [0u64, 40, 2, 40];
-    let mut call = 0usize;
-    let timing = time_millis(3, || {
-        std::thread::sleep(std::time::Duration::from_millis(delays[call]));
-        call += 1;
-    });
-    assert!(
-        timing.fastest < 20.0,
-        "gate asserted {:.3}ms, not the fastest sample",
-        timing.fastest
+/// The [`Timing`] reported when the warm-up and then each timed run take exactly
+/// `delays` milliseconds, on a clock that only `body` moves.
+fn timing_of(delays: &[u64]) -> Timing {
+    let clock = Cell::new(Duration::ZERO);
+    let mut remaining = delays.iter();
+    let timing = time_millis_by(
+        || clock.get(),
+        delays.len() - 1,
+        || {
+            let delay = remaining.next().expect("more runs than delays");
+            clock.set(clock.get() + Duration::from_millis(*delay));
+        },
     );
-    assert!(timing.worst >= 40.0, "worst sample lost: {timing:?}");
+    assert_eq!(remaining.next(), None, "fewer runs than delays");
+    timing
+}
+
+/// Contention only ever makes a sample slower, so the fastest of N is the
+/// closest estimate of what the code costs, and the worst shows how much the
+/// machine interfered. Both must survive the summary: one fast sample among
+/// slow ones, and a warm-up faster than any sample that must not count.
+#[test]
+fn timing_reports_the_fastest_and_worst_samples() {
+    let timing = timing_of(&[0, 40, 2, 41]);
+    assert_eq!(timing.fastest, 2.0, "not the fastest sample: {timing:?}");
+    assert_eq!(timing.worst, 41.0, "worst sample lost: {timing:?}");
 }
 
 #[test]
 fn timing_computes_median_and_p95_across_seven_samples() {
     // Warm-up (0ms) + 7 timed samples: sorted [2, 5, 8, 12, 16, 20, 45].
-    let delays = [0u64, 45, 2, 16, 8, 20, 5, 12];
-    let mut call = 0usize;
-    let timing = time_millis(7, || {
-        std::thread::sleep(std::time::Duration::from_millis(delays[call]));
-        call += 1;
-    });
-    assert!(
-        timing.fastest < 10.0,
-        "unexpected fastest sample: {timing:?}"
+    assert_eq!(
+        timing_of(&[0, 45, 2, 16, 8, 20, 5, 12]),
+        Timing {
+            fastest: 2.0,
+            median: 12.0,
+            p95: 45.0,
+            worst: 45.0,
+        }
     );
-    assert!(
-        timing.median >= 11.0 && timing.median < 25.0,
-        "median should reflect middle sample (~12ms), got {timing:?}"
+}
+
+/// Seven samples cannot tell p95 from the worst sample, nor show the even-count
+/// median; twenty separate both.
+#[test]
+fn timing_separates_p95_from_the_worst_of_twenty_samples() {
+    // Warm-up (0ms) + 20 timed samples of 20, 19, … 1 ms.
+    let delays: Vec<u64> = std::iter::once(0).chain((1..=20).rev()).collect();
+    assert_eq!(
+        timing_of(&delays),
+        Timing {
+            fastest: 1.0,
+            median: 10.5,
+            p95: 19.0,
+            worst: 20.0,
+        }
     );
-    assert!(
-        timing.p95 >= 44.0,
-        "p95 over 7 samples should capture tail sample (~45ms), got {timing:?}"
-    );
-    assert!(
-        timing.worst >= timing.p95,
-        "worst must be >= p95: {timing:?}"
-    );
+}
+
+/// A clock that stood still, or a figure in seconds, would pass every budget.
+/// A busy machine only lengthens a sleep, so this lower bound cannot flake.
+#[test]
+fn timing_reads_the_real_clock_in_milliseconds() {
+    let timing = time_millis(1, || std::thread::sleep(Duration::from_millis(5)));
+    assert!(timing.fastest > 1.0, "a 5ms sleep measured {timing:?}");
 }
