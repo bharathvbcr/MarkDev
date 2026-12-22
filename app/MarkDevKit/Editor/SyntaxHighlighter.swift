@@ -232,22 +232,21 @@ public final class SyntaxHighlighter {
 extension EditorTheme {
     /// Colour for a highlighted token.
     ///
-    /// Semantic system colours rather than a hand-picked palette: they track
-    /// light and dark, and they match the colours the reader already sees in
-    /// Xcode and Terminal.
+    /// ``EditorInk`` hues: the system hues, moved only in lightness until each
+    /// clears WCAG AA on the code panel in light, dark and Increase Contrast.
     public func color(for kind: HighlightKind) -> NSColor {
         switch kind {
-        case .keyword: .systemPink
-        case .string: .systemRed
-        case .number: .systemOrange
-        case .comment: .secondaryLabelColor
-        case .function: .systemBlue
-        case .type: .systemTeal
-        case .constant: .systemPurple
+        case .keyword: EditorInk.pink
+        case .string: EditorInk.red
+        case .number: EditorInk.orange
+        case .comment: EditorInk.secondary
+        case .function: EditorInk.blue
+        case .type: EditorInk.teal
+        case .constant: EditorInk.purple
         case .variable: .labelColor
-        case .operator: .systemIndigo
-        case .punctuation: .tertiaryLabelColor
-        case .attribute: .systemYellow
+        case .operator: EditorInk.indigo
+        case .punctuation: EditorInk.secondary
+        case .attribute: EditorInk.yellow
         }
     }
 }

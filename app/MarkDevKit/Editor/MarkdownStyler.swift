@@ -161,7 +161,7 @@ enum InlineMathTypesetter {
                 storage.removeAttribute(.toolTip, range: body)
             }
             storage.addAttributes(
-                [.font: sourceFont, .foregroundColor: theme.accentColor], range: body)
+                [.font: sourceFont, .foregroundColor: theme.accentTextColor], range: body)
 
             guard collapsed else { continue }
 
@@ -215,7 +215,7 @@ enum InlineMathTypesetter {
                 storage.addAttributes(
                     [
                         .font: sourceFont,
-                        .foregroundColor: theme.accentColor,
+                        .foregroundColor: theme.accentTextColor,
                         .underlineStyle: NSUnderlineStyle([.thick, .patternDot]).rawValue,
                         .underlineColor: NSColor.systemRed,
                         .toolTip: failure.reason,
@@ -769,7 +769,7 @@ public enum MarkdownStyler {
                 // inside the vault, so it reads as a first-class connection
                 // rather than an outbound jump.
                 storage.addAttributes(
-                    [.foregroundColor: theme.accentColor, .underlineStyle: 0],
+                    [.foregroundColor: theme.accentTextColor, .underlineStyle: 0],
                     range: range
                 )
             case .tag:
@@ -799,7 +799,7 @@ public enum MarkdownStyler {
                 storage.addAttributes([
                     .font: superFont,
                     .baselineOffset: theme.bodyFont.pointSize * 0.35,
-                    .foregroundColor: theme.accentColor
+                    .foregroundColor: theme.accentTextColor
                 ], range: range)
             case .superscript:
                 let superFont = NSFont.systemFont(
@@ -830,7 +830,7 @@ public enum MarkdownStyler {
                 storage.addAttributes([
                     .font: noteFont,
                     .baselineOffset: theme.bodyFont.pointSize * 0.3,
-                    .foregroundColor: theme.accentColor,
+                    .foregroundColor: theme.accentTextColor,
                 ], range: range)
             }
         }

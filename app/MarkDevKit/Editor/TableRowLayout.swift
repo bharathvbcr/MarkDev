@@ -445,7 +445,7 @@ final class TableLayoutResolver {
             monoFont: theme.monoFont,
             lineSpacing: theme.lineSpacing,
             secondaryColor: theme.secondaryColor,
-            accentColor: theme.accentColor,
+            accentColor: theme.accentTextColor,
             codeColor: theme.codeColor,
             linkColor: theme.linkColor,
             tagColor: theme.tagColor,
