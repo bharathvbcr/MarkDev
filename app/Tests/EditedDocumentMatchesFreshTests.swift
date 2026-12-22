@@ -157,6 +157,10 @@ final class EditedDocumentMatchesFreshTests: XCTestCase {
         let fresh = open(
             view.markdown, width: width, caret: view.selectedRange().location, theme: theme,
             directory: directory, appearance: appearance)
+        if fresh.mode != view.mode {
+            fresh.mode = view.mode
+            settle(fresh)
+        }
         if let callout {
             fresh.toggleCalloutFold(startingAt: callout)
             settle(fresh)
@@ -354,6 +358,47 @@ final class EditedDocumentMatchesFreshTests: XCTestCase {
             place(0, in: view)
             assertMatchesFresh(view, "\(name), caret away", directory: directory)
         }
+    }
+
+    /// Letter after letter with the caret in the table, which restyles only the
+    /// row it is typed into, and then the grid when the caret leaves.
+    func testTypingOnInsideOneTableMatchesAFreshlyOpenedDocument() {
+        var generator = SeededGenerator(seed: 0x7AB1E)
+        let typed = ["x", "word ", "|", "`", "**", "$", "$z$", "\\", "[ref]", "<!-- c -->", ":", "-"]
+        for seed in 0..<12 {
+            let view = open(Self.source)
+            for step in 0..<12 {
+                guard let table = view.parsed.tables.randomElement(using: &generator) else {
+                    break
+                }
+                let text = view.markdown as NSString
+                let at = text.rangeOfComposedCharacterSequence(
+                    at: Int.random(
+                        in: table.range.location..<NSMaxRange(table.range), using: &generator)
+                ).location
+                if Int.random(in: 0..<4, using: &generator) == 0 {
+                    type("", over: text.rangeOfComposedCharacterSequence(at: at), in: view)
+                } else {
+                    type(typed.randomElement(using: &generator)!, over: NSRange(
+                        location: at, length: 0), in: view)
+                }
+                assertMatchesFresh(view, "seed \(seed) step \(step) at \(at)", pixels: false)
+            }
+            place(0, in: view)
+            assertMatchesFresh(view, "seed \(seed), caret away")
+        }
+    }
+
+    /// In source mode no table is drawn, so its rows never depend on each other;
+    /// going back to live preview has to draw it from the text as it is now.
+    func testEditingATableInSourceModeMatchesAFreshlyOpenedDocument() {
+        let view = open(Self.source)
+        view.mode = .source
+        type("x", after: "| alp", in: view)
+        assertMatchesFresh(view, "source mode")
+        place(0, in: view)
+        view.mode = .livePreview
+        assertMatchesFresh(view, "back in live preview")
     }
 
     func testUndoAndRedoMatchAFreshlyOpenedDocument() async {

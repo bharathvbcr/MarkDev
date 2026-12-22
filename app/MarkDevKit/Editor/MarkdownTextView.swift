@@ -1563,6 +1563,10 @@ public final class MarkdownTextView: ScrollingTextView {
             toggledCallouts = Self.shift(toggledCallouts, by: delta, at: editedRange)
         }
 
+        let followsCaret = RevealPolicy.revealFollowsCaret(mode)
+        let indicesBefore = revealedBlocks
+        if followsCaret { refreshRevealedBlocks() }
+
         var scope: NSRange? =
             wasFallback
             ? nil
@@ -1588,10 +1592,17 @@ public final class MarkdownTextView: ScrollingTextView {
         // 14.5s for one keystroke, against 80ms for the same keystroke in live
         // preview, of which the styling was only ~200ms and the rest was
         // TextKit laying the file out again.
-        if RevealPolicy.revealFollowsCaret(mode) {
-            let revealedBefore = revealedRanges(of: revealedBlocks, in: previous)
+        //
+        // Nor where the same blocks are revealed as before and none came or went.
+        // A block typed into at its very end grows, and shifting its old range
+        // cannot tell that from the text after it growing, so the ranges differ
+        // for a caret that never left its cell — and a caret in a table reveals
+        // all of it.
+        let sameBlocksRevealed =
+            previous.blocks.count == parsed.blocks.count && indicesBefore == revealedBlocks
+        if followsCaret, !sameBlocksRevealed {
+            let revealedBefore = revealedRanges(of: indicesBefore, in: previous)
                 .map { shift($0, by: delta, at: editedRange) }
-            refreshRevealedBlocks()
             let revealedAfter = revealedRanges(of: revealedBlocks, in: parsed)
             if scope != nil, revealedBefore != revealedAfter {
                 for range in revealedBefore + revealedAfter {
@@ -1681,11 +1692,19 @@ public final class MarkdownTextView: ScrollingTextView {
         onlyOffsetsMoved: Bool
     ) -> NSRange? {
         guard let edited, !previous.blocks.isEmpty, !current.blocks.isEmpty else { return nil }
+        let isEditing = hasKeyboardFocus
         return ParseDivergence.restyleScope(
             from: previous,
             to: current,
             renderedBefore: renderedBefore,
             renderedAfter: renderedBlocks,
+            // Before the edit, by what the last restyle collapsed; after it, by
+            // what the next one will.
+            showsSource: { [hiddenRanges, revealedBlocks, mode] index in
+                hiddenRanges.rangeIndices(overlapping: previous.blocks[index].range).isEmpty
+                    && (mode == .source
+                        || (mode == .livePreview && isEditing && revealedBlocks.contains(index)))
+            },
             edited: edited,
             delta: delta,
             documentLength: textStorage?.length ?? NSMaxRange(edited),

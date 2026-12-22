@@ -67,11 +67,16 @@ enum ParseDivergence {
     ///   - delta: how much longer the document became.
     ///   - documentLength: the post-edit length, which the result is clamped to.
     ///   - renderedBefore: what each parse draws in place of its source.
+    ///   - showsSource: whether the table at an index into both parses' blocks
+    ///     was on screen as Markdown before the edit and still is. The default
+    ///     says every table is drawn, which costs a wider scope, never a stale
+    ///     one.
     static func restyleScope(
         from previous: ParsedDocument,
         to current: ParsedDocument,
         renderedBefore: RenderedBlocks = .none,
         renderedAfter: RenderedBlocks = .none,
+        showsSource: (Int) -> Bool = { _ in false },
         edited: NSRange,
         delta: Int,
         documentLength: Int,
@@ -83,12 +88,20 @@ enum ParseDivergence {
         var lower = Int.max
         var upper = Int.min
 
+        let grown = depth == .reparsed
+            ? grownTable(from: previous, to: current, edited: edited, delta: delta) : nil
+        let typedInto = grown.flatMap { showsSource($0) ? $0 : nil }
+
         /// Narrows the scope to include one list's disagreement, if it has any,
         /// and returns how many elements the two lists share at each end.
+        ///
+        /// `grown` is an element that holds the edit and is otherwise the same,
+        /// where that alone is no reason to restyle what is inside it.
         @discardableResult
         func consider<Element: ParseElement>(
             _ old: [Element],
             _ new: [Element],
+            grown: Int? = nil,
             _ matches: (Element, Element, Int) -> Bool
         ) -> (head: Int, tail: Int) {
             // Leading run: elements that end before the edit and came through
@@ -96,8 +109,9 @@ enum ParseDivergence {
             // so these are compared as they are.
             var head = 0
             while head < old.count, head < new.count,
-                NSMaxRange(old[head].range) <= edited.location,
-                matches(old[head], new[head], 0)
+                head == grown
+                    || (NSMaxRange(old[head].range) <= edited.location
+                        && matches(old[head], new[head], 0))
             {
                 head += 1
             }
@@ -135,7 +149,8 @@ enum ParseDivergence {
             return (head, tail)
         }
 
-        let blocks = consider(previous.blocks, current.blocks) { old, new, delta in
+        let blocks = consider(previous.blocks, current.blocks, grown: typedInto) {
+            old, new, delta in
             matches(old, new, shiftedBy: delta)
         }
         if depth == .reparsed {
@@ -174,7 +189,38 @@ enum ParseDivergence {
         let start = max(0, min(lower, documentLength))
         let end = min(max(upper, start), documentLength)
         let scope = NSUnionRange(edited, NSRange(location: start, length: end - start))
-        return depth == .reparsed ? coveringWholeTables(scope, in: current) : scope
+        guard depth == .reparsed, typedInto == nil else { return scope }
+        return coveringWholeTables(scope, in: current)
+    }
+
+    /// The table an edit was made in, as an index into both parses' blocks, if
+    /// the edit left it the same table with the same rows and cells.
+    ///
+    /// A table's length changes with every letter typed into it, and restyling it
+    /// whole for that costs what the table is long: 500 ms a letter in 10,000
+    /// rows. While its Markdown is on screen a row is styled from nothing but
+    /// itself, so the row is enough. Not so for a table that is drawn, whose
+    /// columns every row shares, or one that gained or lost a row, which can move
+    /// the edge that marks the last one.
+    private static func grownTable(
+        from previous: ParsedDocument, to current: ParsedDocument, edited: NSRange, delta: Int
+    ) -> Int? {
+        guard previous.blocks.count == current.blocks.count, edited.location > 0 else { return nil }
+        let before = NSRange(location: edited.location - 1, length: 1)
+        let index = previous.blockIndices(overlapping: before).first {
+            previous.blocks[$0].kind == .table
+                && NSIntersectionRange(previous.blocks[$0].range, before).length > 0
+        }
+        guard let index else { return nil }
+        let old = previous.blocks[index]
+        let new = current.blocks[index]
+        guard NSMaxRange(old.range) >= edited.location + edited.length - delta,
+            new.range.location == old.range.location,
+            new.range.length == old.range.length + delta,
+            new.kind == old.kind, new.depth == old.depth, new.data == old.data,
+            new.info == old.info
+        else { return nil }
+        return index
     }
 
     /// `scope`, reaching around the whole of a table it begins or ends in.
