@@ -185,6 +185,11 @@ private func hostedEditor() -> (MarkdownTextView, NSWindow, ContentPrefetcher) {
     return (view, window, prefetcher)
 }
 
+/// `precondition` that also says why in Release, where Swift drops the message.
+private func require(_ condition: Bool, _ message: String) {
+    guard condition else { fatalError(message) }
+}
+
 private func measureSamples(iterations: Int = 7, _ body: () -> Void) -> [TimeInterval] {
     var samples: [TimeInterval] = []
     samples.reserveCapacity(iterations)
@@ -196,24 +201,74 @@ private func measureSamples(iterations: Int = 7, _ body: () -> Void) -> [TimeInt
     return samples
 }
 
-private func measureColdSamples(
-    attempts: Int = 5,
-    setUp: () -> Void = {},
-    _ body: () -> Void
-) -> [TimeInterval] {
+/// How long each keystroke holds the main actor: the insertion, then applying
+/// the finished parse.
+///
+/// A document past `asyncReparseByteThreshold` reparses on its own queue and is
+/// restyled when that comes back, so timing `insertText` alone would miss nearly
+/// all of the work. The parse itself is waited out with the clock stopped. Same
+/// method as `EditorPerformanceTests.measureKeystroke`.
+@MainActor
+private func measureKeystrokes(
+    in view: MarkdownTextView,
+    iterations: Int,
+    at location: Int? = nil,
+    thenShow show: () -> Void = {}
+) async -> [TimeInterval] {
+    require(
+        view.markdown.utf8.count >= MarkdownTextView.asyncReparseByteThreshold,
+        "a document this small is parsed inside the insertion, on the clock")
     var samples: [TimeInterval] = []
-    samples.reserveCapacity(attempts)
+    samples.reserveCapacity(iterations)
+    for _ in 0..<iterations {
+        let parses = view.parseStatistics
+        let target = location.map { NSRange(location: $0, length: 0) } ?? view.selectedRange()
+        var start = CFAbsoluteTimeGetCurrent()
+        view.insertText("x", replacementRange: target)
+        var cost = CFAbsoluteTimeGetCurrent() - start
+
+        // Let the parse start, then hold the main actor until it is done, so its
+        // result cannot be applied before the clock is running again.
+        await Task.yield()
+        let deadline = start + 60
+        while view.parseStatistics == parses {
+            require(CFAbsoluteTimeGetCurrent() < deadline, "the keystroke was never reparsed")
+            usleep(500)
+        }
+
+        start = CFAbsoluteTimeGetCurrent()
+        await view.waitForPendingParse()
+        show()
+        cost += CFAbsoluteTimeGetCurrent() - start
+        samples.append(cost)
+    }
+    return samples
+}
+
+/// How long a document takes to open from a cold highlighter: setting the text,
+/// its parse, and the styling that follows.
+@MainActor
+private func measureOpenings(
+    of source: String, attempts: Int, frame: NSRect? = nil
+) async -> [TimeInterval] {
+    var samples: [TimeInterval] = []
     for _ in 0..<attempts {
-        setUp()
+        SyntaxHighlighter.shared.removeAllCachedSpans()
         let start = CFAbsoluteTimeGetCurrent()
-        body()
+        let view = MarkdownTextView.make()
+        if let frame { view.frame = frame }
+        _ = view.setMarkdown(source)
+        await view.waitForPendingParse()
         samples.append(CFAbsoluteTimeGetCurrent() - start)
     }
     return samples
 }
 
+/// Parses are awaited here, never flushed: `flushPendingParse()` cancels a parse
+/// that may not have started, and that one still runs at the next suspension and
+/// puts the old text back in the parser under the keystrokes being timed.
 @MainActor
-private func runAllScenarios() -> BenchReport {
+private func runAllScenarios() async -> BenchReport {
     var results: [String: ScenarioResult] = [:]
 
     // 1. Release Rust parse via Swift FFI
@@ -272,14 +327,10 @@ private func runAllScenarios() -> BenchReport {
     do {
         let view = MarkdownTextView.make()
         _ = view.setMarkdown(rich10k)
-        view.flushPendingParse()
+        await view.waitForPendingParse()
         view.setSelectedRange(NSRange(location: 0, length: 0))
 
-        let cycleSamples = measureSamples(iterations: 9) {
-            view.insertText("x", replacementRange: view.selectedRange())
-        }
-        // A document this large reparses in the background, so the keystroke
-        // holds no parse time to subtract: every sample is main-thread work.
+        let cycleSamples = await measureKeystrokes(in: view, iterations: 9, at: 0)
         results["keystroke_10k_lines"] = summarize(
             name: "keystroke_10k_lines",
             samplesSec: cycleSamples
@@ -288,14 +339,13 @@ private func runAllScenarios() -> BenchReport {
 
     // 5. Cold first keystroke on 10k lines
     do {
-        var view = MarkdownTextView.make()
-        let firstSamples = measureColdSamples(attempts: 5, setUp: {
-            view = MarkdownTextView.make()
+        var firstSamples: [TimeInterval] = []
+        for _ in 0..<5 {
+            let view = MarkdownTextView.make()
             _ = view.setMarkdown(rich10k)
-            view.flushPendingParse()
+            await view.waitForPendingParse()
             view.setSelectedRange(NSRange(location: 0, length: 0))
-        }) {
-            view.insertText("x", replacementRange: view.selectedRange())
+            firstSamples += await measureKeystrokes(in: view, iterations: 1, at: 0)
         }
         results["first_keystroke_10k_lines"] = summarize(
             name: "first_keystroke_10k_lines",
@@ -309,20 +359,9 @@ private func runAllScenarios() -> BenchReport {
         let large = tableDocument(lines: 10_000)
         _ = MarkdownTextView.make().setMarkdown(tableDocument(lines: 100))
 
-        let smallSamples = measureColdSamples(attempts: 3, setUp: {
-            SyntaxHighlighter.shared.removeAllCachedSpans()
-        }) {
-            let view = MarkdownTextView.make()
-            view.frame = NSRect(x: 0, y: 0, width: 700, height: 900)
-            _ = view.setMarkdown(small)
-        }
-        let largeSamples = measureColdSamples(attempts: 3, setUp: {
-            SyntaxHighlighter.shared.removeAllCachedSpans()
-        }) {
-            let view = MarkdownTextView.make()
-            view.frame = NSRect(x: 0, y: 0, width: 700, height: 900)
-            _ = view.setMarkdown(large)
-        }
+        let frame = NSRect(x: 0, y: 0, width: 700, height: 900)
+        let smallSamples = await measureOpenings(of: small, attempts: 3, frame: frame)
+        let largeSamples = await measureOpenings(of: large, attempts: 3, frame: frame)
         let ratio = (largeSamples.min() ?? 0) / max(smallSamples.min() ?? 1e-9, 1e-9)
         results["open_table_heavy_10k_lines"] = summarize(
             name: "open_table_heavy_10k_lines",
@@ -333,19 +372,18 @@ private func runAllScenarios() -> BenchReport {
 
     // 7. Keystroke in table-heavy document (2.5k vs 10k)
     do {
-        func measureTableKeystrokes(lines: Int) -> [TimeInterval] {
+        func measureTableKeystrokes(lines: Int) async -> [TimeInterval] {
             let view = MarkdownTextView.make()
             view.frame = NSRect(x: 0, y: 0, width: 700, height: 900)
             _ = view.setMarkdown(tableDocument(lines: lines))
-            view.flushPendingParse()
+            await view.waitForPendingParse()
             view.setSelectedRange(NSRange(location: 0, length: 0))
-            return measureSamples(iterations: 8) {
-                view.insertText("x", replacementRange: NSRange(location: 0, length: 0))
+            return await measureKeystrokes(in: view, iterations: 8, at: 0) {
                 view.textLayoutManager?.textViewportLayoutController.layoutViewport()
             }
         }
-        let smallSamples = measureTableKeystrokes(lines: 2_500)
-        let largeSamples = measureTableKeystrokes(lines: 10_000)
+        let smallSamples = await measureTableKeystrokes(lines: 2_500)
+        let largeSamples = await measureTableKeystrokes(lines: 10_000)
         let ratio = (largeSamples.min() ?? 0) / max(smallSamples.min() ?? 1e-9, 1e-9)
         results["keystroke_table_heavy_10k_lines"] = summarize(
             name: "keystroke_table_heavy_10k_lines",
@@ -359,16 +397,8 @@ private func runAllScenarios() -> BenchReport {
         let small = largeDocument(lines: 2_500)
         _ = MarkdownTextView.make().setMarkdown(largeDocument(lines: 100))
 
-        let smallSamples = measureColdSamples(attempts: 3, setUp: {
-            SyntaxHighlighter.shared.removeAllCachedSpans()
-        }) {
-            _ = MarkdownTextView.make().setMarkdown(small)
-        }
-        let largeSamples = measureColdSamples(attempts: 3, setUp: {
-            SyntaxHighlighter.shared.removeAllCachedSpans()
-        }) {
-            _ = MarkdownTextView.make().setMarkdown(rich10k)
-        }
+        let smallSamples = await measureOpenings(of: small, attempts: 3)
+        let largeSamples = await measureOpenings(of: rich10k, attempts: 3)
         let ratio = (largeSamples.min() ?? 0) / max(smallSamples.min() ?? 1e-9, 1e-9)
         results["open_rich_10k_lines"] = summarize(
             name: "open_rich_10k_lines",
@@ -381,19 +411,17 @@ private func runAllScenarios() -> BenchReport {
     do {
         let view = MarkdownTextView.make()
         _ = view.setMarkdown(proseDocument(lines: 10_000))
-        view.flushPendingParse()
+        await view.waitForPendingParse()
         let text = view.markdown as NSString
         let anchor = text.range(of: "numbered 300 ")
-        precondition(anchor.location != NSNotFound, "prose fixture missing anchor")
+        require(anchor.location != NSNotFound, "prose fixture missing anchor")
         view.setSelectedRange(NSRange(location: anchor.location + 5, length: 0))
 
         let before = view.parseStatistics
-        let keystrokeSamples = measureSamples(iterations: 9) {
-            view.insertText("x", replacementRange: view.selectedRange())
-        }
+        let keystrokeSamples = await measureKeystrokes(in: view, iterations: 9)
         let after = view.parseStatistics
-        precondition(after.resyncs == before.resyncs, "Rust/Swift text copies drifted")
-        precondition(after.shifted > before.shifted, "plain prose keystroke did not shift")
+        require(after.resyncs == before.resyncs, "Rust/Swift text copies drifted")
+        require(after.shifted > before.shifted, "plain prose keystroke did not shift")
 
         results["prose_keystroke_10k_lines"] = summarize(
             name: "prose_keystroke_10k_lines",
@@ -408,22 +436,19 @@ private func runAllScenarios() -> BenchReport {
 
     // 10. Source-mode keystroke scaling + restyle scope check
     do {
-        func measureSourceKeystroke(lines: Int) -> ([TimeInterval], Int) {
+        func measureSourceKeystroke(lines: Int) async -> ([TimeInterval], Int) {
             let source = tableDocument(lines: lines)
             let view = MarkdownTextView.make()
             view.mode = .source
             _ = view.setMarkdown(source)
-            view.flushPendingParse()
+            await view.waitForPendingParse()
             view.setSelectedRange(NSRange(location: 0, length: 0))
-            let cycle = measureSamples(iterations: 7) {
-                view.insertText("x", replacementRange: view.selectedRange())
-            }
-            view.flushPendingParse()
+            let cycle = await measureKeystrokes(in: view, iterations: 7, at: 0)
             let scopeLength = view.lastRestyleScope?.length ?? -1
             return (cycle, scopeLength)
         }
-        let (smallSamples, _) = measureSourceKeystroke(lines: 2_500)
-        let (largeSamples, scopeLen) = measureSourceKeystroke(lines: 10_000)
+        let (smallSamples, _) = await measureSourceKeystroke(lines: 2_500)
+        let (largeSamples, scopeLen) = await measureSourceKeystroke(lines: 10_000)
         let ratio = (largeSamples.min() ?? 0) / max(smallSamples.min() ?? 1e-9, 1e-9)
         results["source_mode_keystroke_tables"] = summarize(
             name: "source_mode_keystroke_tables",
@@ -437,7 +462,7 @@ private func runAllScenarios() -> BenchReport {
     do {
         let view = MarkdownTextView.make()
         _ = view.setMarkdown(rich10k)
-        view.flushPendingParse()
+        await view.waitForPendingParse()
         view.setSelectedRange(NSRange(location: 0, length: 0))
         let caretSamples = measureSamples(iterations: 11) {
             let current = view.selectedRange().location
@@ -454,7 +479,7 @@ private func runAllScenarios() -> BenchReport {
         let (view, window, _) = hostedEditor()
         defer { withExtendedLifetime(window) {} }
         _ = view.setMarkdown(rich10k)
-        view.flushPendingParse()
+        await view.waitForPendingParse()
         let length = (rich10k as NSString).length
         view.setSelectedRange(NSRange(location: length / 2, length: 0))
         let focusSamples = measureSamples(iterations: 9) {
@@ -472,7 +497,7 @@ private func runAllScenarios() -> BenchReport {
         let (view, window, _) = hostedEditor()
         defer { withExtendedLifetime(window) {} }
         _ = view.setMarkdown(tableAndMathDocument(lines: 10_000))
-        view.flushPendingParse()
+        await view.waitForPendingParse()
         window.contentView?.layoutSubtreeIfNeeded()
         view.textLayoutManager?.textViewportLayoutController.layoutViewport()
 
@@ -536,7 +561,7 @@ private func runAllScenarios() -> BenchReport {
 @main
 @MainActor
 struct MarkDevBenchMain {
-    static func main() throws {
+    static func main() async throws {
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
 
@@ -546,7 +571,7 @@ struct MarkDevBenchMain {
             outputPath = args[idx + 1]
         }
 
-        let report = runAllScenarios()
+        let report = await runAllScenarios()
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(report)
