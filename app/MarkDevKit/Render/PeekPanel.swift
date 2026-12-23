@@ -19,6 +19,9 @@ public struct PeekPanel: View {
     /// Resolved typography theme. When `nil`, reads the shared
     /// ``TypographySettingsStore`` so Peek matches editor panes and Quick Look.
     public var theme: EditorTheme?
+    /// Optional explicit font scale (`0.6...3.0`) layered onto `theme` when
+    /// provided. When `nil`, `resolvedTheme` already carries the active scale.
+    public var fontScale: CGFloat?
     /// Opens the note properly, dismissing the peek.
     public var onOpen: (() -> Void)?
     /// Dismisses without opening.
@@ -26,15 +29,18 @@ public struct PeekPanel: View {
 
     @State private var content: Result<String, PeekLoadFailure>?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     public init(
         url: URL,
         theme: EditorTheme? = nil,
+        fontScale: CGFloat? = nil,
         onOpen: (() -> Void)? = nil,
         onDismiss: (() -> Void)? = nil
     ) {
         self.url = url
         self.theme = theme
+        self.fontScale = fontScale
         self.onOpen = onOpen
         self.onDismiss = onDismiss
     }
@@ -43,7 +49,12 @@ public struct PeekPanel: View {
         theme ?? TypographySettingsStore.shared.resolvedTheme
     }
 
+    public var resolvedFontScale: CGFloat {
+        EditorPreferences.clampedFontScale(fontScale ?? TypographySettingsStore.shared.fontScale)
+    }
+
     public var body: some View {
+        let _ = dynamicTypeSize
         VStack(spacing: 0) {
             header
             Divider().opacity(0.4)
@@ -94,6 +105,7 @@ public struct PeekPanel: View {
                 text: .constant(text),
                 mode: .reading,
                 theme: resolvedTheme,
+                fontScale: fontScale.map(EditorPreferences.clampedFontScale),
                 documentDirectory: url.deletingLastPathComponent()
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)

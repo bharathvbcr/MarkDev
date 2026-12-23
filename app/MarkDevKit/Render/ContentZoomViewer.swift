@@ -131,6 +131,81 @@ public enum ZoomedContent {
         }
     }
 
+    /// VoiceOver label derived from `block`'s semantic metadata (alt text,
+    /// LaTeX source summary, Mermaid diagram kind/header, or embedded note title).
+    public static func accessibilityDescription(for block: RenderedBlock) -> String {
+        switch block.kind {
+        case .image(let alt):
+            let trimmed = alt.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+            let name = (block.source as NSString).lastPathComponent
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return name.isEmpty ? "Image" : "Image: \(name)"
+        case .htmlFlow(let flow):
+            if flow.images.count == 1, let image = flow.images.first {
+                let trimmed = image.alt.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return trimmed }
+                let name = (image.source as NSString).lastPathComponent
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !name.isEmpty { return "Image: \(name)" }
+            }
+            return "Image"
+        case .math:
+            let summary = collapsedSummary(block.source, limit: 120)
+            return summary.isEmpty ? "Math formula" : "Math formula: \(summary)"
+        case .diagram:
+            return diagramAccessibilityDescription(for: block.source)
+        case .noteEmbed(let title):
+            let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? "Embedded note" : "Embedded note: \(trimmed)"
+        case .htmlComment:
+            return "HTML comment"
+        }
+    }
+
+    private static func collapsedSummary(_ source: String, limit: Int) -> String {
+        let collapsed = source
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard collapsed.count > limit else { return collapsed }
+        return String(collapsed.prefix(limit)) + "…"
+    }
+
+    private static func diagramAccessibilityDescription(for source: String) -> String {
+        let header = source
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty && !$0.hasPrefix("%%") } ?? ""
+        guard !header.isEmpty else { return "Diagram" }
+
+        let lowered = header.lowercased()
+        if lowered.hasPrefix("flowchart") || lowered.hasPrefix("graph") {
+            return "Mermaid flowchart diagram"
+        } else if lowered.hasPrefix("sequencediagram") {
+            return "Mermaid sequence diagram"
+        } else if lowered.hasPrefix("classdiagram") {
+            return "Mermaid class diagram"
+        } else if lowered.hasPrefix("statediagram") {
+            return "Mermaid state diagram"
+        } else if lowered.hasPrefix("erdiagram") {
+            return "Mermaid entity relationship diagram"
+        } else if lowered.hasPrefix("xychart") {
+            return "Mermaid XY chart diagram"
+        } else if lowered.hasPrefix("gantt") {
+            return "Mermaid Gantt chart diagram"
+        } else if lowered.hasPrefix("pie") {
+            return "Mermaid pie chart diagram"
+        } else if lowered.hasPrefix("mindmap") {
+            return "Mermaid mindmap diagram"
+        } else if lowered.hasPrefix("timeline") {
+            return "Mermaid timeline diagram"
+        } else if lowered.hasPrefix("gitgraph") {
+            return "Mermaid Git graph diagram"
+        }
+        return "Diagram: \(collapsedSummary(header, limit: 60))"
+    }
+
     /// The magnification that fits `content` into `viewport`.
     ///
     /// Never above 1: opening a small picture should show it at its own size,
@@ -251,7 +326,12 @@ public final class ContentZoomViewer {
 
     private var window: NSWindow?
     private var scrollView: ZoomScrollView?
-    private let imageView = NSImageView()
+    private let imageView: NSImageView = {
+        let view = NSImageView()
+        view.setAccessibilityElement(true)
+        view.setAccessibilityRole(.image)
+        return view
+    }()
     private var toolbarTarget: ToolbarActionTarget?
     private var zoomOutButton: NSButton?
     private var zoomInButton: NSButton?
@@ -398,6 +478,7 @@ public final class ContentZoomViewer {
     /// Testing accessors for accessibility and zoom toolbar verification.
     var imageViewForTesting: NSImageView { imageView }
     var scrollViewForTesting: ZoomScrollView? { scrollView }
+    var failureLabelForTesting: NSTextField { failureLabel }
     var zoomOutButtonForTesting: NSButton? { zoomOutButton }
     var zoomInButtonForTesting: NSButton? { zoomInButton }
     var fitButtonForTesting: NSButton? { fitButton }
@@ -407,6 +488,16 @@ public final class ContentZoomViewer {
     var sourcePopoverForTesting: NSPopover? { sourcePopover }
     var sourceTextForTesting: String? { sourceTextView?.string }
     private(set) var lastAnnouncementForTesting: String?
+
+    static func magnificationPercentage(_ magnification: CGFloat) -> Int {
+        guard magnification.isFinite, magnification > 0 else { return 100 }
+        return max(1, Int((magnification * 100).rounded()))
+    }
+
+    private func updateZoomAccessibilityValue(magnification: CGFloat) {
+        let percent = Self.magnificationPercentage(magnification)
+        imageView.setAccessibilityValue("\(percent)% zoom")
+    }
 
     private func applyImageAccessibility(for block: RenderedBlock?) {
         imageView.setAccessibilityElement(true)
@@ -419,6 +510,7 @@ public final class ContentZoomViewer {
         }
         imageView.setAccessibilityHelp(
             "Use the zoom controls below or press +, -, 0, or 1 to adjust magnification.")
+        updateZoomAccessibilityValue(magnification: scrollView?.magnification ?? 1)
     }
 
     private func show(_ content: RenderedContent, title: String) {
@@ -485,12 +577,15 @@ public final class ContentZoomViewer {
 
     private func updateMagnificationReadout(announce: Bool) {
         let magnification = scrollView?.magnification ?? 1
-        let percentage = Int((magnification * 100).rounded())
+        let percentage = Self.magnificationPercentage(magnification)
         let text = "\(percentage)%"
         magnificationLabel?.stringValue = text
         magnificationLabel?.setAccessibilityValue(text)
+        updateZoomAccessibilityValue(magnification: magnification)
         if announce {
-            postAccessibilityAnnouncement("Zoom \(text)")
+            let announcement = "Zoom \(text)"
+            scrollView?.onAnnouncement?(announcement)
+            postAccessibilityAnnouncement(announcement)
         }
     }
 
@@ -853,10 +948,15 @@ private final class ToolbarActionTarget: NSObject {
 final class ZoomScrollView: NSScrollView {
     var onClose: (() -> Void)?
     var onFit: (() -> Void)?
+    /// Fired whenever magnification updates so toolbar readout and zoomed image
+    /// accessibility value stay synchronized.
     var onMagnificationChange: ((CGFloat) -> Void)?
     /// Fired when the appearance this window resolves to has changed, so the
     /// bitmap on show can be rendered again for it.
     var onAppearanceChange: (() -> Void)?
+    /// Optional observer invoked when a VoiceOver magnification announcement
+    /// is posted, allowing tests to assert spoken feedback directly.
+    var onAnnouncement: ((String) -> Void)?
 
     override var acceptsFirstResponder: Bool { true }
     override var canBecomeKeyView: Bool { true }
@@ -869,6 +969,39 @@ final class ZoomScrollView: NSScrollView {
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         onAppearanceChange?()
+    }
+
+    override func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? {
+        [
+            NSAccessibilityCustomAction(name: "Zoom In") { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return false }
+                    self.zoomIn()
+                    return true
+                }
+            },
+            NSAccessibilityCustomAction(name: "Zoom Out") { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return false }
+                    self.zoomOut()
+                    return true
+                }
+            },
+            NSAccessibilityCustomAction(name: "Fit to Window") { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return false }
+                    self.onFit?()
+                    return true
+                }
+            },
+            NSAccessibilityCustomAction(name: "Actual Size") { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return false }
+                    self.resetToActualSize()
+                    return true
+                }
+            },
+        ]
     }
 
     override func magnify(with event: NSEvent) {

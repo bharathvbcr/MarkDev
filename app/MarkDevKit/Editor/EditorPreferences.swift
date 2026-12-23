@@ -56,6 +56,7 @@ public enum EditorPreferences {
     public static let terminalFontScaleStep: Double = 0.1
     public static let defaultFontScale: CGFloat = 1.0
     public static let fontScaleRange: ClosedRange<CGFloat> = 0.6...3.0
+    public static let fontScaleStep: CGFloat = 0.1
     public static let defaultUseDynamicType = false
 
     private static let migratableKeys = [
@@ -136,6 +137,17 @@ public enum EditorPreferences {
             case .serif: .serif
             case .mono: .mono
             }
+        }
+
+        @MainActor
+        public func resolvedTheme(
+            fontScale: CGFloat = EditorPreferences.defaultFontScale,
+            useDynamicType: Bool = EditorPreferences.defaultUseDynamicType
+        ) -> EditorTheme {
+            theme.resolved(
+                fontScale: EditorPreferences.clampedFontScale(fontScale),
+                useDynamicType: useDynamicType
+            )
         }
     }
 
@@ -226,6 +238,15 @@ public enum EditorPreferences {
             return defaultAppearance
         }
         return Appearance(rawValue: rawValue) ?? defaultAppearance
+    }
+
+    /// Steps a font scale by `delta` (rounded to two decimal places to avoid
+    /// floating-point drift) and clamps to ``fontScaleRange``.
+    public static func steppedFontScale(from current: CGFloat, delta: CGFloat) -> CGFloat {
+        let base = clampedFontScale(current)
+        guard delta.isFinite else { return base }
+        let stepped = ((base + delta) * 100).rounded() / 100
+        return min(max(stepped, fontScaleRange.lowerBound), fontScaleRange.upperBound)
     }
 
     /// Clamps a persisted or interactive terminal font scale to `[0.6, 3.0]`.
