@@ -946,6 +946,32 @@ fn ffi_configured_site_export_and_preview_honor_the_dialect_policy() {
 }
 
 #[test]
+fn site_pages_carry_accessible_tasks_and_footnotes() {
+    let vault = Scratch::new("a11y-site");
+    vault.write(".obsidian/app.json", b"{}");
+    vault.write(
+        "Notes.md",
+        b"# Notes\n\n- [/] in flight\n- [-] dropped\n- [x] shipped\n\nSee claim[^1] and inline^[Inline detail].\n\n[^1]: First note.\n",
+    );
+    let out = vault.0.join("_site");
+    export_site(&vault.0, &out, &SiteExportOptions::default()).unwrap();
+
+    let page = read(&out.join("Notes.html"));
+    assert!(page.contains("data-task=\"/\" aria-label=\"In progress: in flight\""));
+    assert!(page.contains("data-task=\"-\" aria-label=\"Cancelled: dropped\""));
+    assert_eq!(page.matches("checked=\"\"").count(), 1);
+    for expected in [
+        "role=\"doc-noteref\"",
+        "<section class=\"footnotes\" role=\"doc-endnotes\" aria-label=\"Footnotes\">",
+        "role=\"doc-backlink\"",
+        "fn-markdev-inline-1",
+        "@media (prefers-reduced-motion: reduce)",
+    ] {
+        assert!(page.contains(expected), "missing {expected}");
+    }
+}
+
+#[test]
 fn static_site_pages_emit_skip_link_focus_styles_and_accessible_search() {
     let vault = Scratch::new("site-a11y");
     vault.write("Home.md", b"# Home\n\nWelcome to [[Notes]].\n");

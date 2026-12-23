@@ -472,12 +472,50 @@ fn callout_titles_stay_inert() {
 }
 
 #[test]
-fn inline_footnotes_become_numbered_notes() {
+fn inline_footnotes_become_numbered_accessible_endnotes() {
     let html = render_document("Claim^[Source, p. 4] and more^[Second].", "Notes").unwrap();
     let body = main_of(&html);
     assert_eq!(body.matches("class=\"footnote-reference\"").count(), 2);
-    assert!(body.contains("Source, p. 4"));
+    assert!(body.contains("href=\"#fn-markdev-inline-1\" id=\"fnref-markdev-inline-1\" role=\"doc-noteref\" aria-label=\"Footnote 1\">1</a>"));
+    assert!(body.contains("href=\"#fn-markdev-inline-2\" id=\"fnref-markdev-inline-2\" role=\"doc-noteref\" aria-label=\"Footnote 2\">2</a>"));
+    assert!(body.contains(
+        "<section class=\"footnotes\" role=\"doc-endnotes\" aria-label=\"Footnotes\">\n<ol>"
+    ));
+    assert!(body.contains(
+        "<li id=\"fn-markdev-inline-1\" class=\"footnote-definition\" role=\"doc-footnote\">"
+    ));
+    assert!(body.contains("Source, p. 4 <a href=\"#fnref-markdev-inline-1\" class=\"footnote-backref\" role=\"doc-backlink\" aria-label=\"Back to reference 1\">↩</a>"));
+    assert!(body.contains("Second <a href=\"#fnref-markdev-inline-2\" class=\"footnote-backref\" role=\"doc-backlink\" aria-label=\"Back to reference 2\">↩</a>"));
     assert!(!body.contains("^["));
+}
+
+#[test]
+fn standard_footnotes_emit_prefixed_ids_endnotes_and_backlinks() {
+    let html = render_document(
+        "# 1\n\nText[^1] and again[^1] and other[^note].\n\n[^note]: Second note.\n\n[^1]: First note.",
+        "Footnotes",
+    )
+    .unwrap();
+    let body = main_of(&html);
+    assert!(body.contains("<h1 id=\"1\">"));
+    assert!(body.contains(
+        "href=\"#fn-1\" id=\"fnref-1\" role=\"doc-noteref\" aria-label=\"Footnote 1\">1</a>"
+    ));
+    assert!(body.contains(
+        "href=\"#fn-1\" id=\"fnref-1-2\" role=\"doc-noteref\" aria-label=\"Footnote 1\">1</a>"
+    ));
+    assert!(body.contains(
+        "href=\"#fn-note\" id=\"fnref-note\" role=\"doc-noteref\" aria-label=\"Footnote 2\">2</a>"
+    ));
+    assert!(body.contains(
+        "<section class=\"footnotes\" role=\"doc-endnotes\" aria-label=\"Footnotes\">\n<ol>"
+    ));
+    assert!(body.contains("<li id=\"fn-1\" class=\"footnote-definition\" role=\"doc-footnote\">"));
+    assert!(body.contains("href=\"#fnref-1\" class=\"footnote-backref\" role=\"doc-backlink\" aria-label=\"Back to reference 1.1\""));
+    assert!(body.contains("href=\"#fnref-1-2\" class=\"footnote-backref\" role=\"doc-backlink\" aria-label=\"Back to reference 1.2\""));
+    assert!(body.contains("href=\"#fnref-note\" class=\"footnote-backref\" role=\"doc-backlink\" aria-label=\"Back to reference 2\""));
+    // Definitions appear in reference order (1 before note), not source order.
+    assert!(body.find("id=\"fn-1\"").unwrap() < body.find("id=\"fn-note\"").unwrap());
 }
 
 #[test]
@@ -495,17 +533,29 @@ fn block_ids_become_anchors_and_block_links_target_them() {
 }
 
 #[test]
-fn custom_task_statuses_render_as_checked_boxes() {
+fn custom_task_statuses_omit_checked_and_emit_accessible_labels() {
     let html = render_document(
-        "- [/] started\n- [-] dropped\n- [ ] open\n- [x] done",
+        "- [/] started\n- [-] dropped\n- [>] deferred\n- [<] scheduled\n- [?] question\n- [!] urgent\n- [*] star\n- [ ] open\n- [x] done",
         "Tasks",
     )
     .unwrap();
     let body = main_of(&html);
-    assert!(body.contains("data-task=\"/\"/>\nstarted"));
-    assert!(body.contains("data-task=\"-\"/>\ndropped"));
+    assert!(body.contains("<input disabled=\"\" type=\"checkbox\" data-task=\"/\" aria-label=\"In progress: started\"/>\nstarted"));
+    assert!(body.contains("<input disabled=\"\" type=\"checkbox\" data-task=\"-\" aria-label=\"Cancelled: dropped\"/>\ndropped"));
+    assert!(body.contains("<input disabled=\"\" type=\"checkbox\" data-task=\"&gt;\" aria-label=\"Deferred: deferred\"/>\ndeferred"));
+    assert!(body.contains("<input disabled=\"\" type=\"checkbox\" data-task=\"&lt;\" aria-label=\"Scheduled: scheduled\"/>\nscheduled"));
+    assert!(body.contains("<input disabled=\"\" type=\"checkbox\" data-task=\"?\" aria-label=\"Question: question\"/>\nquestion"));
+    assert!(body.contains("<input disabled=\"\" type=\"checkbox\" data-task=\"!\" aria-label=\"Important: urgent\"/>\nurgent"));
+    assert!(body.contains("<input disabled=\"\" type=\"checkbox\" data-task=\"*\" aria-label=\"Starred: star\"/>\nstar"));
     assert!(!body.contains("[/]"));
-    assert_eq!(body.matches("checked=\"\"").count(), 3);
+    // Only `- [x] done` is completed and carries `checked=""`.
+    assert_eq!(body.matches("checked=\"\"").count(), 1);
+    // Stylesheet includes reduced-motion override, [data-task] tokens, and visible footnote underlines.
+    assert!(html.contains("@media (prefers-reduced-motion: reduce)"));
+    assert!(html.contains(
+        ".footnote-reference a, .footnote-reference a:not(:hover) { text-decoration: underline;"
+    ));
+    assert!(html.contains("input[type=\"checkbox\"][data-task=\"/\"]"));
 }
 
 #[test]
@@ -1250,6 +1300,70 @@ fn ffi_configured_renders_honor_the_dialect_policy_and_refuse_unknown_bits() {
 }
 
 #[test]
+fn custom_task_statuses_escape_dynamic_labels_and_style_by_status() {
+    let html = render_document(
+        "- [\"] quoted\n- [&] ampersand\n- [b] saved\n- [-] gone",
+        "Statuses",
+    )
+    .unwrap();
+    let body = main_of(&html);
+    for expected in [
+        "data-task=\"&quot;\" aria-label=\"Quote: quoted\"/>",
+        "data-task=\"&amp;\" aria-label=\"Task status &amp;: ampersand\"/>",
+        "data-task=\"b\" aria-label=\"Bookmark: saved\"/>",
+        "data-task=\"-\" aria-label=\"Cancelled: gone\"/>",
+    ] {
+        assert!(body.contains(expected), "missing {expected} in {body}");
+    }
+    assert!(!body.contains("checked=\"\""), "{body}");
+    // The status shows as a glyph in the box, and a cancelled item is struck.
+    assert!(
+        html.contains("input[type=\"checkbox\"][data-task]::before { content: attr(data-task); }")
+    );
+    assert!(html.contains("li:has(> input[type=\"checkbox\"][data-task=\"-\"]"));
+}
+
+#[test]
+fn footnote_ids_avoid_heading_slug_collisions() {
+    // `# fn-1` before the note, `# fnref-1` after it.
+    let html = render_document(
+        "# fn-1\n\nText[^1].\n\n# fnref-1\n\n[^1]: Footnote body.",
+        "Collisions",
+    )
+    .unwrap();
+    let body = main_of(&html);
+    assert!(body.contains("<h1 id=\"fn-1\">"), "{body}");
+    assert!(body.contains("href=\"#fn-1-2\" id=\"fnref-1-2\""), "{body}");
+    assert!(body.contains("<li id=\"fn-1-2\""), "{body}");
+    assert!(body.contains("href=\"#fnref-1-2\""), "{body}");
+
+    let later = render_document(
+        "Text[^1].\n\n# fn-1\n\n# fnref-1\n\n[^1]: Footnote body.",
+        "Collisions",
+    )
+    .unwrap();
+    let body = main_of(&later);
+    for id in ["fn-1", "fnref-1"] {
+        assert_eq!(body.matches(&format!("id=\"{id}\"")).count(), 1, "{body}");
+    }
+}
+
+#[test]
+fn css_transitions_are_opt_in_for_readers_without_a_motion_preference() {
+    let html = render_document("# Heading\n\n> [!note]+ Fold\n> Body", "Motion").unwrap();
+    let css = &html[html.find("<style>").unwrap()..html.find("</style>").unwrap()];
+    let start = css
+        .find("@media (prefers-reduced-motion: no-preference)")
+        .expect("opt-in motion block");
+    let end = start + css[start..].find("\n}").unwrap();
+    assert!(css[start..end].contains(".anchor { transition: opacity .15s; }"));
+    assert!(css[start..end]
+        .contains("details.callout > summary::after { transition: transform .15s; }"));
+    assert!(!css[..start].contains("transition:"));
+    assert!(!css[end..].contains("transition:"));
+}
+
+#[test]
 fn typed_palette_css_isolates_screen_themes_emits_full_print_and_accessibility_modes() {
     use markdev::html::palette::ThemePalette;
     use markdev::html::site::{export_site, SiteExportOptions};
@@ -1428,12 +1542,12 @@ a^2 + b^2 = c^2
         "<p class=\"math math-display\" tabindex=\"0\" aria-label=\"a^2 + b^2 = c^2\" data-latex="
     ));
 
-    // Footnotes emit accessible labels and back-links.
+    // Footnotes emit accessible labels, prefixed IDs, and back-links.
     assert!(html.contains(
-        "<sup class=\"footnote-reference\"><a href=\"#alpha\" id=\"fnref-alpha\" role=\"doc-noteref\" aria-label=\"Footnote alpha\">1</a></sup>"
+        "<sup class=\"footnote-reference\"><a href=\"#fn-alpha\" id=\"fnref-alpha\" role=\"doc-noteref\" aria-label=\"Footnote 1\">1</a></sup>"
     ));
     assert!(html.contains(
-        "<a class=\"footnote-backref\" href=\"#fnref-alpha\" role=\"doc-backlink\" aria-label=\"Back to footnote alpha reference\">↩</a>"
+        "<a href=\"#fnref-alpha\" class=\"footnote-backref\" role=\"doc-backlink\" aria-label=\"Back to reference 1\">↩</a>"
     ));
 }
 
@@ -1477,6 +1591,35 @@ fn high_contrast_and_forced_colors_focus_rings_cover_every_focusable_export_elem
 }
 
 #[test]
+fn footnote_labels_match_whatever_their_case() {
+    // The parser matches labels without regard to case, so the export must too:
+    // `[^Note]` and `[^note]:` are one footnote, with one number and one target.
+    for source in [
+        "One[^Note], two[^NOTE].\n\n[^note]: Body.",
+        "[^note]: Body.\n\nOne[^Note], two[^NOTE].",
+        "One[^\u{c9}tude], two[^\u{e9}tude].\n\n[^\u{c9}TUDE]: Body.",
+    ] {
+        let html = render_document(source, "Footnotes").unwrap();
+        let body = main_of(&html);
+        assert_eq!(body.matches("role=\"doc-noteref\"").count(), 2, "{body}");
+        assert_eq!(
+            body.matches("aria-label=\"Footnote 1\"").count(),
+            2,
+            "{body}"
+        );
+        assert_eq!(body.matches("role=\"doc-backlink\"").count(), 2, "{body}");
+        for href in body.split("href=\"#").skip(1) {
+            let target = href.split('"').next().unwrap();
+            assert_eq!(
+                body.matches(&format!(" id=\"{target}\"")).count(),
+                1,
+                "#{target} must exist once: {body}"
+            );
+        }
+    }
+}
+
+#[test]
 fn footnote_reference_ids_are_unique_and_backlinks_carry_their_role() {
     // The emitter (#56) and the shared a11y post-processor (#61) both label
     // footnotes. Each reference id must exist once, on the link the backref
@@ -1486,11 +1629,15 @@ fn footnote_reference_ids_are_unique_and_backlinks_carry_their_role() {
     assert_eq!(html.matches("id=\"fnref-n\"").count(), 1, "{html}");
     assert_eq!(html.matches("id=\"fnref-n-2\"").count(), 1, "{html}");
     assert!(
-        html.contains("<a href=\"#n\" id=\"fnref-n\" role=\"doc-noteref\""),
+        html.contains("<a href=\"#fn-n\" id=\"fnref-n\" role=\"doc-noteref\""),
         "{html}"
     );
     assert!(
-        html.contains("<a class=\"footnote-backref\" href=\"#fnref-n\" role=\"doc-backlink\""),
+        html.contains("<a href=\"#fnref-n\" class=\"footnote-backref\" role=\"doc-backlink\""),
+        "{html}"
+    );
+    assert!(
+        html.contains("<a href=\"#fnref-n-2\" class=\"footnote-backref\" role=\"doc-backlink\""),
         "{html}"
     );
 }

@@ -125,14 +125,12 @@ public class ScrollingTextView: NSTextView {
 
     // MARK: - Hosting
 
-    /// Wraps a text view in a scroll view configured to host it.
-    ///
-    /// Paired with the geometry above deliberately: a correctly sized document
-    /// view still cannot scroll if the scroll view around it is wrong, and the
-    /// two halves of that arrangement drift apart the moment they are written
-    /// out separately at each call site.
-    public static func scrollView(hosting textView: ScrollingTextView) -> NSScrollView {
-        let scrollView = NSScrollView()
+    /// Configures an existing `NSScrollView` (or subclass) to host `textView`
+    /// with the TextKit 2 viewport notification contract.
+    public static func configureScrollView(
+        _ scrollView: NSScrollView,
+        hosting textView: ScrollingTextView
+    ) {
         scrollView.hasVerticalScroller = true
         // The width tracks the viewport, so a horizontal scroller could only
         // ever be dead chrome.
@@ -146,6 +144,17 @@ public class ScrollingTextView: NSTextView {
         scrollView.contentView.postsBoundsChangedNotifications = true
         scrollView.contentView.postsFrameChangedNotifications = true
         scrollView.documentView = textView
+    }
+
+    /// Wraps a text view in a scroll view configured to host it.
+    ///
+    /// Paired with the geometry above deliberately: a correctly sized document
+    /// view still cannot scroll if the scroll view around it is wrong, and the
+    /// two halves of that arrangement drift apart the moment they are written
+    /// out separately at each call site.
+    public static func scrollView(hosting textView: ScrollingTextView) -> NSScrollView {
+        let scrollView = NSScrollView()
+        configureScrollView(scrollView, hosting: textView)
         return scrollView
     }
 }

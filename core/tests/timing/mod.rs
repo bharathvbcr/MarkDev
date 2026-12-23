@@ -342,9 +342,8 @@ fn timing_reads_the_real_clock_in_milliseconds() {
 
 /// A CPU clock that runs slow would pass every gate without a word, so check it
 /// against the wall: working until 1ms has passed there takes 1ms of CPU time,
-/// except in a run that is suspended, which takes less. The most any run took is
-/// therefore the clock's rate, unless every one of 200 is suspended. Under
-/// Rosetta the clock counts about a fortieth, and this fails.
+/// except in a run that is suspended, which takes less. Under Rosetta the clock
+/// counts about a fortieth, and this fails.
 #[cfg(target_os = "macos")]
 #[test]
 fn cpu_time_keeps_pace_with_the_wall_while_working_and_stops_while_waiting() {
@@ -356,12 +355,57 @@ fn cpu_time_keeps_pace_with_the_wall_while_working_and_stops_while_waiting() {
         }
     });
     let [work] = turn.time_millis(200, [work]);
-    assert!(work.cpu.worst > 0.5, "1ms of work measured {work}");
-    assert!(work.cpu.worst <= work.wall.worst * 1.01, "{work}");
+    assert_cpu_clock_keeps_pace(&work);
 
     let sleep = Box::new(|| std::thread::sleep(Duration::from_millis(50)));
     let [sleep] = turn.time_millis(1, [sleep]);
     assert!(sleep.cpu.fastest < 5.0, "a 50ms sleep measured {sleep}");
+}
+
+/// Fails unless the CPU clock counted 1ms of work as the wall clock did.
+///
+/// Slow shows in the most any run took, because being suspended only lowers a
+/// run. Fast shows in the median: the two clocks are read one after the other,
+/// so an interrupt between the readings adds to one run's CPU time alone, while
+/// a clock that is fast adds to them all.
+fn assert_cpu_clock_keeps_pace(work: &Timing) {
+    assert!(work.cpu.worst > 0.5, "1ms of work measured {work}");
+    assert!(work.cpu.median <= work.wall.median * 1.01, "{work}");
+}
+
+/// 200 runs of 1ms on the wall, whose CPU times are `cpu`.
+fn a_millisecond_of_work(cpu: impl Fn(usize) -> f64) -> Timing {
+    Timing {
+        samples: 200,
+        wall: Spread::of(vec![1.0; 200]),
+        cpu: Spread::of((0..200).map(cpu).collect()),
+    }
+}
+
+/// A CI run failed on one reading of 1.017ms out of 200, its median 1.000ms.
+#[test]
+fn an_interrupt_between_the_two_clocks_does_not_make_the_cpu_clock_fast() {
+    assert_cpu_clock_keeps_pace(&a_millisecond_of_work(
+        |run| {
+            if run == 7 {
+                1.017
+            } else {
+                1.0
+            }
+        },
+    ));
+}
+
+#[test]
+#[should_panic(expected = "cpu median 1.020ms")]
+fn a_cpu_clock_two_percent_fast_fails() {
+    assert_cpu_clock_keeps_pace(&a_millisecond_of_work(|_| 1.02));
+}
+
+#[test]
+#[should_panic(expected = "1ms of work measured")]
+fn a_cpu_clock_that_counts_a_fortieth_fails() {
+    assert_cpu_clock_keeps_pace(&a_millisecond_of_work(|_| 0.025));
 }
 
 #[test]

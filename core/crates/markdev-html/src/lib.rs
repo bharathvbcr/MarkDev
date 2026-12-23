@@ -18,7 +18,6 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
-use std::sync::LazyLock;
 
 use pulldown_cmark::{
     html, Alignment, BlockQuoteKind, CodeBlockKind, CowStr, Event, LinkType, Parser, Tag, TagEnd,
@@ -34,13 +33,18 @@ use markdev_md::parse::{
 pub use markdev_md::SyntaxExtensions;
 
 pub mod a11y;
+mod footnotes;
 #[cfg(feature = "mermaid")]
 pub mod mermaid;
 pub mod palette;
 pub mod site;
+mod stylesheet;
 pub mod svg;
 pub mod url_policy;
 
+pub(crate) use stylesheet::{build_theme_and_print_css, document_middle};
+#[cfg(feature = "mathml")]
+use svg::ascii_lowercase;
 pub use svg::{
     sanitize_svg, sanitize_svg_checked, SanitizedSvg, SvgError, MAX_SVG_ATTRIBUTES, MAX_SVG_BYTES,
     MAX_SVG_DEPTH, MAX_SVG_ELEMENTS,
@@ -500,6 +504,8 @@ fn write_body(
     let frontmatter = events.frontmatter.take();
     drop(events);
     let raw_html = String::from_utf8(raw.into_bytes()).expect("HTML writer emitted invalid UTF-8");
+    // The pass copies nearly all of it through, so make room once.
+    output.reserve(raw_html.len());
     a11y::normalize_html(&raw_html, &mut *output).map_err(|_| output.error())?;
     Ok(Body {
         headings,
@@ -768,12 +774,14 @@ fn render_math(latex: &str, display: bool) -> Option<String> {
     // A typesetting bug must cost one formula, not the export.
     let rendered = std::panic::catch_unwind(|| {
         let storage = Storage::new();
-        let mut events: Vec<_> = LatexParser::new(latex, &storage).collect();
-        if events.iter().any(Result::is_err) {
-            return None;
-        }
-        for event in events.iter_mut().flatten() {
-            bound_spacing(event);
+        // Sized up front: growing both buffers from empty was two fifths of the
+        // allocations in a page of formulas. Few formulas make an event for
+        // every two bytes, or more than a dozen bytes of MathML for each one.
+        let mut events = Vec::with_capacity(latex.len() / 2 + 8);
+        for event in LatexParser::new(latex, &storage) {
+            let mut event = event.ok()?;
+            bound_spacing(&mut event);
+            events.push(Ok::<_, std::convert::Infallible>(event));
         }
         let config = RenderConfig {
             display_mode: if display {
@@ -785,7 +793,7 @@ fn render_math(latex: &str, display: bool) -> Option<String> {
             annotation: None,
             ..RenderConfig::default()
         };
-        let mut out = String::new();
+        let mut out = String::with_capacity(latex.len() * 12 + 128);
         push_mathml(&mut out, events.into_iter(), config).ok()?;
         Some(out)
     })
@@ -867,37 +875,40 @@ fn render_math(_latex: &str, _display: bool) -> Option<String> {
 
 /// Elements a typeset formula may contain.
 #[cfg(feature = "mathml")]
-const MATHML_ELEMENTS: &[&str] = &[
-    "math",
-    "semantics",
-    "mrow",
-    "mi",
-    "mn",
-    "mo",
-    "ms",
-    "mtext",
-    "mspace",
-    "msup",
-    "msub",
-    "msubsup",
-    "mfrac",
-    "msqrt",
-    "mroot",
-    "munder",
-    "mover",
-    "munderover",
-    "mtable",
-    "mtr",
-    "mtd",
-    "mlabeledtr",
-    "mstyle",
-    "mpadded",
-    "mphantom",
-    "menclose",
-    "mmultiscripts",
-    "mprescripts",
-    "none",
-];
+fn is_mathml_element(name: &str) -> bool {
+    matches!(
+        name,
+        "math"
+            | "semantics"
+            | "mrow"
+            | "mi"
+            | "mn"
+            | "mo"
+            | "ms"
+            | "mtext"
+            | "mspace"
+            | "msup"
+            | "msub"
+            | "msubsup"
+            | "mfrac"
+            | "msqrt"
+            | "mroot"
+            | "munder"
+            | "mover"
+            | "munderover"
+            | "mtable"
+            | "mtr"
+            | "mtd"
+            | "mlabeledtr"
+            | "mstyle"
+            | "mpadded"
+            | "mphantom"
+            | "menclose"
+            | "mmultiscripts"
+            | "mprescripts"
+            | "none"
+    )
+}
 
 /// Re-validates typesetter output against an allowlist.
 ///
@@ -921,7 +932,7 @@ fn sanitize_mathml(markup: &str) -> Option<String> {
                     j += 1;
                 }
                 let name = &markup[name_start..j];
-                if name.is_empty() || !MATHML_ELEMENTS.contains(&name) {
+                if !is_mathml_element(name) {
                     out.push_str("&lt;");
                     i += 1;
                     continue;
@@ -975,11 +986,11 @@ fn attributes_are_safe(attributes: &str) -> bool {
         let Some(eq) = rest.find('=') else {
             return false;
         };
-        let name = rest[..eq].trim().to_ascii_lowercase();
+        let name = ascii_lowercase(rest[..eq].trim());
         if name.is_empty()
             || !name.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-')
             || name.starts_with("on")
-            || matches!(name.as_str(), "href" | "src" | "xlink" | "xmlns")
+            || matches!(name.as_ref(), "href" | "src" | "xlink" | "xmlns")
         {
             return false;
         }
@@ -991,7 +1002,7 @@ fn attributes_are_safe(attributes: &str) -> bool {
             return false;
         };
         let value = &value_and_rest[..close];
-        let lower = value.to_ascii_lowercase();
+        let lower = ascii_lowercase(value);
         if value.contains(['<', '>', '\\', '@'])
             || lower.contains("url")
             || lower.contains("expression")
@@ -1008,12 +1019,19 @@ fn attributes_are_safe(attributes: &str) -> bool {
 /// runs of whitespace into single spaces. Returns an empty string if the source
 /// has no visible characters.
 fn math_aria_label_attr(latex: &str) -> String {
-    let normalized: String = latex.split_whitespace().collect::<Vec<_>>().join(" ");
-    if normalized.is_empty() {
-        String::new()
-    } else {
-        format!(" aria-label=\"{}\"", escape_html(&normalized))
+    let mut words = latex.split_whitespace();
+    let Some(first) = words.next() else {
+        return String::new();
+    };
+    let mut out = String::with_capacity(latex.len() + 16);
+    out.push_str(" aria-label=\"");
+    escape_html_into(first, &mut out);
+    for word in words {
+        out.push(' ');
+        escape_html_into(word, &mut out);
     }
+    out.push('"');
+    out
 }
 
 /// A formula for the page: MathML when it typesets, else its source.
@@ -1026,14 +1044,26 @@ fn math_html(latex: &str, display: bool) -> String {
     let tabindex = if display { " tabindex=\"0\"" } else { "" };
     let aria_label = math_aria_label_attr(latex);
     let escaped_latex = escape_html(latex);
-    match render_math(latex, display) {
-        Some(mathml) => format!(
-            "<span class=\"{class}\"{tabindex}{aria_label} data-latex=\"{escaped_latex}\">{mathml}</span>"
-        ),
-        None => format!(
-            "<span class=\"{class} math-source\"{tabindex}{aria_label} data-latex=\"{escaped_latex}\">{escaped_latex}</span>"
-        ),
-    }
+    let mathml = render_math(latex, display);
+    let source = if mathml.is_some() { "" } else { " math-source" };
+    let content = mathml.as_deref().unwrap_or(&escaped_latex);
+    // `role` is written here, where the accessibility pass would add it, so
+    // that pass can copy the tag instead of rebuilding it.
+    let parts = [
+        "<span class=\"",
+        class,
+        source,
+        "\"",
+        tabindex,
+        &aria_label,
+        " data-latex=\"",
+        &escaped_latex,
+        "\" role=\"math\">",
+        content,
+        "</span>",
+    ];
+    // `concat` allocates the exact length, so boxing the result copies nothing.
+    parts.concat()
 }
 
 /// State shared by the top-level render and every transcluded note.
@@ -1568,17 +1598,24 @@ fn escape_html(text: &str) -> String {
     out
 }
 
+/// Copies the runs between markup characters whole. Every character replaced
+/// is ASCII, so each run starts and ends on a boundary.
 fn escape_html_into(text: &str, out: &mut String) {
-    for character in text.chars() {
-        match character {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(character),
-        }
+    let mut copied = 0;
+    for (at, byte) in text.bytes().enumerate() {
+        let escaped = match byte {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&#39;",
+            _ => continue,
+        };
+        out.push_str(&text[copied..at]);
+        out.push_str(escaped);
+        copied = at + 1;
     }
+    out.push_str(&text[copied..]);
 }
 
 #[cfg(feature = "highlight")]
@@ -1669,12 +1706,6 @@ struct ExportEvents<'a, 'c> {
     heading_anchor: Option<(String, String)>,
     quotes: Vec<Quote>,
     tables: Vec<TableState>,
-    /// Assigned display numbers for footnotes in order of appearance.
-    footnote_numbers: HashMap<String, usize>,
-    /// Count of references emitted per footnote label (to keep `fnref-*` IDs unique).
-    footnote_ref_counts: HashMap<String, usize>,
-    /// Stack of currently open footnote definition labels for emitting back-links.
-    active_footnotes: Vec<String>,
     /// Source bytes whose events are dropped: a callout's `[!type] Title`
     /// line, or the `[/] ` of a custom task.
     skip: Option<Range<usize>>,
@@ -1685,6 +1716,10 @@ struct ExportEvents<'a, 'c> {
     frontmatter: Option<String>,
     /// Depth of enclosing Markdown links so link labels never become `#tag` pills.
     in_link: usize,
+    /// Accessible footnote references and definitions collected for this note.
+    footnotes: footnotes::FootnoteCollector<'a>,
+    /// Whether the endnotes section has been emitted at EOF.
+    footnotes_emitted: bool,
     /// When true, `coalesce_text` may only peek `self.replay` and must not
     /// pull ahead from `self.inner` (e.g., inside `emit_task_checkbox`).
     scoped_replay: bool,
@@ -1712,24 +1747,14 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
             heading_anchor: None,
             quotes: Vec::new(),
             tables: Vec::new(),
-            footnote_numbers: HashMap::new(),
-            footnote_ref_counts: HashMap::new(),
-            active_footnotes: Vec::new(),
             skip: None,
             outline: Vec::new(),
             frontmatter: None,
             in_link: 0,
+            footnotes: footnotes::FootnoteCollector::new(),
+            footnotes_emitted: false,
             scoped_replay: false,
         }
-    }
-
-    fn footnote_number(&mut self, name: &str) -> usize {
-        if let Some(&num) = self.footnote_numbers.get(name) {
-            return num;
-        }
-        let next = self.footnote_numbers.len() + 1;
-        self.footnote_numbers.insert(name.to_owned(), next);
-        next
     }
 
     fn emit_plain_code_block(&mut self, language: Option<&str>, body: Vec<Event<'a>>) {
@@ -1939,40 +1964,6 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                     self.pending.push_back(Event::End(TagEnd::TableCell));
                 }
             }
-            Event::FootnoteReference(name) => {
-                let num = self.footnote_number(&name);
-                let count = self
-                    .footnote_ref_counts
-                    .entry(name.to_string())
-                    .or_insert(0);
-                *count += 1;
-                let escaped_name = escape_html(&name);
-                let ref_id = if *count == 1 {
-                    format!("fnref-{escaped_name}")
-                } else {
-                    format!("fnref-{escaped_name}-{count}")
-                };
-                self.html(format!(
-                    "<sup class=\"footnote-reference\"><a href=\"#{escaped_name}\" id=\"{ref_id}\" role=\"doc-noteref\" aria-label=\"Footnote {escaped_name}\">{num}</a></sup>"
-                ));
-            }
-            Event::Start(Tag::FootnoteDefinition(name)) => {
-                let num = self.footnote_number(&name);
-                let escaped_name = escape_html(&name);
-                self.active_footnotes.push(name.into_string());
-                self.html(format!(
-                    "<div class=\"footnote-definition\" id=\"{escaped_name}\"><sup class=\"footnote-definition-label\">{num}</sup>"
-                ));
-            }
-            Event::End(TagEnd::FootnoteDefinition) => {
-                if let Some(name) = self.active_footnotes.pop() {
-                    let escaped_name = escape_html(&name);
-                    self.html(format!(
-                        "<a class=\"footnote-backref\" href=\"#fnref-{escaped_name}\" role=\"doc-backlink\" aria-label=\"Back to footnote {escaped_name} reference\">↩</a>"
-                    ));
-                }
-                self.html("</div>\n".to_owned());
-            }
             Event::Start(Tag::BlockQuote(kind)) => {
                 if self
                     .context
@@ -2079,7 +2070,10 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                                 break;
                             }
                         }
-                        self.emit_task_checkbox(true, Some(task.status));
+                        self.emit_task_checkbox(
+                            task.is_completed(),
+                            Some((task.status, task.kind())),
+                        );
                     }
                 }
             }
@@ -2260,6 +2254,68 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                     self.frontmatter = Some(text);
                 }
             }
+            Event::FootnoteReference(label) => {
+                let markup = self.footnotes.reference(label.as_ref(), &mut self.slugs);
+                self.html(markup);
+            }
+            Event::Start(Tag::FootnoteDefinition(label)) => {
+                let mut raw_body = Vec::new();
+                let mut depth = 1usize;
+                while let Some((ev, r)) = self.pull() {
+                    match &ev {
+                        Event::Start(Tag::FootnoteDefinition(_)) => depth += 1,
+                        Event::End(TagEnd::FootnoteDefinition) => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    raw_body.push((ev, r));
+                }
+
+                if self.footnotes.has_definition(label.as_ref()) {
+                    return;
+                }
+
+                let saved_replay = std::mem::take(&mut self.replay);
+                let saved_pending = std::mem::take(&mut self.pending);
+                let saved_ready = std::mem::take(&mut self.ready);
+                let saved_mark = self.mark.take();
+                let saved_skip = self.skip.take();
+                let saved_outline = std::mem::take(&mut self.outline);
+                let saved_scoped_replay = self.scoped_replay;
+                self.scoped_replay = true;
+
+                self.replay.extend(raw_body);
+                while let Some((ev, r)) = self.replay.pop_front() {
+                    let Some((ev, r)) = self.apply_skip(ev, r) else {
+                        continue;
+                    };
+                    self.handle(ev, r);
+                    while let Some(pending_ev) = self.pending.pop_front() {
+                        self.balance_marks(pending_ev);
+                    }
+                }
+                if let Some(run) = self.mark.take() {
+                    self.ready.extend(place_marks(run));
+                }
+                let def_events: Vec<Event<'a>> = self.ready.drain(..).collect();
+                let def_headings = std::mem::take(&mut self.outline);
+
+                self.replay = saved_replay;
+                self.pending = saved_pending;
+                self.ready = saved_ready;
+                self.mark = saved_mark;
+                self.skip = saved_skip;
+                self.outline = saved_outline;
+                self.scoped_replay = saved_scoped_replay;
+
+                self.footnotes
+                    .define(label.as_ref(), def_events, def_headings, &mut self.slugs);
+            }
+            Event::End(TagEnd::FootnoteDefinition) => {}
             Event::Text(value) => {
                 let (merged_value, merged_range) = self.coalesce_text(value, range);
                 self.push_text(merged_value, merged_range);
@@ -2282,7 +2338,11 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
     /// interactive link (`<a>`, footnote reference, or WikiLink embed) or has
     /// no text, falls back to `aria-label` on `<input>` so `<label>` never
     /// wraps interactive links or renders empty.
-    fn emit_task_checkbox(&mut self, checked: bool, data_task: Option<char>) {
+    fn emit_task_checkbox(
+        &mut self,
+        checked: bool,
+        custom_task: Option<(char, obsidian::TaskStatusKind)>,
+    ) {
         let mut inline_events: Vec<(Event<'a>, Range<usize>)> = Vec::new();
         let mut boundary: Option<(Event<'a>, Range<usize>)> = None;
         let mut inline_depth = 0usize;
@@ -2355,12 +2415,20 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
         if checked {
             input.push_str(" checked=\"\"");
         }
-        if let Some(status) = data_task {
+        if let Some((status, kind)) = custom_task {
             input.push_str(" data-task=\"");
             input.push_str(&escape_html(&status.to_string()));
             input.push('"');
-        }
-        if !use_label_wrapper {
+            let status_label = kind.accessible_label();
+            let aria = if label_text.is_empty() {
+                status_label.into_owned()
+            } else {
+                format!("{status_label}: {label_text}")
+            };
+            input.push_str(" aria-label=\"");
+            input.push_str(&escape_html(&aria));
+            input.push('"');
+        } else if !use_label_wrapper {
             let aria = if label_text.is_empty() {
                 "Task".to_owned()
             } else {
@@ -2875,9 +2943,22 @@ impl<'a> Iterator for ExportEvents<'a, '_> {
             }
             let Some((event, range)) = self.pull() else {
                 // A highlight still open at the end of the note closes here.
-                let run = self.mark.take()?;
-                self.ready.extend(place_marks(run));
-                continue;
+                if let Some(run) = self.mark.take() {
+                    self.ready.extend(place_marks(run));
+                    continue;
+                }
+                if !self.footnotes_emitted {
+                    self.footnotes_emitted = true;
+                    let footnotes =
+                        std::mem::replace(&mut self.footnotes, footnotes::FootnoteCollector::new());
+                    let (endnotes, footnote_headings) = footnotes.into_endnotes_events();
+                    if !endnotes.is_empty() {
+                        self.outline.extend(footnote_headings);
+                        self.ready.extend(endnotes);
+                        continue;
+                    }
+                }
+                return None;
             };
             let Some((event, range)) = self.apply_skip(event, range) else {
                 continue;
@@ -3069,6 +3150,12 @@ fn is_block_markup(markup: &str) -> bool {
         "<label",
         "</label",
         "<input",
+        "<section",
+        "</section",
+        "<ol",
+        "</ol",
+        "<li",
+        "</li",
         "<th",
         "</th",
         "<pre",
@@ -3394,6 +3481,11 @@ impl BoundedHTMLWriter {
         self.maximum.saturating_sub(self.bytes.len())
     }
 
+    /// Makes room for `additional` more bytes, never past the limit.
+    fn reserve(&mut self, additional: usize) {
+        self.bytes.reserve(additional.min(self.remaining()));
+    }
+
     pub(crate) fn error(&self) -> HTMLExportError {
         HTMLExportError::OutputTooLarge {
             actual: self.attempted.max(self.maximum.saturating_add(1)),
@@ -3698,304 +3790,9 @@ pub(crate) fn build_document_prefix(policy: ExportSecurityPolicy, theme: ExportT
     )
 }
 
-static LIGHT_THEME_OVERRIDE_CSS: LazyLock<String> = LazyLock::new(|| {
-    let mut css = String::with_capacity(2048);
-    css.push_str("@media screen { :root { color-scheme: light; ");
-    palette::ThemePalette::LIGHT.write_css_vars(&mut css);
-    css.push_str(" } }\n@media screen and (prefers-contrast: more) { :root { ");
-    palette::ThemePalette::HIGH_CONTRAST_LIGHT.write_css_vars(&mut css);
-    css.push_str(" } }\n@media (forced-colors: active) { :root { ");
-    css.push_str(palette::ThemePalette::forced_colors_css_vars());
-    css.push_str(" } }\n");
-    css
-});
-
-static DARK_THEME_OVERRIDE_CSS: LazyLock<String> = LazyLock::new(|| {
-    let mut css = String::with_capacity(2048);
-    css.push_str("@media screen { :root { color-scheme: dark; ");
-    palette::ThemePalette::DARK.write_css_vars(&mut css);
-    css.push_str(" } }\n@media screen and (prefers-contrast: more) { :root { ");
-    palette::ThemePalette::HIGH_CONTRAST_DARK.write_css_vars(&mut css);
-    css.push_str(" } }\n@media (forced-colors: active) { :root { ");
-    css.push_str(palette::ThemePalette::forced_colors_css_vars());
-    css.push_str(" } }\n");
-    css
-});
-
-pub(crate) fn build_theme_and_print_css(
-    theme: ExportTheme,
-    paper_size: Option<PrintPaperSize>,
-    margins: Option<PrintMargins>,
-) -> String {
-    let mut css = String::new();
-    match theme {
-        ExportTheme::Auto => {}
-        ExportTheme::Light => css.push_str(&LIGHT_THEME_OVERRIDE_CSS),
-        ExportTheme::Dark => css.push_str(&DARK_THEME_OVERRIDE_CSS),
-    }
-    if paper_size.is_some() || margins.is_some() {
-        let size_css = match paper_size.unwrap_or_default() {
-            PrintPaperSize::Letter => "letter",
-            PrintPaperSize::A4 => "A4",
-            PrintPaperSize::Legal => "legal",
-        };
-        let margin_css = match margins.unwrap_or_default() {
-            PrintMargins::Default => "0.75in",
-            PrintMargins::Narrow => "0.4in",
-            PrintMargins::Wide => "1.1in",
-        };
-        css.push_str(&format!(
-            "@page {{ size: {size_css}; margin: {margin_css}; }}\n"
-        ));
-    }
-    css
-}
-
 pub(crate) fn escape_html_text(text: &str) -> String {
     escape_html(text)
 }
-
-/// Plain CSS that works in every current browser engine (Safari, Chrome,
-/// Edge, Firefox) without script, fonts, or network access. All color tokens
-/// are generated from [`palette::ThemePalette`] and cached once per process.
-///
-/// Order matters. Token blocks come first; the component rules for
-/// `prefers-contrast` and `forced-colors` come after [`DOCUMENT_RULES_CSS`]
-/// so they win over the base rules they adjust; `@media print` is last so
-/// paper always gets the full print palette, whatever the reader's screen
-/// preferences.
-pub(crate) fn document_middle() -> &'static str {
-    static DOCUMENT_MIDDLE: LazyLock<String> = LazyLock::new(|| {
-        let mut css = String::with_capacity(16 * 1024);
-        css.push_str("</title>\n<style>\n:root {\n  color-scheme: light dark;\n  ");
-        palette::ThemePalette::LIGHT.write_css_vars(&mut css);
-        css.push_str(
-            "\n  font: 1.0625rem/1.65 -apple-system, BlinkMacSystemFont, \"Segoe UI\", \"Helvetica Neue\", Helvetica, Arial, sans-serif;\n  \
-             -webkit-text-size-adjust: 100%; text-size-adjust: 100%;\n}\n\
-             @media screen and (prefers-color-scheme: dark) {\n  :root {\n    ",
-        );
-        palette::ThemePalette::DARK.write_css_vars(&mut css);
-        css.push_str(
-            "\n  }\n}\n\
-             @media (prefers-contrast: more) {\n  :root {\n    ",
-        );
-        palette::ThemePalette::HIGH_CONTRAST_LIGHT.write_css_vars(&mut css);
-        css.push_str(
-            "\n  }\n}\n\
-             @media screen and (prefers-color-scheme: dark) and (prefers-contrast: more) {\n  :root {\n    ",
-        );
-        palette::ThemePalette::HIGH_CONTRAST_DARK.write_css_vars(&mut css);
-        css.push_str("\n  }\n}\n");
-        css.push_str(DOCUMENT_RULES_CSS);
-        css.push_str(&format!(
-            ".svg-viewer {{ display: flex; justify-content: center; padding: 1.25rem; border: 1px solid var(--border); border-radius: 10px; background: {}; }}\n",
-            palette::ThemePalette::LIGHT.bg
-        ));
-        css.push_str(DOCUMENT_HIGH_CONTRAST_RULES_CSS);
-        css.push_str("@media (forced-colors: active) {\n  :root {\n    ");
-        css.push_str(palette::ThemePalette::forced_colors_css_vars());
-        css.push_str("\n  }\n");
-        css.push_str(DOCUMENT_FORCED_COLORS_RULES_CSS);
-        css.push_str("}\n");
-        css.push_str("@media print {\n  :root { color-scheme: light; ");
-        palette::ThemePalette::PRINT.write_css_vars(&mut css);
-        css.push_str(" font-size: 11pt; }\n");
-        css.push_str(DOCUMENT_PRINT_RULES_CSS);
-        css.push_str("}\n</style>\n");
-        css
-    });
-    &DOCUMENT_MIDDLE
-}
-
-/// Component rules for `prefers-contrast: more`; the tokens are the
-/// high-contrast palettes above.
-const DOCUMENT_HIGH_CONTRAST_RULES_CSS: &str = "@media (prefers-contrast: more) {
-  a:focus-visible, summary:focus-visible, input:focus-visible, button:focus-visible, [tabindex]:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
-  .callout, .tag, pre, .mermaid-diagram, th, td { border-width: 1.5px; }
-}
-";
-
-/// Component rules inside `@media (forced-colors: active)`, after its system
-/// colour tokens.
-const DOCUMENT_FORCED_COLORS_RULES_CSS: &str = "  mark { color: MarkText; }
-  a:focus-visible, summary:focus-visible, input:focus-visible, button:focus-visible, [tabindex]:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
-  .callout, .tag, .site-nav-link.active, .svg-viewer { border: 1px solid ButtonBorder; }
-  .callout { border-color: CanvasText; border-inline-start: 4px solid Highlight; }
-  .tag { border-color: CanvasText; }
-  .svg-viewer { background: Canvas; border-color: CanvasText; }
-  .mermaid-svg .md-node { fill: Canvas; stroke: CanvasText; }
-  .mermaid-svg .md-node-accent { stroke: Highlight; }
-  .mermaid-svg .md-edge, .mermaid-svg .md-lifeline, .mermaid-svg .md-node-divider { stroke: CanvasText; }
-  .mermaid-svg .md-arrow { fill: CanvasText; }
-  .mermaid-svg .md-label, .mermaid-svg .md-label-muted, .mermaid-svg .md-edge-label, .mermaid-svg .md-er-name, .mermaid-svg .md-er-type, .mermaid-svg .md-subgraph-title { fill: CanvasText; }
-";
-
-const DOCUMENT_RULES_CSS: &str = r#"*, *::before, *::after { box-sizing: border-box; }
-html { background: var(--bg); }
-body { max-width: 780px; margin: 0 auto; padding: 3rem 1.5rem 5rem; color: var(--text); background: var(--bg); overflow-wrap: break-word; }
-h1, h2, h3, h4, h5, h6 { position: relative; margin: 1.8em 0 .6em; line-height: 1.25; font-weight: 650; scroll-margin-top: 1rem; }
-h1 { font-size: 2em; padding-bottom: .3em; border-bottom: 1px solid var(--border); }
-h2 { font-size: 1.5em; padding-bottom: .3em; border-bottom: 1px solid var(--border); }
-h3 { font-size: 1.25em; } h4 { font-size: 1em; } h5 { font-size: .9em; } h6 { font-size: .85em; color: var(--muted); }
-main > :first-child { margin-top: 0; }
-.anchor { margin-inline-start: .35em; color: var(--muted); text-decoration: none; font-weight: 400; opacity: 0; transition: opacity .15s; }
-h1:hover .anchor, h2:hover .anchor, h3:hover .anchor, h4:hover .anchor, h5:hover .anchor, h6:hover .anchor, .anchor:focus, .anchor:focus-visible { opacity: 1; }
-p, ul, ol, dl, table, pre, blockquote, figure { margin: 0 0 1em; }
-a { color: var(--link); text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: .15em; }
-:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
-a:focus-visible, summary:focus-visible, input:focus-visible, button:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; border-radius: 3px; }
-strong { font-weight: 650; }
-mark { background: var(--mark); color: inherit; padding: 0 .15em; border-radius: 3px; }
-del { color: var(--muted); }
-hr { height: 1px; margin: 2em 0; border: 0; background: var(--border); }
-ul, ol { padding-inline-start: 1.8em; }
-li + li { margin-top: .25em; }
-li > ul, li > ol { margin-bottom: 0; }
-li:has(> input[type="checkbox"], > label > input[type="checkbox"], > p > input[type="checkbox"], > p > label > input[type="checkbox"]) { list-style: none; margin-inline-start: -1.4em; }
-input[type="checkbox"] { width: 1em; height: 1em; margin: 0 .45em 0 0; vertical-align: -.1em; accent-color: var(--accent); }
-dt { font-weight: 650; margin-top: .6em; }
-dd { margin-inline-start: 1.5em; }
-pre, code, kbd, samp { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace; }
-code { font-size: .875em; padding: .15em .35em; border-radius: 6px; background: var(--subtle); }
-pre { overflow-x: auto; padding: 1rem 1.1rem; border: 1px solid var(--border); border-radius: 10px; background: var(--subtle); line-height: 1.5; tab-size: 4; }
-pre code { padding: 0; background: none; font-size: .85em; }
-pre:has(> code[class*="language-"]) { position: relative; }
-pre > code[class*="language-"]::before { position: absolute; top: .35rem; right: .6rem; color: var(--muted); font: 600 .68rem/1 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; letter-spacing: .04em; text-transform: uppercase; }
-pre > code.language-mermaid::before { content: "Mermaid"; }
-pre > code.language-math::before, pre > code.language-latex::before, pre > code.language-tex::before { content: "Math"; }
-.hl-keyword { color: var(--hl-keyword); }
-.hl-string { color: var(--hl-string); }
-.hl-number { color: var(--hl-number); }
-.hl-comment { color: var(--hl-comment); font-style: italic; }
-.hl-function { color: var(--hl-function); }
-.hl-type { color: var(--hl-type); }
-.hl-constant { color: var(--hl-constant); }
-.hl-variable { color: var(--hl-variable); }
-.hl-operator { color: var(--hl-operator); }
-.hl-punctuation { color: var(--hl-punctuation); }
-.hl-attribute { color: var(--hl-attribute); }
-.mermaid-diagram { margin: 1.25em 0; border: 1px solid var(--border); border-radius: 10px; background: var(--subtle); overflow: hidden; }
-.mermaid-canvas { display: flex; justify-content: center; padding: 1.25rem; background: var(--md-canvas); overflow-x: auto; }
-.mermaid-svg { display: block; max-width: 100%; height: auto; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
-.mermaid-svg .md-node { fill: var(--md-node-bg); stroke: var(--md-node-stroke); stroke-width: 1.35; }
-.mermaid-svg .md-node-accent { stroke: var(--md-accent-stroke); }
-.mermaid-svg .md-node-muted { stroke: var(--md-muted-stroke); stroke-width: 1; }
-.mermaid-svg .md-node-divider { fill: none; stroke: var(--border); stroke-width: 1; }
-.mermaid-svg .md-subgraph { fill: color-mix(in srgb, var(--subtle) 55%, transparent); stroke: var(--border); stroke-width: 1; stroke-dasharray: 4 3; }
-.mermaid-svg .md-subgraph-title { fill: var(--muted); font-size: 11px; font-weight: 600; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-.mermaid-svg .md-label { fill: var(--text); font-size: 13px; font-weight: 500; }
-.mermaid-svg .md-label-bold { font-weight: 650; }
-.mermaid-svg .md-label-muted { fill: var(--muted); font-size: 12px; }
-.mermaid-svg .md-edge { fill: none; stroke: var(--md-edge); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
-.mermaid-svg .md-edge-accent { stroke: var(--md-edge-accent); }
-.mermaid-svg .md-edge-dashed { stroke-dasharray: 5 3; }
-.mermaid-svg .md-edge-thick { stroke-width: 2.6; }
-.mermaid-svg .md-lifeline { fill: none; stroke: var(--border); stroke-width: 1; stroke-dasharray: 4 4; }
-.mermaid-svg .md-arrow { fill: var(--md-edge); stroke: none; }
-.mermaid-svg .md-uml-hollow { fill: var(--md-canvas); stroke: var(--md-edge); stroke-width: 1.4; }
-.mermaid-svg .md-edge-label-bg { fill: var(--md-canvas); stroke: var(--border); stroke-width: 0.75; }
-.mermaid-svg .md-edge-label { fill: var(--muted); font-size: 11.5px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-.mermaid-svg .md-note-box { fill: var(--md-note-bg); stroke: var(--border); stroke-width: 1; }
-.mermaid-svg .md-er-key { fill: var(--md-node-stroke); font-size: 11px; font-weight: 600; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-.mermaid-svg .md-er-key-accent { fill: var(--md-accent-stroke); }
-.mermaid-svg .md-er-type { fill: var(--muted); font-size: 11.5px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-.mermaid-svg .md-er-name { fill: var(--text); font-size: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-.mermaid-svg .md-er-circle { fill: var(--md-canvas); stroke: var(--md-edge-accent); stroke-width: 1.5; }
-.mermaid-svg .md-state-start { fill: var(--md-node-stroke); stroke: none; }
-.mermaid-svg .md-state-end-outer { fill: var(--md-canvas); stroke: var(--md-node-stroke); stroke-width: 1.5; }
-.mermaid-svg .md-gantt-bg { fill: var(--md-gantt-bg); stroke: var(--border); stroke-width: 1; }
-.mermaid-svg .md-gantt-grid { fill: none; stroke: var(--border); stroke-width: 0.75; stroke-dasharray: 3 3; }
-.mermaid-svg .md-gantt-section { fill: color-mix(in srgb, var(--border) 28%, transparent); stroke: none; }
-.mermaid-svg .md-gantt-bar { fill: var(--md-node-stroke); fill-opacity: 0.82; stroke: var(--md-node-stroke); stroke-width: 1; }
-.mermaid-svg .md-gantt-done { fill: var(--md-gantt-done); fill-opacity: 0.75; stroke: var(--md-gantt-done); stroke-width: 1; }
-.mermaid-svg .md-gantt-active { fill: var(--md-gantt-active); fill-opacity: 0.92; stroke: var(--md-gantt-active); stroke-width: 1.2; }
-.mermaid-svg .md-gantt-crit { fill: var(--md-gantt-crit); fill-opacity: 0.85; stroke: var(--md-gantt-crit); stroke-width: 1.2; }
-.mermaid-source { border-top: 1px solid var(--border); background: var(--subtle); }
-.mermaid-source > summary { padding: .5rem .9rem; color: var(--muted); font: 500 .8rem/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; cursor: pointer; user-select: none; }
-.mermaid-source > summary:hover { color: var(--text); }
-.mermaid-source > pre { margin: 0; border: 0; border-top: 1px solid var(--border); border-radius: 0; background: color-mix(in srgb, var(--subtle) 85%, var(--bg)); }
-.mermaid-fallback { margin: 1em 0; border: 1px solid color-mix(in srgb, var(--caution) 45%, var(--border)); border-radius: 10px; overflow: hidden; background: color-mix(in srgb, var(--caution) 6%, var(--subtle)); }
-.mermaid-error { margin: 0; padding: .6rem .9rem; color: var(--caution); font-size: .88rem; border-bottom: 1px solid color-mix(in srgb, var(--caution) 25%, var(--border)); }
-.mermaid-fallback > pre { margin: 0; border: 0; border-radius: 0; }
-kbd { font-size: .8em; padding: .1em .4em; border: 1px solid var(--border); border-bottom-width: 2px; border-radius: 5px; background: var(--subtle); }
-.math { font-family: math, "STIX Two Math", "Cambria Math", "Latin Modern Math", "Times New Roman", serif; }
-math { font-family: math, "STIX Two Math", "Cambria Math", "Latin Modern Math", serif; font-size: 1.08em; }
-.math-source { font-style: italic; }
-p.math-display { margin: 1em 0; }
-.math-display { display: block; overflow-x: auto; margin: 1em 0; padding: .5em 0; text-align: center; font-size: 1.1em; }
-blockquote { padding: .1em 1em; border-inline-start: 4px solid var(--border); color: var(--muted); }
-blockquote > :last-child { margin-bottom: 0; }
-.callout { --callout: var(--note); margin: 0 0 1em; padding: .7em 1em; border-inline-start: 4px solid var(--callout); border-radius: 8px; background: color-mix(in srgb, var(--callout) 9%, transparent); overflow: hidden; }
-.callout-title { display: flex; align-items: center; gap: .5em; color: var(--callout); font-weight: 650; line-height: 1.35; }
-.callout-title-inner { flex: 1; min-width: 0; }
-.callout-icon { width: 1.1em; height: 1.1em; flex: none; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
-.callout-content { margin-top: .55em; }
-.callout-content > :last-child { margin-bottom: 0; }
-.callout-content:empty, .callout-content > p:empty { display: none; }
-details.callout > summary { cursor: pointer; list-style: none; }
-details.callout > summary::-webkit-details-marker { display: none; }
-details.callout > summary::after { content: ""; width: .5em; height: .5em; margin-inline: .25em; border: solid currentColor; border-width: 0 2px 2px 0; transform: rotate(-45deg); transition: transform .15s; }
-details.callout[open] > summary::after { transform: rotate(45deg); }
-details.callout:not([open]) { padding-bottom: .7em; }
-.callout[data-callout="note"], .callout[data-callout="info"], .callout[data-callout="todo"] { --callout: var(--note); }
-.callout[data-callout="abstract"], .callout[data-callout="tip"] { --callout: var(--cyan); }
-.callout[data-callout="success"] { --callout: var(--tip); }
-.callout[data-callout="question"], .callout[data-callout="warning"] { --callout: var(--orange); }
-.callout[data-callout="failure"], .callout[data-callout="danger"], .callout[data-callout="bug"], .callout[data-callout="caution"] { --callout: var(--caution); }
-.callout[data-callout="important"], .callout[data-callout="example"] { --callout: var(--important); }
-.callout[data-callout="quote"] { --callout: var(--gray); }
-.tag { display: inline-block; padding: 0 .55em; border-radius: 999px; background: color-mix(in srgb, var(--link) 12%, transparent); color: var(--link); font-size: .85em; line-height: 1.6; }
-.markdown-embed { margin: 0 0 1em; padding: .1em 0 .1em 1em; border-inline-start: 3px solid var(--border); }
-.markdown-embed-title { margin: .2em 0 .5em; font-size: .85em; font-weight: 650; }
-.markdown-embed-title a { color: var(--muted); }
-.markdown-embed-content > :first-child { margin-top: 0; }
-.markdown-embed-content > :last-child { margin-bottom: 0; }
-.embed-link::before { content: "↪ "; color: var(--muted); }
-.pdf-embed::before { content: "PDF · "; color: var(--muted); font-size: .8em; font-weight: 650; }
-.media-embed { display: block; max-width: 100%; margin: .5em 0; }
-main p:empty { display: none; }
-li:has(> input[type="checkbox"]:checked, > label > input[type="checkbox"]:checked, > p > input[type="checkbox"]:checked, > p > label > input[type="checkbox"]:checked) { color: var(--muted); text-decoration: line-through; }
-li:has(> input[type="checkbox"]:checked, > label > input[type="checkbox"]:checked, > p > input[type="checkbox"]:checked, > p > label > input[type="checkbox"]:checked) li { color: var(--text); text-decoration: none; }
-.block-id { scroll-margin-top: 1rem; }
-.table-wrap { overflow-x: auto; max-width: 100%; margin: 0 0 1em; }
-.table-wrap > table { margin: 0; }
-table { width: max-content; border-collapse: collapse; font-variant-numeric: tabular-nums; }
-th, td { padding: .45rem .8rem; border: 1px solid var(--border); text-align: start; vertical-align: top; }
-th { font-weight: 650; background: var(--subtle); }
-tbody tr:nth-child(even) { background: color-mix(in srgb, var(--subtle) 60%, transparent); }
-img { max-width: 100%; height: auto; border-radius: 4px; }
-img[src$=".svg"], img[src^="data:image/svg+xml"] { border-radius: 0; }
-.svg-viewer img { display: block; max-width: 100%; height: auto; }
-sup { line-height: 0; }
-.footnote-reference a { text-decoration: none; }
-.footnote-definition { display: flex; flex-wrap: wrap; align-items: baseline; gap: .5em; margin-top: .5em; font-size: .9em; color: var(--muted); }
-.footnote-definition:first-of-type { margin-top: 2.5em; padding-top: 1em; border-top: 1px solid var(--border); }
-.footnote-definition p { margin: 0; }
-.footnote-definition-label { font-weight: 650; }
-.footnote-backref { text-decoration: none; margin-inline-start: .25em; }
-:target { scroll-margin-top: 1rem; }
-.footnote-definition:target, h1:target, h2:target, h3:target, h4:target { background: var(--mark); }
-@media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { transition-duration: 0.001ms !important; animation-duration: 0.001ms !important; scroll-behavior: auto !important; }
-}
-@media (max-width: 600px) {
-  :root { font-size: 1rem; }
-  body { padding: 1.5rem 1rem 3rem; }
-  pre { margin-inline: -1rem; border-radius: 0; border-inline: 0; }
-}
-"#;
-
-const DOCUMENT_PRINT_RULES_CSS: &str = r#"  body { max-width: none; padding: 0; }
-  .anchor, .footnote-backref { display: none; }
-  .mermaid-source { display: none; }
-  .svg-viewer { background: var(--bg); }
-  .table-wrap { overflow: visible; }
-  table { width: 100%; }
-  a[href^="http"]::after { content: " (" attr(href) ")"; font-size: .85em; color: var(--muted); overflow-wrap: anywhere; }
-  pre { white-space: pre-wrap; }
-  pre, blockquote, table, img, figure { break-inside: avoid; }
-  h1, h2, h3, h4, h5, h6 { break-after: avoid; }
-"#;
 
 const DOCUMENT_BODY_OPEN: &str = "</head>\n<body>\n<main>\n";
 

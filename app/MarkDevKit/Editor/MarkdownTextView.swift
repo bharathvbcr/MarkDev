@@ -335,41 +335,49 @@ public final class MarkdownTextView: ScrollingTextView {
     /// Called when hovering over a link, passing the link's target or nil when unhovered.
     public var onHoveredLinkChanged: ((String?) -> Void)?
 
-    #if !MARKDEV_QUICKLOOK
     /// The base unscaled editor theme.
     public private(set) var baseTheme: EditorTheme = .standard
 
-    /// The current zoom scaling factor.
-    public var zoomFactor: CGFloat = 1.0 {
-        didSet {
-            let clamped = min(max(zoomFactor, 0.6), 3.0)
-            if clamped != oldValue {
-                theme = baseTheme.scaled(by: clamped)
-            }
+    private var _zoomFactor: CGFloat = 1.0
+
+    /// The current zoom scaling factor, clamped to `0.6...3.0`.
+    public var zoomFactor: CGFloat {
+        get { _zoomFactor }
+        set {
+            let clamped = newValue.isFinite ? min(max(newValue, 0.6), 3.0) : 1.0
+            guard clamped != _zoomFactor else { return }
+            _zoomFactor = clamped
+            theme = baseTheme.scaled(by: clamped)
         }
     }
 
     /// Sets the base theme and applies the current zoom level.
     public func setBaseTheme(_ newTheme: EditorTheme) {
         baseTheme = newTheme
-        theme = newTheme.scaled(by: zoomFactor)
+        theme = _zoomFactor == 1.0 ? newTheme : newTheme.scaled(by: _zoomFactor)
+    }
+
+    /// Sets both the base theme and zoom level in a single restyle pass.
+    public func setBaseTheme(_ newTheme: EditorTheme, zoomFactor newZoom: CGFloat) {
+        baseTheme = newTheme
+        _zoomFactor = newZoom.isFinite ? min(max(newZoom, 0.6), 3.0) : 1.0
+        theme = _zoomFactor == 1.0 ? newTheme : newTheme.scaled(by: _zoomFactor)
     }
 
     /// Zooms in by 10%.
     public func zoomIn() {
-        zoomFactor = min(zoomFactor + 0.1, 3.0)
+        zoomFactor = min(((_zoomFactor + 0.1) * 100).rounded() / 100, 3.0)
     }
 
     /// Zooms out by 10%.
     public func zoomOut() {
-        zoomFactor = max(zoomFactor - 0.1, 0.6)
+        zoomFactor = max(((_zoomFactor - 0.1) * 100).rounded() / 100, 0.6)
     }
 
     /// Resets zoom to 100%.
     public func resetZoom() {
         zoomFactor = 1.0
     }
-    #endif
 
     /// Pixel scale to draw at while the view is in no window, for tests.
     ///
@@ -802,6 +810,7 @@ public final class MarkdownTextView: ScrollingTextView {
         layoutManager.textContainer = container
 
         let view = MarkdownTextView(frame: .zero, textContainer: container)
+        view.baseTheme = theme
         view.theme = theme
         view.configure()
         // Set after `configure` so the delegate never sees a half-built view.
