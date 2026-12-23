@@ -165,13 +165,24 @@ fn split_start_tag(inner: &str) -> Option<(&str, &str, bool)> {
     if name.is_empty() {
         return None;
     }
-    Some((name, body[name_end..].trim_start(), self_closing))
+    Some((name, skip_space(&body[name_end..]), self_closing))
 }
 
-/// Parses a start tag body (between `<` and `>`).
-fn parse_start_tag(inner: &str) -> Option<StartTag<'_>> {
+/// `text.trim_start()`, answered from the first byte or two where it can be:
+/// attributes are nearly always one space apart.
+fn skip_space(text: &str) -> &str {
+    match text.as_bytes() {
+        [first, ..] if first.is_ascii_graphic() => text,
+        [b' ', second, ..] if second.is_ascii_graphic() => &text[1..],
+        _ => text.trim_start(),
+    }
+}
+
+/// Parses a start tag body (between `<` and `>`). The attributes go in `attrs`,
+/// whose old contents are dropped, so one buffer can serve every tag.
+fn parse_start_tag<'a>(inner: &'a str, mut attrs: Vec<Attr<'a>>) -> Option<StartTag<'a>> {
+    attrs.clear();
     let (name, mut rest, self_closing) = split_start_tag(inner)?;
-    let mut attrs = Vec::new();
     while !rest.is_empty() {
         let key_end = rest
             .find(|c: char| c == '=' || c.is_ascii_whitespace())
@@ -180,16 +191,16 @@ fn parse_start_tag(inner: &str) -> Option<StartTag<'_>> {
         if attr_name.is_empty() {
             break;
         }
-        rest = rest[key_end..].trim_start();
+        rest = skip_space(&rest[key_end..]);
         if let Some(after_eq) = rest.strip_prefix('=') {
-            let after_eq = after_eq.trim_start();
+            let after_eq = skip_space(after_eq);
             if let Some(after_quote) = after_eq.strip_prefix('"') {
                 if let Some(close) = after_quote.find('"') {
                     attrs.push(Attr {
                         name: attr_name,
                         value: Some(&after_quote[..close]),
                     });
-                    rest = after_quote[close + 1..].trim_start();
+                    rest = skip_space(&after_quote[close + 1..]);
                 } else {
                     attrs.push(Attr {
                         name: attr_name,
@@ -203,7 +214,7 @@ fn parse_start_tag(inner: &str) -> Option<StartTag<'_>> {
                         name: attr_name,
                         value: Some(&after_quote[..close]),
                     });
-                    rest = after_quote[close + 1..].trim_start();
+                    rest = skip_space(&after_quote[close + 1..]);
                 } else {
                     attrs.push(Attr {
                         name: attr_name,
@@ -219,7 +230,7 @@ fn parse_start_tag(inner: &str) -> Option<StartTag<'_>> {
                     name: attr_name,
                     value: Some(&after_eq[..val_end]),
                 });
-                rest = after_eq[val_end..].trim_start();
+                rest = skip_space(&after_eq[val_end..]);
             }
         } else {
             attrs.push(Attr {
@@ -350,6 +361,13 @@ fn find_foreign_end(html: &str, from: usize) -> usize {
     let bytes = html.as_bytes();
     // Runs between tags are a character or two, so a plain scan beats `find`.
     while let Some(lt) = bytes[i..].iter().position(|&b| b == b'<').map(|at| i + at) {
+        if cannot_matter(&bytes[lt + 1..]) {
+            let Some(gt) = find_tag_end(html, lt) else {
+                break;
+            };
+            i = gt + 1;
+            continue;
+        }
         let rest = &html[lt..];
         if let Some(comment) = rest.strip_prefix("<!--") {
             let Some(end) = comment.find("-->") else {
@@ -370,9 +388,6 @@ fn find_foreign_end(html: &str, from: usize) -> usize {
         };
         i = gt + 1;
         let inner = &html[lt + 1..gt];
-        if cannot_matter(inner) {
-            continue;
-        }
         if let Some(end_body) = inner.strip_prefix('/') {
             if is_foreign(end_tag_name(end_body)) {
                 depth -= 1;
@@ -394,11 +409,11 @@ fn find_foreign_end(html: &str, from: usize) -> usize {
     html.len()
 }
 
-/// Whether the tag between `<` and `>` plainly names something other than
+/// Whether what follows a `<` is a tag that plainly names something other than
 /// `svg`, `math`, `script` or `style`, from its first two letters. That is
 /// nearly every tag in a formula; the rest are read properly.
-fn cannot_matter(inner: &str) -> bool {
-    let name = inner.strip_prefix('/').unwrap_or(inner).as_bytes();
+fn cannot_matter(after_lt: &[u8]) -> bool {
+    let name = after_lt.strip_prefix(b"/").unwrap_or(after_lt);
     let letter = |at: usize| name.get(at).map_or(0, u8::to_ascii_lowercase);
     letter(0).is_ascii_alphabetic()
         && !matches!(
@@ -451,7 +466,7 @@ fn collect_referenced_footnotes(html: &str) -> HashSet<String> {
                 in_footnote_ref = false;
             }
         } else if !inner.starts_with('!') && !inner.starts_with('?') {
-            if let Some(tag) = parse_start_tag(inner) {
+            if let Some(tag) = parse_start_tag(inner, Vec::new()) {
                 if tag.name.eq_ignore_ascii_case("sup")
                     && has_class(&tag.attrs, "footnote-reference")
                 {
@@ -588,6 +603,8 @@ pub fn normalize_html<W: Write>(html: &str, writer: &mut W) -> io::Result<()> {
     // Everything before this has been written. Markup that needs no change is
     // left behind it and copied in one piece when something does.
     let mut copied = 0;
+    // The last tag's attribute buffer, for the next one.
+    let mut spare_attrs = Vec::new();
 
     while i < bytes.len() {
         let Some(lt_rel) = html[i..].find('<') else {
@@ -679,7 +696,7 @@ pub fn normalize_html<W: Write>(html: &str, writer: &mut W) -> io::Result<()> {
         }
 
         // Start tag.
-        let Some(tag) = parse_start_tag(inner) else {
+        let Some(tag) = parse_start_tag(inner, std::mem::take(&mut spare_attrs)) else {
             i = gt + 1;
             continue;
         };
@@ -701,6 +718,7 @@ pub fn normalize_html<W: Write>(html: &str, writer: &mut W) -> io::Result<()> {
             } else {
                 find_foreign_end(html, gt + 1)
             };
+            spare_attrs = tag.attrs;
             i = end;
             continue;
         }
@@ -864,6 +882,7 @@ pub fn normalize_html<W: Write>(html: &str, writer: &mut W) -> io::Result<()> {
             stack.push(frame);
         }
 
+        spare_attrs = tag.attrs;
         i = gt + 1;
     }
 
@@ -898,6 +917,45 @@ pub fn normalize_html_bounded(html: &str, max_bytes: usize) -> io::Result<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skip_space_is_trim_start() {
+        for text in [
+            "",
+            " ",
+            "a",
+            " a",
+            "  a",
+            "\ta",
+            " \ta",
+            "\u{b}a",
+            " \u{b}a",
+            "é",
+            " é",
+            "\u{a0}a",
+            " \u{2003}a",
+            "\u{85}",
+            " \u{7f}",
+            "\u{1f}a",
+            "= \"b\"",
+            " / ",
+        ] {
+            assert_eq!(skip_space(text), text.trim_start(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn attributes_of_one_tag_do_not_reach_the_next() {
+        // The buffer is reused, across tags that are copied and rewritten.
+        let html = "<span class=\"math\" role=\"math\" aria-label=\"x\"><math display=\"block\">\
+                    <mi>x</mi></math></span><pre><code>y</code></pre><span class=\"math\">z</span>";
+        assert_eq!(
+            run(html),
+            "<span class=\"math\" role=\"math\" aria-label=\"x\"><math display=\"block\">\
+             <mi>x</mi></math></span><pre tabindex=\"0\"><code>y</code></pre>\
+             <span class=\"math\" role=\"math\" aria-label=\"Mathematical expression\">z</span>"
+        );
+    }
 
     fn run(input: &str) -> String {
         normalize_html_bounded(input, 1024 * 1024).expect("normalize_html_bounded")
