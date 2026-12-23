@@ -481,6 +481,35 @@ fn inline_footnotes_become_numbered_notes() {
 }
 
 #[test]
+fn footnote_ids_never_collide_with_heading_anchors() {
+    // A heading's anchor is its bare slug. A note labelled the same way used
+    // to claim that id too, so its reference jumped to the heading.
+    let html = render_document(
+        "# 1\n\n## Note\n\nText[^1] and other[^note].\n\n[^1]: First.\n\n[^note]: Second.",
+        "Footnotes",
+    )
+    .unwrap();
+    let body = main_of(&html);
+    for (slug, heading) in [("1", "h1"), ("note", "h2")] {
+        assert!(
+            body.contains(&format!("<{heading} id=\"{slug}\"")),
+            "{body}"
+        );
+        assert_eq!(
+            body.matches(&format!(" id=\"{slug}\"")).count(),
+            1,
+            "{body}"
+        );
+        assert_eq!(
+            body.matches(&format!(" id=\"fn-{slug}\"")).count(),
+            1,
+            "{body}"
+        );
+        assert!(body.contains(&format!("href=\"#fn-{slug}\"")), "{body}");
+    }
+}
+
+#[test]
 fn block_ids_become_anchors_and_block_links_target_them() {
     let html = render_document(
         "A key claim. ^claim-1\n\nSee [[#^claim-1]] and [[Other#^b2|there]].",
@@ -495,17 +524,29 @@ fn block_ids_become_anchors_and_block_links_target_them() {
 }
 
 #[test]
-fn custom_task_statuses_render_as_checked_boxes() {
+fn custom_task_statuses_omit_checked_and_emit_accessible_labels() {
     let html = render_document(
-        "- [/] started\n- [-] dropped\n- [ ] open\n- [x] done",
+        "- [/] started\n- [-] dropped\n- [>] deferred\n- [<] scheduled\n- [?] question\n- [!] urgent\n- [*] star\n- [ ] open\n- [x] done",
         "Tasks",
     )
     .unwrap();
     let body = main_of(&html);
-    assert!(body.contains("data-task=\"/\"/>\nstarted"));
-    assert!(body.contains("data-task=\"-\"/>\ndropped"));
+    assert!(body.contains("<input disabled=\"\" type=\"checkbox\" data-task=\"/\" aria-label=\"In progress: started\"/>\nstarted"));
+    assert!(body.contains("<input disabled=\"\" type=\"checkbox\" data-task=\"-\" aria-label=\"Cancelled: dropped\"/>\ndropped"));
+    assert!(body.contains("<input disabled=\"\" type=\"checkbox\" data-task=\"&gt;\" aria-label=\"Deferred: deferred\"/>\ndeferred"));
+    assert!(body.contains("<input disabled=\"\" type=\"checkbox\" data-task=\"&lt;\" aria-label=\"Scheduled: scheduled\"/>\nscheduled"));
+    assert!(body.contains("<input disabled=\"\" type=\"checkbox\" data-task=\"?\" aria-label=\"Question: question\"/>\nquestion"));
+    assert!(body.contains("<input disabled=\"\" type=\"checkbox\" data-task=\"!\" aria-label=\"Important: urgent\"/>\nurgent"));
+    assert!(body.contains("<input disabled=\"\" type=\"checkbox\" data-task=\"*\" aria-label=\"Custom task: star\"/>\nstar"));
     assert!(!body.contains("[/]"));
-    assert_eq!(body.matches("checked=\"\"").count(), 3);
+    // Only `- [x] done` is completed and carries `checked=""`.
+    assert_eq!(body.matches("checked=\"\"").count(), 1);
+    // Stylesheet includes reduced-motion override, [data-task] tokens, and visible footnote underlines.
+    assert!(html.contains("@media (prefers-reduced-motion: reduce)"));
+    assert!(html.contains(
+        ".footnote-reference a, .footnote-reference a:not(:hover) { text-decoration: underline;"
+    ));
+    assert!(html.contains("input[type=\"checkbox\"][data-task=\"/\"]"));
 }
 
 #[test]
@@ -1430,7 +1471,7 @@ a^2 + b^2 = c^2
 
     // Footnotes emit accessible labels and back-links.
     assert!(html.contains(
-        "<sup class=\"footnote-reference\"><a href=\"#alpha\" id=\"fnref-alpha\" role=\"doc-noteref\" aria-label=\"Footnote alpha\">1</a></sup>"
+        "<sup class=\"footnote-reference\"><a href=\"#fn-alpha\" id=\"fnref-alpha\" role=\"doc-noteref\" aria-label=\"Footnote alpha\">1</a></sup>"
     ));
     assert!(html.contains(
         "<a class=\"footnote-backref\" href=\"#fnref-alpha\" role=\"doc-backlink\" aria-label=\"Back to footnote alpha reference\">↩</a>"
@@ -1486,7 +1527,7 @@ fn footnote_reference_ids_are_unique_and_backlinks_carry_their_role() {
     assert_eq!(html.matches("id=\"fnref-n\"").count(), 1, "{html}");
     assert_eq!(html.matches("id=\"fnref-n-2\"").count(), 1, "{html}");
     assert!(
-        html.contains("<a href=\"#n\" id=\"fnref-n\" role=\"doc-noteref\""),
+        html.contains("<a href=\"#fn-n\" id=\"fnref-n\" role=\"doc-noteref\""),
         "{html}"
     );
     assert!(

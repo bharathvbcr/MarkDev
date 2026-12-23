@@ -1987,7 +1987,7 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                     format!("fnref-{escaped_name}-{count}")
                 };
                 self.html(format!(
-                    "<sup class=\"footnote-reference\"><a href=\"#{escaped_name}\" id=\"{ref_id}\" role=\"doc-noteref\" aria-label=\"Footnote {escaped_name}\">{num}</a></sup>"
+                    "<sup class=\"footnote-reference\"><a href=\"#fn-{escaped_name}\" id=\"{ref_id}\" role=\"doc-noteref\" aria-label=\"Footnote {escaped_name}\">{num}</a></sup>"
                 ));
             }
             Event::Start(Tag::FootnoteDefinition(name)) => {
@@ -1995,7 +1995,7 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                 let escaped_name = escape_html(&name);
                 self.active_footnotes.push(name.into_string());
                 self.html(format!(
-                    "<div class=\"footnote-definition\" id=\"{escaped_name}\"><sup class=\"footnote-definition-label\">{num}</sup>"
+                    "<div class=\"footnote-definition\" id=\"fn-{escaped_name}\"><sup class=\"footnote-definition-label\">{num}</sup>"
                 ));
             }
             Event::End(TagEnd::FootnoteDefinition) => {
@@ -2113,7 +2113,10 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                                 break;
                             }
                         }
-                        self.emit_task_checkbox(true, Some(task.status));
+                        self.emit_task_checkbox(
+                            task.is_completed(),
+                            Some((task.status, task.kind())),
+                        );
                     }
                 }
             }
@@ -2316,7 +2319,11 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
     /// interactive link (`<a>`, footnote reference, or WikiLink embed) or has
     /// no text, falls back to `aria-label` on `<input>` so `<label>` never
     /// wraps interactive links or renders empty.
-    fn emit_task_checkbox(&mut self, checked: bool, data_task: Option<char>) {
+    fn emit_task_checkbox(
+        &mut self,
+        checked: bool,
+        custom_task: Option<(char, obsidian::TaskStatusKind)>,
+    ) {
         let mut inline_events: Vec<(Event<'a>, Range<usize>)> = Vec::new();
         let mut boundary: Option<(Event<'a>, Range<usize>)> = None;
         let mut inline_depth = 0usize;
@@ -2389,12 +2396,20 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
         if checked {
             input.push_str(" checked=\"\"");
         }
-        if let Some(status) = data_task {
+        if let Some((status, kind)) = custom_task {
             input.push_str(" data-task=\"");
             input.push_str(&escape_html(&status.to_string()));
             input.push('"');
-        }
-        if !use_label_wrapper {
+            let status_label = kind.accessible_label();
+            let aria = if label_text.is_empty() {
+                status_label.to_owned()
+            } else {
+                format!("{status_label}: {label_text}")
+            };
+            input.push_str(" aria-label=\"");
+            input.push_str(&escape_html(&aria));
+            input.push('"');
+        } else if !use_label_wrapper {
             let aria = if label_text.is_empty() {
                 "Task".to_owned()
             } else {
@@ -3892,6 +3907,11 @@ li + li { margin-top: .25em; }
 li > ul, li > ol { margin-bottom: 0; }
 li:has(> input[type="checkbox"], > label > input[type="checkbox"], > p > input[type="checkbox"], > p > label > input[type="checkbox"]) { list-style: none; margin-inline-start: -1.4em; }
 input[type="checkbox"] { width: 1em; height: 1em; margin: 0 .45em 0 0; vertical-align: -.1em; accent-color: var(--accent); }
+input[type="checkbox"][data-task="/"] { outline: 1.5px solid var(--note); outline-offset: -1px; border-radius: 3px; }
+input[type="checkbox"][data-task=">"] { outline: 1.5px solid var(--orange); outline-offset: -1px; border-radius: 3px; }
+input[type="checkbox"][data-task="<"] { outline: 1.5px solid var(--cyan); outline-offset: -1px; border-radius: 3px; }
+input[type="checkbox"][data-task="?"] { outline: 1.5px solid var(--warning); outline-offset: -1px; border-radius: 3px; }
+input[type="checkbox"][data-task="!"] { outline: 1.5px solid var(--important); outline-offset: -1px; border-radius: 3px; }
 dt { font-weight: 650; margin-top: .6em; }
 dd { margin-inline-start: 1.5em; }
 pre, code, kbd, samp { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace; }
@@ -3993,8 +4013,10 @@ details.callout:not([open]) { padding-bottom: .7em; }
 .pdf-embed::before { content: "PDF · "; color: var(--muted); font-size: .8em; font-weight: 650; }
 .media-embed { display: block; max-width: 100%; margin: .5em 0; }
 main p:empty { display: none; }
-li:has(> input[type="checkbox"]:checked, > label > input[type="checkbox"]:checked, > p > input[type="checkbox"]:checked, > p > label > input[type="checkbox"]:checked) { color: var(--muted); text-decoration: line-through; }
-li:has(> input[type="checkbox"]:checked, > label > input[type="checkbox"]:checked, > p > input[type="checkbox"]:checked, > p > label > input[type="checkbox"]:checked) li { color: var(--text); text-decoration: none; }
+li:has(> input[type="checkbox"]:checked, > label > input[type="checkbox"]:checked, > p > input[type="checkbox"]:checked, > p > label > input[type="checkbox"]:checked),
+li:has(> input[type="checkbox"][data-task="-"], > label > input[type="checkbox"][data-task="-"], > p > input[type="checkbox"][data-task="-"], > p > label > input[type="checkbox"][data-task="-"]) { color: var(--muted); text-decoration: line-through; }
+li:has(> input[type="checkbox"]:checked, > label > input[type="checkbox"]:checked, > p > input[type="checkbox"]:checked, > p > label > input[type="checkbox"]:checked) li,
+li:has(> input[type="checkbox"][data-task="-"], > label > input[type="checkbox"][data-task="-"], > p > input[type="checkbox"][data-task="-"], > p > label > input[type="checkbox"][data-task="-"]) li { color: var(--text); text-decoration: none; }
 .block-id { scroll-margin-top: 1rem; }
 .table-wrap { overflow-x: auto; max-width: 100%; margin: 0 0 1em; }
 .table-wrap > table { margin: 0; }
@@ -4006,7 +4028,7 @@ img { max-width: 100%; height: auto; border-radius: 4px; }
 img[src$=".svg"], img[src^="data:image/svg+xml"] { border-radius: 0; }
 .svg-viewer img { display: block; max-width: 100%; height: auto; }
 sup { line-height: 0; }
-.footnote-reference a { text-decoration: none; }
+.footnote-reference a, .footnote-reference a:not(:hover) { text-decoration: underline; text-underline-offset: .15em; }
 .footnote-definition { display: flex; flex-wrap: wrap; align-items: baseline; gap: .5em; margin-top: .5em; font-size: .9em; color: var(--muted); }
 .footnote-definition:first-of-type { margin-top: 2.5em; padding-top: 1em; border-top: 1px solid var(--border); }
 .footnote-definition p { margin: 0; }

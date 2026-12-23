@@ -1157,17 +1157,23 @@ fn task_checkboxes_emit_accessible_well_nested_labels() {
         "{gfm}"
     );
 
-    // 2. Obsidian custom task items wrap checkbox + inline text in <label class="task-item">.
-    let obsidian = html("- [/] started\n- [-] dropped");
+    // 2. Obsidian custom task items wrap checkbox + inline text in <label class="task-item">,
+    // omit `checked=""` for non-completed statuses, and carry semantic `aria-label`.
+    let obsidian = html("- [/] started\n- [-] dropped\n- [>] later");
     assert_eq!(audit(&obsidian), Ok(()), "{obsidian}");
     assert!(
-        obsidian.contains("<li><label class=\"task-item\"><input disabled=\"\" type=\"checkbox\" checked=\"\" data-task=\"/\"/>\nstarted</label></li>"),
+        obsidian.contains("<li><label class=\"task-item\"><input disabled=\"\" type=\"checkbox\" data-task=\"/\" aria-label=\"In progress: started\"/>\nstarted</label></li>"),
         "{obsidian}"
     );
     assert!(
-        obsidian.contains("<li><label class=\"task-item\"><input disabled=\"\" type=\"checkbox\" checked=\"\" data-task=\"-\"/>\ndropped</label></li>"),
+        obsidian.contains("<li><label class=\"task-item\"><input disabled=\"\" type=\"checkbox\" data-task=\"-\" aria-label=\"Cancelled: dropped\"/>\ndropped</label></li>"),
         "{obsidian}"
     );
+    assert!(
+        obsidian.contains("<li><label class=\"task-item\"><input disabled=\"\" type=\"checkbox\" data-task=\"&gt;\" aria-label=\"Deferred: later\"/>\nlater</label></li>"),
+        "{obsidian}"
+    );
+    assert!(!obsidian.contains("checked=\"\""), "{obsidian}");
 
     // 3. Loose multi-paragraph list items (both GFM and Obsidian) place <label> inside <p>, never wrapping <p>.
     let loose = html(
@@ -1179,7 +1185,7 @@ fn task_checkboxes_emit_accessible_well_nested_labels() {
         "{loose}"
     );
     assert!(
-        loose.contains("<p><label class=\"task-item\"><input disabled=\"\" type=\"checkbox\" checked=\"\" data-task=\"/\"/>\ncustom first</label></p>\n<p>custom second</p>"),
+        loose.contains("<p><label class=\"task-item\"><input disabled=\"\" type=\"checkbox\" data-task=\"/\" aria-label=\"In progress: custom first\"/>\ncustom first</label></p>\n<p>custom second</p>"),
         "{loose}"
     );
 
@@ -1206,15 +1212,19 @@ fn task_checkboxes_emit_accessible_well_nested_labels() {
         "{with_link}"
     );
     assert!(
-        with_link.contains("<input disabled=\"\" type=\"checkbox\" checked=\"\" data-task=\"/\" aria-label=\"See Spec\"/>"),
+        with_link.contains("<input disabled=\"\" type=\"checkbox\" data-task=\"/\" aria-label=\"In progress: See Spec\"/>"),
         "{with_link}"
     );
 
-    // 6. Empty task items (tight and loose custom) fall back to aria-label="Task" and stay balanced.
+    // 6. Empty task items (tight and loose custom) fall back to aria-label and stay balanced.
     let empty = html("- [ ] \n\n- [/] ");
     assert_eq!(audit(&empty), Ok(()), "{empty}");
     assert!(!empty.contains("<label"), "{empty}");
-    assert_eq!(empty.matches("aria-label=\"Task\"").count(), 2, "{empty}");
+    assert!(empty.contains("aria-label=\"Task\""), "{empty}");
+    assert!(
+        empty.contains("data-task=\"/\" aria-label=\"In progress\""),
+        "{empty}"
+    );
 
     // 7. Highlights inside task items stay well-nested inside <label>.
     let highlighted = html("- [ ] ==important== task\n- [x] ==done==");
@@ -1286,10 +1296,10 @@ Ref[^1] and again[^1].
 
     // Repeated footnote references get unique fnref IDs and definition gets a back-link.
     assert!(out.contains(
-        "<a href=\"#1\" id=\"fnref-1\" role=\"doc-noteref\" aria-label=\"Footnote 1\">1</a>"
+        "<a href=\"#fn-1\" id=\"fnref-1\" role=\"doc-noteref\" aria-label=\"Footnote 1\">1</a>"
     ));
     assert!(out.contains(
-        "<a href=\"#1\" id=\"fnref-1-2\" role=\"doc-noteref\" aria-label=\"Footnote 1\">1</a>"
+        "<a href=\"#fn-1\" id=\"fnref-1-2\" role=\"doc-noteref\" aria-label=\"Footnote 1\">1</a>"
     ));
     assert!(out.contains(
         "<a class=\"footnote-backref\" href=\"#fnref-1\" role=\"doc-backlink\" aria-label=\"Back to footnote 1 reference\">↩</a>"
