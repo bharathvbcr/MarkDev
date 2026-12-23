@@ -17,4 +17,5 @@ pub use model::{
     MAX_PARSE_EVENTS, MAX_PARSE_NESTING, MAX_STRUCTURAL_RECORDS, MAX_TOTAL_STRING_BYTES, NO_INFO,
     TASK_STATUS_SHIFT,
 };
+pub use obsidian::TaskStatusKind;
 pub use parse::{options_for, parse_checked, parse_checked_with_extensions, ParseError};

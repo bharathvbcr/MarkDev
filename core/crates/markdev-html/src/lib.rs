@@ -13,7 +13,7 @@
 //! sized pictures, audio/video embeds, and `![[note]]` transclusion.
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::ops::Range;
@@ -1709,6 +1709,11 @@ struct ExportEvents<'a, 'c> {
     footnote_ref_counts: HashMap<String, usize>,
     /// Stack of currently open footnote definition labels for emitting back-links.
     active_footnotes: Vec<String>,
+    /// Labels whose definition has been written, so a repeat gets no second id.
+    defined_footnotes: HashSet<String>,
+    /// Every referenced label, found the first time a definition closes before
+    /// any reference to it. `None` until then: most notes never need it.
+    referenced_footnotes: Option<HashSet<String>>,
     /// Source bytes whose events are dropped: a callout's `[!type] Title`
     /// line, or the `[/] ` of a custom task.
     skip: Option<Range<usize>>,
@@ -1749,12 +1754,32 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
             footnote_numbers: HashMap::new(),
             footnote_ref_counts: HashMap::new(),
             active_footnotes: Vec::new(),
+            defined_footnotes: HashSet::new(),
+            referenced_footnotes: None,
             skip: None,
             outline: Vec::new(),
             frontmatter: None,
             in_link: 0,
             scoped_replay: false,
         }
+    }
+
+    /// Whether anything in the note refers to `key`, before or after this point.
+    fn footnote_is_referenced(&mut self, key: &str) -> bool {
+        if self.footnote_ref_counts.contains_key(key) {
+            return true;
+        }
+        let (source, options) = (self.source, options_for(self.context.extensions));
+        self.referenced_footnotes
+            .get_or_insert_with(|| {
+                Parser::new_ext(source, options)
+                    .filter_map(|event| match event {
+                        Event::FootnoteReference(name) => Some(footnote_key(&name)),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .contains(key)
     }
 
     fn footnote_number(&mut self, name: &str) -> usize {
@@ -1974,11 +1999,9 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                 }
             }
             Event::FootnoteReference(name) => {
+                let name = footnote_key(&name);
                 let num = self.footnote_number(&name);
-                let count = self
-                    .footnote_ref_counts
-                    .entry(name.to_string())
-                    .or_insert(0);
+                let count = self.footnote_ref_counts.entry(name.clone()).or_insert(0);
                 *count += 1;
                 let escaped_name = escape_html(&name);
                 let ref_id = if *count == 1 {
@@ -1987,22 +2010,33 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                     format!("fnref-{escaped_name}-{count}")
                 };
                 self.html(format!(
-                    "<sup class=\"footnote-reference\"><a href=\"#{escaped_name}\" id=\"{ref_id}\" role=\"doc-noteref\" aria-label=\"Footnote {escaped_name}\">{num}</a></sup>"
+                    "<sup class=\"footnote-reference\"><a href=\"#fn-{escaped_name}\" id=\"{ref_id}\" role=\"doc-noteref\" aria-label=\"Footnote {num}\">{num}</a></sup>"
                 ));
             }
             Event::Start(Tag::FootnoteDefinition(name)) => {
+                let name = footnote_key(&name);
                 let num = self.footnote_number(&name);
-                let escaped_name = escape_html(&name);
-                self.active_footnotes.push(name.into_string());
+                // References go to the first definition of a label.
+                let id = if self.defined_footnotes.insert(name.clone()) {
+                    format!(" id=\"fn-{}\"", escape_html(&name))
+                } else {
+                    String::new()
+                };
+                self.active_footnotes.push(name);
                 self.html(format!(
-                    "<div class=\"footnote-definition\" id=\"{escaped_name}\"><sup class=\"footnote-definition-label\">{num}</sup>"
+                    "<div class=\"footnote-definition\"{id}><sup class=\"footnote-definition-label\">{num}</sup>"
                 ));
             }
             Event::End(TagEnd::FootnoteDefinition) => {
-                if let Some(name) = self.active_footnotes.pop() {
+                if let Some(name) = self
+                    .active_footnotes
+                    .pop()
+                    .filter(|name| self.footnote_is_referenced(name))
+                {
+                    let num = self.footnote_number(&name);
                     let escaped_name = escape_html(&name);
                     self.html(format!(
-                        "<a class=\"footnote-backref\" href=\"#fnref-{escaped_name}\" role=\"doc-backlink\" aria-label=\"Back to footnote {escaped_name} reference\">↩</a>"
+                        "<a class=\"footnote-backref\" href=\"#fnref-{escaped_name}\" role=\"doc-backlink\" aria-label=\"Back to footnote {num} reference\">↩</a>"
                     ));
                 }
                 self.html("</div>\n".to_owned());
@@ -2113,7 +2147,10 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                                 break;
                             }
                         }
-                        self.emit_task_checkbox(true, Some(task.status));
+                        self.emit_task_checkbox(
+                            task.is_completed(),
+                            Some((task.status, task.kind())),
+                        );
                     }
                 }
             }
@@ -2316,7 +2353,11 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
     /// interactive link (`<a>`, footnote reference, or WikiLink embed) or has
     /// no text, falls back to `aria-label` on `<input>` so `<label>` never
     /// wraps interactive links or renders empty.
-    fn emit_task_checkbox(&mut self, checked: bool, data_task: Option<char>) {
+    fn emit_task_checkbox(
+        &mut self,
+        checked: bool,
+        custom_task: Option<(char, obsidian::TaskStatusKind)>,
+    ) {
         let mut inline_events: Vec<(Event<'a>, Range<usize>)> = Vec::new();
         let mut boundary: Option<(Event<'a>, Range<usize>)> = None;
         let mut inline_depth = 0usize;
@@ -2389,12 +2430,20 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
         if checked {
             input.push_str(" checked=\"\"");
         }
-        if let Some(status) = data_task {
+        if let Some((status, kind)) = custom_task {
             input.push_str(" data-task=\"");
             input.push_str(&escape_html(&status.to_string()));
             input.push('"');
-        }
-        if !use_label_wrapper {
+            let status_label = kind.accessible_label();
+            let aria = if label_text.is_empty() {
+                status_label.to_owned()
+            } else {
+                format!("{status_label}: {label_text}")
+            };
+            input.push_str(" aria-label=\"");
+            input.push_str(&escape_html(&aria));
+            input.push('"');
+        } else if !use_label_wrapper {
             let aria = if label_text.is_empty() {
                 "Task".to_owned()
             } else {
@@ -3077,6 +3126,12 @@ fn is_inline_end(end: &TagEnd) -> bool {
             | TagEnd::Subscript
             | TagEnd::Link
     )
+}
+
+/// The form a footnote label is matched in. Labels are case-insensitive, so
+/// `[^Note]` and `[^note]:` must share a number and an id.
+fn footnote_key(label: &str) -> String {
+    label.to_lowercase()
 }
 
 /// Whether a tag may stay inside a task item's `<label class="task-item">`
@@ -3892,6 +3947,12 @@ li + li { margin-top: .25em; }
 li > ul, li > ol { margin-bottom: 0; }
 li:has(> input[type="checkbox"], > label > input[type="checkbox"], > p > input[type="checkbox"], > p > label > input[type="checkbox"]) { list-style: none; margin-inline-start: -1.4em; }
 input[type="checkbox"] { width: 1em; height: 1em; margin: 0 .45em 0 0; vertical-align: -.1em; accent-color: var(--accent); }
+input[type="checkbox"][data-task] { outline: 1.5px solid var(--gray); outline-offset: -1px; border-radius: 3px; }
+input[type="checkbox"][data-task="/"] { outline: 1.5px solid var(--note); outline-offset: -1px; border-radius: 3px; }
+input[type="checkbox"][data-task=">"] { outline: 1.5px solid var(--orange); outline-offset: -1px; border-radius: 3px; }
+input[type="checkbox"][data-task="<"] { outline: 1.5px solid var(--cyan); outline-offset: -1px; border-radius: 3px; }
+input[type="checkbox"][data-task="?"] { outline: 1.5px solid var(--warning); outline-offset: -1px; border-radius: 3px; }
+input[type="checkbox"][data-task="!"] { outline: 1.5px solid var(--important); outline-offset: -1px; border-radius: 3px; }
 dt { font-weight: 650; margin-top: .6em; }
 dd { margin-inline-start: 1.5em; }
 pre, code, kbd, samp { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace; }
@@ -3993,8 +4054,10 @@ details.callout:not([open]) { padding-bottom: .7em; }
 .pdf-embed::before { content: "PDF · "; color: var(--muted); font-size: .8em; font-weight: 650; }
 .media-embed { display: block; max-width: 100%; margin: .5em 0; }
 main p:empty { display: none; }
-li:has(> input[type="checkbox"]:checked, > label > input[type="checkbox"]:checked, > p > input[type="checkbox"]:checked, > p > label > input[type="checkbox"]:checked) { color: var(--muted); text-decoration: line-through; }
-li:has(> input[type="checkbox"]:checked, > label > input[type="checkbox"]:checked, > p > input[type="checkbox"]:checked, > p > label > input[type="checkbox"]:checked) li { color: var(--text); text-decoration: none; }
+li:has(> input[type="checkbox"]:checked, > label > input[type="checkbox"]:checked, > p > input[type="checkbox"]:checked, > p > label > input[type="checkbox"]:checked),
+li:has(> input[type="checkbox"][data-task="-"], > label > input[type="checkbox"][data-task="-"], > p > input[type="checkbox"][data-task="-"], > p > label > input[type="checkbox"][data-task="-"]) { color: var(--muted); text-decoration: line-through; }
+li:has(> input[type="checkbox"]:checked, > label > input[type="checkbox"]:checked, > p > input[type="checkbox"]:checked, > p > label > input[type="checkbox"]:checked) li,
+li:has(> input[type="checkbox"][data-task="-"], > label > input[type="checkbox"][data-task="-"], > p > input[type="checkbox"][data-task="-"], > p > label > input[type="checkbox"][data-task="-"]) li { color: var(--text); text-decoration: none; }
 .block-id { scroll-margin-top: 1rem; }
 .table-wrap { overflow-x: auto; max-width: 100%; margin: 0 0 1em; }
 .table-wrap > table { margin: 0; }
@@ -4006,7 +4069,7 @@ img { max-width: 100%; height: auto; border-radius: 4px; }
 img[src$=".svg"], img[src^="data:image/svg+xml"] { border-radius: 0; }
 .svg-viewer img { display: block; max-width: 100%; height: auto; }
 sup { line-height: 0; }
-.footnote-reference a { text-decoration: none; }
+.footnote-reference a, .footnote-reference a:not(:hover) { text-decoration: underline; text-underline-offset: .15em; }
 .footnote-definition { display: flex; flex-wrap: wrap; align-items: baseline; gap: .5em; margin-top: .5em; font-size: .9em; color: var(--muted); }
 .footnote-definition:first-of-type { margin-top: 2.5em; padding-top: 1em; border-top: 1px solid var(--border); }
 .footnote-definition p { margin: 0; }
