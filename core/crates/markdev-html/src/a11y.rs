@@ -276,8 +276,9 @@ fn find_raw_text_end(html: &str, from: usize, tag_lower: &str) -> Option<usize> 
     while i + 2 + tag_lower.len() < bytes.len() {
         if bytes[i] == b'<' && bytes[i + 1] == b'/' {
             let after_slash = i + 2;
-            let name_slice = &html[after_slash..after_slash + tag_lower.len()];
-            if name_slice.eq_ignore_ascii_case(tag_lower) {
+            // Compared as bytes: the name's length may end inside a character.
+            let name_slice = &bytes[after_slash..after_slash + tag_lower.len()];
+            if name_slice.eq_ignore_ascii_case(tag_lower.as_bytes()) {
                 let next_idx = after_slash + tag_lower.len();
                 if let Some(&b) = bytes.get(next_idx) {
                     if b == b'>' || b.is_ascii_whitespace() {
@@ -881,6 +882,19 @@ mod tests {
         let raw = "<table><thead><tr><th>A</th></tr></thead></table>";
         let err = normalize_html_bounded(raw, raw.len());
         assert!(err.is_err(), "expected bounded writer to reject overflow");
+    }
+
+    /// `</` in a script followed by a character that straddles the length of
+    /// the element's name used to panic.
+    #[test]
+    fn raw_text_may_hold_any_character_after_an_end_tag_opener() {
+        for raw in [
+            "<script></aaaaé</script>",
+            "<style></漢字</style><p>a</p>",
+            "<svg><script></ab漢c</script></svg>",
+        ] {
+            assert_eq!(run(raw), raw);
+        }
     }
 
     #[test]
