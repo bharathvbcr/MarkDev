@@ -18,8 +18,11 @@
 //! Every output byte flows through the caller's `std::io::Write` sink (such as
 //! `BoundedHTMLWriter`), preserving `MAX_OUTPUT_BYTES` memory bounds.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
+
+use crate::svg::ascii_lowercase;
 
 /// Escapes a string for safe inclusion inside a double-quoted HTML attribute.
 pub(crate) fn escape_attr(value: &str) -> String {
@@ -147,8 +150,9 @@ fn is_heading_tag(name_lower: &str) -> bool {
     matches!(name_lower, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
 }
 
-/// Parses a start tag body (between `<` and `>`).
-fn parse_start_tag(inner: &str) -> Option<StartTag<'_>> {
+/// Splits a start tag body (between `<` and `>`) into its name, its attributes
+/// as written, and whether it closes itself. `None` when it has no name.
+fn split_start_tag(inner: &str) -> Option<(&str, &str, bool)> {
     let trimmed = inner.trim_end();
     let (body, self_closing) = match trimmed.strip_suffix('/') {
         Some(b) => (b.trim_end(), true),
@@ -161,9 +165,13 @@ fn parse_start_tag(inner: &str) -> Option<StartTag<'_>> {
     if name.is_empty() {
         return None;
     }
+    Some((name, body[name_end..].trim_start(), self_closing))
+}
 
+/// Parses a start tag body (between `<` and `>`).
+fn parse_start_tag(inner: &str) -> Option<StartTag<'_>> {
+    let (name, mut rest, self_closing) = split_start_tag(inner)?;
     let mut attrs = Vec::new();
-    let mut rest = body[name_end..].trim_start();
     while !rest.is_empty() {
         let key_end = rest
             .find(|c: char| c == '=' || c.is_ascii_whitespace())
@@ -247,6 +255,42 @@ fn has_class(attrs: &[Attr<'_>], class_name: &str) -> bool {
         .is_some_and(|classes| classes.split_ascii_whitespace().any(|c| c == class_name))
 }
 
+/// Which of the classes the pass acts on an element carries.
+#[derive(Debug, Default)]
+struct Classes {
+    anchor: bool,
+    footnote_backref: bool,
+    footnote_definition: bool,
+    footnote_label: bool,
+    footnote_reference: bool,
+    math: bool,
+    math_display: bool,
+    mermaid_canvas: bool,
+    table_wrap: bool,
+}
+
+impl Classes {
+    fn of(attrs: &[Attr<'_>]) -> Self {
+        let mut classes = Self::default();
+        let names = find_attr(attrs, "class").flatten().unwrap_or("");
+        for name in names.split_ascii_whitespace() {
+            match name {
+                "anchor" => classes.anchor = true,
+                "footnote-backref" => classes.footnote_backref = true,
+                "footnote-definition" => classes.footnote_definition = true,
+                "footnote-definition-label" => classes.footnote_label = true,
+                "footnote-reference" => classes.footnote_reference = true,
+                "math" => classes.math = true,
+                "math-display" => classes.math_display = true,
+                "mermaid-canvas" => classes.mermaid_canvas = true,
+                "table-wrap" => classes.table_wrap = true,
+                _ => {}
+            }
+        }
+        classes
+    }
+}
+
 /// Finds the closing `>` of a tag starting at `start` (where `bytes[start] == b'<'`),
 /// respecting quoted attribute values.
 fn find_tag_end(html: &str, start: usize) -> Option<usize> {
@@ -292,6 +336,85 @@ fn find_raw_text_end(html: &str, from: usize, tag_lower: &str) -> Option<usize> 
         i += 1;
     }
     None
+}
+
+/// Finds the end of the `<svg>` or `<math>` subtree whose content starts at
+/// `from`, just past the end tag that closes it, or the end of `html` when
+/// nothing does. The subtree is copied as written, so only the tags that open
+/// and close one matter; their attributes are never parsed.
+fn find_foreign_end(html: &str, from: usize) -> usize {
+    let is_foreign =
+        |name: &str| name.eq_ignore_ascii_case("svg") || name.eq_ignore_ascii_case("math");
+    let mut depth = 1usize;
+    let mut i = from;
+    let bytes = html.as_bytes();
+    // Runs between tags are a character or two, so a plain scan beats `find`.
+    while let Some(lt) = bytes[i..].iter().position(|&b| b == b'<').map(|at| i + at) {
+        let rest = &html[lt..];
+        if let Some(comment) = rest.strip_prefix("<!--") {
+            let Some(end) = comment.find("-->") else {
+                break;
+            };
+            i = lt + 4 + end + 3;
+            continue;
+        }
+        if rest.starts_with("<!") || rest.starts_with("<?") {
+            let Some(end) = rest.find('>') else {
+                break;
+            };
+            i = lt + end + 1;
+            continue;
+        }
+        let Some(gt) = find_tag_end(html, lt) else {
+            break;
+        };
+        i = gt + 1;
+        let inner = &html[lt + 1..gt];
+        if cannot_matter(inner) {
+            continue;
+        }
+        if let Some(end_body) = inner.strip_prefix('/') {
+            if is_foreign(end_tag_name(end_body)) {
+                depth -= 1;
+                if depth == 0 {
+                    return i;
+                }
+            }
+        } else if let Some((name, _, false)) = split_start_tag(inner) {
+            if is_foreign(name) {
+                depth += 1;
+            } else if name.eq_ignore_ascii_case("script") || name.eq_ignore_ascii_case("style") {
+                let Some(end) = find_raw_text_end(html, i, name) else {
+                    break;
+                };
+                i = end;
+            }
+        }
+    }
+    html.len()
+}
+
+/// Whether the tag between `<` and `>` plainly names something other than
+/// `svg`, `math`, `script` or `style`, from its first two letters. That is
+/// nearly every tag in a formula; the rest are read properly.
+fn cannot_matter(inner: &str) -> bool {
+    let name = inner.strip_prefix('/').unwrap_or(inner).as_bytes();
+    let letter = |at: usize| name.get(at).map_or(0, u8::to_ascii_lowercase);
+    letter(0).is_ascii_alphabetic()
+        && !matches!(
+            [letter(0), letter(1)],
+            [b's', b'v' | b'c' | b't'] | [b'm', b'a']
+        )
+}
+
+/// The element an end tag names, from the text between `</` and `>`.
+fn end_tag_name(end_body: &str) -> &str {
+    // `trim` drops Unicode spaces too, which the split below does not.
+    end_body
+        .trim()
+        .split_ascii_whitespace()
+        .next()
+        .unwrap_or("")
 }
 
 /// Quick scan for referenced footnote definition IDs when `footnote-definition`
@@ -360,8 +483,8 @@ fn collect_referenced_footnotes(html: &str) -> HashSet<String> {
 
 /// Element frame tracked on the streaming post-processor stack.
 #[derive(Debug)]
-struct OpenFrame {
-    name_lower: String,
+struct OpenFrame<'a> {
+    name_lower: Cow<'a, str>,
     is_table_wrap: bool,
     wrapped_table: bool,
     in_thead: bool,
@@ -375,8 +498,8 @@ struct OpenFrame {
     has_backref: bool,
 }
 
-impl OpenFrame {
-    fn new(name_lower: String) -> Self {
+impl<'a> OpenFrame<'a> {
+    fn new(name_lower: Cow<'a, str>) -> Self {
         Self {
             name_lower,
             is_table_wrap: false,
@@ -459,24 +582,24 @@ pub fn normalize_html<W: Write>(html: &str, writer: &mut W) -> io::Result<()> {
     let mut stack: Vec<OpenFrame> = Vec::new();
     let mut heading_texts: Vec<String> = Vec::new();
     let mut footnote_ref_counts: HashMap<String, usize> = HashMap::new();
-    let mut foreign_depth: usize = 0; // Inside <svg> or <math>
 
     let bytes = html.as_bytes();
     let mut i = 0;
+    // Everything before this has been written. Markup that needs no change is
+    // left behind it and copied in one piece when something does.
+    let mut copied = 0;
 
     while i < bytes.len() {
         let Some(lt_rel) = html[i..].find('<') else {
             let text = &html[i..];
-            record_text(text, &mut stack, &mut heading_texts, foreign_depth);
-            writer.write_all(text.as_bytes())?;
+            record_text(text, &mut stack, &mut heading_texts);
             break;
         };
 
         let lt = i + lt_rel;
         if lt > i {
             let text = &html[i..lt];
-            record_text(text, &mut stack, &mut heading_texts, foreign_depth);
-            writer.write_all(text.as_bytes())?;
+            record_text(text, &mut stack, &mut heading_texts);
         }
 
         // HTML comment: copy verbatim.
@@ -484,7 +607,6 @@ pub fn normalize_html<W: Write>(html: &str, writer: &mut W) -> io::Result<()> {
             let end = html[lt + 4..]
                 .find("-->")
                 .map_or(bytes.len(), |e| lt + 4 + e + 3);
-            writer.write_all(&bytes[lt..end])?;
             i = end;
             continue;
         }
@@ -492,36 +614,19 @@ pub fn normalize_html<W: Write>(html: &str, writer: &mut W) -> io::Result<()> {
         // DOCTYPE or processing instruction: copy verbatim.
         if html[lt..].starts_with("<!") || html[lt..].starts_with("<?") {
             let end = html[lt..].find('>').map_or(bytes.len(), |e| lt + e + 1);
-            writer.write_all(&bytes[lt..end])?;
             i = end;
             continue;
         }
 
         let Some(gt) = find_tag_end(html, lt) else {
             // Unterminated `<`: copy remaining bytes verbatim.
-            writer.write_all(&bytes[lt..])?;
             break;
         };
 
-        let raw_tag = &html[lt..=gt];
         let inner = &html[lt + 1..gt];
 
         if let Some(end_body) = inner.strip_prefix('/') {
-            let end_name = end_body
-                .trim()
-                .split_ascii_whitespace()
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
-
-            if foreign_depth > 0 {
-                writer.write_all(raw_tag.as_bytes())?;
-                if end_name == "svg" || end_name == "math" {
-                    foreign_depth = foreign_depth.saturating_sub(1);
-                }
-                i = gt + 1;
-                continue;
-            }
+            let end_name = ascii_lowercase(end_tag_name(end_body));
 
             // Pop matching frame if present on stack.
             if let Some(pos) = stack.iter().rposition(|f| f.name_lower == end_name) {
@@ -543,6 +648,8 @@ pub fn normalize_html<W: Write>(html: &str, writer: &mut W) -> io::Result<()> {
                             ));
                             let escaped_ref_id = escape_attr(&format!("fnref-{def_id}"));
                             let escaped_label = escape_attr(&format!("Back to reference {label}"));
+                            writer.write_all(&bytes[copied..lt])?;
+                            copied = lt;
                             writer.write_all(b"<a class=\"footnote-backref\" href=\"#")?;
                             writer.write_all(escaped_ref_id.as_bytes())?;
                             writer.write_all(b"\" role=\"doc-backlink\" aria-label=\"")?;
@@ -560,13 +667,11 @@ pub fn normalize_html<W: Write>(html: &str, writer: &mut W) -> io::Result<()> {
                     }
                 }
 
-                writer.write_all(raw_tag.as_bytes())?;
-
                 if frame.wrapped_table {
+                    writer.write_all(&bytes[copied..=gt])?;
+                    copied = gt + 1;
                     writer.write_all(b"</div>")?;
                 }
-            } else {
-                writer.write_all(raw_tag.as_bytes())?;
             }
 
             i = gt + 1;
@@ -575,39 +680,28 @@ pub fn normalize_html<W: Write>(html: &str, writer: &mut W) -> io::Result<()> {
 
         // Start tag.
         let Some(tag) = parse_start_tag(inner) else {
-            writer.write_all(raw_tag.as_bytes())?;
             i = gt + 1;
             continue;
         };
-        let name_lower = tag.name.to_ascii_lowercase();
+        let name_lower = ascii_lowercase(tag.name);
 
         // Raw-text elements (<script>, <style>): emit start tag + body + end tag verbatim.
         if (name_lower == "script" || name_lower == "style") && !tag.self_closing {
             if let Some(end) = find_raw_text_end(html, gt + 1, &name_lower) {
-                writer.write_all(&bytes[lt..end])?;
                 i = end;
                 continue;
             }
-            writer.write_all(&bytes[lt..])?;
             break;
         }
 
         // Foreign subtrees (<svg>, <math>): copy verbatim without modifying inner markup.
-        if foreign_depth > 0 {
-            writer.write_all(raw_tag.as_bytes())?;
-            if (name_lower == "svg" || name_lower == "math") && !tag.self_closing {
-                foreign_depth += 1;
-            }
-            i = gt + 1;
-            continue;
-        }
-
         if name_lower == "svg" || name_lower == "math" {
-            writer.write_all(raw_tag.as_bytes())?;
-            if !tag.self_closing {
-                foreign_depth += 1;
-            }
-            i = gt + 1;
+            let end = if tag.self_closing {
+                gt + 1
+            } else {
+                find_foreign_end(html, gt + 1)
+            };
+            i = end;
             continue;
         }
 
@@ -623,6 +717,7 @@ pub fn normalize_html<W: Write>(html: &str, writer: &mut W) -> io::Result<()> {
             }
         }
 
+        let classes = Classes::of(&tag.attrs);
         let mut replacements: Vec<(&str, String)> = Vec::new();
         let mut additions: Vec<(&str, String)> = Vec::new();
         let mut wrapped_table = false;
@@ -631,6 +726,8 @@ pub fn normalize_html<W: Write>(html: &str, writer: &mut W) -> io::Result<()> {
         if name_lower == "table" && !tag.self_closing {
             let already_wrapped = stack.last().is_some_and(|f| f.is_table_wrap);
             if !already_wrapped {
+                writer.write_all(&bytes[copied..lt])?;
+                copied = lt;
                 writer.write_all(b"<div class=\"table-wrap\" tabindex=\"0\">")?;
                 wrapped_table = true;
             }
@@ -649,17 +746,15 @@ pub fn normalize_html<W: Write>(html: &str, writer: &mut W) -> io::Result<()> {
         }
 
         // 3. Scrollable containers: <pre>, .math-display, .mermaid-canvas, .table-wrap.
-        let is_table_wrap = name_lower == "div" && has_class(&tag.attrs, "table-wrap");
-        let is_math_display = has_class(&tag.attrs, "math-display");
-        let is_mermaid_canvas = has_class(&tag.attrs, "mermaid-canvas");
-        if (name_lower == "pre" || is_math_display || is_mermaid_canvas || is_table_wrap)
+        let is_table_wrap = name_lower == "div" && classes.table_wrap;
+        if (name_lower == "pre" || classes.math_display || classes.mermaid_canvas || is_table_wrap)
             && !has_attr(&tag.attrs, "tabindex")
         {
             additions.push(("tabindex", "0".to_owned()));
         }
 
         // 4. Math container fallback labels (.math).
-        if has_class(&tag.attrs, "math") {
+        if classes.math {
             if !has_attr(&tag.attrs, "role") {
                 additions.push(("role", "math".to_owned()));
             }
@@ -674,7 +769,7 @@ pub fn normalize_html<W: Write>(html: &str, writer: &mut W) -> io::Result<()> {
         }
 
         // 5. Heading anchor links (<a class="anchor"> inside <h1>..<h6>).
-        let is_anchor = name_lower == "a" && has_class(&tag.attrs, "anchor");
+        let is_anchor = name_lower == "a" && classes.anchor;
         if is_anchor && !heading_texts.is_empty() {
             let raw_heading = heading_texts.last().map(String::as_str).unwrap_or("");
             let plain_heading = normalize_whitespace(&decode_basic_entities(raw_heading));
@@ -691,7 +786,7 @@ pub fn normalize_html<W: Write>(html: &str, writer: &mut W) -> io::Result<()> {
         }
 
         // 6. Footnote references (<a href="#id"> inside <sup class="footnote-reference">).
-        let is_footnote_ref = name_lower == "sup" && has_class(&tag.attrs, "footnote-reference");
+        let is_footnote_ref = name_lower == "sup" && classes.footnote_reference;
         if name_lower == "a" && stack.iter().rev().any(|f| f.is_footnote_ref) {
             if let Some(Some(href)) = find_attr(&tag.attrs, "href") {
                 if let Some(raw_def_id) = href.strip_prefix('#') {
@@ -720,22 +815,22 @@ pub fn normalize_html<W: Write>(html: &str, writer: &mut W) -> io::Result<()> {
         }
 
         // 7. Footnote definitions (<div class="footnote-definition" id="...">).
-        let is_footnote_def = name_lower == "div" && has_class(&tag.attrs, "footnote-definition");
+        let is_footnote_def = name_lower == "div" && classes.footnote_definition;
         if is_footnote_def && !has_attr(&tag.attrs, "role") {
             additions.push(("role", "doc-footnote".to_owned()));
         }
 
         // Track if a footnote definition already contains a backref (for idempotency).
-        if name_lower == "a" && has_class(&tag.attrs, "footnote-backref") {
+        if name_lower == "a" && classes.footnote_backref {
             if let Some(def_frame) = stack.iter_mut().rev().find(|f| f.is_footnote_def) {
                 def_frame.has_backref = true;
             }
         }
 
-        // Emit start tag (zero-copy when unmodified).
-        if replacements.is_empty() && additions.is_empty() {
-            writer.write_all(raw_tag.as_bytes())?;
-        } else {
+        // An unmodified start tag stays in the run copied later.
+        if !replacements.is_empty() || !additions.is_empty() {
+            writer.write_all(&bytes[copied..lt])?;
+            copied = gt + 1;
             write_rewritten_start_tag(writer, &tag, &replacements, &additions)?;
         }
 
@@ -760,7 +855,7 @@ pub fn normalize_html<W: Write>(html: &str, writer: &mut W) -> io::Result<()> {
             frame.is_anchor = is_anchor;
             frame.is_footnote_ref = is_footnote_ref;
             frame.is_footnote_def = is_footnote_def;
-            frame.is_footnote_label = has_class(&tag.attrs, "footnote-definition-label");
+            frame.is_footnote_label = classes.footnote_label;
             if is_footnote_def {
                 frame.footnote_def_id = find_attr(&tag.attrs, "id")
                     .flatten()
@@ -772,22 +867,14 @@ pub fn normalize_html<W: Write>(html: &str, writer: &mut W) -> io::Result<()> {
         i = gt + 1;
     }
 
-    Ok(())
+    writer.write_all(&bytes[copied..])
 }
 
-fn in_anchor(stack: &[OpenFrame]) -> bool {
+fn in_anchor(stack: &[OpenFrame<'_>]) -> bool {
     stack.iter().any(|f| f.is_anchor)
 }
 
-fn record_text(
-    text: &str,
-    stack: &mut [OpenFrame],
-    heading_texts: &mut [String],
-    foreign_depth: usize,
-) {
-    if foreign_depth > 0 {
-        return;
-    }
+fn record_text(text: &str, stack: &mut [OpenFrame<'_>], heading_texts: &mut [String]) {
     if !heading_texts.is_empty() && !in_anchor(stack) {
         if let Some(buf) = heading_texts.last_mut() {
             buf.push_str(text);
@@ -882,6 +969,34 @@ mod tests {
         let raw = "<table><thead><tr><th>A</th></tr></thead></table>";
         let err = normalize_html_bounded(raw, raw.len());
         assert!(err.is_err(), "expected bounded writer to reject overflow");
+    }
+
+    /// Formulas and diagrams are copied whole, so where one ends decides which
+    /// tags after it are still looked at.
+    #[test]
+    fn copies_formulas_and_diagrams_verbatim_and_resumes_right_after_them() {
+        for foreign in [
+            "<svg></svg>",
+            "<svg/>",
+            "<math><mi>x</mi></math >",
+            "<svg></\u{2028}svg>",
+            "<SVG><table><pre></pre></table></sVg>",
+            "<svg><g><svg x=\"1\"/><svg><math></math></svg></g></svg>",
+            "<svg><!-- </svg> --><text a='</svg>'>x</text></svg>",
+            "<svg><script>\"</svg><svg>\"</script></svg>",
+            "<svg><STYLE>/* </svg> */</Style ></svg>",
+            "<svg><![CDATA[</svg></svg>",
+            "<svg><?pi </svg></svg>",
+        ] {
+            let input = format!("<p>{foreign}</p><pre>after</pre>");
+            let expected = format!("<p>{foreign}</p><pre tabindex=\"0\">after</pre>");
+            assert_eq!(run(&input), expected, "{foreign}");
+        }
+        // Nothing ends these, so the rest of the page is part of them.
+        for open in ["<svg>", "<math><!--", "<svg><script>", "<svg><g a=\""] {
+            let input = format!("<p>{open}</p><pre>after</pre>");
+            assert_eq!(run(&input), input, "{open}");
+        }
     }
 
     /// `</` in a script followed by a character that straddles the length of

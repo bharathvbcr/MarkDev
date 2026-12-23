@@ -19,6 +19,7 @@
 //!   followed by the sanitized `<svg ...>...</svg>` tree) with all attribute
 //!   values and text content cleanly XML-escaped.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 /// Maximum raw SVG byte length accepted by [`sanitize_svg`].
@@ -29,6 +30,11 @@ pub const MAX_SVG_ELEMENTS: usize = 16_384;
 pub const MAX_SVG_ATTRIBUTES: usize = 65_536;
 /// Maximum XML element nesting depth allowed during SVG sanitization.
 pub const MAX_SVG_DEPTH: usize = 128;
+
+/// Most attributes on one element compared pairwise for duplicates. Real
+/// elements stay under this; past it a hash set keeps a hostile element with
+/// [`MAX_SVG_ATTRIBUTES`] attributes from costing their square.
+const MAX_PAIRWISE_ATTRIBUTES: usize = 24;
 
 const SVG_NAMESPACE: &str = "http://www.w3.org/2000/svg";
 const XLINK_NAMESPACE: &str = "http://www.w3.org/1999/xlink";
@@ -123,7 +129,7 @@ pub fn sanitize_svg_with_profile(
 
 /// Decodes UTF-8 (with optional BOM) or UTF-16LE/BE, rejecting UTF-32 and
 /// invalid sequences.
-fn decode_xml(bytes: &[u8]) -> Result<String, SvgError> {
+fn decode_xml(bytes: &[u8]) -> Result<Cow<'_, str>, SvgError> {
     // Reject UTF-32 BOMs and leading UTF-32 `<`.
     if bytes.starts_with(&[0x00, 0x00, 0xFE, 0xFF])
         || bytes.starts_with(&[0xFF, 0xFE, 0x00, 0x00])
@@ -134,21 +140,22 @@ fn decode_xml(bytes: &[u8]) -> Result<String, SvgError> {
     }
 
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-        return decode_utf16(rest, true);
+        return decode_utf16(rest, true).map(Cow::Owned);
     }
     if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
-        return decode_utf16(rest, false);
+        return decode_utf16(rest, false).map(Cow::Owned);
     }
     if bytes.starts_with(&[0x3C, 0x00]) {
-        return decode_utf16(bytes, true);
+        return decode_utf16(bytes, true).map(Cow::Owned);
     }
     if bytes.starts_with(&[0x00, 0x3C]) {
-        return decode_utf16(bytes, false);
+        return decode_utf16(bytes, false).map(Cow::Owned);
     }
 
     let utf8_bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-    let text = std::str::from_utf8(utf8_bytes).map_err(|_| SvgError::UnsupportedEncoding)?;
-    Ok(text.to_owned())
+    std::str::from_utf8(utf8_bytes)
+        .map(Cow::Borrowed)
+        .map_err(|_| SvgError::UnsupportedEncoding)
 }
 
 fn decode_utf16(bytes: &[u8], little_endian: bool) -> Result<String, SvgError> {
@@ -169,9 +176,9 @@ fn decode_utf16(bytes: &[u8], little_endian: bool) -> Result<String, SvgError> {
 }
 
 #[derive(Clone, Debug)]
-struct OpenElement {
+struct OpenElement<'a> {
     /// Original qualified name from input (used to match closing tag).
-    raw_name: String,
+    raw_name: &'a str,
     /// Canonical emitted local name, or `None` if this element was stripped.
     emitted_name: Option<&'static str>,
     /// Whether direct text children may be emitted inside this element.
@@ -186,7 +193,7 @@ struct Sanitizer<'a> {
     profile: SvgSanitizeProfile,
     elements: usize,
     attributes: usize,
-    stack: Vec<OpenElement>,
+    stack: Vec<OpenElement<'a>>,
     saw_root: bool,
     stripped_unsafe: bool,
 }
@@ -224,12 +231,12 @@ impl<'a> Sanitizer<'a> {
     }
 
     fn skip_ws(&mut self) {
-        while let Some(ch) = self.remaining().chars().next() {
-            if is_xml_ws(ch) {
-                self.pos += ch.len_utf8();
-            } else {
-                break;
-            }
+        let bytes = self.src.as_bytes();
+        while bytes
+            .get(self.pos)
+            .is_some_and(|&byte| is_xml_ws(char::from(byte)))
+        {
+            self.pos += 1;
         }
     }
 
@@ -480,8 +487,8 @@ impl<'a> Sanitizer<'a> {
         }
 
         // Parse attributes.
-        let mut attrs: Vec<(String, String)> = Vec::new();
-        let mut seen_attr_names: HashSet<String> = HashSet::new();
+        let mut attrs: Vec<(&'a str, &'a str)> = Vec::new();
+        let mut seen_attr_names: HashSet<&'a str> = HashSet::new();
         let mut self_closing = false;
 
         loop {
@@ -515,15 +522,23 @@ impl<'a> Sanitizer<'a> {
             if self.attributes > MAX_SVG_ATTRIBUTES {
                 return Err(SvgError::TooManyAttributes);
             }
-            if !seen_attr_names.insert(attr_name.clone()) {
+            let duplicate = if attrs.len() < MAX_PAIRWISE_ATTRIBUTES {
+                attrs.iter().any(|(name, _)| *name == attr_name)
+            } else {
+                if seen_attr_names.is_empty() {
+                    seen_attr_names.extend(attrs.iter().map(|(name, _)| *name));
+                }
+                !seen_attr_names.insert(attr_name)
+            };
+            if duplicate {
                 return Err(SvgError::MalformedXml);
             }
             attrs.push((attr_name, raw_value));
         }
 
         let is_root = !self.saw_root;
-        let local_name = local_part(&raw_name);
-        let prefix = prefix_part(&raw_name);
+        let local_name = local_part(raw_name);
+        let prefix = prefix_part(raw_name);
 
         if is_root {
             if !local_name.eq_ignore_ascii_case("svg") {
@@ -531,12 +546,8 @@ impl<'a> Sanitizer<'a> {
             }
             // If the root declares a non-SVG namespace, mark it unsafe and
             // normalize to the canonical SVG namespace on output.
-            let expected_xmlns_attr = match prefix {
-                Some(p) => format!("xmlns:{p}"),
-                None => "xmlns".to_owned(),
-            };
             for (k, v) in &attrs {
-                if *k == expected_xmlns_attr {
+                if declares_namespace_of(k, prefix) {
                     let (decoded, _) = decode_entities(v);
                     if decoded.trim() != SVG_NAMESPACE {
                         self.stripped_unsafe = true;
@@ -550,24 +561,15 @@ impl<'a> Sanitizer<'a> {
         let parent_skipped = self.in_skipped_subtree();
         let mut foreign_ns = false;
         if !is_root {
-            if let Some(p) = prefix {
-                // Check if this child element declares a non-SVG namespace for its prefix.
-                let xmlns_key = format!("xmlns:{p}");
-                for (k, v) in &attrs {
-                    if *k == xmlns_key {
-                        let (decoded, _) = decode_entities(v);
-                        if decoded.trim() != SVG_NAMESPACE {
-                            foreign_ns = true;
-                        }
-                    }
-                }
-            } else {
-                for (k, v) in &attrs {
-                    if k == "xmlns" {
-                        let (decoded, _) = decode_entities(v);
-                        if !decoded.trim().is_empty() && decoded.trim() != SVG_NAMESPACE {
-                            foreign_ns = true;
-                        }
+            // Check if this child element declares a non-SVG namespace for itself.
+            for (k, v) in &attrs {
+                if declares_namespace_of(k, prefix) {
+                    let (decoded, _) = decode_entities(v);
+                    let namespace = decoded.trim();
+                    // `xmlns=""` only undeclares the default namespace.
+                    let undeclared = prefix.is_none() && namespace.is_empty();
+                    if !undeclared && namespace != SVG_NAMESPACE {
+                        foreign_ns = true;
                     }
                 }
             }
@@ -597,12 +599,13 @@ impl<'a> Sanitizer<'a> {
         }
 
         let tag = canonical_tag.expect("checked Some above");
-        let mut emitted_attrs: Vec<(String, String)> = Vec::new();
+        let mut emitted_attrs: Vec<(Cow<'static, str>, Cow<'a, str>)> =
+            Vec::with_capacity(attrs.len());
         let mut has_svg_xmlns = false;
         let mut needs_xlink_xmlns = false;
 
         for (raw_attr_name, raw_attr_value) in attrs {
-            let (decoded_val, had_bad_entity) = decode_entities(&raw_attr_value);
+            let (decoded_val, had_bad_entity) = decode_entities(raw_attr_value);
             if had_bad_entity {
                 self.stripped_unsafe = true;
             }
@@ -632,8 +635,8 @@ impl<'a> Sanitizer<'a> {
                 continue;
             }
 
-            let attr_local = local_part(&raw_attr_name);
-            let attr_local_lower = attr_local.to_ascii_lowercase();
+            let attr_local = local_part(raw_attr_name);
+            let attr_local_lower = ascii_lowercase(attr_local);
 
             if attr_local_lower.starts_with("on") {
                 self.stripped_unsafe = true;
@@ -665,9 +668,9 @@ impl<'a> Sanitizer<'a> {
                 }
                 if raw_attr_name.eq_ignore_ascii_case("xlink:href") {
                     needs_xlink_xmlns = true;
-                    emitted_attrs.push(("xlink:href".to_owned(), trimmed.to_owned()));
+                    emitted_attrs.push(("xlink:href".into(), trimmed.to_owned().into()));
                 } else if attr_local_lower == "href" {
-                    emitted_attrs.push(("href".to_owned(), trimmed.to_owned()));
+                    emitted_attrs.push(("href".into(), trimmed.to_owned().into()));
                 } else {
                     self.stripped_unsafe = true;
                 }
@@ -675,14 +678,14 @@ impl<'a> Sanitizer<'a> {
             }
 
             if strict {
-                if has_unterminated_entity(&raw_attr_value)
+                if has_unterminated_entity(raw_attr_value)
                     || !strict_diagram_attr_value_is_safe(&decoded_val)
                 {
                     self.stripped_unsafe = true;
                     continue;
                 }
-                if let Some(canonical_attr) = strict_inline_diagram_attribute(&raw_attr_name) {
-                    emitted_attrs.push((canonical_attr.to_owned(), decoded_val));
+                if let Some(canonical_attr) = strict_inline_diagram_attribute(raw_attr_name) {
+                    emitted_attrs.push((canonical_attr.into(), decoded_val));
                 } else {
                     self.stripped_unsafe = true;
                 }
@@ -701,7 +704,7 @@ impl<'a> Sanitizer<'a> {
             }
 
             // Preserve allowlisted attributes.
-            if let Some(canonical_attr) = allowlisted_attribute(&raw_attr_name) {
+            if let Some(canonical_attr) = allowlisted_attribute(raw_attr_name) {
                 emitted_attrs.push((canonical_attr, decoded_val));
             }
         }
@@ -770,7 +773,7 @@ impl<'a> Sanitizer<'a> {
         Ok(())
     }
 
-    fn read_name(&mut self) -> Result<String, SvgError> {
+    fn read_name(&mut self) -> Result<&'a str, SvgError> {
         let start = self.pos;
         for (idx, ch) in self.remaining().char_indices() {
             let valid = if idx == 0 {
@@ -781,15 +784,15 @@ impl<'a> Sanitizer<'a> {
             if !valid {
                 let name = &self.src[start..start + idx];
                 self.pos = start + idx;
-                return Ok(name.to_owned());
+                return Ok(name);
             }
         }
         let name = &self.src[start..];
         self.pos = self.src.len();
-        Ok(name.to_owned())
+        Ok(name)
     }
 
-    fn read_quoted_value(&mut self) -> Result<String, SvgError> {
+    fn read_quoted_value(&mut self) -> Result<&'a str, SvgError> {
         let quote = match self.remaining().as_bytes().first().copied() {
             Some(b'"') => b'"',
             Some(b'\'') => b'\'',
@@ -805,7 +808,7 @@ impl<'a> Sanitizer<'a> {
                 return Err(SvgError::MalformedXml);
             }
             if b == quote {
-                let value = self.src[start..self.pos].to_owned();
+                let value = &self.src[start..self.pos];
                 self.pos += 1;
                 return Ok(value);
             }
@@ -815,28 +818,48 @@ impl<'a> Sanitizer<'a> {
     }
 
     fn emit_escaped_text(&mut self, value: &str) -> Result<(), SvgError> {
-        for ch in value.chars() {
-            match ch {
-                '&' => self.push_out("&amp;")?,
-                '<' => self.push_out("&lt;")?,
-                '>' => self.push_out("&gt;")?,
-                _ => self.push_char(ch)?,
-            }
-        }
-        Ok(())
+        self.emit_escaped(value, false)
     }
 
     fn emit_escaped_attr(&mut self, value: &str) -> Result<(), SvgError> {
-        for ch in value.chars() {
-            match ch {
-                '&' => self.push_out("&amp;")?,
-                '<' => self.push_out("&lt;")?,
-                '>' => self.push_out("&gt;")?,
-                '"' => self.push_out("&quot;")?,
-                _ => self.push_char(ch)?,
-            }
+        self.emit_escaped(value, true)
+    }
+
+    /// Copies the runs between markup characters whole. Every character
+    /// replaced is ASCII, so each run starts and ends on a boundary.
+    fn emit_escaped(&mut self, value: &str, quotes: bool) -> Result<(), SvgError> {
+        let mut copied = 0;
+        for (at, byte) in value.bytes().enumerate() {
+            let escaped = match byte {
+                b'&' => "&amp;",
+                b'<' => "&lt;",
+                b'>' => "&gt;",
+                b'"' if quotes => "&quot;",
+                _ => continue,
+            };
+            self.push_out(&value[copied..at])?;
+            self.push_out(escaped)?;
+            copied = at + 1;
         }
-        Ok(())
+        self.push_out(&value[copied..])
+    }
+}
+
+/// `name` in ASCII lowercase, copied only when it has a capital.
+pub(crate) fn ascii_lowercase(name: &str) -> Cow<'_, str> {
+    if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        Cow::Owned(name.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(name)
+    }
+}
+
+/// Whether `attribute` is the `xmlns` declaration that names the namespace of
+/// an element with this prefix.
+fn declares_namespace_of(attribute: &str, prefix: Option<&str>) -> bool {
+    match prefix {
+        Some(prefix) => attribute.strip_prefix("xmlns:") == Some(prefix),
+        None => attribute == "xmlns",
     }
 }
 
@@ -887,14 +910,14 @@ fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
 }
 
 fn contains_css_import(value: &str) -> bool {
-    contains_ignore_ascii_case(value, "@import")
+    value.contains('@') && contains_ignore_ascii_case(value, "@import")
 }
 
 /// Decodes the 5 standard XML entities and numeric character references.
 /// Any unknown entity reference (e.g. `&payload;`) is stripped and flagged.
-pub(crate) fn decode_entities(raw: &str) -> (String, bool) {
+fn decode_entities(raw: &str) -> (Cow<'_, str>, bool) {
     if !raw.contains('&') {
-        return (raw.to_owned(), false);
+        return (Cow::Borrowed(raw), false);
     }
     let mut out = String::with_capacity(raw.len());
     let mut had_disallowed = false;
@@ -936,7 +959,7 @@ pub(crate) fn decode_entities(raw: &str) -> (String, bool) {
         }
     }
     out.push_str(rest);
-    (out, had_disallowed)
+    (Cow::Owned(out), had_disallowed)
 }
 
 fn is_valid_xml_char(ch: char) -> bool {
@@ -1019,7 +1042,7 @@ fn strict_inline_diagram_attribute(raw_name: &str) -> Option<&'static str> {
     if raw_name.contains(':') {
         return None;
     }
-    match raw_name.to_ascii_lowercase().as_str() {
+    match ascii_lowercase(raw_name).as_ref() {
         "viewbox" => Some("viewBox"),
         "width" => Some("width"),
         "height" => Some("height"),
@@ -1093,6 +1116,11 @@ fn strict_diagram_attr_value_is_safe(decoded: &str) -> bool {
     {
         return false;
     }
+    // Everything refused below holds a `:`, a `(` or the `@` refused above, and
+    // neither lowercasing nor dropping whitespace can add one.
+    if !decoded.contains([':', '(']) {
+        return true;
+    }
     let has_forbidden = |s: &str| {
         s.contains("javascript:")
             || s.contains("vbscript:")
@@ -1117,7 +1145,7 @@ fn strict_diagram_attr_value_is_safe(decoded: &str) -> bool {
 
 /// Allowlist of static, non-active SVG elements. Returns canonical SVG case.
 fn allowlisted_element(local: &str) -> Option<&'static str> {
-    match local.to_ascii_lowercase().as_str() {
+    match ascii_lowercase(local).as_ref() {
         "svg" => Some("svg"),
         "g" => Some("g"),
         "defs" => Some("defs"),
@@ -1174,28 +1202,28 @@ fn allowlisted_element(local: &str) -> Option<&'static str> {
 
 /// Allowlist of safe SVG attributes (geometry, presentation, filter params,
 /// accessibility). Returns canonical attribute name.
-fn allowlisted_attribute(raw_name: &str) -> Option<String> {
+fn allowlisted_attribute(raw_name: &str) -> Option<Cow<'static, str>> {
     if raw_name.eq_ignore_ascii_case("xml:lang") {
-        return Some("xml:lang".to_owned());
+        return Some("xml:lang".into());
     }
     if raw_name.eq_ignore_ascii_case("xml:space") {
-        return Some("xml:space".to_owned());
+        return Some("xml:space".into());
     }
     // Reject any other namespaced attribute (`xlink:href` is handled earlier).
     if raw_name.contains(':') {
         return None;
     }
-    let lower = raw_name.to_ascii_lowercase();
+    let lower = ascii_lowercase(raw_name);
     if lower.starts_with("aria-")
         && lower.len() > 5
         && lower[5..]
             .chars()
             .all(|c| c.is_ascii_lowercase() || c == '-')
     {
-        return Some(lower);
+        return Some(lower.into_owned().into());
     }
 
-    let canonical: &'static str = match lower.as_str() {
+    let canonical: &'static str = match lower.as_ref() {
         // Core & accessibility
         "id" => "id",
         "class" => "class",
@@ -1354,7 +1382,7 @@ fn allowlisted_attribute(raw_name: &str) -> Option<String> {
         "z" => "z",
         _ => return None,
     };
-    Some(canonical.to_owned())
+    Some(canonical.into())
 }
 
 #[cfg(test)]
@@ -1468,6 +1496,72 @@ mod tests {
             sanitize_svg(too_many_attrs.as_bytes()),
             Err(SvgError::TooManyAttributes)
         );
+    }
+
+    /// Duplicates are found pairwise up to `MAX_PAIRWISE_ATTRIBUTES` and with a
+    /// set past it; both, and the step between them, must refuse one.
+    #[test]
+    fn refuses_a_repeated_attribute_however_many_there_are() {
+        let root = "<svg xmlns=\"http://www.w3.org/2000/svg\">";
+        for count in (1..=MAX_PAIRWISE_ATTRIBUTES + 3).chain([500]) {
+            let attributes: String = (0..count).map(|n| format!(" a{n}='1'")).collect();
+            let distinct = format!("{root}<g{attributes}/></svg>");
+            assert!(
+                sanitize_svg(distinct.as_bytes()).is_ok(),
+                "{count} distinct"
+            );
+            for repeated in [0, count / 2, count - 1] {
+                let input = format!("{root}<g{attributes} a{repeated}='2'/></svg>");
+                assert_eq!(
+                    sanitize_svg(input.as_bytes()),
+                    Err(SvgError::MalformedXml),
+                    "a{repeated} again after {count}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn strict_values_are_refused_in_any_case_and_spacing() {
+        let sanitize = |value: &str| {
+            let svg = format!("<svg xmlns=\"{SVG_NAMESPACE}\"><g transform=\"{value}\"/></svg>");
+            sanitize_svg_with_profile(
+                svg.as_bytes(),
+                MAX_SVG_BYTES,
+                SvgSanitizeProfile::StrictInlineDiagram,
+            )
+        };
+        for value in [
+            "JavaScript:x",
+            "java script :x",
+            "VBSCRIPT:x",
+            "d a t a:x",
+            "HTTPS://x",
+            "file:x",
+            "URL(#a)",
+            "u r l (#a)",
+            "&#85;RL(#a)",
+            "Expression(x)",
+            "@import x",
+            "a`b",
+            "a\\b",
+        ] {
+            assert_eq!(sanitize(value), Err(SvgError::UnsafeContent), "{value}");
+        }
+        for value in [
+            "translate(1 2) rotate(3)",
+            "a: b",
+            "url",
+            "import",
+            "é &amp; ü",
+        ] {
+            let output = sanitize(value).expect(value).bytes;
+            let expected = format!("<g transform=\"{value}\"/>");
+            assert!(
+                String::from_utf8(output).unwrap().contains(&expected),
+                "{value}"
+            );
+        }
     }
 
     #[test]
