@@ -1,11 +1,13 @@
 //! Markdown parsing into the flat model the TextKit 2 editor renders from.
 
+pub mod autolink;
 pub mod extensions;
 pub mod incremental;
 pub mod model;
 pub mod obsidian;
 pub mod parse;
 
+pub use autolink::{scan_gfm_autolinks, AutolinkKind, AutolinkMatch};
 pub use extensions::SyntaxExtensions;
 pub use incremental::{Document, Reparse, ReplaceError};
 pub use model::{

@@ -1,23 +1,124 @@
 //! Embedded stylesheet and theme/print CSS generation for exported HTML
 //! documents and static vault sites.
 
-use crate::{ExportTheme, PrintMargins, PrintPaperSize};
+use std::sync::LazyLock;
 
-/// Base export stylesheet included at compile time.
+use crate::{palette, ExportTheme, PrintMargins, PrintPaperSize};
+
+/// Base export component rules included at compile time.
+const DOCUMENT_RULES_CSS: &str = include_str!("styles/export.css");
+
+/// Component rules for `prefers-contrast: more`; the tokens are the
+/// high-contrast palettes generated from [`palette::ThemePalette`].
+const DOCUMENT_HIGH_CONTRAST_RULES_CSS: &str = "@media (prefers-contrast: more) {
+  a:focus-visible, summary:focus-visible, input:focus-visible, button:focus-visible, [tabindex]:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+  .callout, .tag, pre, .mermaid-diagram, th, td { border-width: 1.5px; }
+}
+";
+
+/// Component rules inside `@media (forced-colors: active)`, after its system
+/// colour tokens.
+const DOCUMENT_FORCED_COLORS_RULES_CSS: &str = "  mark { color: MarkText; }
+  a:focus-visible, summary:focus-visible, input:focus-visible, button:focus-visible, [tabindex]:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+  .callout, .tag, .site-nav-link.active, .svg-viewer { border: 1px solid ButtonBorder; }
+  .callout { border-color: CanvasText; border-inline-start: 4px solid Highlight; }
+  .tag { border-color: CanvasText; }
+  .svg-viewer { background: Canvas; border-color: CanvasText; }
+  .mermaid-svg .md-node { fill: Canvas; stroke: CanvasText; }
+  .mermaid-svg .md-node-accent { stroke: Highlight; }
+  .mermaid-svg .md-edge, .mermaid-svg .md-lifeline, .mermaid-svg .md-node-divider { stroke: CanvasText; }
+  .mermaid-svg .md-arrow { fill: CanvasText; }
+  .mermaid-svg .md-label, .mermaid-svg .md-label-muted, .mermaid-svg .md-edge-label, .mermaid-svg .md-er-name, .mermaid-svg .md-er-type, .mermaid-svg .md-subgraph-title { fill: CanvasText; }
+";
+
+const DOCUMENT_PRINT_RULES_CSS: &str = r#"  body { max-width: none; padding: 0; }
+  .anchor, .footnote-backref { display: none; }
+  .mermaid-source { display: none; }
+  .footnote-reference a, .footnote-reference a:not(:hover) { text-decoration: underline; }
+  .svg-viewer { background: var(--bg); }
+  .table-wrap { overflow: visible; }
+  table { width: 100%; }
+  a[href^="http"]::after { content: " (" attr(href) ")"; font-size: .85em; color: var(--muted); overflow-wrap: anywhere; }
+  pre { white-space: pre-wrap; }
+  pre, blockquote, table, img, figure { break-inside: avoid; }
+  h1, h2, h3, h4, h5, h6 { break-after: avoid; }
+"#;
+
+/// Plain CSS that works in every current browser engine (Safari, Chrome,
+/// Edge, Firefox) without script, fonts, or network access. All color tokens
+/// are generated from [`palette::ThemePalette`] and cached once per process.
 ///
-/// Plain CSS that works in every current browser engine (Safari, Chrome, Edge,
-/// Firefox) without script, fonts, or network access. Colours are custom
-/// properties so the dark palette and print styles only swap values.
-#[cfg(test)]
-const EXPORT_CSS: &str = include_str!("styles/export.css");
+/// Order matters. Token blocks come first; the component rules for
+/// `prefers-contrast` and `forced-colors` come after [`DOCUMENT_RULES_CSS`]
+/// so they win over the base rules they adjust; `@media print` is last so
+/// paper always gets the full print palette, whatever the reader's screen
+/// preferences.
+pub(crate) fn document_middle() -> &'static str {
+    static DOCUMENT_MIDDLE: LazyLock<String> = LazyLock::new(|| {
+        let mut css = String::with_capacity(16 * 1024);
+        css.push_str("</title>\n<style>\n:root {\n  color-scheme: light dark;\n  ");
+        palette::ThemePalette::LIGHT.write_css_vars(&mut css);
+        css.push_str(
+            "\n  font: 1.0625rem/1.65 -apple-system, BlinkMacSystemFont, \"Segoe UI\", \"Helvetica Neue\", Helvetica, Arial, sans-serif;\n  \
+             -webkit-text-size-adjust: 100%; text-size-adjust: 100%;\n}\n\
+             @media screen and (prefers-color-scheme: dark) {\n  :root {\n    ",
+        );
+        palette::ThemePalette::DARK.write_css_vars(&mut css);
+        css.push_str(
+            "\n  }\n}\n\
+             @media (prefers-contrast: more) {\n  :root {\n    ",
+        );
+        palette::ThemePalette::HIGH_CONTRAST_LIGHT.write_css_vars(&mut css);
+        css.push_str(
+            "\n  }\n}\n\
+             @media screen and (prefers-color-scheme: dark) and (prefers-contrast: more) {\n  :root {\n    ",
+        );
+        palette::ThemePalette::HIGH_CONTRAST_DARK.write_css_vars(&mut css);
+        css.push_str("\n  }\n}\n");
+        css.push_str(DOCUMENT_RULES_CSS);
+        css.push_str(&format!(
+            ".svg-viewer {{ display: flex; justify-content: center; padding: 1.25rem; border: 1px solid var(--border); border-radius: 10px; background: {}; }}\n",
+            palette::ThemePalette::LIGHT.bg
+        ));
+        css.push_str(DOCUMENT_HIGH_CONTRAST_RULES_CSS);
+        css.push_str("@media (forced-colors: active) {\n  :root {\n    ");
+        css.push_str(palette::ThemePalette::forced_colors_css_vars());
+        css.push_str("\n  }\n");
+        css.push_str(DOCUMENT_FORCED_COLORS_RULES_CSS);
+        css.push_str("}\n");
+        css.push_str("@media print {\n  :root { color-scheme: light; ");
+        palette::ThemePalette::PRINT.write_css_vars(&mut css);
+        css.push_str(" font-size: 11pt; }\n");
+        css.push_str(DOCUMENT_PRINT_RULES_CSS);
+        css.push_str("}\n</style>\n");
+        css
+    });
+    &DOCUMENT_MIDDLE
+}
 
-/// Closing `</title>` plus the embedded base `<style>` block shared by
-/// single-file HTML exports, SVG wrappers, and static vault sites.
-pub(crate) const DOCUMENT_MIDDLE: &str = concat!(
-    "</title>\n<style>\n",
-    include_str!("styles/export.css"),
-    "</style>\n",
-);
+static LIGHT_THEME_OVERRIDE_CSS: LazyLock<String> = LazyLock::new(|| {
+    let mut css = String::with_capacity(2048);
+    css.push_str("@media screen { :root { color-scheme: light; ");
+    palette::ThemePalette::LIGHT.write_css_vars(&mut css);
+    css.push_str(" } }\n@media screen and (prefers-contrast: more) { :root { ");
+    palette::ThemePalette::HIGH_CONTRAST_LIGHT.write_css_vars(&mut css);
+    css.push_str(" } }\n@media (forced-colors: active) { :root { ");
+    css.push_str(palette::ThemePalette::forced_colors_css_vars());
+    css.push_str(" } }\n");
+    css
+});
+
+static DARK_THEME_OVERRIDE_CSS: LazyLock<String> = LazyLock::new(|| {
+    let mut css = String::with_capacity(2048);
+    css.push_str("@media screen { :root { color-scheme: dark; ");
+    palette::ThemePalette::DARK.write_css_vars(&mut css);
+    css.push_str(" } }\n@media screen and (prefers-contrast: more) { :root { ");
+    palette::ThemePalette::HIGH_CONTRAST_DARK.write_css_vars(&mut css);
+    css.push_str(" } }\n@media (forced-colors: active) { :root { ");
+    css.push_str(palette::ThemePalette::forced_colors_css_vars());
+    css.push_str(" } }\n");
+    css
+});
 
 pub(crate) fn build_theme_and_print_css(
     theme: ExportTheme,
@@ -27,16 +128,8 @@ pub(crate) fn build_theme_and_print_css(
     let mut css = String::new();
     match theme {
         ExportTheme::Auto => {}
-        ExportTheme::Light => {
-            css.push_str(
-                ":root { color-scheme: light; --text: #1f2328; --muted: #59636e; --bg: #ffffff; --subtle: #f6f8fa; --border: #d1d9e0; --link: #0969da; --mark: #fff8c5; --accent: #b91c1c; --note: #0969da; --tip: #1a7f37; --important: #8250df; --warning: #9a6700; --caution: #cf222e; --cyan: #0a8f8c; --orange: #c2410c; --gray: #6e7781; --task-in-progress: var(--note); --task-cancelled: var(--muted); --task-deferred: var(--orange); --task-scheduled: var(--cyan); --task-question: var(--warning); --task-important: var(--important); --hl-keyword: #cf222e; --hl-string: #0a3069; --hl-number: #0550ae; --hl-comment: #59636e; --hl-function: #8250df; --hl-type: #953800; --hl-constant: #0550ae; --hl-variable: #1f2328; --hl-operator: #cf222e; --hl-punctuation: #59636e; --hl-attribute: #116329; --md-canvas: #fafbfc; --md-node-bg: #ffffff; --md-node-stroke: #0969da; --md-accent-stroke: #0a8f8c; --md-muted-stroke: #8c959f; --md-edge: #0969da; --md-edge-accent: #1a7f37; --md-note-bg: #fff8c5; --md-gantt-bg: #f6f8fa; --md-gantt-done: #1a7f37; --md-gantt-active: #0969da; --md-gantt-crit: #cf222e; }\n",
-            );
-        }
-        ExportTheme::Dark => {
-            css.push_str(
-                "@media screen { :root { color-scheme: dark; --text: #e6edf3; --muted: #9198a1; --bg: #0d1117; --subtle: #151b23; --border: #3d444d; --link: #4493f8; --mark: #bb800926; --accent: #f87171; --note: #4493f8; --tip: #3fb950; --important: #ab7df8; --warning: #d29922; --caution: #f85149; --cyan: #2cc7c3; --orange: #fb923c; --gray: #9198a1; --task-in-progress: var(--note); --task-cancelled: var(--muted); --task-deferred: var(--orange); --task-scheduled: var(--cyan); --task-question: var(--warning); --task-important: var(--important); --hl-keyword: #ff7b72; --hl-string: #a5d6ff; --hl-number: #79c0ff; --hl-comment: #8b949e; --hl-function: #d2a8ff; --hl-type: #ffa657; --hl-constant: #79c0ff; --hl-variable: #e6edf3; --hl-operator: #ff7b72; --hl-punctuation: #9198a1; --hl-attribute: #7ee787; --md-canvas: #060e20; --md-node-bg: #131b2e; --md-node-stroke: #38bdf8; --md-accent-stroke: #34d399; --md-muted-stroke: #3e484f; --md-edge: #38bdf8; --md-edge-accent: #34d399; --md-note-bg: #222a3d; --md-gantt-bg: #131b2e; --md-gantt-done: #34d399; --md-gantt-active: #38bdf8; --md-gantt-crit: #f87171; } }\n",
-            );
-        }
+        ExportTheme::Light => css.push_str(&LIGHT_THEME_OVERRIDE_CSS),
+        ExportTheme::Dark => css.push_str(&DARK_THEME_OVERRIDE_CSS),
     }
     if paper_size.is_some() || margins.is_some() {
         let size_css = match paper_size.unwrap_or_default() {
@@ -58,20 +151,21 @@ pub(crate) fn build_theme_and_print_css(
 
 #[cfg(test)]
 mod tests {
-    use super::{build_theme_and_print_css, DOCUMENT_MIDDLE, EXPORT_CSS};
+    use super::{build_theme_and_print_css, document_middle, DOCUMENT_RULES_CSS};
     use crate::{ExportTheme, PrintMargins, PrintPaperSize};
 
     #[test]
     fn stylesheet_includes_reduced_motion_override() {
-        assert!(EXPORT_CSS.contains("@media (prefers-reduced-motion: reduce)"));
-        assert!(
-            EXPORT_CSS.contains(".anchor, details.callout > summary::after { transition: none; }")
-        );
-        assert!(DOCUMENT_MIDDLE.contains(EXPORT_CSS));
+        let middle = document_middle();
+        assert!(DOCUMENT_RULES_CSS.contains("@media (prefers-reduced-motion: reduce)"));
+        assert!(DOCUMENT_RULES_CSS
+            .contains(".anchor, details.callout > summary::after { transition: none; }"));
+        assert!(middle.contains(DOCUMENT_RULES_CSS));
     }
 
     #[test]
     fn stylesheet_defines_data_task_tokens_and_rules() {
+        let middle = document_middle();
         for token in [
             "--task-in-progress:",
             "--task-cancelled:",
@@ -80,7 +174,7 @@ mod tests {
             "--task-question:",
             "--task-important:",
         ] {
-            assert!(EXPORT_CSS.contains(token), "missing token {token}");
+            assert!(middle.contains(token), "missing token {token}");
         }
         for selector in [
             "input[type=\"checkbox\"][data-task=\"/\"]",
@@ -90,18 +184,21 @@ mod tests {
             "input[type=\"checkbox\"][data-task=\"?\"]",
             "input[type=\"checkbox\"][data-task=\"!\"]",
         ] {
-            assert!(EXPORT_CSS.contains(selector), "missing selector {selector}");
+            assert!(
+                DOCUMENT_RULES_CSS.contains(selector),
+                "missing selector {selector}"
+            );
         }
     }
 
     #[test]
     fn stylesheet_underlines_footnote_links_and_styles_endnotes() {
-        assert!(EXPORT_CSS.contains(
+        assert!(DOCUMENT_RULES_CSS.contains(
             ".footnote-reference a, .footnote-reference a:not(:hover) { text-decoration: underline;"
         ));
-        assert!(!EXPORT_CSS.contains(".footnote-reference a { text-decoration: none; }"));
-        assert!(EXPORT_CSS.contains(".footnotes {"));
-        assert!(EXPORT_CSS.contains(".footnote-backref"));
+        assert!(!DOCUMENT_RULES_CSS.contains(".footnote-reference a { text-decoration: none; }"));
+        assert!(DOCUMENT_RULES_CSS.contains(".footnotes {"));
+        assert!(DOCUMENT_RULES_CSS.contains(".footnote-backref"));
     }
 
     #[test]

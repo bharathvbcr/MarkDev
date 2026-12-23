@@ -143,7 +143,10 @@ impl<'a> FootnoteCollector<'a> {
             headings.extend(entry.headings);
             let fn_id = escape_html(&entry.id);
             out.push(Event::Html(CowStr::Boxed(
-                format!("<li id=\"fn-{fn_id}\" class=\"footnote-definition\">\n").into_boxed_str(),
+                format!(
+                    "<li id=\"fn-{fn_id}\" class=\"footnote-definition\" role=\"doc-footnote\">\n"
+                )
+                .into_boxed_str(),
             )));
 
             let backlinks = format_backlinks(entry.number, &entry.ref_ids);
@@ -289,7 +292,8 @@ mod tests {
         assert!(endnotes.contains(
             "<section class=\"footnotes\" role=\"doc-endnotes\" aria-label=\"Footnotes\">\n<ol>\n"
         ));
-        assert!(endnotes.contains("<li id=\"fn-1\" class=\"footnote-definition\">\n"));
+        assert!(endnotes
+            .contains("<li id=\"fn-1\" class=\"footnote-definition\" role=\"doc-footnote\">\n"));
         assert!(endnotes.contains(
             "<p>First note. <a href=\"#fnref-1\" class=\"footnote-backref\" role=\"doc-backlink\" aria-label=\"Back to reference 1\">↩</a></p>"
         ));

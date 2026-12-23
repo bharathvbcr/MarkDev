@@ -342,13 +342,33 @@ pub fn parse_checked_with_extensions(
     // `==highlight==` — a `#` inside a code fence is code, not a tag.
     let mut verbatim: usize = 0;
     // Depth of enclosing Markdown links. Link labels like `[#a169b67](url)`
-    // are link text, not Obsidian tags.
+    // are link text, not Obsidian tags or bare autolinks.
     let mut link_depth: usize = 0;
+    // Depth of enclosing Markdown images. Image alt text must not receive bare
+    // autolink spans.
+    let mut image_depth: usize = 0;
+    // Coalesced contiguous `Event::Text` byte range (pulldown-cmark splits text
+    // at unconsumed trigger bytes like `_`, `&`, `<`).
+    let mut pending_text: Option<Range<usize>> = None;
     let mut tables = TableState::default();
     let mut event_count = 0usize;
 
     for (event, range) in Parser::new_ext(source, options_for(extensions)).into_offset_iter() {
         charge_event(&mut event_count)?;
+        if !matches!(event, Event::Text(_)) {
+            if let Some(text_range) = pending_text.take() {
+                scan_text_extensions(
+                    source,
+                    &text_range,
+                    &mapper,
+                    &mut result,
+                    &block_stack,
+                    extensions,
+                    link_depth > 0,
+                    image_depth > 0,
+                )?;
+            }
+        }
         match event {
             Event::Start(tag) => {
                 if stack.len() >= MAX_PARSE_NESTING {
@@ -359,6 +379,9 @@ pub fn parse_checked_with_extensions(
                 }
                 if matches!(tag, Tag::Link { .. }) {
                     link_depth += 1;
+                }
+                if matches!(tag, Tag::Image { .. }) {
+                    image_depth += 1;
                 }
                 let frame = open_frame(
                     &tag,
@@ -401,6 +424,9 @@ pub fn parse_checked_with_extensions(
                 }
                 if end == TagEnd::Link {
                     link_depth = link_depth.saturating_sub(1);
+                }
+                if end == TagEnd::Image {
+                    image_depth = image_depth.saturating_sub(1);
                 }
                 if end == TagEnd::Table {
                     tables.close();
@@ -549,17 +575,34 @@ pub fn parse_checked_with_extensions(
             // Plain content: covered, never a marker.
             Event::Text(_) => {
                 if verbatim == 0
-                    && extensions.intersects(SyntaxExtensions::HIGHLIGHTS | SyntaxExtensions::TAGS)
+                    && extensions.intersects(
+                        SyntaxExtensions::HIGHLIGHTS
+                            | SyntaxExtensions::TAGS
+                            | SyntaxExtensions::GFM_AUTOLINKS,
+                    )
                 {
-                    scan_text_extensions(
-                        source,
-                        &range,
-                        &mapper,
-                        &mut result,
-                        &block_stack,
-                        extensions,
-                        link_depth > 0,
-                    )?;
+                    match &mut pending_text {
+                        Some(prev) if prev.end == range.start => {
+                            prev.end = range.end;
+                        }
+                        Some(prev) => {
+                            let flushed = prev.clone();
+                            *prev = range.clone();
+                            scan_text_extensions(
+                                source,
+                                &flushed,
+                                &mapper,
+                                &mut result,
+                                &block_stack,
+                                extensions,
+                                link_depth > 0,
+                                image_depth > 0,
+                            )?;
+                        }
+                        None => {
+                            pending_text = Some(range.clone());
+                        }
+                    }
                 }
                 cover(&mut stack, range);
             }
@@ -581,6 +624,19 @@ pub fn parse_checked_with_extensions(
                 cover(&mut stack, range);
             }
         }
+    }
+
+    if let Some(text_range) = pending_text.take() {
+        scan_text_extensions(
+            source,
+            &text_range,
+            &mapper,
+            &mut result,
+            &block_stack,
+            extensions,
+            link_depth > 0,
+            image_depth > 0,
+        )?;
     }
 
     if extensions.contains(SyntaxExtensions::MATH) {
@@ -2483,10 +2539,12 @@ fn mark_quote_prefixes(
     Ok(())
 }
 
-/// Finds constructs `pulldown-cmark` does not model: `#tag` and `==highlight==`.
+/// Finds constructs `pulldown-cmark` does not model: `#tag`, `==highlight==`,
+/// and GFM §6.9 bare autolinks.
 ///
-/// Scanning only inside `Text` event ranges is what keeps a `#` in a code
-/// fence or a URL fragment from being mistaken for a tag.
+/// Scanning only inside `Text` event ranges is what keeps a `#` or URL in a
+/// code fence or existing link from being mistaken for an extension construct.
+#[allow(clippy::too_many_arguments)]
 fn scan_text_extensions(
     source: &str,
     range: &Range<usize>,
@@ -2495,6 +2553,7 @@ fn scan_text_extensions(
     block_stack: &[usize],
     extensions: SyntaxExtensions,
     in_link: bool,
+    in_image: bool,
 ) -> Result<(), ParseError> {
     let text = &source[range.clone()];
     let base = range.start;
@@ -2529,6 +2588,22 @@ fn scan_text_extensions(
                 mapper,
                 base + inner.end..base + inner.end + 2,
                 block_stack,
+            )?;
+        }
+    }
+
+    // GFM §6.9 extended autolinks — shared with `markdev-html`, skipping
+    // existing links and image alt text.
+    if extensions.contains(SyntaxExtensions::GFM_AUTOLINKS) && !in_link && !in_image {
+        for autolink in crate::autolink::scan_gfm_autolinks(text) {
+            let dest = result.intern_or_omit(&autolink.url);
+            push_span(
+                result,
+                mapper,
+                &(base + autolink.range.start..base + autolink.range.end),
+                SpanKind::Link,
+                0,
+                dest,
             )?;
         }
     }

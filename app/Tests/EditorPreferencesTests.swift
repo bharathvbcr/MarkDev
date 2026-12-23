@@ -64,5 +64,164 @@ final class EditorPreferencesTests: XCTestCase {
 
         EditorPreferences.Appearance.system.apply(to: application)
         XCTAssertNil(application.appearance)
+
+        EditorPreferences.Appearance.light.apply(to: application)
+        XCTAssertEqual(application.appearance?.name, .aqua)
+
+        EditorPreferences.Appearance.system.apply(to: application)
+        XCTAssertNil(application.appearance)
+    }
+
+    /// Choosing Light or Dark by hand must not cost the reader Increase
+    /// Contrast, nor Increase Contrast cost them their choice.
+    func testAppearancePreservesHighContrastVariantsWhenIncreaseContrastIsActive() {
+        let application = NSApplication.shared
+        let original = application.appearance
+        defer { application.appearance = original }
+
+        for (choice, expected) in [
+            (EditorPreferences.Appearance.light, SemanticPalette.Appearance.highContrastLight),
+            (.dark, .highContrastDark),
+        ] {
+            expected.withContrast {
+                choice.apply(to: application)
+                XCTAssertNotNil(
+                    application.appearance, "\(choice) fell back to following the system")
+                XCTAssertEqual(
+                    SemanticPalette.Appearance(nsAppearance: application.effectiveAppearance),
+                    expected)
+            }
+        }
+    }
+
+    func testResolveSharedDefaultsFallsBackToStandardWhenSuiteUnavailable() {
+        let standardSuite = "markdev.standard.\(UUID().uuidString)"
+        let standard = UserDefaults(suiteName: standardSuite)!
+        defer { standard.removePersistentDomain(forName: standardSuite) }
+
+        let resolved = EditorPreferences.resolveSharedDefaults(
+            suiteName: EditorPreferences.appGroupIdentifier,
+            standard: standard,
+            suiteFactory: { _ in nil })
+
+        XCTAssertTrue(
+            resolved === standard,
+            "missing App Group containers must fall back cleanly to UserDefaults.standard")
+    }
+
+    func testAppGroupIdentifierComesFromTheBundleAndIsAbsentWhenUnsetOrEmpty() throws {
+        func bundle(_ value: Any?) throws -> Bundle {
+            let root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("markdev-appgroup-\(UUID().uuidString).bundle")
+            let contents = root.appendingPathComponent("Contents")
+            try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+            addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+            var info: [String: Any] = [
+                "CFBundleIdentifier": "dev.markdev.tests.\(UUID().uuidString)",
+                "CFBundlePackageType": "BNDL",
+            ]
+            if let value { info[EditorPreferences.appGroupInfoKey] = value }
+            let data = try PropertyListSerialization.data(
+                fromPropertyList: info, format: .xml, options: 0)
+            try data.write(to: contents.appendingPathComponent("Info.plist"))
+            return try XCTUnwrap(Bundle(url: root))
+        }
+
+        XCTAssertEqual(
+            EditorPreferences.appGroupIdentifier(in: try bundle("ABCDE12345.dev.markdev.MarkDev")),
+            "ABCDE12345.dev.markdev.MarkDev")
+        // Ad-hoc builds expand MARKDEV_APP_GROUP to an empty string.
+        XCTAssertNil(EditorPreferences.appGroupIdentifier(in: try bundle("")))
+        XCTAssertNil(EditorPreferences.appGroupIdentifier(in: try bundle(nil)))
+        XCTAssertNil(EditorPreferences.appGroupIdentifier(in: try bundle(42)))
+    }
+
+    func testResolveSharedDefaultsUsesStandardWhenTheBuildHasNoAppGroup() {
+        var opened: [String] = []
+        let resolved = EditorPreferences.resolveSharedDefaults(
+            suiteName: nil,
+            standard: .standard,
+            suiteFactory: { name in
+                opened.append(name)
+                return UserDefaults(suiteName: name)
+            })
+
+        XCTAssertTrue(resolved === UserDefaults.standard)
+        XCTAssertEqual(opened, [], "a build without an App Group must not open any group suite")
+    }
+
+    /// The caption must not promise Finder previews something the build cannot do.
+    func testTypographyScopeIncludesFinderPreviewsOnlyWithAnAppGroup() {
+        let shared = EditorPreferences.typographyScopeDescription(
+            suiteName: "ABCDE12345.dev.markdev.MarkDev")
+        XCTAssertTrue(shared.contains("Finder Quick Look previews"), shared)
+        XCTAssertFalse(shared.contains("keep the standard"), shared)
+
+        for suiteName in [nil, ""] {
+            let separate = EditorPreferences.typographyScopeDescription(suiteName: suiteName)
+            XCTAssertTrue(
+                separate.contains("Finder previews keep the standard text settings"), separate)
+        }
+    }
+
+    func testMigrationCopiesLegacyPreferencesOnceWithoutOverwritingExistingSuiteValues() {
+        let legacySuite = "markdev.legacy.\(UUID().uuidString)"
+        let groupSuite = "markdev.group.\(UUID().uuidString)"
+        let legacy = UserDefaults(suiteName: legacySuite)!
+        let group = UserDefaults(suiteName: groupSuite)!
+        defer {
+            legacy.removePersistentDomain(forName: legacySuite)
+            group.removePersistentDomain(forName: groupSuite)
+        }
+
+        legacy.set(EditorMode.reading.rawValue, forKey: EditorPreferences.Key.mode)
+        legacy.set(EditorPreferences.ThemePreset.serif.rawValue, forKey: EditorPreferences.Key.themePreset)
+        legacy.set(EditorPreferences.Appearance.dark.rawValue, forKey: EditorPreferences.Key.appearance)
+        // Pre-existing value in destination must not be overwritten.
+        group.set(EditorPreferences.Appearance.light.rawValue, forKey: EditorPreferences.Key.appearance)
+
+        let resolved = EditorPreferences.resolveSharedDefaults(
+            suiteName: groupSuite,
+            standard: legacy,
+            suiteFactory: { _ in group })
+
+        XCTAssertTrue(resolved === group)
+        XCTAssertEqual(EditorPreferences.storedMode(in: group), .reading)
+        XCTAssertEqual(EditorPreferences.storedThemePreset(in: group), .serif)
+        XCTAssertEqual(EditorPreferences.storedAppearance(in: group), .light)
+        XCTAssertTrue(group.bool(forKey: EditorPreferences.Key.appGroupMigrationComplete))
+
+        // Mutating legacy after one-time migration completes must not re-migrate.
+        legacy.set(EditorPreferences.ThemePreset.mono.rawValue, forKey: EditorPreferences.Key.themePreset)
+        let migratedAgain = EditorPreferences.migrateIfNeeded(from: legacy, to: group)
+        XCTAssertFalse(migratedAgain)
+        XCTAssertEqual(EditorPreferences.storedThemePreset(in: group), .serif)
+    }
+
+    func testStoredTypographyPreferencesDecodeAndClampSafely() {
+        let suite = "markdev.typography.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        XCTAssertEqual(EditorPreferences.storedThemePreset(in: defaults), .standard)
+        XCTAssertEqual(EditorPreferences.storedFontScale(in: defaults), 1.0, accuracy: 0.001)
+        XCTAssertFalse(EditorPreferences.storedUseDynamicType(in: defaults))
+
+        defaults.set("serif", forKey: EditorPreferences.Key.themePreset)
+        defaults.set(2.0, forKey: EditorPreferences.Key.fontScale)
+        defaults.set(true, forKey: EditorPreferences.Key.useDynamicType)
+
+        XCTAssertEqual(EditorPreferences.storedThemePreset(in: defaults), .serif)
+        XCTAssertEqual(EditorPreferences.storedFontScale(in: defaults), 2.0, accuracy: 0.001)
+        XCTAssertTrue(EditorPreferences.storedUseDynamicType(in: defaults))
+
+        defaults.set(10.0, forKey: EditorPreferences.Key.fontScale)
+        XCTAssertEqual(EditorPreferences.storedFontScale(in: defaults), 3.0, accuracy: 0.001)
+
+        defaults.set(0.1, forKey: EditorPreferences.Key.fontScale)
+        XCTAssertEqual(EditorPreferences.storedFontScale(in: defaults), 0.6, accuracy: 0.001)
+
+        defaults.set(-2.0, forKey: EditorPreferences.Key.fontScale)
+        XCTAssertEqual(EditorPreferences.storedFontScale(in: defaults), 1.0, accuracy: 0.001)
     }
 }

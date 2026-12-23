@@ -6,10 +6,11 @@
 //! `<figure class="mermaid-diagram">` alongside a `<details class="mermaid-source">`
 //! disclosure holding the escaped Mermaid source.
 //!
-//! Parse errors, unsupported directives (such as remote themes or `click`
-//! JavaScript callbacks), budget overflows, or sanitizer rejections degrade
-//! cleanly to a styled fallback notice above the original
-//! `<pre><code class="language-mermaid">` block.
+//! Parse errors, budget overflows, or sanitizer rejections degrade cleanly
+//! to a styled fallback notice above the original
+//! `<pre><code class="language-mermaid">` block. Inert `click` lines and
+//! `%%{init:...}%%` directives are stripped during preprocessing so diagrams
+//! render as sanitized static SVG without active links or remote assets.
 
 pub mod class_diagram;
 pub mod er;
@@ -17,6 +18,7 @@ pub mod flowchart;
 pub mod frontend;
 pub mod gantt;
 pub mod ir;
+mod palette_generated;
 pub mod sanitizer;
 pub mod sequence;
 pub mod state;
@@ -38,6 +40,47 @@ pub(crate) const MAX_NODES: usize = 128;
 pub(crate) const MAX_EDGES: usize = 256;
 /// Maximum bytes of sanitized SVG output per diagram.
 pub(crate) const MAX_SVG_BYTES: usize = 256 * 1024;
+
+/// Four-state visual appearance for standalone Mermaid SVG rendering, matching
+/// macOS Light, Dark, High-Contrast Light, and High-Contrast Dark modes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MermaidAppearance {
+    Light = 0,
+    Dark = 1,
+    HighContrastLight = 2,
+    HighContrastDark = 3,
+}
+
+impl MermaidAppearance {
+    pub const fn all() -> [Self; 4] {
+        [
+            Self::Light,
+            Self::Dark,
+            Self::HighContrastLight,
+            Self::HighContrastDark,
+        ]
+    }
+
+    pub const fn from_flags(dark: bool, high_contrast: bool) -> Self {
+        match (dark, high_contrast) {
+            (false, false) => Self::Light,
+            (true, false) => Self::Dark,
+            (false, true) => Self::HighContrastLight,
+            (true, true) => Self::HighContrastDark,
+        }
+    }
+
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Light),
+            1 => Some(Self::Dark),
+            2 => Some(Self::HighContrastLight),
+            3 => Some(Self::HighContrastDark),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiagramKind {
@@ -104,15 +147,15 @@ pub fn render_mermaid_block(source: &str) -> String {
     let escaped_source = svg::escape_xml(source.trim_end_matches('\n'));
     match render_mermaid_svg(source) {
         Err(MermaidError::UnsupportedDiagram(_)) => {
-            format!("<pre><code class=\"language-mermaid\">{escaped_source}</code></pre>\n")
+            format!("<pre tabindex=\"0\"><code class=\"language-mermaid\">{escaped_source}</code></pre>\n")
         }
         Ok((kind, sanitized_svg)) => {
             format!(
                 "<figure class=\"mermaid-diagram\" data-mermaid-kind=\"{}\">\n\
-                 <div class=\"mermaid-canvas\">{sanitized_svg}</div>\n\
+                 <div class=\"mermaid-canvas\" tabindex=\"0\">{sanitized_svg}</div>\n\
                  <details class=\"mermaid-source\">\n\
                  <summary>View Mermaid source</summary>\n\
-                 <pre><code class=\"language-mermaid\">{escaped_source}</code></pre>\n\
+                 <pre tabindex=\"0\"><code class=\"language-mermaid\">{escaped_source}</code></pre>\n\
                  </details>\n\
                  </figure>\n",
                 kind.as_str()
@@ -123,7 +166,7 @@ pub fn render_mermaid_block(source: &str) -> String {
             format!(
                 "<div class=\"mermaid-fallback\" role=\"note\">\n\
                  <p class=\"mermaid-error\"><strong>Mermaid diagram could not be rendered:</strong> {reason}</p>\n\
-                 <pre><code class=\"language-mermaid\">{escaped_source}</code></pre>\n\
+                 <pre tabindex=\"0\"><code class=\"language-mermaid\">{escaped_source}</code></pre>\n\
                  </div>\n"
             )
         }
@@ -188,13 +231,24 @@ pub fn render_mermaid_svg(source: &str) -> Result<(DiagramKind, String), Mermaid
 /// returning so the allowlist security gate is never bypassed.
 pub fn render_mermaid_standalone_svg(
     source: &str,
-    dark: bool,
+    appearance: MermaidAppearance,
 ) -> Result<(DiagramKind, String), MermaidError> {
     let (kind, svg) = render_mermaid_svg(source)?;
-    let themed = svg::apply_standalone_theme(&svg, dark);
+    let themed = svg::apply_standalone_theme(&svg, appearance);
     let sanitized = sanitizer::sanitize_svg(&themed, MAX_SVG_BYTES)
         .ok_or(MermaidError::SanitizationRejected)?;
     Ok((kind, sanitized))
+}
+
+/// Variant of [`render_mermaid_standalone_svg`] for callers holding separate
+/// dark and high-contrast flags; maps them through
+/// [`MermaidAppearance::from_flags`].
+pub fn render_mermaid_standalone_svg_with_contrast(
+    source: &str,
+    dark: bool,
+    high_contrast: bool,
+) -> Result<(DiagramKind, String), MermaidError> {
+    render_mermaid_standalone_svg(source, MermaidAppearance::from_flags(dark, high_contrast))
 }
 
 #[cfg(test)]
@@ -258,22 +312,33 @@ mod tests {
     }
 
     #[test]
-    fn rejects_click_callbacks_and_remote_theme_directives() {
+    fn strips_click_callbacks_and_remote_theme_directives_to_inert_svg() {
         let click_src = "flowchart TD\n  A --> B\n  click A \"javascript:alert(1)\"";
-        assert!(matches!(
-            render_mermaid_svg(click_src),
-            Err(MermaidError::UnsupportedDirective(_))
-        ));
+        let (kind, svg) =
+            render_mermaid_svg(click_src).expect("click line should be stripped cleanly");
+        assert_eq!(kind, DiagramKind::Flowchart);
+        let lower_svg = svg.to_ascii_lowercase();
+        assert!(svg.starts_with("<svg ") && svg.ends_with("</svg>"));
+        assert!(!lower_svg.contains("javascript:"));
+        assert!(!lower_svg.contains("<script"));
+        assert!(!lower_svg.contains("<a "));
+        assert!(!lower_svg.contains("onclick"));
         let html = render_mermaid_block(click_src);
-        assert!(html.contains("class=\"mermaid-fallback\""));
-        assert!(html.contains("<pre><code class=\"language-mermaid\">"));
+        assert!(html.contains("<figure class=\"mermaid-diagram\""));
+        assert!(!html.contains("class=\"mermaid-fallback\""));
 
         let remote_theme =
             "%%{init: {'themeURL': 'https://evil.example/theme.css'}}%%\nflowchart TD\n  A --> B";
-        assert!(matches!(
-            render_mermaid_svg(remote_theme),
-            Err(MermaidError::UnsupportedDirective(_))
-        ));
+        let (kind, svg) =
+            render_mermaid_svg(remote_theme).expect("remote theme directive should be stripped");
+        assert_eq!(kind, DiagramKind::Flowchart);
+        let lower_remote = svg
+            .to_ascii_lowercase()
+            .replace("xmlns=\"http://www.w3.org/2000/svg\"", "");
+        assert!(!lower_remote.contains("evil.example"));
+        assert!(!lower_remote.contains("http://"));
+        assert!(!lower_remote.contains("https://"));
+        assert!(!lower_remote.contains("themeurl"));
     }
 
     #[test]
@@ -305,7 +370,7 @@ mod tests {
             assert!(!html.contains("mermaid-fallback"), "{src}: {html}");
             assert!(!html.contains("mermaid-error"), "{src}: {html}");
             assert!(
-                html.starts_with("<pre><code class=\"language-mermaid\">"),
+                html.starts_with("<pre tabindex=\"0\"><code class=\"language-mermaid\">"),
                 "{src}: {html}"
             );
         }
@@ -432,9 +497,31 @@ mod tests {
             assert!(html.contains("class=\"mermaid-fallback\""), "{bad}: {html}");
             assert!(html.contains("class=\"mermaid-error\""), "{bad}: {html}");
             assert!(
-                html.contains("<pre><code class=\"language-mermaid\">"),
+                html.contains("<pre tabindex=\"0\"><code class=\"language-mermaid\">"),
                 "{bad}: {html}"
             );
         }
+    }
+
+    #[test]
+    fn standalone_svg_high_contrast_uses_distinct_palettes() {
+        let src = "flowchart LR\n  A[Start] --> B[End]";
+        let (_, light_std) = render_mermaid_standalone_svg_with_contrast(src, false, false)
+            .expect("standard light SVG");
+        let (_, light_hc) = render_mermaid_standalone_svg_with_contrast(src, false, true)
+            .expect("high-contrast light SVG");
+        let (_, dark_std) = render_mermaid_standalone_svg_with_contrast(src, true, false)
+            .expect("standard dark SVG");
+        let (_, dark_hc) = render_mermaid_standalone_svg_with_contrast(src, true, true)
+            .expect("high-contrast dark SVG");
+
+        assert_ne!(light_std, light_hc);
+        assert_ne!(dark_std, dark_hc);
+        // Hex case follows the generated palette; compare case-insensitively.
+        let (light_hc, dark_hc) = (light_hc.to_ascii_lowercase(), dark_hc.to_ascii_lowercase());
+        assert!(light_hc.contains("fill=\"#ffffff\""));
+        assert!(light_hc.contains("#000000"));
+        assert!(dark_hc.contains("fill=\"#000000\""));
+        assert!(dark_hc.contains("#ffffff"));
     }
 }

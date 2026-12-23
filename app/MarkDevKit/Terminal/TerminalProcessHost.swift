@@ -86,13 +86,55 @@ enum TerminalExitStatusResolver {
 /// Recovery happens before SwiftTerm forwards the callback to its public
 /// process delegate, keeping every app consumer on the same reliable seam.
 @MainActor
-final class MarkDevTerminalView: LocalProcessTerminalView {
+public final class MarkDevTerminalView: LocalProcessTerminalView {
     /// The process whose callback is being forwarded to the public delegate.
     /// The delegate otherwise receives only this reusable view, which is not
     /// enough to distinguish a late exit from the generation Restart replaced.
     fileprivate private(set) var forwardingTerminationPID: pid_t?
 
-    override func processTerminated(_ source: LocalProcess, exitCode: Int32?) {
+    /// The font scale currently applied to this terminal view (`0.6...3.0`).
+    public private(set) var terminalFontScale: CGFloat = TerminalTheme.defaultFontScale
+
+    /// The appearance variant most recently applied to this terminal view.
+    public private(set) var appliedAppearanceVariant: TerminalTheme.AppearanceVariant?
+
+    /// The 16 ANSI colors most recently installed into SwiftTerm.
+    public private(set) var appliedAnsiColors: [SwiftTerm.Color] = []
+
+    /// Re-applies the curated opaque terminal palette whenever the system or
+    /// window switches between Light, Dark, and Increase Contrast.
+    public override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyTerminalTheme(for: effectiveAppearance)
+    }
+
+    /// Applies the resolved ``TerminalTheme`` for `appearance` (or this view's
+    /// `effectiveAppearance` when `nil`) without disturbing the live PTY.
+    public func applyTerminalTheme(for appearance: NSAppearance? = nil) {
+        let resolvedAppearance = appearance ?? effectiveAppearance
+        let theme = TerminalTheme.resolved(for: resolvedAppearance, fontScale: terminalFontScale)
+        appliedAppearanceVariant = theme.variant
+        nativeForegroundColor = theme.foreground
+        nativeBackgroundColor = theme.background
+        appliedAnsiColors = theme.ansiColors
+        installColors(theme.ansiColors)
+        needsDisplay = true
+    }
+
+    /// Applies `scale` (`0.6...3.0`) to this terminal's monospaced font
+    /// without restarting the running shell.
+    public func applyFontScale(_ scale: CGFloat) {
+        let clamped = TerminalTheme.clampedFontScale(scale)
+        let targetFont = TerminalTheme.font(scale: clamped)
+        let changed = terminalFontScale != clamped || font != targetFont
+        terminalFontScale = clamped
+        guard changed else { return }
+        font = targetFont
+        needsLayout = true
+        needsDisplay = true
+    }
+
+    public override func processTerminated(_ source: LocalProcess, exitCode: Int32?) {
         let pid = source.shellPid
         guard exitCode == 0 else {
             forwardTermination(source, exitCode: exitCode)
@@ -172,6 +214,9 @@ public final class TerminalProcessHost: NSObject, @MainActor LocalProcessTermina
     /// no callback from the dying pty is reported as this tab exiting.
     public private(set) var isEnded = false
 
+    /// Current terminal font scale, retained across explicit restarts.
+    private var fontScale: CGFloat = CGFloat(EditorPreferences.storedTerminalFontScale())
+
     /// Reported when the shell sets a title or its directory changes.
     var onTitleChange: (String, Int) -> Void
     /// Reported once, when the shell ends on its own.
@@ -196,7 +241,7 @@ public final class TerminalProcessHost: NSObject, @MainActor LocalProcessTermina
         view = MarkDevTerminalView(frame: NSRect(x: 0, y: 0, width: 640, height: 220))
         super.init()
         view.processDelegate = self
-        apply(theme: .standard)
+        applyTerminalAppearance()
         launch(session)
     }
 
@@ -234,7 +279,7 @@ public final class TerminalProcessHost: NSObject, @MainActor LocalProcessTermina
             frame: NSRect(x: 0, y: 0, width: 640, height: 220))
         replacement.processDelegate = self
         view = replacement
-        apply(theme: .standard)
+        applyTerminalAppearance()
         launch(session)
     }
 
@@ -312,16 +357,37 @@ public final class TerminalProcessHost: NSObject, @MainActor LocalProcessTermina
         onLaunchFailure(failure, generation)
     }
 
-    /// Matches the terminal to the editor's own palette.
+    /// Synchronises the terminal's appearance palette and font scale in place
+    /// without disturbing the running child process.
+    public func syncAppearanceAndFontScale(_ scale: CGFloat) {
+        guard !isEnded else { return }
+        fontScale = TerminalTheme.clampedFontScale(scale)
+        applyTerminalAppearance()
+    }
+
+    /// Applies the adaptive opaque terminal palette and current font scale.
     ///
-    /// The terminal is content, not chrome, so it takes the editor theme's
+    /// The terminal is content, not chrome, so it uses opaque ``TerminalTheme``
     /// colours rather than glass — a shell rendered on a translucent surface
     /// is unreadable the moment anything scrolls behind it.
+    func applyTerminalAppearance() {
+        if let terminalView = view as? MarkDevTerminalView {
+            terminalView.applyFontScale(fontScale)
+            terminalView.applyTerminalTheme()
+        } else {
+            let resolved = TerminalTheme.resolved(
+                for: view.effectiveAppearance, fontScale: fontScale)
+            view.font = resolved.font
+            view.nativeForegroundColor = resolved.foreground
+            view.nativeBackgroundColor = resolved.background
+            view.installColors(resolved.ansiColors)
+        }
+    }
+
+    /// Preserves compatibility with callers applying an editor theme while
+    /// delegating to the WCAG-compliant adaptive ``TerminalTheme``.
     func apply(theme: EditorTheme) {
-        view.font = theme.monoFont
-        view.nativeForegroundColor = theme.textColor
-        view.nativeBackgroundColor = theme.codeBackground
-        view.installColors(SwiftTerm.Color.paleColors)
+        applyTerminalAppearance()
     }
 
     // MARK: LocalProcessTerminalViewDelegate

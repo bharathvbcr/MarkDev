@@ -716,8 +716,19 @@ private func emptyPreviewHTML(_ message: String) -> String {
     <html lang="en">
     <head>
     <meta charset="utf-8">
+    <meta name="color-scheme" content="light dark">
     <style>
-      body { font: 15px/1.6 -apple-system, BlinkMacSystemFont, sans-serif; color: #59636e; display: flex; align-items: center; justify-content: center; min-height: 85vh; margin: 0; padding: 24px; text-align: center; }
+      :root { color-scheme: light dark; }
+      body { font: 15px/1.6 -apple-system, BlinkMacSystemFont, sans-serif; color: #4b5563; display: flex; align-items: center; justify-content: center; min-height: 85vh; margin: 0; padding: 24px; text-align: center; }
+      @media (prefers-color-scheme: dark) {
+        body { color: #d0d7de; }
+      }
+      @media (prefers-contrast: more) {
+        body { color: #1f2328; }
+      }
+      @media (prefers-color-scheme: dark) and (prefers-contrast: more) {
+        body { color: #f0f6fc; }
+      }
     </style>
     </head>
     <body><p>\(message)</p></body>

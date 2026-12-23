@@ -19,9 +19,9 @@
     "archive": "MarkDev-0.0.5-macos.zip"
   },
   "source": {
-    "version": "0.0.5",
-    "tag": "v0.0.5",
-    "build": 11,
+    "version": "1.2.0",
+    "tag": "v1.2.0",
+    "build": 12,
     "minimum_macos": "15.0",
     "architectures": [
       "arm64",

@@ -1,0 +1,14 @@
+{
+  "name": "markdev-website-a11y",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Playwright and axe-core accessibility gate for the MarkDev static website",
+  "type": "module",
+  "scripts": {
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "4.14.1",
+    "@playwright/test": "1.65.1"
+  }
+}

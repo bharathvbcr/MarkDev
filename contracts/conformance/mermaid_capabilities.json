@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "description": "Canonical native-vs-HTML Mermaid capability matrix and divergence ledger.",
-  "native_engine": "markdev pure-Rust Mermaid engine (BeautifulMermaid 1.0.4 for XY charts and for sources the Rust engine refuses)",
+  "native_engine": "markdev pure-Rust Mermaid engine (renders click and %%{init}%% diagrams directly; BeautifulMermaid 1.0.4 fallback for XY charts and parse failures)",
   "html_engine": "markdev-html pure-Rust SVG renderer",
   "diagrams": [
     {
@@ -88,17 +88,17 @@
   ],
   "security_cases": [
     {
-      "id": "mermaid-reject-click-callback",
-      "description": "Disallowed click callbacks are rejected by the HTML SVG renderer",
+      "id": "mermaid-strip-click-callback",
+      "description": "Click callbacks are stripped so the HTML SVG renderer produces sanitized inert SVG",
       "input": "flowchart TD\n  A[Start] --> B[End]\n  click A callback \"tooltip\"",
-      "expected_error": "UnsupportedDirective",
+      "expected_outcome": "SanitizedSvg",
       "status": "pass"
     },
     {
-      "id": "mermaid-reject-remote-theme",
-      "description": "Disallowed remote themeURL init directives are rejected by the HTML SVG renderer",
+      "id": "mermaid-strip-remote-theme",
+      "description": "Remote themeURL init directives are stripped so the HTML SVG renderer produces sanitized inert SVG",
       "input": "%%{init: {'themeURL': 'https://evil.example/theme.css'}}%%\nflowchart TD\n  A --> B",
-      "expected_error": "UnsupportedDirective",
+      "expected_outcome": "SanitizedSvg",
       "status": "pass"
     }
   ]

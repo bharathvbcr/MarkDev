@@ -47,6 +47,13 @@ struct HTMLFlowLayout: @unchecked Sendable {
         }
     }
 
+    /// Geometry of one rendered HTML table row and its cells, in layout-local
+    /// coordinates (top-left origin, y down).
+    struct TableRowGeometry: Equatable, Sendable {
+        var rect: CGRect
+        var cells: [CGRect]
+    }
+
     let pieces: [Piece]
     let height: CGFloat
     /// The one picture a single-image flow drew, so the zoom chip can reuse
@@ -57,6 +64,8 @@ struct HTMLFlowLayout: @unchecked Sendable {
     /// The scheme filter lives in ``HTMLFlowLink`` at the click, so a
     /// `javascript:` rect is still found and then refused.
     let links: [LinkTarget]
+    /// Row and cell rectangles for an HTML table layout; empty for non-tables.
+    let tableRows: [TableRowGeometry]
 
     /// The href under `point`, in this layout's own space. The later target
     /// wins when two overlap, which is the one painted on top.
@@ -88,7 +97,8 @@ struct HTMLFlowLayout: @unchecked Sendable {
         columnWidth: CGFloat,
         directory: URL?,
         theme: EditorTheme,
-        ink: NSColor
+        ink: NSColor,
+        appearance: NSAppearance? = nil
     ) -> HTMLFlowLayout {
         let column = max(columnWidth, 1)
         let bodyFont = flow.headingLevel.map { theme.headingFont(level: $0) } ?? theme.bodyFont
@@ -103,14 +113,22 @@ struct HTMLFlowLayout: @unchecked Sendable {
         let monoFont = theme.monoFont
         let badgeFont = CTFontCreateUIFontForLanguage(.smallSystem, 11, nil)
             ?? CTFontCreateWithName("Helvetica" as CFString, 11, nil)
-        let inkColor = ink.cgColor
-        let linkColor = theme.linkColor.cgColor
-        let badgeFill = theme.secondaryColor.withAlphaComponent(0.14).cgColor
-        let badgeInk = theme.secondaryColor.cgColor
+        let effective = appearance ?? NSAppearance.currentDrawing()
+        var inkColor = ink.cgColor
+        var linkColor = theme.linkColor.cgColor
+        var badgeFill = theme.htmlBadgeFill.cgColor
+        var badgeInk = theme.secondaryColor.cgColor
+        effective.performAsCurrentDrawingAppearance {
+            inkColor = ink.cgColor
+            linkColor = theme.linkColor.cgColor
+            badgeFill = theme.htmlBadgeFill.cgColor
+            badgeInk = theme.secondaryColor.cgColor
+        }
 
         if let rows = flow.rows {
             return layoutTable(
-                rows, column: column, directory: directory, theme: theme, ink: ink)
+                rows, column: column, directory: directory, theme: theme, ink: ink,
+                appearance: appearance)
         }
 
         var pieces: [Piece] = []
@@ -173,7 +191,8 @@ struct HTMLFlowLayout: @unchecked Sendable {
             pieces: pieces,
             height: max(ceil(y), 0),
             primaryImage: imageCount == 1 ? primary : nil,
-            links: links)
+            links: links,
+            tableRows: [])
     }
 
     @MainActor
@@ -182,11 +201,12 @@ struct HTMLFlowLayout: @unchecked Sendable {
         column: CGFloat,
         directory: URL?,
         theme: EditorTheme,
-        ink: NSColor
+        ink: NSColor,
+        appearance: NSAppearance? = nil
     ) -> HTMLFlowLayout {
         let columns = columnCount(of: rows)
         guard columns > 0 else {
-            return HTMLFlowLayout(pieces: [], height: 0, primaryImage: nil, links: [])
+            return HTMLFlowLayout(pieces: [], height: 0, primaryImage: nil, links: [], tableRows: [])
         }
         let gap = Metrics.imageGap
         let gaps = gap * CGFloat(max(columns - 1, 0))
@@ -195,6 +215,7 @@ struct HTMLFlowLayout: @unchecked Sendable {
             budget: max(column - gaps, 1))
         var pieces: [Piece] = []
         var links: [LinkTarget] = []
+        var rowGeometries: [TableRowGeometry] = []
         var y: CGFloat = 0
         var imageCount = 0
         var primary: RenderedContent?
@@ -204,6 +225,7 @@ struct HTMLFlowLayout: @unchecked Sendable {
             struct PlacedCell {
                 var layout: HTMLFlowLayout
                 var x: CGFloat
+                var width: CGFloat
                 var alignment: HTMLFlow.VerticalAlignment
             }
             var placed: [PlacedCell] = []
@@ -217,29 +239,39 @@ struct HTMLFlowLayout: @unchecked Sendable {
                     + gap * CGFloat(max(span - 1, 0))
                 let layout = make(
                     flow: cell, columnWidth: max(spanned, 1), directory: directory,
-                    theme: theme, ink: ink)
+                    theme: theme, ink: ink, appearance: appearance)
                 placed.append(
-                    PlacedCell(layout: layout, x: x, alignment: cell.verticalAlignment))
+                    PlacedCell(
+                        layout: layout, x: x, width: max(spanned, 1),
+                        alignment: cell.verticalAlignment))
                 rowHeight = max(rowHeight, layout.height)
                 imageCount += cell.images.count
                 if primary == nil { primary = layout.primaryImage }
                 x += spanned + gap
                 columnIndex += span
             }
+            var cellRects: [CGRect] = []
+            cellRects.reserveCapacity(placed.count)
             for cell in placed {
                 let dy = y + verticalOffset(
                     cellHeight: cell.layout.height, rowHeight: rowHeight,
                     alignment: cell.alignment)
                 pieces.append(contentsOf: cell.layout.pieces.map { $0.offset(dx: cell.x, dy: dy) })
                 links.append(contentsOf: cell.layout.links.map { $0.offset(dx: cell.x, dy: dy) })
+                cellRects.append(CGRect(x: cell.x, y: y, width: cell.width, height: max(rowHeight, 1)))
             }
+            rowGeometries.append(
+                TableRowGeometry(
+                    rect: CGRect(x: 0, y: y, width: column, height: max(rowHeight, 1)),
+                    cells: cellRects))
             y += rowHeight
         }
         return HTMLFlowLayout(
             pieces: pieces,
             height: max(ceil(y), 0),
             primaryImage: imageCount == 1 ? primary : nil,
-            links: links)
+            links: links,
+            tableRows: rowGeometries)
     }
 
     /// Slack below a cell that is shorter than its row. Absent `valign` is
@@ -816,7 +848,14 @@ struct HTMLTableColumns {
 /// a scheme-less path is a vault link and belongs to the document follower,
 /// which an HTML fragment does not have.
 enum HTMLFlowLink {
+    /// The URL to hand NSWorkspace for an inline HTML `href`, or nil. The Rust
+    /// policy reads `href` as written and must call it external; the parsed
+    /// URL must then also carry one of the four schemes this panel opens.
     static func openableURL(_ href: String) -> URL? {
+        switch URLPolicy.classify(href) {
+        case .externalHttp, .externalAction: break
+        default: return nil
+        }
         let trimmed = href.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let url = URL(string: trimmed) else { return nil }
         switch url.scheme?.lowercased() {

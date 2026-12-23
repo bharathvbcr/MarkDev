@@ -279,6 +279,14 @@ public final class TerminalSessions {
     /// that has never been drawn holds no process.
     public func hasHost(for id: TerminalSessionState.ID) -> Bool { hosts[id] != nil }
 
+    /// Applies `scale` to every live terminal host in place without restarting
+    /// any child process.
+    public func applyFontScaleToAllHosts(_ scale: CGFloat) {
+        for host in hosts.values {
+            host.syncAppearanceAndFontScale(scale)
+        }
+    }
+
     /// Relaunches the shell in place, keeping its tab and directory.
     @discardableResult
     public func restart(_ id: TerminalSessionState.ID) -> Bool {
