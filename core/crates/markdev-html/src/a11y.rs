@@ -171,7 +171,9 @@ fn split_start_tag(inner: &str) -> Option<(&str, &str, bool)> {
 /// Parses a start tag body (between `<` and `>`).
 fn parse_start_tag(inner: &str) -> Option<StartTag<'_>> {
     let (name, mut rest, self_closing) = split_start_tag(inner)?;
-    let mut attrs = Vec::new();
+    // A formula's tag has five attributes, one more than a first push makes
+    // room for; a tag without any still allocates nothing.
+    let mut attrs = Vec::with_capacity(if rest.is_empty() { 0 } else { 6 });
     while !rest.is_empty() {
         let key_end = rest
             .find(|c: char| c == '=' || c.is_ascii_whitespace())

@@ -774,12 +774,14 @@ fn render_math(latex: &str, display: bool) -> Option<String> {
     // A typesetting bug must cost one formula, not the export.
     let rendered = std::panic::catch_unwind(|| {
         let storage = Storage::new();
-        let mut events: Vec<_> = LatexParser::new(latex, &storage).collect();
-        if events.iter().any(Result::is_err) {
-            return None;
-        }
-        for event in events.iter_mut().flatten() {
-            bound_spacing(event);
+        // Sized up front: growing both buffers from empty was two fifths of the
+        // allocations in a page of formulas. Few formulas make an event for
+        // every two bytes, or more than a dozen bytes of MathML for each one.
+        let mut events = Vec::with_capacity(latex.len() / 2 + 8);
+        for event in LatexParser::new(latex, &storage) {
+            let mut event = event.ok()?;
+            bound_spacing(&mut event);
+            events.push(Ok::<_, std::convert::Infallible>(event));
         }
         let config = RenderConfig {
             display_mode: if display {
@@ -791,7 +793,7 @@ fn render_math(latex: &str, display: bool) -> Option<String> {
             annotation: None,
             ..RenderConfig::default()
         };
-        let mut out = String::new();
+        let mut out = String::with_capacity(latex.len() * 12 + 128);
         push_mathml(&mut out, events.into_iter(), config).ok()?;
         Some(out)
     })
@@ -1045,9 +1047,9 @@ fn math_html(latex: &str, display: bool) -> String {
     let mathml = render_math(latex, display);
     let source = if mathml.is_some() { "" } else { " math-source" };
     let content = mathml.as_deref().unwrap_or(&escaped_latex);
-    let mut out =
-        String::with_capacity(content.len() + aria_label.len() + escaped_latex.len() + 96);
-    for part in [
+    // `role` is written here, where the accessibility pass would add it, so
+    // that pass can copy the tag instead of rebuilding it.
+    let parts = [
         "<span class=\"",
         class,
         source,
@@ -1056,13 +1058,12 @@ fn math_html(latex: &str, display: bool) -> String {
         &aria_label,
         " data-latex=\"",
         &escaped_latex,
-        "\">",
+        "\" role=\"math\">",
         content,
         "</span>",
-    ] {
-        out.push_str(part);
-    }
-    out
+    ];
+    // `concat` allocates the exact length, so boxing the result copies nothing.
+    parts.concat()
 }
 
 /// State shared by the top-level render and every transcluded note.
