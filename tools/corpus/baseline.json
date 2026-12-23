@@ -2,46 +2,88 @@
   "roots": [
     {
       "name": "MarkDev",
-      "files": 49,
-      "bytes": 230580,
-      "lines": 3723
+      "files": 50,
+      "bytes": 244134,
+      "lines": 3965,
+      "content_hash": "27e5837197e441e2",
+      "counts": {
+        "code_blocks.unhighlighted": 0,
+        "mermaid.fallback_banners": 0,
+        "mermaid.unsupported_diagrams": 0,
+        "obsidian.display_math_blocks": 2,
+        "obsidian.html_errors": 0,
+        "obsidian.inline_math_spans": 2,
+        "obsidian.parse_errors": 0,
+        "obsidian.tag_spans": 8,
+        "strict_gfm.display_math_blocks": 0,
+        "strict_gfm.html_errors": 0,
+        "strict_gfm.inline_math_spans": 0,
+        "strict_gfm.parse_errors": 0,
+        "strict_gfm.tag_spans": 0
+      }
     },
     {
       "name": "GitPulse",
       "files": 148,
       "bytes": 3692661,
-      "lines": 45038
+      "lines": 45038,
+      "content_hash": "2ee222ada3abf44c",
+      "counts": {
+        "code_blocks.unhighlighted": 0,
+        "mermaid.fallback_banners": 0,
+        "mermaid.unsupported_diagrams": 0,
+        "obsidian.display_math_blocks": 1,
+        "obsidian.html_errors": 0,
+        "obsidian.inline_math_spans": 2,
+        "obsidian.parse_errors": 0,
+        "obsidian.tag_spans": 2,
+        "strict_gfm.display_math_blocks": 0,
+        "strict_gfm.html_errors": 0,
+        "strict_gfm.inline_math_spans": 0,
+        "strict_gfm.parse_errors": 0,
+        "strict_gfm.tag_spans": 0
+      }
     },
     {
       "name": "DevType",
       "files": 66,
       "bytes": 707937,
-      "lines": 7561
-    },
-    {
-      "name": "Portfolio-VBCR",
-      "files": 106,
-      "bytes": 799140,
-      "lines": 14270
+      "lines": 7561,
+      "content_hash": "8c3bda3f973eeec8",
+      "counts": {
+        "code_blocks.unhighlighted": 0,
+        "mermaid.fallback_banners": 0,
+        "mermaid.unsupported_diagrams": 0,
+        "obsidian.display_math_blocks": 0,
+        "obsidian.html_errors": 0,
+        "obsidian.inline_math_spans": 2,
+        "obsidian.parse_errors": 0,
+        "obsidian.tag_spans": 0,
+        "strict_gfm.display_math_blocks": 0,
+        "strict_gfm.html_errors": 0,
+        "strict_gfm.inline_math_spans": 0,
+        "strict_gfm.parse_errors": 0,
+        "strict_gfm.tag_spans": 0
+      }
     }
   ],
   "summary": {
-    "files_scanned": 369,
-    "total_bytes": 5430318,
-    "total_lines": 70592,
+    "files_scanned": 264,
+    "total_bytes": 4644732,
+    "total_lines": 56564,
     "fallback_syntect_enabled": true,
     "obsidian": {
       "parse_errors": 0,
       "html_errors": 0,
-      "inline_math_spans": 4,
-      "display_math_blocks": 2,
-      "tag_spans": 12,
-      "total_parse_ms": 218.88,
-      "p95_parse_ms": 3.11,
-      "max_parse_ms": 25.59,
-      "total_html_ms": 631.24,
-      "p95_html_ms": 4.34,
-      "max_html_ms": 299.23
+      "inline_math_spans": 6,
+      "display_math_blocks": 3,
+      "tag_spans": 10,
+      "total_parse_ms": 174.24,
+      "p95_parse_ms": 1.77,
+      "max_parse_ms": 36.56,
+      "total_html_ms": 451.42,
+      "p95_html_ms": 5.23,
+      "max_html_ms": 120.3
     },
     "strict_gfm": {
       "parse_errors": 0,
@@ -49,34 +91,37 @@
       "inline_math_spans": 0,
       "display_math_blocks": 0,
       "tag_spans": 0,
-      "total_parse_ms": 155.0,
-      "p95_parse_ms": 2.26,
-      "max_parse_ms": 20.73,
-      "total_html_ms": 170.0,
-      "p95_html_ms": 2.2,
-      "max_html_ms": 13.43
+      "total_parse_ms": 101.91,
+      "p95_parse_ms": 1.35,
+      "max_parse_ms": 15.61,
+      "total_html_ms": 166.42,
+      "p95_html_ms": 2.31,
+      "max_html_ms": 43.2
     },
     "code_blocks": {
-      "total_fenced_non_text": 471,
-      "highlighted": 470,
-      "unhighlighted": 1,
-      "unhighlighted_by_language": {
-        "jsonl": 1
-      },
+      "total_fenced_non_text": 261,
+      "highlighted": 261,
+      "unhighlighted": 0,
+      "unhighlighted_by_language": {},
       "by_language": {
         "bash": {
-          "total": 75,
-          "highlighted": 75,
+          "total": 128,
+          "highlighted": 128,
           "unhighlighted": 0
         },
-        "js": {
+        "env": {
           "total": 1,
           "highlighted": 1,
           "unhighlighted": 0
         },
+        "js": {
+          "total": 2,
+          "highlighted": 2,
+          "unhighlighted": 0
+        },
         "json": {
-          "total": 6,
-          "highlighted": 6,
+          "total": 7,
+          "highlighted": 7,
           "unhighlighted": 0
         },
         "kotlin": {
@@ -85,8 +130,8 @@
           "unhighlighted": 0
         },
         "markdown": {
-          "total": 2,
-          "highlighted": 2,
+          "total": 4,
+          "highlighted": 4,
           "unhighlighted": 0
         },
         "nix": {
@@ -115,8 +160,8 @@
           "unhighlighted": 0
         },
         "sh": {
-          "total": 65,
-          "highlighted": 65,
+          "total": 81,
+          "highlighted": 81,
           "unhighlighted": 0
         },
         "shell": {
@@ -125,13 +170,13 @@
           "unhighlighted": 0
         },
         "sql": {
-          "total": 2,
-          "highlighted": 2,
+          "total": 3,
+          "highlighted": 3,
           "unhighlighted": 0
         },
         "swift": {
-          "total": 1,
-          "highlighted": 1,
+          "total": 3,
+          "highlighted": 3,
           "unhighlighted": 0
         },
         "toml": {
@@ -143,22 +188,25 @@
           "total": 1,
           "highlighted": 1,
           "unhighlighted": 0
+        },
+        "typescript": {
+          "total": 3,
+          "highlighted": 3,
+          "unhighlighted": 0
         }
       }
     },
     "mermaid": {
-      "total_blocks": 83,
-      "rendered_svgs": 81,
+      "total_blocks": 54,
+      "rendered_svgs": 54,
       "unsupported_diagrams": 0,
-      "fallback_banners": 2,
+      "fallback_banners": 0,
       "rendered_by_kind": {
-        "flowchart": 68,
-        "sequence": 12,
-        "state": 1
+        "class": 1,
+        "flowchart": 43,
+        "sequence": 10
       },
-      "fallbacks_by_error": {
-        "parse": 2
-      }
+      "fallbacks_by_error": {}
     }
   },
   "slowest_files": [
@@ -166,63 +214,48 @@
       "root": "GitPulse",
       "path": "src-tauri/framework/wry/README.md",
       "bytes": 10518,
-      "obsidian_parse_ms": 0.23,
-      "obsidian_html_ms": 299.23,
-      "strict_gfm_parse_ms": 0.17,
-      "strict_gfm_html_ms": 7.52
+      "obsidian_parse_ms": 0.1,
+      "obsidian_html_ms": 120.3,
+      "strict_gfm_parse_ms": 0.09,
+      "strict_gfm_html_ms": 2.88
     },
     {
-      "root": "GitPulse",
-      "path": "docs/INSTALLATION.md",
-      "bytes": 23659,
-      "obsidian_parse_ms": 0.88,
-      "obsidian_html_ms": 57.08,
-      "strict_gfm_parse_ms": 0.71,
-      "strict_gfm_html_ms": 1.3
+      "root": "MarkDev",
+      "path": "tools/corpus/fixtures/DevType/docs/VOICE_DICTATION.md",
+      "bytes": 9864,
+      "obsidian_parse_ms": 0.2,
+      "obsidian_html_ms": 44.58,
+      "strict_gfm_parse_ms": 0.25,
+      "strict_gfm_html_ms": 2.31
     },
     {
       "root": "GitPulse",
       "path": "src-tauri/framework/tauri/CHANGELOG.md",
       "bytes": 492886,
-      "obsidian_parse_ms": 25.59,
-      "obsidian_html_ms": 47.37,
-      "strict_gfm_parse_ms": 20.73,
-      "strict_gfm_html_ms": 13.43
+      "obsidian_parse_ms": 17.63,
+      "obsidian_html_ms": 34.95,
+      "strict_gfm_parse_ms": 9.96,
+      "strict_gfm_html_ms": 8.54
+    },
+    {
+      "root": "MarkDev",
+      "path": "tools/corpus/fixtures/Portfolio-VBCR/public/ScholarLM/docs/dev/ARCHITECTURE_CHANGES.md",
+      "bytes": 9268,
+      "obsidian_parse_ms": 0.36,
+      "obsidian_html_ms": 26.91,
+      "strict_gfm_parse_ms": 0.77,
+      "strict_gfm_html_ms": 43.2
     },
     {
       "root": "GitPulse",
-      "path": "src-tauri/framework/wry/MOBILE.md",
-      "bytes": 10747,
-      "obsidian_parse_ms": 0.21,
-      "obsidian_html_ms": 27.46,
-      "strict_gfm_parse_ms": 0.22,
-      "strict_gfm_html_ms": 5.98
-    },
-    {
-      "root": "GitPulse",
-      "path": "CHANGELOG.md",
-      "bytes": 494755,
-      "obsidian_parse_ms": 25.24,
-      "obsidian_html_ms": 10.19,
-      "strict_gfm_parse_ms": 11.78,
-      "strict_gfm_html_ms": 5.85
+      "path": "docs/INSTALLATION.md",
+      "bytes": 23659,
+      "obsidian_parse_ms": 0.4,
+      "obsidian_html_ms": 25.15,
+      "strict_gfm_parse_ms": 0.51,
+      "strict_gfm_html_ms": 0.68
     }
   ],
   "errors": [],
-  "mermaid_failures": [
-    {
-      "root": "Portfolio-VBCR",
-      "path": "public/ScholarLM/docs/dev/UNIFIED_INTELLIGENCE_ARCHITECTURE.md",
-      "line": 302,
-      "category": "parse",
-      "error": "syntax error: invalid flowchart node identifier `par Parallel Execution`"
-    },
-    {
-      "root": "Portfolio-VBCR",
-      "path": "public/ScholarLM/docs/dev/UNIFIED_INTELLIGENCE_ARCHITECTURE.md",
-      "line": 892,
-      "category": "parse",
-      "error": "syntax error: invalid flowchart node identifier `par Parallel Execution`"
-    }
-  ]
+  "mermaid_failures": []
 }
