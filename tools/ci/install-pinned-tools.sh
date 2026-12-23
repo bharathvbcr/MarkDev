@@ -104,16 +104,16 @@ download() {
 case "$(uname -m)" in
     arm64)
         just_target=aarch64-apple-darwin
-        just_sha=50ae3e996c974a0bf32ea7d10f495070df33f1b43e0616b2769e3d4821ed8f48
-        just_size=2146038
+        just_sha=6574cea774ed4cae12e24b6aa11857de33e80dab4667cf628fd5840df96a2a9d
+        just_size=2174952
         gh_target=arm64
         gh_sha=3677f9c27965825f9c7d50395473c134edaea4b484373ef6b25de653570a0489
         gh_size=13944744
         ;;
     x86_64)
         just_target=x86_64-apple-darwin
-        just_sha=9a09cfef66aaa79da58203970103a0684307716caaabd3e9844cacc4dc0f4023
-        just_size=2330963
+        just_sha=036ead9df9bc31dbae9934ae3b4236ed124d0bafcffd33439460ae084d5c9cb7
+        just_size=2357655
         gh_target=amd64
         gh_sha=985707e9ac60c95ed51cddd808c338b481abe69fffa77e9d6547c3750045f77e
         gh_size=15285963
@@ -126,7 +126,7 @@ esac
 
 just_archive="$staging/just.tar.gz"
 download \
-    "https://github.com/casey/just/releases/download/1.58.0/just-1.58.0-${just_target}.tar.gz" \
+    "https://github.com/casey/just/releases/download/1.59.0/just-1.59.0-${just_target}.tar.gz" \
     "$just_archive" "$just_size"
 echo "$just_sha  $just_archive" | shasum -a 256 --check
 just_entries=$(tar -tzf "$just_archive" | grep -Fxc just || true)
@@ -136,7 +136,7 @@ if [[ "$just_entries" != 1 ]]; then
 fi
 tar -xzf "$just_archive" -C "$pinned_bin" just
 just_version=$("$pinned_bin/just" --version)
-[[ "$just_version" == "just 1.58.0" ]] || {
+[[ "$just_version" == "just 1.59.0" ]] || {
     echo "pinned Just binary reported an unexpected version" >&2
     exit 1
 }

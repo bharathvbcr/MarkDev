@@ -1,65 +1,19 @@
 //! Strict allowlist sanitizer for generated Mermaid SVG markup.
 //!
-//! Modeled on `sanitize_mathml`: every element tag and attribute is verified
-//! against a static allowlist of inert geometry and text primitives. Any
-//! active element (`<script>`, `<foreignObject>`, `<use>`, `<image>`, `<a>`,
+//! Delegates to the canonical entity-decoding XML sanitizer in [`crate::svg`]
+//! under [`crate::svg::SvgSanitizeProfile::StrictInlineDiagram`]. Any active
+//! element (`<script>`, `<foreignObject>`, `<use>`, `<image>`, `<a>`,
 //! `<style>`, `<animate>`, …), event handler (`on*`), active URL scheme
-//! (`javascript:`, `vbscript:`, `data:`), or external reference (`url(`,
-//! `href`, `xlink:href`, `src`) causes sanitization to reject the SVG (`None`)
-//! so the caller falls back to the preserved source block.
+//! (`javascript:`, `vbscript:`, `data:`), entity-obfuscated `url(...)`, unknown
+//! XML entity, comment, processing instruction, or external reference (`href`,
+//! `xlink:href`, `src`) causes sanitization to fail closed (`None`) so the
+//! caller falls back to the preserved source block.
 
-/// Static SVG geometry and text elements permitted in rendered diagrams.
-const SVG_ELEMENTS: &[&str] = &[
-    "svg", "g", "rect", "circle", "ellipse", "line", "polyline", "polygon", "path", "text",
-    "tspan", "title", "desc",
-];
+use crate::svg::{sanitize_svg_with_profile, SvgSanitizeProfile};
 
-/// Inert SVG attributes permitted on allowlisted elements.
-///
-/// `style`, `href`, `xlink:href`, `src`, and `on*` are deliberately excluded.
-const SVG_ATTRIBUTES: &[&str] = &[
-    "xmlns",
-    "viewbox",
-    "width",
-    "height",
-    "role",
-    "aria-label",
-    "class",
-    "x",
-    "y",
-    "x1",
-    "y1",
-    "x2",
-    "y2",
-    "cx",
-    "cy",
-    "r",
-    "rx",
-    "ry",
-    "d",
-    "points",
-    "fill",
-    "fill-opacity",
-    "stroke",
-    "stroke-width",
-    "stroke-dasharray",
-    "stroke-linecap",
-    "stroke-linejoin",
-    "stroke-opacity",
-    "opacity",
-    "font-family",
-    "font-size",
-    "font-weight",
-    "font-style",
-    "text-anchor",
-    "dominant-baseline",
-    "dx",
-    "dy",
-    "transform",
-];
-
-/// Validates `markup` against the static SVG allowlist and returns a clean
-/// string, or `None` if any disallowed element, attribute, or value appears.
+/// Validates `markup` against the strict inline-diagram SVG profile and returns
+/// canonical re-escaped inline SVG, or `None` if any disallowed element,
+/// attribute, entity, or value appears.
 pub fn sanitize_svg(markup: &str, max_bytes: usize) -> Option<String> {
     if markup.is_empty() || markup.len() > max_bytes {
         return None;
@@ -69,151 +23,20 @@ pub fn sanitize_svg(markup: &str, max_bytes: usize) -> Option<String> {
         return None;
     }
 
-    let bytes = trimmed.as_bytes();
-    let mut out = String::with_capacity(trimmed.len() + 32);
-    let mut stack: Vec<&str> = Vec::new();
-    let mut i = 0;
-
-    while i < bytes.len() {
-        match bytes[i] {
-            b'<' => {
-                // Reject XML comments, CDATA, processing instructions, DOCTYPE.
-                if matches!(bytes.get(i + 1), Some(b'!' | b'?')) {
-                    return None;
-                }
-                let closing = bytes.get(i + 1) == Some(&b'/');
-                let name_start = i + 1 + usize::from(closing);
-                let mut j = name_start;
-                while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
-                    j += 1;
-                }
-                let name = &trimmed[name_start..j];
-                if name.is_empty() || !SVG_ELEMENTS.contains(&name) {
-                    return None;
-                }
-                let end = i + trimmed[i..].find('>')?;
-                let inner = &trimmed[j..end];
-                // Disallow nested `<` inside a tag.
-                if inner.contains('<') {
-                    return None;
-                }
-                let self_closing = !closing && inner.trim_end().ends_with('/');
-                let attrs = if self_closing {
-                    inner.trim_end().trim_end_matches('/').trim()
-                } else {
-                    inner.trim()
-                };
-
-                if closing {
-                    if !attrs.is_empty() {
-                        return None;
-                    }
-                    let expected = stack.pop()?;
-                    if expected != name {
-                        return None;
-                    }
-                } else {
-                    if !svg_attributes_are_safe(name, attrs) {
-                        return None;
-                    }
-                    if !self_closing {
-                        stack.push(name);
-                    }
-                }
-
-                out.push_str(&trimmed[i..=end]);
-                if out.len() > max_bytes {
-                    return None;
-                }
-                i = end + 1;
-            }
-            b'>' => {
-                out.push_str("&gt;");
-                i += 1;
-            }
-            b'&' => {
-                let entity = trimmed[i + 1..].find(';').filter(|&n| {
-                    n > 0
-                        && n <= 10
-                        && trimmed[i + 1..i + 1 + n]
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'#')
-                });
-                match entity {
-                    Some(_) => out.push('&'),
-                    None => out.push_str("&amp;"),
-                }
-                i += 1;
-            }
-            _ => {
-                let next = trimmed[i..]
-                    .find(['<', '>', '&'])
-                    .map_or(trimmed.len(), |n| i + n);
-                out.push_str(&trimmed[i..next]);
-                if out.len() > max_bytes {
-                    return None;
-                }
-                i = next;
-            }
-        }
+    let sanitized = sanitize_svg_with_profile(
+        trimmed.as_bytes(),
+        max_bytes,
+        SvgSanitizeProfile::StrictInlineDiagram,
+    )
+    .ok()?;
+    if sanitized.stripped_unsafe {
+        return None;
     }
-
-    if !stack.is_empty() {
+    let out = String::from_utf8(sanitized.bytes).ok()?;
+    if out.len() > max_bytes {
         return None;
     }
     Some(out)
-}
-
-fn svg_attributes_are_safe(element: &str, attributes: &str) -> bool {
-    let mut rest = attributes;
-    while !rest.is_empty() {
-        let Some(eq) = rest.find('=') else {
-            return false;
-        };
-        let raw_name = rest[..eq].trim();
-        let name = raw_name.to_ascii_lowercase();
-        if name.is_empty()
-            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            || name.starts_with("on")
-            || !SVG_ATTRIBUTES.contains(&name.as_str())
-        {
-            return false;
-        }
-        let after = rest[eq + 1..].trim_start();
-        let Some(value_and_rest) = after.strip_prefix('"') else {
-            return false;
-        };
-        let Some(close) = value_and_rest.find('"') else {
-            return false;
-        };
-        let value = &value_and_rest[..close];
-
-        if name == "xmlns" {
-            if element != "svg" || value != "http://www.w3.org/2000/svg" {
-                return false;
-            }
-        } else if !svg_attr_value_is_safe(value) {
-            return false;
-        }
-
-        rest = value_and_rest[close + 1..].trim_start();
-    }
-    true
-}
-
-fn svg_attr_value_is_safe(value: &str) -> bool {
-    if value.contains(['<', '>', '\\', '@', '`']) {
-        return false;
-    }
-    let lower = value.to_ascii_lowercase();
-    !(lower.contains("javascript:")
-        || lower.contains("vbscript:")
-        || lower.contains("data:")
-        || lower.contains("http:")
-        || lower.contains("https:")
-        || lower.contains("file:")
-        || lower.contains("url(")
-        || lower.contains("expression("))
 }
 
 #[cfg(test)]
@@ -223,9 +46,13 @@ mod tests {
     const LIMIT: usize = 64 * 1024;
 
     #[test]
-    fn allows_clean_static_svg() {
+    fn allows_clean_static_svg_and_emits_canonical_xml() {
         let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Flow" viewBox="0 0 200 100" class="mermaid-svg"><rect x="10" y="10" width="80" height="40" rx="6" class="md-node" /><text x="50" y="34" text-anchor="middle" class="md-label">A &amp; B</text></svg>"#;
-        assert_eq!(sanitize_svg(svg, LIMIT).as_deref(), Some(svg));
+        let expected = r#"<svg xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Flow" viewBox="0 0 200 100" class="mermaid-svg"><rect x="10" y="10" width="80" height="40" rx="6" class="md-node"/><text x="50" y="34" text-anchor="middle" class="md-label">A &amp; B</text></svg>"#;
+        let out = sanitize_svg(svg, LIMIT).expect("clean static SVG must pass");
+        assert_eq!(out, expected);
+        // Canonical output is idempotent on re-sanitization.
+        assert_eq!(sanitize_svg(&out, LIMIT).as_deref(), Some(expected));
     }
 
     #[test]
@@ -245,19 +72,63 @@ mod tests {
     }
 
     #[test]
-    fn rejects_event_handlers_and_urls_in_attributes() {
+    fn rejects_event_handlers_urls_and_entity_obfuscations_in_attributes() {
         let payloads = [
             r#"<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"></svg>"#,
             r#"<svg xmlns="http://www.w3.org/2000/svg"><rect onclick="alert(1)" x="0" y="0" width="10" height="10"/></svg>"#,
             r#"<svg xmlns="http://www.w3.org/2000/svg"><rect fill="url(https://evil.example/x)" x="0" y="0" width="10" height="10"/></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><rect fill="&#117;rl(https://evil.example/x)" x="0" y="0" width="10" height="10"/></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><rect fill="&#x75;rl(#local)" x="0" y="0" width="10" height="10"/></svg>"#,
             r#"<svg xmlns="http://www.w3.org/2000/svg"><rect style="background:url(x)" x="0" y="0" width="10" height="10"/></svg>"#,
             r#"<svg xmlns="http://www.w3.org/2000/svg"><text x="0" y="10" aria-label="javascript:alert(1)">ok</text></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><text x="0" y="10" aria-label="&#106;avascript:alert(1)">ok</text></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><text x="0" y="10">&payload;ok</text></svg>"#,
             r#"<svg xmlns="http://evil.example/svg"></svg>"#,
             r#"<svg xmlns="http://www.w3.org/2000/svg"><!-- comment --></svg>"#,
         ];
         for payload in payloads {
             assert_eq!(sanitize_svg(payload, LIMIT), None, "must reject: {payload}");
         }
+    }
+
+    #[test]
+    fn rejects_entity_obfuscated_and_unknown_entities_in_attributes() {
+        let payloads = [
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><rect fill="&#117;rl(https://evil.example/x)"/></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><rect fill="&#x75;rl(https://evil.example/x)"/></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><text aria-label="&#106;avascript:alert(1)">ok</text></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><text aria-label="java&#x09;script:alert(1)">ok</text></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><text aria-label="&evil;">ok</text></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><text aria-label="&#0;">ok</text></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><text aria-label="&lt;script&gt;">ok</text></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><rect fill="&#117rl(https://evil.example/x)"/></svg>"#,
+        ];
+        for payload in payloads {
+            assert_eq!(sanitize_svg(payload, LIMIT), None, "must reject: {payload}");
+        }
+
+        // Clean Mermaid SVG with standard &amp; in text and attribute still passes.
+        let clean = r#"<svg xmlns="http://www.w3.org/2000/svg" role="img" aria-label="A &amp; B"><text x="0" y="10">A &amp; B</text></svg>"#;
+        assert_eq!(sanitize_svg(clean, LIMIT).as_deref(), Some(clean));
+    }
+
+    #[test]
+    fn rejects_unterminated_entities_and_control_characters_on_their_own() {
+        // Each payload is refused for one reason only: no scheme, `url(` or
+        // markup survives decoding, so the entity or control check is what
+        // has to catch it.
+        let payloads = [
+            r##"<svg xmlns="http://www.w3.org/2000/svg"><rect fill="&#117rl(#a)"/></svg>"##,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><text aria-label="a &b">ok</text></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><text aria-label="a&amp&lt;">ok</text></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><text aria-label="a&#x9;b">ok</text></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><text aria-label="a&#10;b">ok</text></svg>"#,
+        ];
+        let accepted: Vec<&str> = payloads
+            .into_iter()
+            .filter(|payload| sanitize_svg(payload, LIMIT).is_some())
+            .collect();
+        assert!(accepted.is_empty(), "must reject: {accepted:#?}");
     }
 
     #[test]

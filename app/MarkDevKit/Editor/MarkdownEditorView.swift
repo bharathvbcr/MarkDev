@@ -218,7 +218,7 @@ public struct MarkdownEditorView: View {
         func makeNSView(context: Context) -> NSScrollView {
             let textView = MarkdownTextView.make(theme: theme)
             if let fontScale {
-                textView.zoomFactor = CGFloat(EditorPreferences.clampedFontScale(Double(fontScale)))
+                textView.zoomFactor = EditorPreferences.clampedFontScale(fontScale)
             }
             #if !MARKDEV_QUICKLOOK
             if let prefetchOwner {
@@ -297,7 +297,7 @@ public struct MarkdownEditorView: View {
             #endif
             if textView.mode != mode { textView.mode = mode }
             let baseChanged = !textView.baseTheme.matchesBaseTypography(of: theme)
-            let targetScale = fontScale.map { CGFloat(EditorPreferences.clampedFontScale(Double($0))) }
+            let targetScale = fontScale.map { EditorPreferences.clampedFontScale($0) }
             let scaleChanged = targetScale.map { abs(textView.zoomFactor - $0) > 0.0001 } ?? false
             if baseChanged && scaleChanged, let targetScale {
                 textView.setBaseTheme(theme, zoomFactor: targetScale)

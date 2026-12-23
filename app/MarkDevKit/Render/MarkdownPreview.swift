@@ -82,6 +82,28 @@ public final class MarkdownPreviewController {
         textView.resetZoom()
     }
 
+    /// The typography theme currently applied to the preview surface.
+    public var theme: EditorTheme {
+        get { textView.theme }
+        set { applyTheme(newValue) }
+    }
+
+    /// Applies `newTheme` when typography metrics differ and invalidates layout
+    /// so subsequent previews reflect updated preset, Dynamic Type, or zoom.
+    public func applyTheme(_ newTheme: EditorTheme) {
+        let current = textView.theme
+        guard current.bodyFont != newTheme.bodyFont
+            || current.monoFont != newTheme.monoFont
+            || current.lineSpacing != newTheme.lineSpacing
+            || current.paragraphSpacing != newTheme.paragraphSpacing
+            || current.contentWidth != newTheme.contentWidth
+        else { return }
+        textView.setBaseTheme(newTheme, zoomFactor: 1.0)
+        if let layoutManager = textView.textLayoutManager {
+            layoutManager.invalidateLayout(for: layoutManager.documentRange)
+        }
+    }
+
     #if !MARKDEV_QUICKLOOK
     /// Reads `url` and previews it in the application framework.
     ///
@@ -120,13 +142,18 @@ public final class MarkdownPreviewController {
         """
 
     /// Previews `markdown`, resolving relative image paths against `directory`
-    /// and dialect rules from `dialectPolicy` / `vaultRoot`.
+    /// and dialect rules from `dialectPolicy` / `vaultRoot`. When `theme` is
+    /// provided, updates typography and refreshes layout before rendering.
     public func show(
         _ markdown: String,
         directory: URL?,
         vaultRoot: URL? = nil,
-        dialectPolicy: MarkdownDialectPolicy = .obsidianVault
+        dialectPolicy: MarkdownDialectPolicy = .obsidianVault,
+        theme: EditorTheme? = nil
     ) {
+        if let theme {
+            applyTheme(theme)
+        }
         // Set first: dialect rules and embedded images resolve against these,
         // and setting them afterwards would reparse or invalidate the layout.
         textView.vaultRoot = vaultRoot
@@ -149,6 +176,9 @@ public final class MarkdownPreviewController {
         }
         textView.setSelectedRange(NSRange(location: 0, length: 0))
         view.contentView.scroll(to: .zero)
+        if let layoutManager = textView.textLayoutManager {
+            layoutManager.invalidateLayout(for: layoutManager.documentRange)
+        }
     }
 
     /// The text currently previewed.

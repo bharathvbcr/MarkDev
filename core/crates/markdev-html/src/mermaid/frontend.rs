@@ -2,11 +2,11 @@
 //!
 //! All six diagram parsers consume lines produced by [`preprocess`]:
 //! - Leading YAML frontmatter (`--- ... ---`) is stripped before header detection.
-//! - Single-line and multiline `%%{init:...}%%` directive blocks are validated
-//!   against disallowed active/remote directives and then stripped.
+//! - Single-line and multiline `%%{init:...}%%` directive blocks are stripped
+//!   cleanly (unclosed blocks still return a parse error).
 //! - `%%` line comments are stripped outside quoted strings while preserving
 //!   `%%` sequences inside `"..."` and `'...'` labels.
-//! - Disallowed `click` callbacks are rejected uniformly across all diagram kinds.
+//! - `click` callback/link lines are stripped uniformly across all diagram kinds.
 
 use super::MermaidError;
 
@@ -18,12 +18,12 @@ pub struct PreprocessedSource {
     pub lines: Vec<String>,
 }
 
-/// Preprocesses raw Mermaid source: validates disallowed directives, strips
-/// leading YAML frontmatter, removes single-line and multiline `%%{...}%%`
-/// directive blocks, and strips `%%` comments outside quoted strings.
+/// Preprocesses raw Mermaid source: strips leading YAML frontmatter, removes
+/// single-line and multiline `%%{...}%%` directive blocks, skips `click`
+/// lines, and strips `%%` comments outside quoted strings.
 pub fn preprocess(source: &str) -> Result<PreprocessedSource, MermaidError> {
     let without_frontmatter = strip_yaml_frontmatter(source);
-    let without_directives = strip_and_validate_directives(without_frontmatter)?;
+    let without_directives = strip_directives(without_frontmatter)?;
 
     let mut lines = Vec::new();
     for raw_line in without_directives.lines() {
@@ -32,10 +32,8 @@ pub fn preprocess(source: &str) -> Result<PreprocessedSource, MermaidError> {
             continue;
         }
         let lower = code.to_ascii_lowercase();
-        if lower.starts_with("click ") || lower == "click" {
-            return Err(MermaidError::UnsupportedDirective(
-                "`click` callbacks and links are not permitted in static SVG export".into(),
-            ));
+        if lower == "click" || lower.starts_with("click ") || lower.starts_with("click\t") {
+            continue;
         }
         lines.push(code.to_owned());
     }
@@ -81,9 +79,9 @@ pub fn strip_yaml_frontmatter(source: &str) -> &str {
     trimmed_bom
 }
 
-/// Validates and removes single-line and multiline `%%{...}%%` directive blocks
-/// outside quoted strings.
-fn strip_and_validate_directives(input: &str) -> Result<String, MermaidError> {
+/// Removes single-line and multiline `%%{...}%%` directive blocks outside
+/// quoted strings. Unclosed `%%{...` blocks return [`MermaidError::Parse`].
+fn strip_directives(input: &str) -> Result<String, MermaidError> {
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
     let mut i = 0usize;
@@ -118,15 +116,12 @@ fn strip_and_validate_directives(input: &str) -> Result<String, MermaidError> {
             let directive_start = i;
             let rest = &input[i + 3..];
             let Some(rel_end) = rest.find("}%%") else {
-                // Check the unclosed directive body for disallowed tokens too.
-                validate_directive_body(&input[directive_start..])?;
                 return Err(MermaidError::Parse(
                     "unclosed `%%{...}%%` directive block".into(),
                 ));
             };
             let directive_end = i + 3 + rel_end + 3;
             let directive_text = &input[directive_start..directive_end];
-            validate_directive_body(directive_text)?;
             // Preserve a newline if the directive spanned lines so adjacent
             // statements never fuse onto one line.
             if directive_text.contains('\n') {
@@ -142,22 +137,6 @@ fn strip_and_validate_directives(input: &str) -> Result<String, MermaidError> {
     }
 
     Ok(out)
-}
-
-fn validate_directive_body(directive: &str) -> Result<(), MermaidError> {
-    let lower = directive.to_ascii_lowercase();
-    if lower.contains("http://")
-        || lower.contains("https://")
-        || lower.contains("url(")
-        || lower.contains("themeurl")
-        || lower.contains("javascript:")
-        || lower.contains("icon")
-    {
-        return Err(MermaidError::UnsupportedDirective(
-            "remote themes, external icons, and active init directives are not permitted".into(),
-        ));
-    }
-    Ok(())
 }
 
 /// Strips a trailing `%% ...` comment from a single line while preserving any
@@ -211,17 +190,19 @@ mod tests {
     }
 
     #[test]
-    fn strips_multiline_init_directives_and_rejects_disallowed_ones() {
+    fn strips_multiline_init_directives_including_remote_themes() {
         let safe = "%%{\n  init: {\n    'theme': 'base'\n  }\n}%%\nflowchart LR\n  A --> B";
         let pre = preprocess(safe).expect("safe multiline init should pass");
         assert_eq!(pre.lines, vec!["flowchart LR", "A --> B"]);
 
-        let unsafe_multiline =
-            "%%{\n  init: {\n    'themeURL': 'https://evil.example/a.css'\n  }\n}%%\nflowchart LR\n  A --> B";
-        assert!(matches!(
-            preprocess(unsafe_multiline),
-            Err(MermaidError::UnsupportedDirective(_))
-        ));
+        let remote_multiline =
+            "%%{\n  init: {\n    'themeURL': 'https://evil.example/a.css',\n    'icon': 'fa:fa-car'\n  }\n}%%\nflowchart LR\n  A --> B";
+        let pre_remote = preprocess(remote_multiline).expect("remote init directive should strip");
+        assert_eq!(pre_remote.lines, vec!["flowchart LR", "A --> B"]);
+
+        let unclosed =
+            "%%{init: {'themeURL': 'https://evil.example/a.css'}\nflowchart LR\n  A --> B";
+        assert!(matches!(preprocess(unclosed), Err(MermaidError::Parse(_))));
     }
 
     #[test]
@@ -249,11 +230,12 @@ mod tests {
     }
 
     #[test]
-    fn rejects_click_directives() {
-        let src = "flowchart TD\n  A --> B\n  click A \"https://example.com\"";
-        assert!(matches!(
-            preprocess(src),
-            Err(MermaidError::UnsupportedDirective(_))
-        ));
+    fn strips_click_directives_and_preserves_quoted_labels() {
+        let src = "flowchart TD\n  A[\"click here\"] --> B[\"%%{init}%%\"]\n  click A \"https://example.com\"\n  CLICK B call fn()";
+        let pre = preprocess(src).expect("click lines should be stripped cleanly");
+        assert_eq!(
+            pre.lines,
+            vec!["flowchart TD", "A[\"click here\"] --> B[\"%%{init}%%\"]"]
+        );
     }
 }

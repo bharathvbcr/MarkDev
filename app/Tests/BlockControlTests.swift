@@ -728,7 +728,7 @@ final class ContentZoomTests: XCTestCase {
         XCTAssertTrue(viewer.isPresented, "and still shown, or the click did nothing at all")
         XCTAssertEqual(
             viewer.failureLabelForTesting.font,
-            NSFont.preferredFont(forTextStyle: .body),
+            NSFont.preferredFont(forTextStyle: .callout),
             "failure messages should scale with Dynamic Type")
         viewer.dismiss()
     }
@@ -785,7 +785,7 @@ final class ContentZoomTests: XCTestCase {
         let imageView = viewer.imageViewForTesting
         XCTAssertTrue(imageView.isAccessibilityElement())
         XCTAssertEqual(imageView.accessibilityRole(), .image)
-        XCTAssertEqual(imageView.accessibilityLabel(), "Math formula: \\frac{a}{b} = c")
+        XCTAssertEqual(imageView.accessibilityLabel(), "Math equation: \\frac{a}{b} = c")
         XCTAssertEqual(imageView.accessibilityValue() as? String, "100% zoom")
 
         let scrollView = try XCTUnwrap(viewer.scrollViewForTesting)
@@ -808,13 +808,13 @@ final class ContentZoomTests: XCTestCase {
         XCTAssertEqual(imageView.accessibilityValue() as? String, "100% zoom")
         XCTAssertEqual(announcements.last, "Zoom 100%")
 
-        XCTAssertTrue(scrollView.handle("+"))
+        XCTAssertTrue(scrollView.handleKeyCharacters("+"))
         XCTAssertEqual(imageView.accessibilityValue() as? String, "125% zoom")
-        XCTAssertTrue(scrollView.handle("-"))
+        XCTAssertTrue(scrollView.handleKeyCharacters("-"))
         XCTAssertEqual(imageView.accessibilityValue() as? String, "100% zoom")
-        XCTAssertTrue(scrollView.handle("0"))
+        XCTAssertTrue(scrollView.handleKeyCharacters("0"))
         XCTAssertEqual(announcements.last, "Zoom 100%")
-        XCTAssertTrue(scrollView.handle("\u{1b}"))
+        XCTAssertTrue(scrollView.handleKeyCharacters("\u{1b}"))
         XCTAssertFalse(viewer.isPresented)
     }
 
@@ -834,9 +834,9 @@ final class ContentZoomTests: XCTestCase {
             })
 
         let scrollView = try XCTUnwrap(viewer.scrollViewForTesting)
-        XCTAssertTrue(scrollView.handle("+"))
+        XCTAssertTrue(scrollView.handleKeyCharacters("+"))
         let expectedValue = viewer.imageViewForTesting.accessibilityValue() as? String
-        XCTAssertEqual(viewer.imageViewForTesting.accessibilityLabel(), "Mermaid flowchart diagram")
+        XCTAssertEqual(viewer.imageViewForTesting.accessibilityLabel(), "Mermaid diagram: flowchart TD")
 
         dark = true
         NSApp?.appearance = NSAppearance(named: .darkAqua)
@@ -844,7 +844,7 @@ final class ContentZoomTests: XCTestCase {
 
         XCTAssertTrue(viewer.imageViewForTesting.isAccessibilityElement())
         XCTAssertEqual(viewer.imageViewForTesting.accessibilityRole(), .image)
-        XCTAssertEqual(viewer.imageViewForTesting.accessibilityLabel(), "Mermaid flowchart diagram")
+        XCTAssertEqual(viewer.imageViewForTesting.accessibilityLabel(), "Mermaid diagram: flowchart TD")
         XCTAssertEqual(viewer.imageViewForTesting.accessibilityValue() as? String, expectedValue)
     }
 

@@ -859,7 +859,7 @@ final class RenderingGapsAndPolishTests: XCTestCase {
         XCTAssertEqual(EditorPreferences.Key.fontScale, "markdev.fontScale")
         XCTAssertEqual(EditorPreferences.Key.useDynamicType, "markdev.useDynamicType")
         XCTAssertEqual(EditorPreferences.storedFontScale(in: defaults), 1.0, accuracy: 0.001)
-        XCTAssertTrue(EditorPreferences.storedUseDynamicType(in: defaults))
+        XCTAssertFalse(EditorPreferences.storedUseDynamicType(in: defaults))
 
         defaults.set(2.0, forKey: EditorPreferences.Key.fontScale)
         XCTAssertEqual(EditorPreferences.storedFontScale(in: defaults), 2.0, accuracy: 0.001)
@@ -872,6 +872,9 @@ final class RenderingGapsAndPolishTests: XCTestCase {
 
         defaults.set("not-a-number", forKey: EditorPreferences.Key.fontScale)
         XCTAssertEqual(EditorPreferences.storedFontScale(in: defaults), 1.0, accuracy: 0.001)
+
+        defaults.set(true, forKey: EditorPreferences.Key.useDynamicType)
+        XCTAssertTrue(EditorPreferences.storedUseDynamicType(in: defaults))
 
         defaults.set(false, forKey: EditorPreferences.Key.useDynamicType)
         XCTAssertFalse(EditorPreferences.storedUseDynamicType(in: defaults))

@@ -20,7 +20,7 @@ final class PreviewViewController: NSViewController, QLPreviewingController {
         subsystem: "dev.markdev.MarkDev.QuickLook",
         category: "preview")
     private let preview = MarkdownPreviewController(
-        theme: EditorTheme.standard.resolved(useDynamicType: true))
+        theme: TypographySettingsStore.resolvedThemeFromDefaults())
     private let previewCoordinator = QuickLookPreviewCoordinator<Data>()
 
     override func loadView() {
@@ -46,11 +46,13 @@ final class PreviewViewController: NSViewController, QLPreviewingController {
                     ?? String(data: data, encoding: .isoLatin1)
                     ?? ""
                 try Task.checkCancellation()
+                let resolvedTheme = TypographySettingsStore.resolvedThemeFromDefaults()
                 preview.show(
                     markdown,
                     directory: committedURL.deletingLastPathComponent(),
                     vaultRoot: nil,
-                    dialectPolicy: .obsidianVault)
+                    dialectPolicy: .obsidianVault,
+                    theme: resolvedTheme)
             })
 
         do {

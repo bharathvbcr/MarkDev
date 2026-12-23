@@ -49,6 +49,7 @@ final class ParsedDocumentTests: XCTestCase {
                 (.definitionLists, UInt32(MDSYNTAX_EXT_DEFINITION_LISTS)),
                 (.frontmatter, UInt32(MDSYNTAX_EXT_FRONTMATTER)),
                 (.mediaEmbeds, UInt32(MDSYNTAX_EXT_MEDIA_EMBEDS)),
+                (.gfmAutolinks, UInt32(MDSYNTAX_EXT_GFM_AUTOLINKS)),
             ]
             var union: MarkdownSyntaxExtensions = []
             for (flag, bits) in flags {

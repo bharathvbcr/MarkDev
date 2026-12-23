@@ -17,21 +17,20 @@ public struct SettingsView: View {
         let panel: NSSavePanel
     }
 
-    @AppStorage(EditorPreferences.Key.themePreset)
-    private var themePreset: EditorPreferences.ThemePreset = EditorPreferences.defaultThemePreset
-    @AppStorage(EditorPreferences.Key.appearance)
+    @AppStorage(EditorPreferences.Key.appearance, store: EditorPreferences.sharedDefaults)
     private var appearanceOverride: EditorPreferences.Appearance = EditorPreferences.defaultAppearance
-    @AppStorage(EditorPreferences.Key.mode)
+    @AppStorage(EditorPreferences.Key.mode, store: EditorPreferences.sharedDefaults)
     private var defaultMode: EditorMode = EditorPreferences.defaultMode
-    @AppStorage(EditorPreferences.Key.fontScale)
-    private var fontScale: Double = EditorPreferences.defaultFontScale
-    @AppStorage(EditorPreferences.Key.useDynamicType)
-    private var useDynamicType: Bool = EditorPreferences.defaultUseDynamicType
+    @AppStorage(EditorPreferences.Key.terminalFontScale)
+    private var terminalFontScale: Double = EditorPreferences.defaultTerminalFontScale
+    @State private var typography: TypographySettingsStore
     @State private var diagnosticsModel = DiagnosticsSettingsModel()
     @State private var supportPresentation = TransientPresentationCoordinator()
     @State private var supportSavePanel: NSSavePanel?
 
-    public init() {}
+    public init(typography: TypographySettingsStore = .shared) {
+        self._typography = State(initialValue: typography)
+    }
 
     public var body: some View {
         TabView {
@@ -81,81 +80,129 @@ public struct SettingsView: View {
         .formStyle(.grouped)
     }
 
-    private var clampedFontScaleBinding: Binding<Double> {
-        Binding(
-            get: { EditorPreferences.clampedFontScale(fontScale) },
-            set: { fontScale = EditorPreferences.clampedFontScale($0) }
-        )
-    }
-
-    private var fontScalePercentage: Int {
-        Int((EditorPreferences.clampedFontScale(fontScale) * 100).rounded())
-    }
-
     private var editorTab: some View {
-        Form {
+        let scalePercent = Int((typography.fontScale * 100).rounded())
+        let previewTheme = typography.resolvedTheme
+
+        return Form {
             Section("Typography & Theme") {
-                Picker("Font Preset", selection: $themePreset) {
+                Picker("Font Preset", selection: $typography.themePreset) {
                     Text("Standard (San Francisco)").tag(EditorPreferences.ThemePreset.standard)
                     Text("Serif (Georgia)").tag(EditorPreferences.ThemePreset.serif)
                     Text("Monospace (SF Mono)").tag(EditorPreferences.ThemePreset.mono)
                 }
+                .accessibilityIdentifier("settings.typography.preset")
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Font Scale")
+                        Spacer()
+                        Text("\(scalePercent)%")
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .accessibilityIdentifier("settings.typography.scaleValue")
+                        if abs(typography.fontScale - EditorPreferences.defaultFontScale) > 0.001 {
+                            Button("Reset") {
+                                typography.resetZoom()
+                            }
+                            .controlSize(.small)
+                            .accessibilityLabel("Reset font scale to 100%")
+                            .accessibilityIdentifier("settings.typography.scaleReset")
+                        }
+                    }
+
+                    HStack(spacing: 10) {
+                        Slider(
+                            value: $typography.fontScale,
+                            in: EditorPreferences.fontScaleRange,
+                            step: 0.1
+                        )
+                        .accessibilityLabel("Font Scale")
+                        .accessibilityValue("\(scalePercent)%")
+                        .accessibilityIdentifier("settings.typography.scaleSlider")
+
+                        Stepper(
+                            "Font Scale",
+                            value: $typography.fontScale,
+                            in: EditorPreferences.fontScaleRange,
+                            step: 0.1
+                        )
+                        .labelsHidden()
+                        .accessibilityLabel("Adjust Font Scale")
+                        .accessibilityValue("\(scalePercent)%")
+                        .accessibilityIdentifier("settings.typography.scaleStepper")
+                    }
+                }
+
+                Toggle("Follow System Text Size (Dynamic Type)", isOn: $typography.useDynamicType)
+                    .accessibilityIdentifier("settings.typography.dynamicType")
+
+                Text(EditorPreferences.typographyScopeDescription())
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
 
                 Picker("Default View Mode", selection: $defaultMode) {
                     Text("Live Preview").tag(EditorMode.livePreview)
                     Text("Reading").tag(EditorMode.reading)
                     Text("Source").tag(EditorMode.source)
                 }
+            }
 
+            Section("Live Preview") {
+                VStack(alignment: .leading, spacing: min(previewTheme.paragraphSpacing * 0.5, 12)) {
+                    Text("Typography Preview")
+                        .font(Font(previewTheme.headingFont(level: 3) as CTFont))
+                    Text("The quick brown fox jumps over the lazy dog.")
+                        .font(Font(previewTheme.bodyFont as CTFont))
+                    Text("let scale = \(scalePercent)%")
+                        .font(Font(previewTheme.monoFont as CTFont))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 4)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("settings.typography.preview")
+            }
+
+            Section("Terminal") {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
-                        Text("Font Scale")
+                        Text("Terminal Font Size")
                         Spacer()
-                        Text("\(fontScalePercentage)%")
+                        Text(terminalFontSizeSummary)
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
-                            .accessibilityIdentifier("settings.editor.fontScaleValue")
-                        Stepper(
-                            "Font Scale",
-                            value: clampedFontScaleBinding,
-                            in: EditorPreferences.fontScaleRange,
-                            step: EditorPreferences.fontScaleStep
-                        )
-                        .labelsHidden()
-                        .accessibilityLabel("Font Scale")
-                        .accessibilityValue("\(fontScalePercentage)%")
-                        .accessibilityIdentifier("settings.editor.fontScaleStepper")
+                            .accessibilityIdentifier("settings.terminalFontSize.value")
                     }
 
                     HStack(spacing: 10) {
                         Slider(
-                            value: clampedFontScaleBinding,
-                            in: EditorPreferences.fontScaleRange,
-                            step: EditorPreferences.fontScaleStep
-                        )
-                        .accessibilityLabel("Font Scale")
-                        .accessibilityValue("\(fontScalePercentage)%")
-                        .accessibilityIdentifier("settings.editor.fontScaleSlider")
+                            value: $terminalFontScale,
+                            in: EditorPreferences.minimumTerminalFontScale...EditorPreferences
+                                .maximumTerminalFontScale,
+                            step: EditorPreferences.terminalFontScaleStep
+                        ) {
+                            Text("Terminal Font Size")
+                        }
+                        .accessibilityIdentifier("settings.terminalFontSize.slider")
 
-                        Button("Reset to 100%") {
-                            fontScale = EditorPreferences.defaultFontScale
+                        Button("Reset") {
+                            terminalFontScale = EditorPreferences.defaultTerminalFontScale
                         }
                         .controlSize(.small)
                         .disabled(
-                            abs(EditorPreferences.clampedFontScale(fontScale) - EditorPreferences.defaultFontScale)
-                                < 0.001
-                        )
-                        .accessibilityIdentifier("settings.editor.fontScaleReset")
+                            abs(terminalFontScale - EditorPreferences.defaultTerminalFontScale)
+                                < 0.001)
+                        .accessibilityIdentifier("settings.terminalFontSize.reset")
                     }
                 }
 
-                Toggle("Follow System Text Size", isOn: $useDynamicType)
-                    .accessibilityIdentifier("settings.editor.useDynamicType")
-
-                Text("Scales editor and Peek text from 60% to 300% on top of macOS system text size.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                Text(
+                    "Scales terminal text from 60% (8 pt) to 300% (40.5 pt). Press ⌘+, ⌘-, or ⌘0 while the terminal is focused."
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
@@ -163,16 +210,13 @@ public struct SettingsView: View {
 
     private var shortcutsTab: some View {
         List {
-            shortcutRow("Command Palette", "⌘K")
-            shortcutRow("New Document", "⌘N")
-            shortcutRow("Open File / Vault", "⌘O / ⇧⌘O")
-            shortcutRow("Save / Save As", "⌘S / ⇧⌘S")
-            shortcutRow("Export HTML / Print", "Menu / ⌘P")
-            shortcutRow("Zoom In / Out / Reset", "⌘+ / ⌘- / ⌘0")
-            shortcutRow("Toggle Sidebar / Terminal", "⌘\\ / ⌘J")
-            shortcutRow("Toggle Inspector / Graph", "⌥⌘I / ⌥⌘G")
-            shortcutRow("Split Right / Down", "Menu")
-            shortcutRow("Switch Panes / Tabs", "⌥⌘← / ⌥⌘→ / ⌘1–9")
+            ForEach(WorkspaceCommandGroup.allCases) { group in
+                Section(group.title) {
+                    ForEach(WorkspaceCommandCatalog.descriptors(in: group)) { descriptor in
+                        shortcutRow(descriptor.title, descriptor.shortcutDisplay)
+                    }
+                }
+            }
         }
         .listStyle(.inset)
     }
@@ -504,6 +548,17 @@ public struct SettingsView: View {
         supportPresentation.invalidateAll()
         supportSavePanel?.cancel(nil)
         supportSavePanel = nil
+    }
+
+    private var terminalFontSizeSummary: String {
+        let clamped = EditorPreferences.clampedTerminalFontScale(terminalFontScale)
+        let percent = Int((clamped * 100).rounded())
+        let points = TerminalTheme.fontPointSize(scale: CGFloat(clamped))
+        let formattedPoints =
+            points.truncatingRemainder(dividingBy: 1) == 0
+            ? String(format: "%.0f", points)
+            : String(format: "%.1f", points)
+        return "\(percent)% (\(formattedPoints) pt)"
     }
 
     private func shortcutRow(_ description: String, _ key: String) -> some View {

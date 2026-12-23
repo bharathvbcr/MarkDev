@@ -31,6 +31,35 @@ public struct TextEdit: Sendable, Equatable {
     }
 }
 
+/// Where the text has changed since the last parse that was applied, and by how
+/// much, as one change however many edits it took.
+struct UnparsedExtent: Equatable {
+    /// What the edits touched, in the coordinates of the text as it is now.
+    private(set) var range: NSRange
+    private(set) var delta: Int
+
+    init(_ edit: TextEdit) {
+        range = edit.range
+        delta = edit.delta
+    }
+
+    /// Adds an edit made to the text this already describes.
+    mutating func add(_ edit: TextEdit) {
+        let replaced = edit.replacedRange
+        let end: Int
+        if NSMaxRange(range) <= replaced.location {
+            end = NSMaxRange(range)
+        } else if NSMaxRange(range) >= NSMaxRange(replaced) {
+            end = NSMaxRange(range) + edit.delta
+        } else {
+            end = NSMaxRange(edit.range)
+        }
+        let start = min(range.location, edit.range.location)
+        range = NSRange(location: start, length: max(end, NSMaxRange(edit.range)) - start)
+        delta += edit.delta
+    }
+}
+
 /// A Markdown editor built on TextKit 2 with live preview.
 ///
 /// The TextKit 2 object graph is assembled explicitly —
@@ -120,8 +149,94 @@ public final class MarkdownTextView: ScrollingTextView {
             // reading it here safe.
             renderedBlocks = RenderedBlocks(
                 document: parsed, text: textStorage?.string as NSString?)
+            invalidateAccessibilityIndex()
         }
     }
+
+    /// Keyboard focus manager for interactive elements indexed in
+    /// ``accessibilityIndex``.
+    public let focusManager = DocumentFocusManager()
+
+    private var cachedAccessibilityIndex: DocumentAccessibilityIndex = .empty
+    private var accessibilityIndexDirty = true
+    private var cachedAccessibilityElements: [DocumentAccessibilityElement]?
+    /// The failed blocks ``cachedAccessibilityIndex`` offers Show source for.
+    private var indexedFailedBlocks: Set<Int> = []
+
+    private var isQuickLookSurface: Bool {
+        #if MARKDEV_QUICKLOOK
+        return true
+        #else
+        return false
+        #endif
+    }
+
+    /// The semantic accessibility index for the current document state.
+    /// Rebuilt lazily on demand after parse or restyle changes so typing
+    /// latency in large Markdown files does not regress.
+    public var accessibilityIndex: DocumentAccessibilityIndex {
+        if accessibilityIndexDirty {
+            indexedFailedBlocks = failedBlockStarts()
+            cachedAccessibilityIndex = DocumentAccessibilityIndex(
+                document: parsed,
+                rendered: renderedBlocks,
+                text: textStorage?.string as NSString?,
+                mode: mode,
+                hidden: hiddenRanges,
+                toggledCallouts: toggledCallouts,
+                toggledFailedBlocks: toggledFailedBlocks,
+                failedBlocks: indexedFailedBlocks,
+                isQuickLook: isQuickLookSurface)
+            accessibilityIndexDirty = false
+            cachedAccessibilityElements = nil
+            focusManager.reconcile(with: cachedAccessibilityIndex)
+        }
+        return cachedAccessibilityIndex
+    }
+
+    private func invalidateAccessibilityIndex() {
+        accessibilityIndexDirty = true
+        cachedAccessibilityElements = nil
+    }
+
+    /// Where the blocks now drawing a failure banner with a Show source chip
+    /// start. Read from the chips on screen, so VoiceOver is offered exactly
+    /// what is drawn; a render that has not run yet has not failed.
+    private func failedBlockStarts() -> Set<Int> {
+        #if MARKDEV_QUICKLOOK
+        return []
+        #else
+        guard let manager = textLayoutManager else { return [] }
+        var starts: Set<Int> = []
+        for candidate in controlFragments.allObjects where candidate.offersSourceToggle {
+            // The fragment now in the candidate's place: a restyle replaces
+            // fragments, and the table still holds the retired ones.
+            guard let location = candidate.textElement?.elementRange?.location,
+                let current = manager.textLayoutFragment(for: location)
+                    as? MarkdownLayoutFragment,
+                current.offersSourceToggle, !current.sourceToggleShowingSource,
+                let range = characterRange(of: current),
+                let entry = renderedBlocks.entry(overlapping: range)
+            else { continue }
+            starts.insert(entry.range.location)
+        }
+        return starts
+        #endif
+    }
+
+    #if !MARKDEV_QUICKLOOK
+    /// Rebuilds the accessibility index when a render lands and changes which
+    /// chip a block offers. Layout and the raster lane both finish after the
+    /// restyle that last invalidated it.
+    private func noteSourceOffer(_ offered: Bool, at range: NSRange) {
+        guard !accessibilityIndexDirty,
+            let entry = renderedBlocks.entry(overlapping: range),
+            indexedFailedBlocks.contains(entry.range.location) != offered
+        else { return }
+        invalidateAccessibilityIndex()
+        scheduleAccessibilityLayoutNotification()
+    }
+    #endif
 
     /// The parse's tables, in document order.
     ///
@@ -264,6 +379,14 @@ public final class MarkdownTextView: ScrollingTextView {
         zoomFactor = 1.0
     }
 
+    /// Pixel scale to draw at while the view is in no window, for tests.
+    ///
+    /// Without it such a view takes the scale of the active display, and on a
+    /// Mac with one Retina and one standard display that changes as soon as the
+    /// reader clicks a window on the other. Two views of one document, made a
+    /// second apart, then hold formulas of different pixel sizes.
+    var windowlessScale: CGFloat?
+
     /// Directory the document lives in, for resolving relative image paths.
     ///
     /// Setting it re-renders, since every embedded image resolves against it.
@@ -309,6 +432,9 @@ public final class MarkdownTextView: ScrollingTextView {
         resolvedSyntaxExtensions = dialectPolicy.resolve(vaultRoot: vaultRoot)
         let target = resolvedSyntaxExtensions
         guard target != document.extensions else { return }
+        #if !MARKDEV_QUICKLOOK
+        cancelPendingParse()
+        #endif
         let current = markdown
         guard document.rebuild(from: current, extensions: target) else { return }
         parsed = document.parsed
@@ -365,10 +491,24 @@ public final class MarkdownTextView: ScrollingTextView {
     /// The width the laid-out tables were last solved for.
     private var lastTableWidth: CGFloat = 0
 
+    /// Monotonic generation bumped whenever the target layout width changes
+    /// beyond the half-point tolerance. Fragments stamp this when solved so
+    /// off-screen fragments re-resolve lazily on scroll or draw.
+    private(set) var widthGeneration: UInt64 = 1
+
     /// Quantised column width the inline-formula attachments were rendered
     /// against. Unlike prose glyphs, an attachment owns its width, so a pane
     /// resize must replace it when the available column crosses a cache bucket.
     private var lastInlineMathWidth: CGFloat = 0
+
+    /// Ranges whose inline math has already been resolved for the current
+    /// ``lastInlineMathWidth``. Cleared whenever the width changes so
+    /// off-screen formulas update lazily on scroll.
+    private var resolvedInlineMathRanges = IndexSet()
+
+    /// Diagnostic counters for tests verifying viewport-scoped resize work.
+    private(set) var lastResizeResolvedFragmentCount: Int = 0
+    private(set) var lastResizeInvalidatedDocumentRange: Bool = false
 
     /// Solved table grids, kept across layout passes.
     ///
@@ -451,6 +591,9 @@ public final class MarkdownTextView: ScrollingTextView {
     /// Guards against reentrant styling.
     private var isStyling = false
 
+    /// Coalesces `.layoutChanged` accessibility notifications to once per turn.
+    private var accessibilityLayoutNotificationScheduled = false
+
     /// Non-nil when the document hit a hard parser limit (or NUL byte) and the
     /// editor is displaying editable monospace plain text until resolved.
     public private(set) var fallbackError: ParseError?
@@ -498,6 +641,101 @@ public final class MarkdownTextView: ScrollingTextView {
 
     /// Holds the parse across edits so unchanged structure is not reparsed.
     private var document = IncrementalDocument(text: "")
+
+    #if !MARKDEV_QUICKLOOK
+    /// Documents at or above this UTF-8 byte size offload heavy full rebuilds
+    /// and structural reparses off `@MainActor` so large 10k-line notes open
+    /// and respond without stalling the UI thread.
+    public static let asyncReparseByteThreshold = 64 * 1024
+
+    /// Monotonic generation counter incremented on every document replacement
+    /// or reparse request so stale background parse results are discarded when
+    /// newer edits arrive.
+    private var parseGeneration: UInt64 = 0
+
+    /// The currently running background parse task, if any.
+    private var activeParseTask: Task<Void, Never>?
+
+    /// Snapshot of an in-flight async parse so ``flushPendingParse()`` can
+    /// settle deterministically for synchronous tests and benchmarks.
+    private enum PendingParseRequest {
+        typealias Edit = IncrementalDocument.QueuedParse<
+            (outcome: IncrementalDocument.ApplyOutcome, snapshot: IncrementalDocument.Snapshot)
+        >
+        typealias Rebuild = IncrementalDocument.QueuedParse<
+            (rebuilt: Bool, snapshot: IncrementalDocument.Snapshot)
+        >
+
+        case setMarkdown(Rebuild)
+        case reparseEdit(
+            Edit,
+            changed: UnparsedExtent?,
+            supersedes: Bool,
+            previous: ParsedDocument,
+            wasFallback: Bool)
+        case reparseWhole(Rebuild, previous: ParsedDocument, wasFallback: Bool)
+    }
+
+    private var pendingParseRequest: PendingParseRequest?
+
+    /// Set when something restyled while a parse was running. Its styling came
+    /// from a parse older than the text and can be wrong anywhere, so the parse
+    /// that is on its way restyles everything. Cleared by the restyle that does.
+    private var restyledFromAnOldParse = false
+
+    private func cancelPendingParse(bumpGeneration: Bool = true) {
+        if bumpGeneration {
+            parseGeneration &+= 1
+        }
+        activeParseTask?.cancel()
+        activeParseTask = nil
+        pendingParseRequest = nil
+    }
+
+    /// Synchronously completes any in-flight background parse so synchronous
+    /// unit tests and `MarkDevBench` can observe settled parse/restyle state
+    /// deterministically.
+    public func flushPendingParse() {
+        guard let pending = pendingParseRequest else { return }
+        cancelPendingParse()
+        switch pending {
+        case .setMarkdown(let parse):
+            let (rebuilt, snapshot) = parse.wait()
+            finishAsyncSetMarkdown(rebuilt: rebuilt, snapshot: snapshot)
+        case .reparseEdit(
+            let parse, let changed, let supersedes, let previous, let wasFallback):
+            let (outcome, snapshot) = parse.wait()
+            finishReparse(
+                outcome: outcome,
+                parsedDocument: snapshot.parsed,
+                previous: previous,
+                wasFallback: wasFallback,
+                changed: changed,
+                supersedes: supersedes)
+        case .reparseWhole(let parse, let previous, let wasFallback):
+            let (rebuilt, snapshot) = parse.wait()
+            let outcome: IncrementalDocument.ApplyOutcome
+            if rebuilt {
+                outcome = .reparsed
+            } else {
+                let error = snapshot.lastError ?? .invalidInput
+                document.clear()
+                outcome = .rejected(error)
+            }
+            finishReparse(
+                outcome: outcome,
+                parsedDocument: snapshot.parsed,
+                previous: previous,
+                wasFallback: wasFallback,
+                changed: nil)
+        }
+    }
+
+    /// Suspends until the currently scheduled off-`@MainActor` parse completes.
+    public func waitForPendingParse() async {
+        await activeParseTask?.value
+    }
+    #endif
 
     #if !MARKDEV_QUICKLOOK
     /// Set while ``setMarkdown(_:)`` swaps the whole document, so the change
@@ -1014,6 +1252,54 @@ public final class MarkdownTextView: ScrollingTextView {
             return false
         }
 
+        #if !MARKDEV_QUICKLOOK
+        cancelPendingParse()
+        let shouldParseAsync =
+            allowsPlainTextFallback && byteCount >= Self.asyncReparseByteThreshold
+        if shouldParseAsync {
+            lastRefusal = nil
+            fallbackRecovery?.cancel()
+            fallbackRecovery = nil
+            invalidateAssetIngestion()
+            pendingAssetInsertion = nil
+            isReplacingDocument = true
+            defer { isReplacingDocument = false }
+            announcedEdit = nil
+            awaitingAnnouncedStorageChange = false
+            announcedUTF8ByteCount = nil
+            acceptedUTF8ByteCount = byteCount
+            unparsedChange = nil
+            storage.setAttributedString(NSAttributedString(string: markdown))
+            if !storedIssues.isEmpty {
+                storedIssues = .none
+                onIssues?(storedIssues)
+            }
+            clearCopyConfirmation()
+            contentPrefetcher.cancel(owner: contentPrefetchOwner)
+            warmedGeometry = nil
+            warmedContents = []
+            setFallbackError(nil)
+            parsed = .empty
+            toggledFailedBlocks.removeAll()
+            refreshRevealedBlocks()
+
+            let generation = parseGeneration
+            let parse = document.enqueueRebuild(
+                from: markdown, extensions: resolvedSyntaxExtensions)
+            pendingParseRequest = .setMarkdown(parse)
+            activeParseTask = Task { @MainActor [weak self] in
+                let (rebuilt, snapshot) = await parse.value
+                guard let self, !Task.isCancelled, self.parseGeneration == generation else {
+                    return
+                }
+                self.activeParseTask = nil
+                self.pendingParseRequest = nil
+                self.finishAsyncSetMarkdown(rebuilt: rebuilt, snapshot: snapshot)
+            }
+            return true
+        }
+        #endif
+
         let rebuilt = document.rebuild(from: markdown, extensions: resolvedSyntaxExtensions)
         let parseFailure: ParseError?
         if rebuilt {
@@ -1093,6 +1379,32 @@ public final class MarkdownTextView: ScrollingTextView {
         return true
     }
 
+    #if !MARKDEV_QUICKLOOK
+    private func finishAsyncSetMarkdown(
+        rebuilt: Bool,
+        snapshot: IncrementalDocument.Snapshot
+    ) {
+        if rebuilt {
+            setFallbackError(nil)
+            parsed = snapshot.parsed
+            toggledFailedBlocks.removeAll()
+            refreshRevealedBlocks()
+            restyle()
+            prefetchRenderedContent()
+            onParse?(parsed)
+        } else {
+            let error = snapshot.lastError ?? .invalidInput
+            document.clear()
+            setFallbackError(error)
+            parsed = .empty
+            toggledFailedBlocks.removeAll()
+            refreshRevealedBlocks()
+            restyle()
+            onParse?(parsed)
+        }
+    }
+    #endif
+
     /// The current document text.
     public var markdown: String {
         // Reads storage, not a rendering of it — collapsed syntax is still
@@ -1112,11 +1424,7 @@ public final class MarkdownTextView: ScrollingTextView {
         unparsedChange = nil
         let previous = parsed
         let wasFallback = isInPlainTextFallback
-        let delta = edit?.delta ?? 0
-        let editedRange = edit?.range
         let text = markdown
-        var onlyOffsetsMoved = false
-        var rejectionError: ParseError?
 
         // Typing while the document is still past a parser limit. The
         // incremental handle is gone, so asking the core again is a full
@@ -1131,24 +1439,181 @@ public final class MarkdownTextView: ScrollingTextView {
         fallbackRecovery?.cancel()
         fallbackRecovery = nil
 
-        if let edit {
-            switch document.apply(
-                range: edit.replacedRange, replacement: edit.replacement, fullText: text)
-            {
-            case .shifted:
-                onlyOffsetsMoved = true
-            case .reparsed:
-                onlyOffsetsMoved = false
-            case .rejected(let error):
-                rejectionError = error
+        // A parse still running is given up, but not what it was for: `previous`
+        // is the parse from before *its* edit too. Measured from this edit alone,
+        // every offset after the caret would disagree by the length of the lost
+        // one, and a burst of letters would restyle the rest of the file.
+        let hadPendingAsyncParse = activeParseTask != nil
+        var changed = edit.map(UnparsedExtent.init)
+        if let superseded = pendingParseRequest {
+            if case .reparseEdit(_, var earlier?, _, _, _) = superseded, let edit {
+                earlier.add(edit)
+                changed = earlier
+            } else {
+                changed = nil
             }
-        } else if !document.rebuild(from: text, extensions: resolvedSyntaxExtensions) {
-            let error = document.lastError ?? .invalidInput
-            document.clear()
-            rejectionError = error
+        }
+        cancelPendingParse()
+
+        if let edit {
+            let isLargeDocument = acceptedUTF8ByteCount >= Self.asyncReparseByteThreshold
+            if isLargeDocument
+                && (hadPendingAsyncParse || !isLikelyInertProseEdit(edit, in: text as NSString))
+            {
+                let generation = parseGeneration
+                let parse = document.enqueueApply(
+                    range: edit.replacedRange, replacement: edit.replacement, fullText: text)
+                pendingParseRequest = .reparseEdit(
+                    parse, changed: changed, supersedes: hadPendingAsyncParse,
+                    previous: previous, wasFallback: wasFallback)
+                activeParseTask = Task { @MainActor [weak self, changed] in
+                    let (outcome, snapshot) = await parse.value
+                    guard let self, !Task.isCancelled, self.parseGeneration == generation else {
+                        return
+                    }
+                    self.activeParseTask = nil
+                    self.pendingParseRequest = nil
+                    self.finishReparse(
+                        outcome: outcome,
+                        parsedDocument: snapshot.parsed,
+                        previous: previous,
+                        wasFallback: wasFallback,
+                        changed: changed,
+                        supersedes: hadPendingAsyncParse)
+                }
+                return
+            }
+
+            let outcome = document.apply(
+                range: edit.replacedRange, replacement: edit.replacement, fullText: text)
+            finishReparse(
+                outcome: outcome,
+                parsedDocument: document.parsed,
+                previous: previous,
+                wasFallback: wasFallback,
+                changed: changed,
+                supersedes: hadPendingAsyncParse)
+            return
         }
 
-        if let rejectionError {
+        if acceptedUTF8ByteCount >= Self.asyncReparseByteThreshold {
+            let generation = parseGeneration
+            let parse = document.enqueueRebuild(from: text, extensions: resolvedSyntaxExtensions)
+            pendingParseRequest = .reparseWhole(
+                parse, previous: previous, wasFallback: wasFallback)
+            activeParseTask = Task { @MainActor [weak self] in
+                let (rebuilt, snapshot) = await parse.value
+                guard let self, !Task.isCancelled, self.parseGeneration == generation else {
+                    return
+                }
+                self.activeParseTask = nil
+                self.pendingParseRequest = nil
+                let outcome: IncrementalDocument.ApplyOutcome
+                if rebuilt {
+                    outcome = .reparsed
+                } else {
+                    let error = snapshot.lastError ?? .invalidInput
+                    self.document.clear()
+                    outcome = .rejected(error)
+                }
+                self.finishReparse(
+                    outcome: outcome,
+                    parsedDocument: snapshot.parsed,
+                    previous: previous,
+                    wasFallback: wasFallback,
+                    changed: nil)
+            }
+            return
+        }
+
+        let outcome: IncrementalDocument.ApplyOutcome
+        if document.rebuild(from: text, extensions: resolvedSyntaxExtensions) {
+            outcome = .reparsed
+        } else {
+            let error = document.lastError ?? .invalidInput
+            document.clear()
+            outcome = .rejected(error)
+        }
+        finishReparse(
+            outcome: outcome,
+            parsedDocument: document.parsed,
+            previous: previous,
+            wasFallback: wasFallback,
+            changed: nil)
+    }
+
+    /// Cheap O(log B) pre-check matching the Rust core's `.shifted` fast path:
+    /// pure inert insertions clear of the first 4 columns inside a plain
+    /// paragraph stay synchronous with zero async overhead.
+    private func isLikelyInertProseEdit(_ edit: TextEdit, in text: NSString) -> Bool {
+        guard edit.replacedRange.length == 0,
+            !edit.replacement.isEmpty,
+            !parsed.blocks.isEmpty
+        else { return false }
+
+        for byte in edit.replacement.utf8 {
+            switch byte {
+            case 0x00, 0x0A, 0x0D, // NUL, LF, CR
+                0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, // ! " # $ % & '
+                0x28, 0x29, 0x2A, 0x2B, 0x2D, 0x2E, 0x2F, // ( ) * + - . /
+                0x3A, 0x3C, 0x3D, 0x3E, 0x40, // : < = > @
+                0x5B, 0x5C, 0x5D, 0x5E, 0x5F, 0x60, // [ \ ] ^ _ `
+                0x7C, 0x7E: // | ~
+                return false
+            default:
+                continue
+            }
+        }
+
+        let loc = edit.range.location
+        guard loc >= 4, loc <= text.length else { return false }
+        for offset in 1...4 {
+            let unit = text.character(at: loc - offset)
+            if unit == 0x0A || unit == 0x0D {
+                return false
+            }
+        }
+
+        let target = edit.replacedRange.location
+        var low = 0
+        var high = parsed.blocks.count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if NSMaxRange(parsed.blocks[mid].range) <= target {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        guard low < parsed.blocks.count else { return false }
+        let block = parsed.blocks[low]
+        return block.kind == .paragraph
+            && block.range.location < target
+            && NSMaxRange(block.range) > target
+    }
+
+    /// - Parameters:
+    ///   - changed: how the text differs from the one `previous` describes, or
+    ///     `nil` where that is not known.
+    ///   - supersedes: whether an earlier edit's parse was given up for this one.
+    ///     `outcome` is about the last edit alone.
+    private func finishReparse(
+        outcome: IncrementalDocument.ApplyOutcome,
+        parsedDocument: ParsedDocument,
+        previous: ParsedDocument,
+        wasFallback: Bool,
+        changed: UnparsedExtent?,
+        supersedes: Bool = false
+    ) {
+        let delta = changed?.delta ?? 0
+        let editedRange = changed?.range
+        let onlyOffsetsMoved: Bool
+        switch outcome {
+        case .shifted:
+            onlyOffsetsMoved = !supersedes
+        case .reparsed:
+            onlyOffsetsMoved = false
+        case .rejected(let rejectionError):
             setFallbackError(rejectionError)
             guard !wasFallback else {
                 // Still past a limit: the buffer is already plain text, and
@@ -1164,23 +1629,23 @@ public final class MarkdownTextView: ScrollingTextView {
         }
 
         setFallbackError(nil)
-        parsed = document.parsed
-        if let editedRange, delta != 0, !toggledFailedBlocks.isEmpty {
-            let replacedEnd = editedRange.location + editedRange.length - delta
-            toggledFailedBlocks = Set(
-                toggledFailedBlocks.compactMap { location in
-                    if location < editedRange.location { return location }
-                    if location >= replacedEnd { return max(0, location + delta) }
-                    return nil
-                })
+        let renderedBefore = renderedBlocks
+        parsed = parsedDocument
+        if let editedRange, delta != 0 {
+            toggledFailedBlocks = Self.shift(toggledFailedBlocks, by: delta, at: editedRange)
+            toggledCallouts = Self.shift(toggledCallouts, by: delta, at: editedRange)
         }
 
+        let followsCaret = RevealPolicy.revealFollowsCaret(mode)
+        let indicesBefore = revealedBlocks
+        if followsCaret { refreshRevealedBlocks() }
+
         var scope: NSRange? =
-            wasFallback
+            wasFallback || restyledFromAnOldParse
             ? nil
             : incrementalScope(
-                from: previous, to: parsed, edited: editedRange, delta: delta,
-                onlyOffsetsMoved: onlyOffsetsMoved)
+                from: previous, to: parsed, renderedBefore: renderedBefore,
+                edited: editedRange, delta: delta, onlyOffsetsMoved: onlyOffsetsMoved)
 
         // The blocks whose syntax appeared or disappeared join the scope. An
         // edit that moves the caret into another block changes how that block
@@ -1200,10 +1665,17 @@ public final class MarkdownTextView: ScrollingTextView {
         // 14.5s for one keystroke, against 80ms for the same keystroke in live
         // preview, of which the styling was only ~200ms and the rest was
         // TextKit laying the file out again.
-        if RevealPolicy.revealFollowsCaret(mode) {
-            let revealedBefore = revealedRanges(of: revealedBlocks, in: previous)
+        //
+        // Nor where the same blocks are revealed as before and none came or went.
+        // A block typed into at its very end grows, and shifting its old range
+        // cannot tell that from the text after it growing, so the ranges differ
+        // for a caret that never left its cell — and a caret in a table reveals
+        // all of it.
+        let sameBlocksRevealed =
+            previous.blocks.count == parsed.blocks.count && indicesBefore == revealedBlocks
+        if followsCaret, !sameBlocksRevealed {
+            let revealedBefore = revealedRanges(of: indicesBefore, in: previous)
                 .map { shift($0, by: delta, at: editedRange) }
-            refreshRevealedBlocks()
             let revealedAfter = revealedRanges(of: revealedBlocks, in: parsed)
             if scope != nil, revealedBefore != revealedAfter {
                 for range in revealedBefore + revealedAfter {
@@ -1251,6 +1723,21 @@ public final class MarkdownTextView: ScrollingTextView {
         return NSRange(location: range.location, length: max(0, range.length + delta))
     }
 
+    /// Where blocks the reader toggled start after an edit. One the edit
+    /// replaced the start of is forgotten.
+    private static func shift(
+        _ starts: Set<Int>, by delta: Int, at edited: NSRange
+    ) -> Set<Int> {
+        guard !starts.isEmpty else { return starts }
+        let replacedEnd = edited.location + edited.length - delta
+        return Set(
+            starts.compactMap { location in
+                if location < edited.location { return location }
+                if location >= replacedEnd { return max(0, location + delta) }
+                return nil
+            })
+    }
+
     /// The range worth restyling after an edit, or `nil` to restyle it all.
     ///
     /// Delegates to ``ParseDivergence``, which compares the two parses and
@@ -1272,14 +1759,25 @@ public final class MarkdownTextView: ScrollingTextView {
     private func incrementalScope(
         from previous: ParsedDocument,
         to current: ParsedDocument,
+        renderedBefore: RenderedBlocks,
         edited: NSRange?,
         delta: Int,
         onlyOffsetsMoved: Bool
     ) -> NSRange? {
         guard let edited, !previous.blocks.isEmpty, !current.blocks.isEmpty else { return nil }
+        let isEditing = hasKeyboardFocus
         return ParseDivergence.restyleScope(
             from: previous,
             to: current,
+            renderedBefore: renderedBefore,
+            renderedAfter: renderedBlocks,
+            // As the restyle this scope is for will leave it. A table that was
+            // drawn until now joins the scope whole afterwards, with every other
+            // block whose syntax appears.
+            showsSource: { [revealedBlocks, mode] index in
+                mode == .source
+                    || (mode == .livePreview && isEditing && revealedBlocks.contains(index))
+            },
             edited: edited,
             delta: delta,
             documentLength: textStorage?.length ?? NSMaxRange(edited),
@@ -1324,6 +1822,9 @@ public final class MarkdownTextView: ScrollingTextView {
     /// budget can only infer it, and infers it worst on a busy machine.
     public private(set) var lastRestyleScope: NSRange?
 
+    /// Total number of restyle passes executed by this view.
+    public private(set) var restyleCount: Int = 0
+
     /// Foldable callouts the reader has clicked open or shut, keyed by where
     /// the callout starts. A click flips the callout from how its `+`/`-`
     /// asked to start; clicking again restores it. View state only: nothing
@@ -1342,10 +1843,19 @@ public final class MarkdownTextView: ScrollingTextView {
         guard !isStyling, let storage = textStorage else { return }
         isStyling = true
         defer { isStyling = false }
+        restyleCount += 1
         lastRestyleScope = scope
+        #if !MARKDEV_QUICKLOOK
+        if pendingParseRequest != nil {
+            restyledFromAnOldParse = true
+        } else if scope == nil {
+            restyledFromAnOldParse = false
+        }
+        #endif
 
         if isInPlainTextFallback {
             hiddenRanges = .none
+            invalidateAccessibilityIndex()
             // Scoped like every other restyle: entering or leaving fallback
             // passes `nil`, a keystroke inside it passes its own lines.
             let full = NSRange(location: 0, length: storage.length)
@@ -1381,6 +1891,7 @@ public final class MarkdownTextView: ScrollingTextView {
             rendered: renderedBlocks, text: storage.string as NSString,
             calloutToggles: toggledCallouts,
             failedBlockToggles: toggledFailedBlocks)
+        invalidateAccessibilityIndex()
         // The styler grows the scope to whole lines and reports what it
         // actually wrote. Every layer below is scoped to *that*, not to
         // `scope`: the styler opens by clearing the range it settled on, so a
@@ -1392,8 +1903,15 @@ public final class MarkdownTextView: ScrollingTextView {
         let written = MarkdownStyler.apply(
             document: parsed, hidden: hiddenRanges, to: storage, theme: theme, scope: scope)
         let touched = scope == nil ? nil : written
+        if scope == nil {
+            lastInlineMathWidth = renderContext.width
+            resolvedInlineMathRanges =
+                storage.length > 0 ? IndexSet(integersIn: 0..<storage.length) : IndexSet()
+        } else if written.length > 0 {
+            resolvedInlineMathRanges.insert(
+                integersIn: written.location..<NSMaxRange(written))
+        }
         applyInlineMathTypesetting(in: storage, scope: touched)
-        lastInlineMathWidth = renderContext.width
         // Semantic token colours must be the final foreground layer. The
         // base Markdown pass intentionally resets stale attributes first.
         applyCodeHighlighting(in: storage, scope: touched)
@@ -1407,6 +1925,7 @@ public final class MarkdownTextView: ScrollingTextView {
         #if !MARKDEV_QUICKLOOK
         repairTypingAttributes()
         #endif
+        scheduleAccessibilityLayoutNotification()
     }
 
     #if !MARKDEV_QUICKLOOK
@@ -1452,31 +1971,79 @@ public final class MarkdownTextView: ScrollingTextView {
     }
 
     /// Re-rasterises inline formulae without reparsing or touching prose.
-    private func refreshInlineMathTypesetting() {
-        guard !isStyling, !parsed.inlineMathSpans.isEmpty, let storage = textStorage else {
+    private func refreshInlineMathTypesetting(scope: NSRange? = nil) {
+        guard !isStyling, !parsed.inlineMathSpans.isEmpty, let storage = textStorage,
+            storage.length > 0
+        else {
             lastInlineMathWidth = renderContext.width
             return
         }
+        let full = NSRange(location: 0, length: storage.length)
+        let target = scope.map { NSIntersectionRange($0, full) } ?? full
+        guard target.length > 0 else { return }
+
         isStyling = true
         storage.beginEditing()
-        applyInlineMathTypesetting(in: storage, scope: nil)
+        applyInlineMathTypesetting(in: storage, scope: target)
         #if !MARKDEV_QUICKLOOK
         // A previous renderer diagnostic may have owned the underline before
         // this refresh. Restore proofreading's later layer after removing it.
-        applyProofreadingUnderlines(in: storage, scope: nil)
+        applyProofreadingUnderlines(in: storage, scope: target)
         #endif
         storage.endEditing()
         isStyling = false
-        invalidateFragments(scope: nil)
+        resolvedInlineMathRanges.insert(integersIn: target.location..<NSMaxRange(target))
+        invalidateFragments(scope: scope == nil ? nil : target)
+    }
+
+    /// Re-resolves inline math only for the currently visible viewport (or the
+    /// whole buffer when detached from a scroll view), avoiding full-document
+    /// invalidation on resize ticks and updating off-screen formulas lazily on
+    /// scroll.
+    private func resolveVisibleInlineMathForCurrentWidth() {
+        guard !isStyling, !parsed.inlineMathSpans.isEmpty, let storage = textStorage,
+            storage.length > 0
+        else { return }
+        let full = NSRange(location: 0, length: storage.length)
+        let target: NSRange
+        if effectiveViewportRect() != nil {
+            guard let visible = visibleCharacterRange() else { return }
+            target = NSIntersectionRange(visible, full)
+        } else {
+            target = full
+        }
+        guard target.length > 0 else { return }
+        let targetRange = target.location..<NSMaxRange(target)
+        guard !resolvedInlineMathRanges.contains(integersIn: targetRange) else { return }
+
+        // Only touch storage and layout if at least one inline math span
+        // actually intersects this viewport slice.
+        let window = parsed.inlineMathSpanIndices(overlapping: target)
+        resolvedInlineMathRanges.insert(integersIn: targetRange)
+        guard !window.isEmpty else { return }
+
+        isStyling = true
+        storage.beginEditing()
+        applyInlineMathTypesetting(in: storage, scope: target)
+        #if !MARKDEV_QUICKLOOK
+        applyProofreadingUnderlines(in: storage, scope: target)
+        #endif
+        storage.endEditing()
+        isStyling = false
+        invalidateFragments(scope: target)
     }
 
     /// Attachments have fixed geometry, so crossing a render-width bucket is
     /// the inline equivalent of re-solving a table's columns.
     private func resolveInlineMathIfWidthChanged() {
         let width = renderContext.width
-        guard abs(width - lastInlineMathWidth) > 0.5 else { return }
-        lastInlineMathWidth = width
-        refreshInlineMathTypesetting()
+        if abs(width - lastInlineMathWidth) > 0.5 {
+            lastInlineMathWidth = width
+            resolvedInlineMathRanges.removeAll()
+            resolveVisibleInlineMathForCurrentWidth()
+        } else if resolvedInlineMathRanges.isEmpty, !parsed.inlineMathSpans.isEmpty {
+            resolveVisibleInlineMathForCurrentWidth()
+        }
     }
 
     #if !MARKDEV_QUICKLOOK
@@ -1504,7 +2071,7 @@ public final class MarkdownTextView: ScrollingTextView {
         let target = scope ?? full
         let text = storage.string as NSString
 
-        for block in parsed.blocks where block.kind == .codeBlock {
+        for block in parsed.codeBlocksOverlapping(target) where block.kind == .codeBlock {
             guard let language = block.info, !language.isEmpty else { continue }
             let range = NSIntersectionRange(block.range, full)
             guard range.length > 0, NSIntersectionRange(range, target).length > 0 else { continue }
@@ -1586,7 +2153,10 @@ public final class MarkdownTextView: ScrollingTextView {
         // the catch-up it scheduled is still on its way, and that catch-up
         // finds nothing to do. Waiting for it as well would drop this reveal
         // change on the floor.
-        guard unparsedChange == nil else { return }
+        //
+        // A large document's parse is still running once the change has been
+        // handed to it, and `parsed` is no newer for that.
+        guard unparsedChange == nil, pendingParseRequest == nil else { return }
         // Nothing a caret move can change in source or reading mode: what is
         // revealed there is decided by the mode, not by where the caret is.
         guard RevealPolicy.revealFollowsCaret(mode) else { return }
@@ -1706,6 +2276,46 @@ public final class MarkdownTextView: ScrollingTextView {
         let text = storage.string as NSString
         guard offset >= 0, offset <= text.length else { return nil }
         return text.lineRange(for: NSRange(location: min(offset, max(text.length - 1, 0)), length: 0))
+    }
+
+    // MARK: - Assistive-technology actions
+
+    /// The task marker on the caret's line, if the caret is on a task item.
+    private func taskMarkerOnCaretLine() -> StyleSpan? {
+        guard let line = lineRange(containing: selectedRange().location) else { return nil }
+        return parsed.spans.first { span in
+            span.kind == .taskMarker && NSIntersectionRange(line, span.range).length > 0
+        }
+    }
+
+    /// What can be done to the block under the caret without a mouse.
+    ///
+    /// ``DocumentAccessibilityIndex`` gives a task's box and a listing's copy
+    /// chip elements of their own, which VoiceOver reaches by moving to them.
+    /// These custom actions (VO-Command-Space) are for a reader who is already
+    /// in the text and should not have to leave it. Both take the code paths
+    /// the mouse takes, so undo, save and the vault index see the same edit.
+    public override func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? {
+        var actions = super.accessibilityCustomActions() ?? []
+        if let marker = taskMarkerOnCaretLine() {
+            let done = (markdown as NSString).substring(with: marker.range)
+                .dropFirst().dropLast().trimmingCharacters(in: .whitespaces).isEmpty == false
+            let location = marker.range.location
+            actions.append(
+                NSAccessibilityCustomAction(
+                    name: done ? "Mark task as not done" : "Mark task as done"
+                ) { [weak self] in
+                    MainActor.assumeIsolated { self?.toggleTask(at: location) ?? false }
+                })
+        }
+        if codeBlock(containing: NSRange(location: selectedRange().location, length: 0)) != nil {
+            let caret = selectedRange().location
+            actions.append(
+                NSAccessibilityCustomAction(name: "Copy code block") { [weak self] in
+                    MainActor.assumeIsolated { self?.copyCodeBlock(at: caret) ?? false }
+                })
+        }
+        return actions.isEmpty ? nil : actions
     }
     #endif
 
@@ -1903,6 +2513,9 @@ public final class MarkdownTextView: ScrollingTextView {
     #else
     /// Ticks a checkbox when one is clicked, before the caret moves.
     public override func mouseDown(with event: NSEvent) {
+        if focusManager.isActive {
+            clearInteractiveFocus()
+        }
         let point = convert(event.locationInWindow, from: nil)
         // Before anything else, and before the caret moves: a chip is drawn on
         // top of the block, so a click that lands on one was meant for it.
@@ -2001,7 +2614,8 @@ public final class MarkdownTextView: ScrollingTextView {
         } else {
             toggledCallouts.insert(location)
         }
-        restyle()
+        let scope = parsed.block(startingAt: location, kind: .callout)?.range
+        restyle(scope: scope)
     }
 
     /// Toggles a failed rendered block starting at `location` between its
@@ -2012,7 +2626,10 @@ public final class MarkdownTextView: ScrollingTextView {
         } else {
             toggledFailedBlocks.insert(location)
         }
-        restyle()
+        let scope =
+            renderedBlocks.entries.first(where: { $0.range.location == location })?.range
+            ?? parsed.block(startingAt: location)?.range
+        restyle(scope: scope)
     }
 
     /// Whether `point` lands in the gutter the checkbox is drawn into.
@@ -2032,15 +2649,49 @@ public final class MarkdownTextView: ScrollingTextView {
 
         let textStart =
             textContainerInset.width + (textContainer?.lineFragmentPadding ?? 0) + indent
-        return point.x < textStart
-            && point.x >= textStart - MarkdownLayoutFragment.Metrics.checkboxGutter
+        let gutter = MarkdownLayoutFragment.Metrics.checkboxGutter(scale: theme.scaleFactor)
+        return point.x < textStart && point.x >= textStart - gutter
+    }
+
+    /// Restyles only the blocks whose reveal state changes on focus transitions.
+    /// In `.source` and `.reading` modes reveal does not follow the caret, so
+    /// focus transitions require no restyling at all.
+    private func restyleForFocusChange() {
+        guard RevealPolicy.revealFollowsCaret(mode) else { return }
+        let next = RevealPolicy.revealedBlocks(
+            in: parsed, selection: selectedRange(), mode: mode)
+        let affected = revealedBlocks.union(next)
+        revealedBlocks = next
+
+        var scope: NSRange?
+        for index in affected where parsed.blocks.indices.contains(index) {
+            let range = parsed.blocks[index].range
+            scope = scope.map { NSUnionRange($0, range) } ?? range
+        }
+        if scope == nil, let storage = textStorage, storage.length > 0 {
+            let sel = selectedRange()
+            if sel.location != NSNotFound {
+                let clampedLoc = min(max(sel.location, 0), storage.length - 1)
+                let probe = NSRange(
+                    location: clampedLoc,
+                    length: min(max(sel.length, 1), storage.length - clampedLoc))
+                if renderedBlocks.entries.contains(where: {
+                    NSIntersectionRange($0.range, probe).length > 0
+                }) {
+                    scope = probe
+                }
+            }
+        }
+        guard let scope else { return }
+        restyle(scope: scope)
     }
 
     public override func becomeFirstResponder() -> Bool {
         let became = super.becomeFirstResponder()
-        // Focus changes what is revealed, so the document has to restyle.
+        // Focus changes what is revealed in live preview, so restyle only the
+        // affected blocks (skipping modes where reveal does not follow caret).
         if became {
-            restyle()
+            restyleForFocusChange()
             onFocus?()
         }
         return became
@@ -2048,8 +2699,35 @@ public final class MarkdownTextView: ScrollingTextView {
 
     public override func resignFirstResponder() -> Bool {
         let resigned = super.resignFirstResponder()
-        if resigned { restyle() }
+        if resigned {
+            if focusManager.isActive {
+                clearInteractiveFocus()
+            }
+            restyleForFocusChange()
+        }
         return resigned
+    }
+
+    public override func keyDown(with event: NSEvent) {
+        guard focusManager.isActive else {
+            super.keyDown(with: event)
+            return
+        }
+        switch event.keyCode {
+        case 53:  // Escape
+            clearInteractiveFocus()
+        case 36, 76, 49:  // Return, Keypad Enter, Space
+            _ = activateFocusedInteractiveElement()
+        case 48:  // Tab
+            if event.modifierFlags.contains(.shift) {
+                _ = focusPreviousInteractiveElement()
+            } else {
+                _ = focusNextInteractiveElement()
+            }
+        default:
+            clearInteractiveFocus()
+            super.keyDown(with: event)
+        }
     }
 
     /// Maps every visible point of a rendered replacement back into the
@@ -2282,6 +2960,7 @@ public final class MarkdownTextView: ScrollingTextView {
     /// never has to, because the turn happens before the next frame.
     var hasSettledAfterTextChanges: Bool {
         unparsedChange == nil && !isCatchUpScheduled && fallbackRecovery == nil
+            && activeParseTask == nil
     }
 
     /// Whether ``storedIssues`` changed during the in-flight edit and the
@@ -2347,7 +3026,8 @@ public final class MarkdownTextView: ScrollingTextView {
     /// reparse, how many needed one, and how often the two text copies had to
     /// be resynchronised.
     public var parseStatistics: (shifted: Int, full: Int, resyncs: Int) {
-        (document.shiftedEdits, document.fullReparses, document.resyncs)
+        let stats = document.snapshot
+        return (stats.shiftedEdits, stats.fullReparses, stats.resyncs)
     }
     #endif
 
@@ -2468,6 +3148,7 @@ extension MarkdownTextView: @preconcurrency NSTextLayoutManagerDelegate {
         reresolveTableFragments()
         paletteStore.replace(makePalette())
         reresolveRenderedContentInView()
+        resolvedInlineMathRanges.removeAll()
         refreshInlineMathTypesetting()
         needsDisplay = true
     }
@@ -2500,14 +3181,19 @@ extension MarkdownTextView: @preconcurrency NSTextLayoutManagerDelegate {
         super.setFrameSize(newSize)
         resolveTablesIfWidthChanged()
         resolveInlineMathIfWidthChanged()
-        prefetchRenderedContent()
+        if !inLiveResize {
+            prefetchRenderedContent()
+        }
+        scheduleAccessibilityLayoutNotification()
     }
 
     public override func layout() {
         super.layout()
         resolveTablesIfWidthChanged()
         resolveInlineMathIfWidthChanged()
-        prefetchRenderedContent()
+        if !inLiveResize {
+            prefetchRenderedContent()
+        }
     }
 
     public override func viewWillDraw() {
@@ -2518,6 +3204,17 @@ extension MarkdownTextView: @preconcurrency NSTextLayoutManagerDelegate {
         // is set before the container has tracked it, and the container tracks
         // before TextKit has laid text into it. A warm made against a width
         // that is about to change is a cache full of misses.
+        if !inLiveResize {
+            prefetchRenderedContent()
+        }
+    }
+
+    public override func viewDidEndLiveResize() {
+        super.viewDidEndLiveResize()
+        resolveTablesIfWidthChanged()
+        resolveInlineMathIfWidthChanged()
+        _ = resolveVisibleFragmentsForCurrentWidth(onlyStale: true)
+        resolveVisibleInlineMathForCurrentWidth()
         prefetchRenderedContent()
     }
 
@@ -2551,6 +3248,7 @@ extension MarkdownTextView: @preconcurrency NSTextLayoutManagerDelegate {
         // which is not known until the content above has been resolved.
         resolveControls(for: fragment, at: range)
         fragment.stampedGeneration = paletteStore.generation
+        fragment.stampedWidthGeneration = widthGeneration
         return fragment
     }
 }
@@ -2577,7 +3275,7 @@ extension MarkdownTextView {
         fragment.tableRow = tableLayout.layout(
             forRowAt: range, inTable: table, document: parsed, text: text,
             availableWidth: tableWidth, theme: theme, ink: resolvedInk,
-            directory: documentDirectory)
+            directory: documentDirectory, appearance: effectiveAppearance)
     }
 
     /// Lays out the key/value panel for collapsed frontmatter.
@@ -2592,35 +3290,202 @@ extension MarkdownTextView {
         let raw = CodeBlockSource.copyText(of: block, in: parsed, text: text)
         let format: FrontmatterFormat = block.data == 1 ? .toml : .yaml
         let entries = FrontmatterLayout.parse(raw, format: format)
+        var resolvedKeyColor = theme.secondaryColor.cgColor
+        var resolvedValueColor = resolvedInk.cgColor
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            resolvedKeyColor = theme.secondaryColor.cgColor
+            resolvedValueColor = resolvedInk.cgColor
+        }
         fragment.frontmatter = FrontmatterLayout.make(
             entries: entries,
             availableWidth: tableWidth,
             theme: theme,
-            keyColor: theme.secondaryColor.cgColor,
-            valueColor: resolvedInk.cgColor)
+            keyColor: resolvedKeyColor,
+            valueColor: resolvedValueColor)
     }
 
-    /// Re-solves the grid of every table row already laid out.
+    /// Returns the active scroll viewport in this view's coordinates, or `nil`
+    /// when detached from a scroll view (e.g. headless unit tests).
+    private func effectiveViewportRect() -> CGRect? {
+        if !visibleRect.isEmpty { return visibleRect }
+        if let clip = enclosingScrollView?.contentView, !clip.bounds.isEmpty {
+            return convert(clip.bounds, from: clip)
+        }
+        return nil
+    }
+
+    /// Visits the fragments whose frames intersect `viewport`, which is in this
+    /// view's coordinates.
     ///
-    /// Needed because TextKit caches a fragment against its text *element*,
-    /// and neither a resize nor a change of appearance changes any element —
-    /// so `invalidateLayout` alone re-lays-out the same fragments, holding the
-    /// same grid, solved for a width or a palette that no longer applies. A
-    /// window dragged narrower kept its old columns and drew them straight
-    /// past the margin.
-    ///
-    /// The same shape as the palette hand-out in
-    /// ``viewDidChangeEffectiveAppearance``, and for the same reason.
+    /// Enumeration starts from a text location, not a point. The point lookup
+    /// is the cheap way to find one, but it answers from TextKit's usage bounds,
+    /// which lag after an edit (see ``blockControl(at:)``) and return nil below
+    /// that edge. TextKit's own viewport is next, when it does not start past
+    /// `viewport`; the document start is always correct, only slower.
+    private func enumerateFragments(
+        in viewport: CGRect,
+        of manager: NSTextLayoutManager,
+        _ visit: (NSTextLayoutFragment) -> Void
+    ) {
+        let origin = textContainerOrigin
+        let target = viewport.offsetBy(dx: -origin.x, dy: -origin.y)
+        let hit = manager.textLayoutFragment(for: CGPoint(x: 0, y: max(0, target.minY)))
+            ?? manager.textViewportLayoutController.viewportRange
+            .flatMap { manager.textLayoutFragment(for: $0.location) }
+        let start: any NSTextLocation
+        if let hit, hit.layoutFragmentFrame.minY <= max(0, target.minY) {
+            start = hit.rangeInElement.location
+        } else {
+            start = manager.documentRange.location
+        }
+        // Laid out as it goes: a fragment TextKit has not reached reports an
+        // empty frame at the origin, so without this every unvisited line of
+        // the document counts as on screen and the walk never stops.
+        manager.enumerateTextLayoutFragments(from: start, options: .ensuresLayout) { fragment in
+            let frame = fragment.layoutFragmentFrame
+            if frame.minY > target.maxY { return false }
+            if frame.maxY >= target.minY { visit(fragment) }
+            return true
+        }
+    }
+
+    /// Character range intersecting the current viewport, derived from laid-out
+    /// fragments inside ``effectiveViewportRect()`` (falling back to TextKit 2's
+    /// viewport range).
+    private func visibleCharacterRange() -> NSRange? {
+        guard let manager = textLayoutManager else { return nil }
+        let start = manager.documentRange.location
+        if let viewport = effectiveViewportRect() {
+            var range: NSRange?
+            enumerateFragments(in: viewport, of: manager) { fragment in
+                guard let element = fragment.textElement?.elementRange else { return }
+                let from = manager.offset(from: start, to: element.location)
+                let to = manager.offset(from: start, to: element.endLocation)
+                guard from >= 0, to >= from else { return }
+                let fragRange = NSRange(location: from, length: to - from)
+                range = range.map { NSUnionRange($0, fragRange) } ?? fragRange
+            }
+            if let range { return range }
+        }
+        if let viewportRange = manager.textViewportLayoutController.viewportRange {
+            let from = manager.offset(from: start, to: viewportRange.location)
+            let to = manager.offset(from: start, to: viewportRange.endLocation)
+            if from >= 0, to >= from {
+                return NSRange(location: from, length: to - from)
+            }
+        }
+        return nil
+    }
+
+    /// Re-resolves a single fragment's width-dependent layout (table row,
+    /// frontmatter, HTML flow, or column-filling image) and stamps it with the
+    /// current ``widthGeneration``.
+    @discardableResult
+    func refreshFragmentForCurrentWidth(_ fragment: MarkdownLayoutFragment) -> Bool {
+        defer { fragment.stampedWidthGeneration = widthGeneration }
+        let isTable: Bool
+        if case .tableRow = fragment.decoration { isTable = true } else { isTable = false }
+        let isFrontmatter: Bool
+        if case .frontmatter = fragment.decoration { isFrontmatter = true } else {
+            isFrontmatter = false
+        }
+        let isWidthDependentRendered: Bool
+        switch fragment.decoration.rendered?.kind {
+        case .htmlFlow:
+            isWidthDependentRendered = true
+        case .image where fragment.decoration.rendered?.fillsColumn == true:
+            isWidthDependentRendered = true
+        default:
+            isWidthDependentRendered = false
+        }
+        guard isTable || isFrontmatter || isWidthDependentRendered else { return false }
+
+        if (isTable || isFrontmatter),
+            let manager = textLayoutManager,
+            let element = fragment.textElement?.elementRange
+        {
+            let start = manager.documentRange.location
+            let from = manager.offset(from: start, to: element.location)
+            let to = manager.offset(from: start, to: element.endLocation)
+            if from >= 0, to >= from {
+                let range = NSRange(location: from, length: to - from)
+                if isTable { resolveTableRow(for: fragment, at: range) }
+                if isFrontmatter { resolveFrontmatter(for: fragment, at: range) }
+            }
+        }
+        if isWidthDependentRendered {
+            resolveRenderedContent(for: fragment)
+        }
+        return true
+    }
+
+    /// Re-resolves width-dependent fragments intersecting the active viewport
+    /// (or all laid-out fragments when detached from a scroll view),
+    /// invalidating only the updated fragment ranges and never
+    /// `manager.documentRange`.
+    @discardableResult
+    func resolveVisibleFragmentsForCurrentWidth(
+        onlyStale: Bool = true,
+        sawAnyFragment: UnsafeMutablePointer<Bool>? = nil
+    ) -> Int {
+        guard let manager = textLayoutManager else { return 0 }
+        let hasFrontmatter = parsed.blocks.contains { $0.kind == .frontmatter }
+        let hasHTMLFlow = renderedBlocks.entries.contains {
+            if case .htmlFlow = $0.content.kind { return true }
+            return $0.content.fillsColumn
+        }
+        guard !tableBlocks.isEmpty || hasFrontmatter || hasHTMLFlow else {
+            lastResizeResolvedFragmentCount = 0
+            lastResizeInvalidatedDocumentRange = false
+            return 0
+        }
+
+        var resolved = 0
+        var enumerated = false
+        var rangesToInvalidate: [NSTextRange] = []
+
+        func visit(_ fragment: NSTextLayoutFragment) {
+            enumerated = true
+            guard let fragment = fragment as? MarkdownLayoutFragment else { return }
+            if onlyStale, fragment.stampedWidthGeneration == widthGeneration { return }
+            if refreshFragmentForCurrentWidth(fragment) {
+                resolved += 1
+                rangesToInvalidate.append(fragment.rangeInElement)
+            }
+        }
+
+        if let viewport = effectiveViewportRect() {
+            enumerateFragments(in: viewport, of: manager, visit)
+        } else {
+            manager.enumerateTextLayoutFragments(from: manager.documentRange.location) { fragment in
+                visit(fragment)
+                return true
+            }
+        }
+
+        sawAnyFragment?.pointee = enumerated
+        for range in rangesToInvalidate {
+            manager.invalidateLayout(for: range)
+        }
+        lastResizeResolvedFragmentCount = resolved
+        lastResizeInvalidatedDocumentRange = rangesToInvalidate.contains {
+            $0.isEqual(to: manager.documentRange)
+        }
+        return resolved
+    }
+
+    /// Re-solves the grid of every laid-out table row and frontmatter fragment,
+    /// invalidating only the resolved fragment ranges.
     @discardableResult
     func reresolveTableFragments() -> Int {
         guard let manager = textLayoutManager else { return 0 }
         let hasFrontmatter = parsed.blocks.contains { $0.kind == .frontmatter }
         guard !tableBlocks.isEmpty || hasFrontmatter else {
-            manager.invalidateLayout(for: manager.documentRange)
             return 0
         }
         let start = manager.documentRange.location
         var resolved = 0
+        var rangesToInvalidate: [NSTextRange] = []
 
         manager.enumerateTextLayoutFragments(from: start) { fragment in
             guard let fragment = fragment as? MarkdownLayoutFragment,
@@ -2638,18 +3503,21 @@ extension MarkdownTextView {
             guard from >= 0, to >= from else { return true }
             resolveTableRow(for: fragment, at: NSRange(location: from, length: to - from))
             resolveFrontmatter(for: fragment, at: NSRange(location: from, length: to - from))
+            fragment.stampedWidthGeneration = widthGeneration
+            rangesToInvalidate.append(fragment.rangeInElement)
             resolved += 1
             return true
         }
 
-        manager.invalidateLayout(for: manager.documentRange)
+        for range in rangesToInvalidate {
+            manager.invalidateLayout(for: range)
+        }
         return resolved
     }
 
-    /// Re-solves the tables when the width they are solved against changes.
-    ///
-    /// Called from `setFrameSize` rather than watched from the container: the
-    /// frame is what a live resize drives, and the container tracks it.
+    /// Re-solves width-dependent fragments when the column width changes,
+    /// bumping ``widthGeneration`` so off-screen fragments update lazily on
+    /// scroll while visible fragments update immediately.
     func resolveTablesIfWidthChanged() {
         let hasFrontmatter = parsed.blocks.contains { $0.kind == .frontmatter }
         let hasHTMLFlow = renderedBlocks.entries.contains {
@@ -2666,27 +3534,23 @@ extension MarkdownTextView {
         // every table on every frame of a live resize would be a cost paid for
         // nothing.
         guard abs(width - lastTableWidth) > 0.5 else { return }
-        // Recorded only once it has actually been applied. A width noted
-        // before any fragment exists — which is every call during the first
-        // layout pass — would otherwise close the door on the pass that could
-        // have done the work, and the tables would keep the geometry of
-        // whatever size the window happened to open at.
-        let tables = reresolveTableFragments()
-        let flows = reresolveHTMLFlowFragments()
-        guard tables + flows > 0 else { return }
+        widthGeneration &+= 1
+        if widthGeneration == 0 { widthGeneration = 1 }
+        var sawAnyFragment = false
+        let resolved = resolveVisibleFragmentsForCurrentWidth(
+            onlyStale: true, sawAnyFragment: &sawAnyFragment)
+        guard resolved > 0 || sawAnyFragment else { return }
         lastTableWidth = width
     }
 
-    /// Re-lays out README HTML fragments after a resize.
-    ///
-    /// Text wrap and `width="100%"` both depend on the column, and TextKit
-    /// reuses the fragment objects across a frame change — the same reason
-    /// ``reresolveTableFragments()`` exists for grids.
+    /// Re-lays out README HTML fragments after a resize, invalidating only the
+    /// resolved fragment ranges.
     @discardableResult
     func reresolveHTMLFlowFragments() -> Int {
         guard let manager = textLayoutManager else { return 0 }
         let start = manager.documentRange.location
         var resolved = 0
+        var rangesToInvalidate: [NSTextRange] = []
         manager.enumerateTextLayoutFragments(from: start) { fragment in
             guard let fragment = fragment as? MarkdownLayoutFragment else { return true }
             switch fragment.decoration.rendered?.kind {
@@ -2698,11 +3562,13 @@ extension MarkdownTextView {
                 return true
             }
             resolveRenderedContent(for: fragment)
+            fragment.stampedWidthGeneration = widthGeneration
+            rangesToInvalidate.append(fragment.rangeInElement)
             resolved += 1
             return true
         }
-        if resolved > 0 {
-            manager.invalidateLayout(for: manager.documentRange)
+        for range in rangesToInvalidate {
+            manager.invalidateLayout(for: range)
         }
         return resolved
     }
@@ -2786,6 +3652,9 @@ extension MarkdownTextView {
             {
                 fragment.offersSourceToggle = true
                 fragment.sourceToggleShowingSource = false
+            }
+            if !fragment.renderPending {
+                noteSourceOffer(fragment.offersSourceToggle, at: range)
             }
         default:
             break
@@ -2964,27 +3833,146 @@ extension MarkdownTextView {
             if copyCode(in: range) { confirmCopy(on: fragment, at: range) }
         case .zoom:
             guard let block = fragment.decoration.rendered else { return }
-            ContentZoomViewer.shared.present(
-                block,
-                documentDirectory: documentDirectory
-            ) { [weak self] in
-                // Asked again if the system flips while the viewer is open —
-                // a bitmap rendered for one appearance is black-on-dark after
-                // the other, which is exactly what the reader would report.
-                guard let self else {
-                    return (NSColor.labelColor,
-                        NSApp?.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua])
-                            == .darkAqua)
-                }
-                return (
-                    self.resolvedInk,
-                    self.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-                )
-            }
+            presentZoomViewer(for: block)
         case .toggleSource:
             guard let entry = renderedBlocks.entry(overlapping: range) else { return }
             toggleFailedBlockSource(startingAt: entry.range.location)
         }
+    }
+
+    private func presentZoomViewer(for block: RenderedBlock) {
+        ContentZoomViewer.shared.present(
+            block,
+            documentDirectory: documentDirectory
+        ) { [weak self] in
+            // Asked again if the system flips while the viewer is open —
+            // a bitmap rendered for one appearance is black-on-dark after
+            // the other, which is exactly what the reader would report.
+            guard let self else {
+                return (NSColor.labelColor,
+                    NSApp?.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua])
+                        == .darkAqua)
+            }
+            return (
+                self.resolvedInk,
+                self.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            )
+        }
+    }
+
+    // MARK: - Keyboard block & task actions
+
+    /// Toggles the task checkbox on the caret's current line.
+    @discardableResult
+    public func toggleTaskAtCaret() -> Bool {
+        guard isEditable, let line = lineRange(containing: selectedRange().location) else {
+            return false
+        }
+        guard let marker = parsed.spans.first(where: { span in
+            span.kind == .taskMarker && NSIntersectionRange(line, span.range).length > 0
+        }) else { return false }
+        return toggleTask(at: marker.range.location)
+    }
+
+    /// Folds or unfolds the foldable callout containing the caret.
+    @discardableResult
+    public func toggleCalloutFoldAtCaret() -> Bool {
+        guard mode != .source, let storage = textStorage, storage.length > 0 else {
+            return false
+        }
+        let caret = min(max(selectedRange().location, 0), storage.length - 1)
+        guard let callout = parsed.blocks.first(where: { block in
+            guard block.kind == .callout, (block.calloutFold ?? .fixed) != .fixed else {
+                return false
+            }
+            return NSLocationInRange(caret, block.range)
+                || (caret == NSMaxRange(block.range) && block.range.length > 0)
+        }) else { return false }
+        toggleCalloutFold(startingAt: callout.range.location)
+        return true
+    }
+
+    /// Copies the code block containing the caret to the pasteboard.
+    @discardableResult
+    public func copyActiveCodeBlock() -> Bool {
+        let range = NSRange(location: selectedRange().location, length: 0)
+        guard copyCode(in: range) else { return false }
+        if let block = codeBlock(containing: range) {
+            for fragment in controlFragments.allObjects
+            where fragment.offersCopy && isInCurrentLayout(fragment) {
+                if let fragmentRange = characterRange(of: fragment),
+                    NSIntersectionRange(fragmentRange, block.range).length > 0
+                {
+                    confirmCopy(on: fragment, at: fragmentRange)
+                    break
+                }
+            }
+        }
+        return true
+    }
+
+    /// Opens the rendered block (diagram, formula, image, or embed) at the caret
+    /// in the zoom viewer.
+    @discardableResult
+    public func zoomActiveRenderedBlock() -> Bool {
+        guard ContentZoomViewer.isAvailable,
+            let entry = renderedBlockEntryAtCaret()
+        else { return false }
+        switch entry.content.kind {
+        case .htmlComment:
+            return false
+        case .htmlFlow(let flow):
+            guard flow.images.count == 1 else { return false }
+        case .math, .diagram, .image, .noteEmbed:
+            break
+        }
+        presentZoomViewer(for: entry.content)
+        return true
+    }
+
+    /// Toggles a failed rendered block at the caret between its failure banner
+    /// and its editable code panel.
+    @discardableResult
+    public func toggleFailedBlockSourceAtCaret() -> Bool {
+        guard mode != .source, let entry = renderedBlockEntryAtCaret() else { return false }
+        guard Self.supportsSourceToggle(entry.content) else { return false }
+        if toggledFailedBlocks.contains(entry.range.location) {
+            toggleFailedBlockSource(startingAt: entry.range.location)
+            return true
+        }
+        // Only toggle into source if the block actually failed to render.
+        if let manager = textLayoutManager {
+            var hasFailure = false
+            manager.enumerateTextLayoutFragments(from: manager.documentRange.location) { fragment in
+                guard let fragment = fragment as? MarkdownLayoutFragment,
+                    self.isInCurrentLayout(fragment),
+                    let fragmentRange = self.characterRange(of: fragment),
+                    NSIntersectionRange(fragmentRange, entry.range).length > 0
+                else { return true }
+                if fragment.renderFailure != nil {
+                    hasFailure = true
+                    return false
+                }
+                return true
+            }
+            guard hasFailure else { return false }
+        }
+        toggleFailedBlockSource(startingAt: entry.range.location)
+        return true
+    }
+
+    private func renderedBlockEntryAtCaret() -> RenderedBlocks.Entry? {
+        let caret = selectedRange().location
+        let probe = NSRange(location: caret, length: 0)
+        if let entry = renderedBlocks.entry(overlapping: probe) {
+            return entry
+        }
+        if let line = lineRange(containing: caret),
+            let entry = renderedBlocks.entry(overlapping: line)
+        {
+            return entry
+        }
+        return nil
     }
 
     /// Puts the code of the block containing `offset` on the pasteboard.
@@ -3118,6 +4106,8 @@ extension MarkdownTextView {
 
     @objc private func viewportDidScroll() {
         refreshHover()
+        _ = resolveVisibleFragmentsForCurrentWidth(onlyStale: true)
+        resolveVisibleInlineMathForCurrentWidth()
     }
 
     /// Re-tests what is under a pointer that has not moved.
@@ -3279,6 +4269,25 @@ extension MarkdownTextView {
         return true
     }
     #endif
+
+    // MARK: - Accessibility & Focus Ring
+
+    /// Exposes the shared ``DocumentAccessibilityIndex`` tree as live
+    /// `NSAccessibilityElement` children across Live Preview, Reading Mode,
+    /// Peek, and Quick Look.
+    public override func accessibilityChildren() -> [Any]? {
+        let base = super.accessibilityChildren() ?? []
+        let indexed = accessibilityIndexElements()
+        guard !indexed.isEmpty else { return base.isEmpty ? nil : base }
+        return base + indexed
+    }
+
+    /// Draws a high-contrast, zoom-aware focus ring over the currently focused
+    /// interactive document element when keyboard element focus is active.
+    public override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        drawInteractiveFocusRing(in: dirtyRect)
+    }
 }
 
 extension MarkdownTextView {
@@ -3469,12 +4478,16 @@ extension MarkdownTextView {
         if case .htmlFlow(let flow) = block.kind {
             fragment.renderFailure = nil
             fragment.renderedContent = nil
-            let layout = HTMLFlowLayout.make(
-                flow: flow,
-                columnWidth: renderContext.width,
-                directory: documentDirectory,
-                theme: theme,
-                ink: resolvedInk)
+            var layout: HTMLFlowLayout!
+            effectiveAppearance.performAsCurrentDrawingAppearance {
+                layout = HTMLFlowLayout.make(
+                    flow: flow,
+                    columnWidth: renderContext.width,
+                    directory: documentDirectory,
+                    theme: theme,
+                    ink: resolvedInk,
+                    appearance: effectiveAppearance)
+            }
             fragment.htmlFlow = layout
             fragment.renderedContent = layout.primaryImage
             #if !MARKDEV_QUICKLOOK
@@ -3561,12 +4574,15 @@ extension MarkdownTextView {
 
     /// The width, appearance, backing scale, and ink content is rendered against.
     public var renderContext: RenderContext {
-        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        let scale = window?.backingScaleFactor ?? windowlessScale
+            ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        let appearance = SemanticPalette.Appearance(nsAppearance: effectiveAppearance)
         return RenderContext(
             // The column the content has to fit, minus the panel's own padding,
             // quantised — see `renderWidth(for:)`.
             width: Self.renderWidth(for: bounds.width - theme.insets.width * 2 - 32),
-            dark: effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua,
+            dark: appearance.isDark,
+            highContrast: appearance.isHighContrast,
             mathFontSize: theme.bodyFont.pointSize * 1.25,
             textColor: resolvedInk,
             scale: scale)
@@ -3684,4 +4700,337 @@ extension MarkdownTextView {
         return true
     }
     #endif
+}
+
+// MARK: - Document Accessibility Bridge & Keyboard Focus
+
+extension MarkdownTextView {
+    /// Coalesces `.layoutChanged` accessibility notifications to avoid flooding
+    /// the main thread during typing, zooming, or scrolling.
+    func scheduleAccessibilityLayoutNotification() {
+        guard !accessibilityLayoutNotificationScheduled else { return }
+        accessibilityLayoutNotificationScheduled = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.accessibilityLayoutNotificationScheduled = false
+            NSAccessibility.post(element: self, notification: .layoutChanged)
+        }
+    }
+
+    /// Returns cached `DocumentAccessibilityElement` wrappers for the current
+    /// ``accessibilityIndex``.
+    func accessibilityIndexElements() -> [DocumentAccessibilityElement] {
+        let index = accessibilityIndex
+        if let cached = cachedAccessibilityElements {
+            return cached
+        }
+        let elements = index.nodes.map { node in
+            DocumentAccessibilityElement(node: node, textView: self, parent: self)
+        }
+        cachedAccessibilityElements = elements
+        return elements
+    }
+
+    /// Resolves the view-coordinate rectangle of `node` lazily through
+    /// `NSTextLayoutManager` without forcing full-document layout.
+    public func accessibilityViewRect(for node: DocumentAccessibilityIndex.Node) -> CGRect? {
+        guard let manager = textLayoutManager else { return nil }
+        let documentLength = textStorage?.length ?? 0
+        let clampedOffset = min(max(node.range.location, 0), documentLength)
+        guard let location = manager.location(
+            manager.documentRange.location, offsetBy: clampedOffset),
+            let fragment = manager.textLayoutFragment(for: location) as? MarkdownLayoutFragment
+        else { return nil }
+
+        let origin = textContainerOrigin
+        let frame = fragment.layoutFragmentFrame
+        let fragmentOffsetX = frame.minX + origin.x
+        let fragmentOffsetY = frame.minY + origin.y
+
+        switch node.kind {
+        case .task:
+            if let box = fragment.checkboxRect {
+                return box.offsetBy(dx: fragmentOffsetX, dy: fragmentOffsetY)
+            }
+            return frame.offsetBy(dx: origin.x, dy: origin.y)
+
+        case .blockControl(let control, _):
+            if let rect = fragment.controlRects.first(where: { $0.control == control })?.rect {
+                return rect.offsetBy(dx: fragmentOffsetX, dy: fragmentOffsetY)
+            }
+            return frame.offsetBy(dx: origin.x, dy: origin.y)
+
+        case .htmlTableRow(let rowIndex):
+            if let rows = fragment.htmlFlow?.tableRows, rows.indices.contains(rowIndex) {
+                return rows[rowIndex].rect.offsetBy(
+                    dx: fragmentOffsetX + MarkdownLayoutFragment.Metrics.blockPadding,
+                    dy: fragmentOffsetY + fragment.contentTop)
+            }
+            return frame.offsetBy(dx: origin.x, dy: origin.y)
+
+        case .htmlTableCell(let rowIndex, let columnIndex, _):
+            if let rows = fragment.htmlFlow?.tableRows,
+                rows.indices.contains(rowIndex),
+                rows[rowIndex].cells.indices.contains(columnIndex)
+            {
+                return rows[rowIndex].cells[columnIndex].offsetBy(
+                    dx: fragmentOffsetX + MarkdownLayoutFragment.Metrics.blockPadding,
+                    dy: fragmentOffsetY + fragment.contentTop)
+            }
+            return frame.offsetBy(dx: origin.x, dy: origin.y)
+
+        case .htmlLink(let href, let linkIndex):
+            if let links = fragment.htmlFlow?.links {
+                let target: HTMLFlowLayout.LinkTarget?
+                if links.indices.contains(linkIndex) {
+                    target = links[linkIndex]
+                } else {
+                    target = links.first { $0.href == href }
+                }
+                if let target {
+                    return target.rect.offsetBy(
+                        dx: fragmentOffsetX + MarkdownLayoutFragment.Metrics.blockPadding,
+                        dy: fragmentOffsetY + fragment.contentTop)
+                }
+            }
+            return frame.offsetBy(dx: origin.x, dy: origin.y)
+
+        case .diagram, .math, .image:
+            if let contentRect = fragment.renderedContentRect {
+                return contentRect.offsetBy(dx: fragmentOffsetX, dy: fragmentOffsetY)
+            }
+            return frame.offsetBy(dx: origin.x, dy: origin.y)
+
+        case .callout, .codeBlock, .noteEmbed, .htmlTable, .htmlFlow:
+            let decoration = fragment.decorationRect
+            if !decoration.isEmpty {
+                return decoration.offsetBy(dx: fragmentOffsetX, dy: fragmentOffsetY)
+            }
+            return frame.offsetBy(dx: origin.x, dy: origin.y)
+        }
+    }
+
+    /// Resolves `node`'s frame in screen coordinates when mounted in a window,
+    /// or view coordinates when exercised headlessly in tests.
+    func accessibilityScreenFrame(for node: DocumentAccessibilityIndex.Node) -> NSRect {
+        guard let viewRect = accessibilityViewRect(for: node) else { return .zero }
+        guard window != nil else { return viewRect }
+        return NSAccessibility.screenRect(fromView: self, rect: viewRect)
+    }
+
+    /// Moves keyboard focus to the next interactive document element.
+    @discardableResult
+    public func focusNextInteractiveElement() -> DocumentAccessibilityIndex.Node? {
+        let index = accessibilityIndex
+        let node = focusManager.focusNext(in: index, fromOffset: selectedRange().location)
+        handleInteractiveFocusChange(to: node)
+        return node
+    }
+
+    /// Moves keyboard focus to the previous interactive document element.
+    @discardableResult
+    public func focusPreviousInteractiveElement() -> DocumentAccessibilityIndex.Node? {
+        let index = accessibilityIndex
+        let node = focusManager.focusPrevious(in: index, fromOffset: selectedRange().location)
+        handleInteractiveFocusChange(to: node)
+        return node
+    }
+
+    /// Focuses a specific interactive node by identifier.
+    public func focusInteractiveNode(id: DocumentAccessibilityIndex.NodeID) {
+        let index = accessibilityIndex
+        let node = focusManager.focus(id: id, in: index)
+        handleInteractiveFocusChange(to: node)
+    }
+
+    /// Exits interactive element focus mode and removes the focus ring.
+    public func clearInteractiveFocus() {
+        guard focusManager.isActive else { return }
+        focusManager.clearFocus()
+        needsDisplay = true
+    }
+
+    /// Activates the currently focused interactive document element.
+    @discardableResult
+    public func activateFocusedInteractiveElement() -> Bool {
+        guard let node = focusManager.focusedNode(in: accessibilityIndex) else { return false }
+        return performAccessibilityAction(for: node)
+    }
+
+    /// Executes the semantic action for `node`, respecting read-only and
+    /// `#if MARKDEV_QUICKLOOK` compile-time guards.
+    @discardableResult
+    public func performAccessibilityAction(for node: DocumentAccessibilityIndex.Node) -> Bool {
+        #if MARKDEV_QUICKLOOK
+        return false
+        #else
+        guard node.isActionable else { return false }
+        switch node.kind {
+        case .task:
+            guard mode != .reading else { return false }
+            return toggleTask(at: node.range.location)
+
+        case .callout(_, _, let foldable, _):
+            guard foldable, mode != .source else { return false }
+            toggleCalloutFold(startingAt: node.range.location)
+            let isNowFolded = parsed.blocks.first {
+                $0.kind == .callout && $0.range.location == node.range.location
+            }.map { isCalloutFolded($0) } ?? false
+            NSAccessibility.post(
+                element: self,
+                notification: .announcementRequested,
+                userInfo: [
+                    NSAccessibility.NotificationUserInfoKey.announcement:
+                        isNowFolded ? "Collapsed" : "Expanded",
+                    NSAccessibility.NotificationUserInfoKey.priority:
+                        NSAccessibilityPriorityLevel.high.rawValue,
+                ])
+            return true
+
+        case .blockControl(let control, let blockRange):
+            switch control {
+            case .copy:
+                guard copyCode(in: blockRange) else { return false }
+                if let manager = textLayoutManager,
+                    let loc = manager.location(
+                        manager.documentRange.location,
+                        offsetBy: min(max(blockRange.location, 0), textStorage?.length ?? 0)),
+                    let fragment = manager.textLayoutFragment(for: loc) as? MarkdownLayoutFragment
+                {
+                    confirmCopy(on: fragment, at: blockRange)
+                }
+                NSAccessibility.post(
+                    element: self,
+                    notification: .announcementRequested,
+                    userInfo: [
+                        NSAccessibility.NotificationUserInfoKey.announcement: "Copied code",
+                        NSAccessibility.NotificationUserInfoKey.priority:
+                            NSAccessibilityPriorityLevel.high.rawValue,
+                    ])
+                return true
+
+            case .zoom:
+                guard let entry = renderedBlocks.entry(overlapping: blockRange) else { return false }
+                presentZoomViewer(for: entry.content)
+                return true
+
+            case .toggleSource:
+                guard let entry = renderedBlocks.entry(overlapping: blockRange) else { return false }
+                toggleFailedBlockSource(startingAt: entry.range.location)
+                return true
+            }
+
+        case .htmlLink(let href, _):
+            guard let url = HTMLFlowLink.openableURL(href) else { return false }
+            NSWorkspace.shared.open(url)
+            return true
+
+        default:
+            return false
+        }
+        #endif
+    }
+
+    #if !MARKDEV_QUICKLOOK
+    /// Toggles the focused task checkbox, or the task checkbox on the caret's line.
+    @discardableResult
+    public func toggleTaskAtCaretOrFocus() -> Bool {
+        guard mode != .reading else { return false }
+        if let focused = focusManager.focusedNode(in: accessibilityIndex),
+            case .task = focused.kind
+        {
+            return toggleTask(at: focused.range.location)
+        }
+        return toggleTaskAtCaret()
+    }
+
+    /// Runs the primary action on the focused interactive element, or on the
+    /// interactive block/task containing the caret.
+    @discardableResult
+    public func runBlockActionAtCaretOrFocus() -> Bool {
+        if focusManager.isActive {
+            return activateFocusedInteractiveElement()
+        }
+        let caret = selectedRange().location
+        let index = accessibilityIndex
+        if let taskNode = index.interactiveNodes.first(where: { node in
+            guard case .task = node.kind,
+                let line = lineRange(containing: caret)
+            else { return false }
+            return NSIntersectionRange(node.range, line).length > 0
+        }) {
+            return performAccessibilityAction(for: taskNode)
+        }
+        if let matching = index.interactiveNodes.first(where: { node in
+            NSLocationInRange(caret, node.range)
+                || (node.range.length > 0 && caret == NSMaxRange(node.range))
+        }) {
+            return performAccessibilityAction(for: matching)
+        }
+        return false
+    }
+    #endif
+
+    private func handleInteractiveFocusChange(to node: DocumentAccessibilityIndex.Node?) {
+        if let node {
+            scrollRangeToVisible(node.range)
+            if let element = findAccessibilityElement(id: node.id, in: accessibilityIndexElements()) {
+                NSAccessibility.post(element: element, notification: .focusedUIElementChanged)
+            } else {
+                NSAccessibility.post(element: self, notification: .focusedUIElementChanged)
+            }
+        }
+        needsDisplay = true
+    }
+
+    private func findAccessibilityElement(
+        id: DocumentAccessibilityIndex.NodeID,
+        in elements: [DocumentAccessibilityElement]
+    ) -> DocumentAccessibilityElement? {
+        for element in elements {
+            if element.node.id == id { return element }
+            if let children = element.accessibilityChildren() as? [DocumentAccessibilityElement],
+                let found = findAccessibilityElement(id: id, in: children)
+            {
+                return found
+            }
+        }
+        return nil
+    }
+
+    private func drawInteractiveFocusRing(in dirtyRect: NSRect) {
+        guard focusManager.isActive,
+            let node = focusManager.focusedNode(in: accessibilityIndex),
+            let rect = accessibilityViewRect(for: node),
+            !rect.isEmpty
+        else { return }
+
+        let scale = BlockControlLayout.clampedScale(theme.scaleFactor)
+        let lineWidth = max(2.0, (2.0 * scale).rounded())
+        let outset = max(3.0, (3.0 * scale).rounded())
+        let cornerRadius = max(4.0, (4.0 * scale).rounded())
+        let ringRect = rect.insetBy(dx: -outset, dy: -outset)
+        guard dirtyRect.intersects(ringRect.insetBy(dx: -lineWidth, dy: -lineWidth)) else {
+            return
+        }
+
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+
+        let halo = NSBezierPath(
+            roundedRect: ringRect.insetBy(dx: -1, dy: -1),
+            xRadius: cornerRadius + 1,
+            yRadius: cornerRadius + 1)
+        NSColor.keyboardFocusIndicatorColor.withAlphaComponent(0.32).setStroke()
+        halo.lineWidth = lineWidth + 2
+        halo.stroke()
+
+        let ring = NSBezierPath(
+            roundedRect: ringRect,
+            xRadius: cornerRadius,
+            yRadius: cornerRadius)
+        NSColor.keyboardFocusIndicatorColor.setStroke()
+        ring.lineWidth = lineWidth
+        ring.stroke()
+    }
 }

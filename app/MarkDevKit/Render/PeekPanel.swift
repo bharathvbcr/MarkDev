@@ -16,21 +16,16 @@ import SwiftUI
 /// preview is not a second renderer. See ``MarkdownPreviewController``.
 public struct PeekPanel: View {
     public let url: URL
-    /// Optional explicit base theme; when `nil`, resolves from `EditorPreferences`.
+    /// Resolved typography theme. When `nil`, reads the shared
+    /// ``TypographySettingsStore`` so Peek matches editor panes and Quick Look.
     public var theme: EditorTheme?
-    /// Optional explicit font scale (`0.6...3.0`); when `nil`, reads from `EditorPreferences`.
+    /// Optional explicit font scale (`0.6...3.0`) layered onto `theme` when
+    /// provided. When `nil`, `resolvedTheme` already carries the active scale.
     public var fontScale: CGFloat?
     /// Opens the note properly, dismissing the peek.
     public var onOpen: (() -> Void)?
     /// Dismisses without opening.
     public var onDismiss: (() -> Void)?
-
-    @AppStorage(EditorPreferences.Key.themePreset)
-    private var storedThemePreset: EditorPreferences.ThemePreset = EditorPreferences.defaultThemePreset
-    @AppStorage(EditorPreferences.Key.fontScale)
-    private var storedFontScale: Double = EditorPreferences.defaultFontScale
-    @AppStorage(EditorPreferences.Key.useDynamicType)
-    private var storedUseDynamicType: Bool = EditorPreferences.defaultUseDynamicType
 
     @State private var content: Result<String, PeekLoadFailure>?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -50,16 +45,12 @@ public struct PeekPanel: View {
         self.onDismiss = onDismiss
     }
 
-    @MainActor
     public var resolvedTheme: EditorTheme {
-        theme ?? storedThemePreset.theme.resolved(
-            fontScale: 1.0,
-            useDynamicType: storedUseDynamicType)
+        theme ?? TypographySettingsStore.shared.resolvedTheme
     }
 
     public var resolvedFontScale: CGFloat {
-        CGFloat(EditorPreferences.clampedFontScale(
-            fontScale.map(Double.init) ?? storedFontScale))
+        EditorPreferences.clampedFontScale(fontScale ?? TypographySettingsStore.shared.fontScale)
     }
 
     public var body: some View {
@@ -114,7 +105,7 @@ public struct PeekPanel: View {
                 text: .constant(text),
                 mode: .reading,
                 theme: resolvedTheme,
-                fontScale: resolvedFontScale,
+                fontScale: fontScale.map(EditorPreferences.clampedFontScale),
                 documentDirectory: url.deletingLastPathComponent()
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)

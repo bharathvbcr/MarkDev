@@ -122,6 +122,66 @@ final class EditorPerformanceTests: XCTestCase {
         return best
     }
 
+    /// How long each of `iterations` keystrokes at the head of the document
+    /// holds the main actor: the insertion, then applying the finished parse.
+    ///
+    /// A document past `asyncReparseByteThreshold` is parsed on a queue of its
+    /// own and restyled when that comes back, so timing `insertText` alone
+    /// times about a millisecond of storage edit and none of the styling these
+    /// gates are about. The parse is waited out with the clock stopped. That is
+    /// what the reader feels, and it replaces subtracting a separately timed
+    /// debug parse: the difference of two large, noisy numbers came out
+    /// negative on a busy machine, was clamped to zero, and passed.
+    ///
+    /// Always at offset 0, not at the caret: a few characters in, typing takes
+    /// the inert-prose path, and the fastest sample would be of that instead.
+    /// `press` stands in for that letter where a test is about another key.
+    private func measureKeystroke(
+        in view: MarkdownTextView, iterations: Int = 5,
+        file: StaticString = #filePath, line: UInt = #line,
+        press: ((Int) -> Void)? = nil,
+        thenShow show: () -> Void = {}
+    ) async throws -> Samples {
+        XCTAssertGreaterThanOrEqual(
+            view.markdown.utf8.count, MarkdownTextView.asyncReparseByteThreshold,
+            "a document this small is parsed inside the insertion, on the clock",
+            file: file, line: line)
+        var samples: [TimeInterval] = []
+        for iteration in 0..<iterations {
+            let parses = view.parseStatistics
+            var start = CFAbsoluteTimeGetCurrent()
+            if let press {
+                press(iteration)
+                show()
+            } else {
+                view.insertText("x", replacementRange: NSRange(location: 0, length: 0))
+            }
+
+            // Let the parse start, then hold the main actor until it is done,
+            // so its result cannot be applied before the clock is running. The
+            // yield is timed: a parse quick enough to finish inside it is
+            // applied there too.
+            await Task.yield()
+            var cost = CFAbsoluteTimeGetCurrent() - start
+            let deadline = start + 60
+            while view.parseStatistics == parses {
+                guard CFAbsoluteTimeGetCurrent() < deadline else {
+                    XCTFail("the keystroke was never reparsed", file: file, line: line)
+                    throw CancellationError()
+                }
+                usleep(500)
+            }
+
+            start = CFAbsoluteTimeGetCurrent()
+            await view.waitForPendingParse()
+            show()
+            cost += CFAbsoluteTimeGetCurrent() - start
+            samples.append(cost)
+        }
+        samples.sort()
+        return Samples(best: samples[0], worst: samples[samples.count - 1])
+    }
+
     /// Parse cost is gated in Rust instead — see `core/tests/performance.rs`,
     /// which runs under `--release`. These tests link a *debug* `libmarkdev.a`,
     /// where the parser measures ~10x slower (25ms vs 2.55ms for 10k lines),
@@ -160,6 +220,7 @@ final class EditorPerformanceTests: XCTestCase {
             contentRect: NSRect(x: 0, y: 0, width: 700, height: 400),
             styleMask: [.titled, .resizable], backing: .buffered, defer: false)
         scrollView.frame = NSRect(x: 0, y: 0, width: 700, height: 400)
+        scrollView.autoresizingMask = [.width, .height]
         window.contentView?.addSubview(scrollView)
         window.contentView?.layoutSubtreeIfNeeded()
         return (view, window, prefetcher)
@@ -230,15 +291,12 @@ final class EditorPerformanceTests: XCTestCase {
             "four times the pictures should cost about four times as much, not more")
     }
 
-    func testEditorWorkPerKeystrokeStaysUnderAFrame() {
+    func testEditorWorkPerKeystrokeStaysUnderAFrame() async throws {
         // Gates the part Swift owns: restyle plus relayout.
         //
-        // The full cycle also contains a Rust reparse, which in this *debug*
-        // build costs ~22ms and alone exceeds a frame. That is a build
-        // artifact, not shipping behaviour — the release parser is gated at
-        // 2.55ms by core/tests/performance.rs. Subtracting the measured parse
-        // isolates the editor's own cost, which is what a change to this
-        // target can actually regress.
+        // The Rust reparse in between is not timed: it runs off the main actor,
+        // and this *debug* build of it alone exceeds a frame. The release
+        // parser is gated at 2.55ms by core/tests/performance.rs.
         //
         // The reparse is still whole-document; making it incremental is
         // tracked separately and will take the release cycle well clear of
@@ -246,28 +304,12 @@ final class EditorPerformanceTests: XCTestCase {
         let source = Self.largeDocument(lines: 10_000)
         let view = MarkdownTextView.make()
         view.setMarkdown(source)
+        view.flushPendingParse()
         view.setSelectedRange(NSRange(location: 0, length: 0))
 
-        // Fastest rather than median, for both halves of the subtraction:
-        // contention adds time, it never removes it, so the fastest sample is
-        // the closest estimate of the work — and the two figures are then
-        // measured the same way, which is what makes subtracting one from the
-        // other mean anything.
-        //
-        // `measureBest` rather than `measureFastest`: the reporting below
-        // needs the whole `Samples` value, not just the one number.
-        let parse = measureBest { _ = ParsedDocument.parse(source) }
-        let cycle = measureBest {
-            view.insertText("x", replacementRange: view.selectedRange())
-        }
-        // Both terms are best-of-N, so the difference stays a like-for-like
-        // subtraction rather than a fast cycle minus a contended parse.
-        let editorCost = max(0, cycle.best - parse.best)
+        let keystroke = try await measureKeystroke(in: view, iterations: 9)
 
-        print(
-            "[perf] keystroke on 10k lines: \(cycle.description) total, "
-                + "\(String(format: "%.2f", parse.best * 1000))ms debug parse, "
-                + "\(String(format: "%.2f", editorCost * 1000))ms editor")
+        print("[perf] keystroke on 10k lines: \(keystroke.description) on the main actor")
 
         // Deliberately *not* asserted against the 60fps frame budget.
         //
@@ -281,11 +323,11 @@ final class EditorPerformanceTests: XCTestCase {
         // What this does catch is a real regression — the quadratic marker
         // lookup that once cost 5,000ms would fail this immediately.
         XCTAssertLessThan(
-            editorCost, 0.050,
+            keystroke.best, 0.050,
             "per-keystroke styling has regressed badly; check for superlinear work")
     }
 
-    func testFirstKeystrokeCostsNoMoreThanTheOnesAfterIt() {
+    func testFirstKeystrokeCostsNoMoreThanTheOnesAfterIt() async throws {
         // The keystroke that hurts is the first one after a document opens,
         // and it is invisible to any test that averages: measured on its own
         // it cost 955ms against 40ms for the four that followed.
@@ -298,28 +340,22 @@ final class EditorPerformanceTests: XCTestCase {
         let source = Self.largeDocument(lines: 10_000)
         // A fresh document per attempt: a first keystroke can only be typed
         // once, so measuring it again means opening the file again.
-        var view = MarkdownTextView.make()
-        let first = measureColdest {
-            view = MarkdownTextView.make()
+        var first: [TimeInterval] = []
+        var steady: [TimeInterval] = []
+        for _ in 0..<5 {
+            let view = MarkdownTextView.make()
             view.setMarkdown(source)
+            view.flushPendingParse()
             view.setSelectedRange(NSRange(location: 0, length: 0))
-        } _: {
-            view.insertText("x", replacementRange: view.selectedRange())
+            first.append(try await measureKeystroke(in: view, iterations: 1).best)
+            steady.append(try await measureKeystroke(in: view, iterations: 2).best)
         }
-        // Measured after the fact so the parse cost being subtracted is a warm
-        // one, exactly like the parse inside the keystroke above.
-        let parseCost = measureFastest { _ = ParsedDocument.parse(source) }
-        let steady = measureFastest {
-            view.insertText("x", replacementRange: view.selectedRange())
-        }
-
-        let firstEditorCost = max(0, first - parseCost)
+        let firstCost = try XCTUnwrap(first.min())
+        let steadyCost = try XCTUnwrap(steady.min())
         print(
             "[perf] first keystroke on 10k lines: "
-                + "\(String(format: "%.2f", first * 1000))ms total, "
-                + "\(String(format: "%.2f", parseCost * 1000))ms debug parse, "
-                + "\(String(format: "%.2f", firstEditorCost * 1000))ms editor "
-                + "(steady state \(String(format: "%.2f", steady * 1000))ms total)")
+                + "\(String(format: "%.2f", firstCost * 1000))ms on the main actor "
+                + "(steady state \(String(format: "%.2f", steadyCost * 1000))ms)")
 
         // Same regression budget as the steady-state gate above, and for the
         // same reason: a debug build cannot be held to a frame, but nothing
@@ -327,7 +363,7 @@ final class EditorPerformanceTests: XCTestCase {
         // edits are what this catches — a full-document restyle lands at
         // roughly 900ms, twenty times over.
         XCTAssertLessThan(
-            firstEditorCost, 0.050,
+            firstCost, 0.050,
             "the first keystroke after opening a document is stalling; a "
                 + "structural edit must not restyle the whole buffer")
     }
@@ -366,15 +402,21 @@ final class EditorPerformanceTests: XCTestCase {
 
         MarkdownTextView.make().setMarkdown(Self.tableDocument(lines: 100))
 
-        let smallCost = measureColdest { SyntaxHighlighter.shared.removeAllCachedSpans() } _: {
+        let smallCost = measureColdest(attempts: 9) {
+            SyntaxHighlighter.shared.removeAllCachedSpans()
+        } _: {
             let view = MarkdownTextView.make()
             view.frame = NSRect(x: 0, y: 0, width: 700, height: 900)
             view.setMarkdown(small)
+            view.flushPendingParse()
         }
-        let largeCost = measureColdest { SyntaxHighlighter.shared.removeAllCachedSpans() } _: {
+        let largeCost = measureColdest(attempts: 9) {
+            SyntaxHighlighter.shared.removeAllCachedSpans()
+        } _: {
             let view = MarkdownTextView.make()
             view.frame = NSRect(x: 0, y: 0, width: 700, height: 900)
             view.setMarkdown(large)
+            view.flushPendingParse()
         }
 
         print(
@@ -388,39 +430,168 @@ final class EditorPerformanceTests: XCTestCase {
             "opening a table-heavy document is growing faster than its text")
     }
 
-    func testAKeystrokeInATableHeavyDocumentDoesNotTouchEveryTable() {
-        // The risk the caches exist for: a keystroke drops every solved grid,
-        // and re-solving means re-measuring and re-typesetting cells. Only the
-        // cells that TextKit actually lays out should be paid for, and only
-        // the ones whose text changed should be rebuilt — so the cost must not
-        // grow with the number of tables in the file.
-        func cost(lines: Int) -> TimeInterval {
-            let view = MarkdownTextView.make()
-            view.frame = NSRect(x: 0, y: 0, width: 700, height: 900)
-            view.setMarkdown(Self.tableDocument(lines: lines))
-            view.setSelectedRange(NSRange(location: 0, length: 0))
+    /// Counts the layout fragments TextKit asks an editor for.
+    @MainActor
+    private final class FragmentCounter: NSObject, @preconcurrency NSTextLayoutManagerDelegate {
+        private let view: MarkdownTextView
+        var made = 0
+        /// Of those, rows laid out against a solved grid.
+        var drawnRows = 0
 
-            return measureFastest(iterations: 8) {
-                view.insertText("x", replacementRange: NSRange(location: 0, length: 0))
-                // The viewport, not the document. TextKit 2 lays out only what
-                // is on screen, so forcing the whole document measures work
-                // the app never does — and turns a linear cost into a number
-                // that grows with the file for reasons the reader never pays.
-                view.textLayoutManager?.textViewportLayoutController.layoutViewport()
-            }
+        init(counting view: MarkdownTextView) {
+            self.view = view
+            super.init()
+            view.textLayoutManager?.delegate = self
         }
 
-        let small = cost(lines: 2_500)
-        let large = cost(lines: 10_000)
-        print(
-            "[perf] keystroke in 10k lines of tables: "
-                + "\(String(format: "%.2f", large * 1000))ms "
-                + "(2.5k lines: \(String(format: "%.2f", small * 1000))ms, "
-                + "ratio \(String(format: "%.2f", large / small))x for 4x the text)")
+        func textLayoutManager(
+            _ manager: NSTextLayoutManager,
+            textLayoutFragmentFor location: any NSTextLocation,
+            in element: NSTextElement
+        ) -> NSTextLayoutFragment {
+            made += 1
+            let fragment = view.textLayoutManager(
+                manager, textLayoutFragmentFor: location, in: element)
+            if (fragment as? MarkdownLayoutFragment)?.tableRow != nil { drawnRows += 1 }
+            return fragment
+        }
+    }
 
+    /// What one kind of keystroke cost, in time and in work.
+    private struct TypingCost {
+        var best: TimeInterval
+        /// The most of each that any one keystroke took.
+        var restyled = 0
+        var fragments = 0
+        var drawnRows = 0
+        var viewport = 0
+    }
+
+    /// Types into `source` in a window, `press` deciding what, with the caret on
+    /// `needle`, or `offset` past its start.
+    ///
+    /// In a window because a view without one has an infinite visible rect:
+    /// TextKit then takes the whole document for the viewport and walks all of it
+    /// on every keystroke, which no reader's editor does.
+    private func typingCost(
+        in source: String, at needle: String, offset: Int = 0,
+        press: @escaping (MarkdownTextView, Int, Int) -> Void
+    ) async throws -> TypingCost {
+        let (view, window, _) = hostedEditor()
+        defer { withExtendedLifetime(window) {} }
+        window.makeFirstResponder(view)
+        view.setMarkdown(source)
+        await view.waitForPendingParse()
+        let found = (view.markdown as NSString).range(of: needle)
+        XCTAssertNotEqual(found.location, NSNotFound, "the fixture has no \(needle)")
+        let target = found.location + offset
+        // Twice: the first reveals a drawn table, the second lands inside it.
+        for _ in 0..<2 { view.setSelectedRange(NSRange(location: target, length: 0)) }
+        XCTAssertEqual(view.selectedRange().location, target, "the caret missed \(needle)")
+        view.scrollRangeToVisible(NSRange(location: target, length: 0))
+        func show() {
+            window.layoutIfNeeded()
+            view.textLayoutManager?.textViewportLayoutController.layoutViewport()
+        }
+        show()
+
+        let counter = FragmentCounter(counting: view)
+        var cost = TypingCost(best: 0)
+        func record() {
+            cost.restyled = max(cost.restyled, view.lastRestyleScope?.length ?? .max)
+            cost.fragments = max(cost.fragments, counter.made)
+            cost.drawnRows = max(cost.drawnRows, counter.drawnRows)
+            counter.made = 0
+            counter.drawnRows = 0
+        }
+        cost.best = try await measureKeystroke(
+            in: view, iterations: 8,
+            press: { iteration in
+                if iteration > 0 { record() }
+                press(view, iteration, target)
+            }, thenShow: show
+        ).best
+        record()
+        if let manager = view.textLayoutManager,
+            let viewport = manager.textViewportLayoutController.viewportRange
+        {
+            cost.viewport = manager.offset(from: viewport.location, to: viewport.endLocation)
+        }
+        XCTAssertGreaterThan(cost.viewport, 0, "nothing was laid out")
         XCTAssertLessThan(
-            large / small, 8.0,
-            "a keystroke is doing work for tables it never draws")
+            cost.viewport, view.markdown.utf16.count / 10,
+            "TextKit took most of the document for the viewport, which is not what a window shows")
+        return cost
+    }
+
+    func testAKeystrokeInATableHeavyDocumentDoesNotTouchEveryTable() async throws {
+        // Near the top, where everything an edit renumbers is still to come. The
+        // letters change one block; the row and the paragraph add one, and take
+        // it away again, which moves the number of every block after them.
+        func toggle(_ text: String) -> (MarkdownTextView, Int, Int) -> Void {
+            { view, iteration, at in
+                let added = NSRange(location: at, length: (text as NSString).length)
+                if iteration % 2 == 0 {
+                    view.insertText(text, replacementRange: NSRange(location: at, length: 0))
+                } else {
+                    view.insertText("", replacementRange: added)
+                }
+            }
+        }
+        let letter: (MarkdownTextView, Int, Int) -> Void = { view, _, _ in
+            view.insertText("x", replacementRange: view.selectedRange())
+        }
+        let edits: [(String, String, Int, (MarkdownTextView, Int, Int) -> Void)] = [
+            ("a letter in a heading", "## Section 1\n", 12, letter),
+            ("a letter in a cell", "podman is", 3, letter),
+            ("a new row", "| Secrets", 0, toggle("| a | b | c |\n")),
+            ("a new paragraph", "\n| Concern", 0, toggle("x\n")),
+        ]
+        let small = Self.tableDocument(lines: 2_500)
+        let large = Self.tableDocument(lines: 10_000)
+        for (name, needle, offset, press) in edits {
+            let few = try await typingCost(in: small, at: needle, offset: offset, press: press)
+            let many = try await typingCost(in: large, at: needle, offset: offset, press: press)
+            print(
+                "[perf] \(name) in 10k lines of tables: "
+                    + "\(String(format: "%.2f", many.best * 1000))ms "
+                    + "(2.5k lines: \(String(format: "%.2f", few.best * 1000))ms, "
+                    + "ratio \(String(format: "%.2f", many.best / few.best))x for 4x the text), "
+                    + "restyled \(many.restyled) characters, built \(many.fragments) fragments")
+
+            // The work, which a busy machine cannot blur: the same for four
+            // times the text, and no more than the blocks around the caret.
+            XCTAssertEqual(
+                many.restyled, few.restyled, "\(name) restyles more of a longer document")
+            XCTAssertLessThan(many.restyled, 1_000, "\(name) restyled far beyond its blocks")
+            XCTAssertLessThanOrEqual(
+                many.fragments, 30, "\(name) rebuilt lines that did not change")
+            XCTAssertLessThanOrEqual(
+                many.drawnRows, 10, "\(name) laid out tables it did not change")
+            XCTAssertLessThan(
+                many.best / few.best, 8.0,
+                "\(name) is doing work for tables it never draws")
+        }
+    }
+
+    func testALetterInOneLongTableRestylesItsRow() async throws {
+        func table(rows: Int) -> String {
+            "# Title\n\n| Concern | Details |\n|---|---|\n"
+                + (0..<rows).map { "| Dependency \($0) | provides **Postgres** \($0) |" }
+                .joined(separator: "\n") + "\n\nEnd.\n"
+        }
+        for rows in [2_000, 6_000] {
+            // Inside a word and at the end of the cell's text, which is where a
+            // cell grows without its range having held the caret.
+            for offset in [6, 12] {
+                let cost = try await typingCost(
+                    in: table(rows: rows), at: "Dependency 5 |", offset: offset
+                ) { view, _, _ in view.insertText("x", replacementRange: view.selectedRange()) }
+                XCTAssertLessThan(
+                    cost.restyled, 200, "a letter restyled more than its row of \(rows)")
+                XCTAssertLessThanOrEqual(cost.fragments, 30, "\(rows) rows")
+            }
+        }
     }
 
     func testOpeningADocumentStylesItInLinearTime() {
@@ -433,6 +604,9 @@ final class EditorPerformanceTests: XCTestCase {
         // 4x and quadratic work about 16x, which leaves room for a threshold
         // that neither a busy machine nor a modest inefficiency can reach by
         // accident. The quadratic scan this gates measured 11x here.
+        // The larger document is parsed off the main actor and styled when that
+        // comes back, so each run is flushed: without it this compares styling
+        // the small one with putting the large one's plain text in a view.
         let small = Self.largeDocument(lines: 2_500)
         let large = Self.largeDocument(lines: 10_000)
 
@@ -440,14 +614,25 @@ final class EditorPerformanceTests: XCTestCase {
         // grammar, which is a one-off unrelated to document size.
         MarkdownTextView.make().setMarkdown(Self.largeDocument(lines: 100))
 
+        // Nine attempts: on a busy machine the fastest of three read 6.5x and
+        // 7.6x for work that repeats at 4.5x to 5x.
+        //
         // Cleared per attempt so both sizes are measured from the same cold
         // start: 10,000 lines hold more fences than the highlighter caches and
         // 2,500 lines do not, so a warm cache flatters only the smaller one.
-        let smallCost = measureColdest { SyntaxHighlighter.shared.removeAllCachedSpans() } _: {
-            MarkdownTextView.make().setMarkdown(small)
+        let smallCost = measureColdest(attempts: 9) {
+            SyntaxHighlighter.shared.removeAllCachedSpans()
+        } _: {
+            let view = MarkdownTextView.make()
+            view.setMarkdown(small)
+            view.flushPendingParse()
         }
-        let largeCost = measureColdest { SyntaxHighlighter.shared.removeAllCachedSpans() } _: {
-            MarkdownTextView.make().setMarkdown(large)
+        let largeCost = measureColdest(attempts: 9) {
+            SyntaxHighlighter.shared.removeAllCachedSpans()
+        } _: {
+            let view = MarkdownTextView.make()
+            view.setMarkdown(large)
+            view.flushPendingParse()
         }
 
         print(
@@ -478,6 +663,7 @@ final class EditorPerformanceTests: XCTestCase {
         // above is what shows how narrow that win is.
         let view = MarkdownTextView.make()
         view.setMarkdown(Self.proseDocument(lines: 10_000))
+        view.flushPendingParse()
 
         let text = view.markdown as NSString
         let anchor = text.range(of: "numbered 300 ")
@@ -522,7 +708,7 @@ final class EditorPerformanceTests: XCTestCase {
             "a prose keystroke has regressed; check for work proportional to document size")
     }
 
-    func testTypingInSourceModeIsLinearInTheSizeOfTheDocument() {
+    func testTypingInSourceModeIsLinearInTheSizeOfTheDocument() async throws {
         // Source mode used to cost a keystroke that grew with the square of
         // the document: 1.1s at 2,500 lines, 4.3s at 5,000, 18.5s at 10,000.
         //
@@ -549,23 +735,15 @@ final class EditorPerformanceTests: XCTestCase {
             let view = MarkdownTextView.make()
             view.mode = .source
             view.setMarkdown(source)
+            view.flushPendingParse()
             view.setSelectedRange(NSRange(location: 0, length: 0))
 
-            // Both terms best-of-N so the subtraction stays like-for-like,
-            // exactly as in the keystroke gate above. The debug parse is
-            // subtracted because it is Rust's cost, not this target's, and it
-            // is gated in release by core/tests/performance.rs.
-            let parse = measureBest { _ = ParsedDocument.parse(source) }
-            let cycle = measureBest {
-                view.insertText("x", replacementRange: view.selectedRange())
-            }
-            costs.append(max(0, cycle.best - parse.best))
+            let keystroke = try await measureKeystroke(in: view)
+            costs.append(keystroke.best)
 
             print(
                 "[perf] source-mode keystroke on \(lines) lines of tables: "
-                    + "\(cycle.description) total, "
-                    + "\(String(format: "%.2f", parse.best * 1000))ms debug parse, "
-                    + "\(String(format: "%.2f", costs[costs.count - 1] * 1000))ms editor")
+                    + "\(keystroke.description) on the main actor")
         }
 
         let ratio = costs[1] / costs[0]
@@ -596,10 +774,12 @@ final class EditorPerformanceTests: XCTestCase {
         let view = MarkdownTextView.make()
         view.mode = .source
         view.setMarkdown(Self.largeDocument(lines: 10_000))
+        view.flushPendingParse()
         view.setSelectedRange(NSRange(location: 0, length: 0))
         let length = (view.markdown as NSString).length
 
         view.insertText("x", replacementRange: view.selectedRange())
+        view.flushPendingParse()
 
         let scope = try XCTUnwrap(
             view.lastRestyleScope,
@@ -617,6 +797,7 @@ final class EditorPerformanceTests: XCTestCase {
         // that keeps arrow keys cheap.
         let view = MarkdownTextView.make()
         view.setMarkdown(Self.largeDocument(lines: 10_000))
+        view.flushPendingParse()
         view.setSelectedRange(NSRange(location: 0, length: 0))
 
         let caret = measureBest(iterations: 9) {
@@ -628,5 +809,285 @@ final class EditorPerformanceTests: XCTestCase {
         XCTAssertLessThan(
             caret.best, Self.frameBudget,
             "caret movement must not cost a full restyle")
+    }
+
+    // MARK: - Indexed styling, focus, toggles, live resize, and inline math
+
+    /// A 10,000-line fixture mixing foldable callouts, tables, and inline math
+    /// so focus, toggle, and live-resize gates exercise every width-dependent
+    /// and reveal-dependent path at full document scale.
+    private static func tableAndMathDocument(lines: Int) -> String {
+        var out: [String] = []
+        out.reserveCapacity(lines)
+        var i = 0
+        while out.count < lines {
+            out.append("## Section \(i)")
+            out.append("")
+            out.append(
+                "Inline math $x_{\(i)}^2 + y_{\(i)}^2 = r_{\(i)}^2$ beside **bold** and `code`.")
+            out.append("")
+            out.append("| Metric | Formula | Value |")
+            out.append("|---|:---:|---:|")
+            out.append("| Row \(i) | $a_{\(i)} + b_{\(i)}$ | \(i) |")
+            out.append("| Status | ok | 100% |")
+            out.append("")
+            out.append("> [!NOTE]- Foldable callout \(i)")
+            out.append("> Body line inside callout \(i).")
+            out.append("")
+            i += 1
+        }
+        return out.prefix(lines).joined(separator: "\n")
+    }
+
+    func testScopedMarkdownStylerApplyScalesSublinearly() {
+        // Scoped `MarkdownStyler.apply` must slice blocks, spans, markers, and
+        // hidden ranges via binary search rather than scanning every array from
+        // index 0. Four times the document should cost nearly the same time for
+        // a single-block scope.
+        func singleBlockCost(lines: Int) -> TimeInterval {
+            let source = Self.largeDocument(lines: lines)
+            let parsed = ParsedDocument.parse(source)
+            let storage = NSTextStorage(string: source)
+            let hidden = HiddenRanges(document: parsed, revealingBlock: 0)
+            let midBlock = parsed.blocks[parsed.blocks.count / 2].range
+            let rounds = 20
+            let batch = measureFastest(iterations: 5) {
+                for _ in 0..<rounds {
+                    _ = MarkdownStyler.apply(
+                        document: parsed, hidden: hidden, to: storage, theme: .standard,
+                        scope: midBlock)
+                }
+            }
+            return batch / Double(rounds)
+        }
+
+        let small = singleBlockCost(lines: 2_500)
+        let large = singleBlockCost(lines: 10_000)
+        let ratio = large / max(small, 1e-9)
+
+        print(
+            "[perf] scoped MarkdownStyler.apply: "
+                + "\(String(format: "%.3f", large * 1000))ms at 10k lines "
+                + "(2.5k: \(String(format: "%.3f", small * 1000))ms, "
+                + "ratio \(String(format: "%.2f", ratio))x)")
+
+        XCTAssertLessThan(
+            ratio, 3.0,
+            "scoped MarkdownStyler.apply is scaling with document size instead of scope size")
+        XCTAssertLessThan(
+            large, 0.010,
+            "single-block scoped styling on 10k lines exceeded 10ms")
+    }
+
+    func testFocusTransitionStaysUnderBudgetAndSkipsNonLiveModes() throws {
+        let (view, window, _) = hostedEditor()
+        defer { withExtendedLifetime(window) {} }
+        let source = Self.largeDocument(lines: 10_000)
+        view.setMarkdown(source)
+        view.flushPendingParse()
+        let length = (source as NSString).length
+        view.setSelectedRange(NSRange(location: length / 2, length: 0))
+
+        let focus = measureBest(iterations: 7) {
+            _ = window.makeFirstResponder(view)
+            _ = window.makeFirstResponder(nil)
+        }
+
+        print("[perf] focus transition on 10k lines: \(focus.description)")
+        XCTAssertLessThan(
+            focus.best, 0.050,
+            "focus transition stalled; becomeFirstResponder/resignFirstResponder must scope restyling")
+
+        let scope = try XCTUnwrap(
+            view.lastRestyleScope,
+            "focus transition in live preview must scope its restyle rather than restyling the whole document")
+        XCTAssertLessThan(
+            scope.length, length / 100,
+            "focus transition restyled \(scope.length) of \(length) characters")
+
+        for nonLiveMode in [EditorMode.source, EditorMode.reading] {
+            view.mode = nonLiveMode
+            let before = view.restyleCount
+            _ = window.makeFirstResponder(view)
+            _ = window.makeFirstResponder(nil)
+            XCTAssertEqual(
+                view.restyleCount, before,
+                "focus transition in \(nonLiveMode) mode must skip restyling")
+        }
+    }
+
+    func testBlockTogglesStayUnderBudgetOnTenThousandLines() throws {
+        let header = "$$\n\\notarealcommand{x}\n$$\n\n"
+        let source = header + Self.tableAndMathDocument(lines: 10_000)
+        let view = MarkdownTextView.make()
+        view.setMarkdown(source)
+        view.flushPendingParse()
+        let length = (source as NSString).length
+
+        let callout = try XCTUnwrap(
+            view.parsed.blocks.first(where: {
+                $0.kind == .callout && ($0.calloutFold ?? .fixed) != .fixed
+            }),
+            "fixture must include a foldable callout")
+
+        let toggle = measureBest(iterations: 7) {
+            view.toggleCalloutFold(startingAt: callout.range.location)
+        }
+        print("[perf] callout fold toggle on 10k lines: \(toggle.description)")
+        XCTAssertLessThan(
+            toggle.best, 0.050,
+            "callout fold toggle must stay under 50ms on 10k lines")
+        let calloutScope = try XCTUnwrap(
+            view.lastRestyleScope,
+            "toggleCalloutFold must pass a scoped range")
+        XCTAssertLessThan(
+            calloutScope.length, length / 100,
+            "toggleCalloutFold restyled \(calloutScope.length) of \(length) characters")
+
+        let failedBlockLocation = 0
+        XCTAssertTrue(
+            view.renderedBlocks.entries.contains { $0.range.location == failedBlockLocation },
+            "the fixture must open with a rendered block, or the toggle has nothing to do")
+        let failedToggle = measureBest(iterations: 7) {
+            view.toggleFailedBlockSource(startingAt: failedBlockLocation)
+        }
+        print("[perf] failed block source toggle on 10k lines: \(failedToggle.description)")
+        XCTAssertLessThan(
+            failedToggle.best, 0.050,
+            "failed block source toggle must stay under 50ms on 10k lines")
+        let failedScope = try XCTUnwrap(
+            view.lastRestyleScope,
+            "toggleFailedBlockSource must pass a scoped range")
+        XCTAssertLessThan(
+            failedScope.length, length / 100,
+            "toggleFailedBlockSource restyled \(failedScope.length) of \(length) characters")
+    }
+
+    func testLiveResizeOnTableAndMathHeavyDocumentIsViewportScopedAndUnderBudget() {
+        let (view, window, _) = hostedEditor()
+        defer { withExtendedLifetime(window) {} }
+        let source = Self.tableAndMathDocument(lines: 10_000)
+        view.setMarkdown(source)
+        view.flushPendingParse()
+        window.contentView?.layoutSubtreeIfNeeded()
+        view.textLayoutManager?.textViewportLayoutController.layoutViewport()
+
+        let widths: [CGFloat] = [560, 640, 520, 680, 600]
+        var step = 0
+        let resize = measureBest(iterations: widths.count) {
+            let nextWidth = widths[step % widths.count]
+            step += 1
+            window.setContentSize(NSSize(width: nextWidth, height: 400))
+            window.contentView?.layoutSubtreeIfNeeded()
+            view.textLayoutManager?.textViewportLayoutController.layoutViewport()
+        }
+
+        print(
+            "[perf] live resize tick on 10k table+math lines: \(resize.description), "
+                + "resolvedFragments=\(view.lastResizeResolvedFragmentCount)")
+        XCTAssertLessThan(
+            resize.best, 0.050,
+            "live resize tick on 10k table+math lines must stay under 50ms")
+        XCTAssertFalse(
+            view.lastResizeInvalidatedDocumentRange,
+            "resize must invalidate only updated fragment ranges, never manager.documentRange")
+        XCTAssertLessThan(
+            view.lastResizeResolvedFragmentCount, 100,
+            "resize resolved \(view.lastResizeResolvedFragmentCount) fragments — expected viewport-bounded work")
+
+        view.viewDidEndLiveResize()
+
+        // Scrolling off-screen tables into view must lazily resolve them at the
+        // current width generation without invalidating the whole document.
+        if let scrollView = view.enclosingScrollView {
+            scrollView.contentView.scroll(to: NSPoint(x: 0, y: 2_000))
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+            view.textLayoutManager?.textViewportLayoutController.layoutViewport()
+            XCTAssertFalse(view.lastResizeInvalidatedDocumentRange)
+        }
+    }
+
+    func testRapidEditsKeepInlineMathOnCurrentSpans() throws {
+        let view = MarkdownTextView.make()
+        view.setMarkdown("Check $a_1 + b_1 = c_1$ and $d_2 + e_2 = f_2$.\n\nEnd.")
+
+        for suffix in [" + x", " + y", " + z"] {
+            let text = view.markdown as NSString
+            let target = text.range(of: "c_1")
+            XCTAssertNotEqual(target.location, NSNotFound)
+            view.insertText(
+                suffix,
+                replacementRange: NSRange(location: NSMaxRange(target), length: 0))
+        }
+
+        XCTAssertEqual(
+            view.markdown,
+            "Check $a_1 + b_1 = c_1 + z + y + x$ and $d_2 + e_2 = f_2$.\n\nEnd.")
+        // Out of the formulas' block, so live preview draws them again.
+        view.setSelectedRange(NSRange(location: (view.markdown as NSString).length, length: 0))
+
+        // Every span in the current parse carries its own formula, and no run
+        // is left over from a span an edit moved or rewrote.
+        let storage = try XCTUnwrap(view.textStorage)
+        let text = storage.string as NSString
+        let spans = view.parsed.inlineMathSpans.map(\.range)
+        XCTAssertEqual(spans.count, 2)
+        for span in spans {
+            XCTAssertNotNil(
+                storage.attribute(.inlineMathRun, at: span.location, effectiveRange: nil),
+                "no formula drawn for \(text.substring(with: span))")
+        }
+        storage.enumerateAttribute(
+            .inlineMathRun, in: NSRange(location: 0, length: storage.length)
+        ) { value, range, _ in
+            guard value != nil else { return }
+            XCTAssertTrue(
+                spans.contains { NSIntersectionRange($0, range).length == range.length },
+                "stale InlineMathRun landed outside any current inline-math span at \(range)")
+        }
+    }
+
+    func testDeletionAfterResizeStillRefitsOffscreenInlineMath() throws {
+        // A resize refits only the formulas on screen. The rest keep their old
+        // width until they are scrolled into view, and an edit that moves them
+        // there must not leave them that way.
+        let (view, window, _) = hostedEditor()
+        defer { withExtendedLifetime(window) {} }
+        let filler = (0..<60).map { "Filler paragraph \($0) with nothing to typeset." }
+        // Wide but few characters, between headings: the refitted filler has to
+        // span more text than the screenful of formulas that replaces it.
+        let wide = Array(repeating: "x", count: 14).joined(separator: "\\qquad ")
+        let formulas = (0..<12).map { "Sum $\(wide) + \($0)$ end.\n\n# A\n\n# B" }
+        view.setMarkdown((filler + formulas).joined(separator: "\n\n"))
+        let layOut = {
+            window.contentView?.layoutSubtreeIfNeeded()
+            view.textLayoutManager?.textViewportLayoutController.layoutViewport()
+        }
+        layOut()
+        window.setContentSize(NSSize(width: 360, height: 400))
+        layOut()
+
+        let storage = try XCTUnwrap(view.textStorage)
+        func widths() -> [CGFloat] {
+            view.parsed.inlineMathSpans.compactMap {
+                (storage.attribute(.inlineMathRun, at: $0.range.location, effectiveRange: nil)
+                    as? InlineMathRun)?.size.width
+            }
+        }
+        XCTAssertGreaterThan(
+            try XCTUnwrap(widths().last), 360, "off-screen formulas must start unfitted")
+
+        let firstFormula = (view.markdown as NSString).range(of: "Sum $").location
+        view.insertText("", replacementRange: NSRange(location: 0, length: firstFormula))
+        layOut()
+        let scrollView = try XCTUnwrap(view.enclosingScrollView)
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: 4))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        layOut()
+
+        // The second one: the edit restyles the first with its own block.
+        XCTAssertLessThanOrEqual(
+            widths()[1], 360,
+            "a formula scrolled into view kept the width it had before the resize")
     }
 }

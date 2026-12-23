@@ -441,69 +441,22 @@ impl SvgBuilder {
     }
 }
 
-struct StandalonePalette {
-    canvas: &'static str,
-    node_bg: &'static str,
-    node_stroke: &'static str,
-    accent_stroke: &'static str,
-    muted_stroke: &'static str,
-    border: &'static str,
-    subtle: &'static str,
-    text: &'static str,
-    muted: &'static str,
-    edge: &'static str,
-    edge_accent: &'static str,
-    note_bg: &'static str,
-    gantt_bg: &'static str,
-    gantt_done: &'static str,
-    gantt_active: &'static str,
-    gantt_crit: &'static str,
-}
+use super::palette_generated::{
+    StandalonePalette, DARK, HIGH_CONTRAST_DARK, HIGH_CONTRAST_LIGHT, LIGHT,
+};
+use super::MermaidAppearance;
 
 /// Injects inert, allowlisted SVG presentation attributes (`fill`, `stroke`,
 /// `font-family`, `font-size`, etc.) derived from `class="..."` so standalone
 /// SVG consumers (such as macOS `NSImage` over C FFI) render properly themed
-/// light or dark diagrams without requiring an external CSS stylesheet or
-/// disallowed `<style>` tags.
-pub fn apply_standalone_theme(svg: &str, dark: bool) -> String {
-    let p = if dark {
-        StandalonePalette {
-            canvas: "#18181b",
-            node_bg: "#27272a",
-            node_stroke: "#38bdf8",
-            accent_stroke: "#34d399",
-            muted_stroke: "#52525b",
-            border: "#3f3f46",
-            subtle: "#202024",
-            text: "#f4f4f5",
-            muted: "#a1a1aa",
-            edge: "#38bdf8",
-            edge_accent: "#34d399",
-            note_bg: "#2e2a1f",
-            gantt_bg: "#202024",
-            gantt_done: "#34d399",
-            gantt_active: "#38bdf8",
-            gantt_crit: "#f87171",
-        }
-    } else {
-        StandalonePalette {
-            canvas: "#fafbfc",
-            node_bg: "#ffffff",
-            node_stroke: "#0969da",
-            accent_stroke: "#0a8f8c",
-            muted_stroke: "#8c959f",
-            border: "#d0d7de",
-            subtle: "#f3f4f6",
-            text: "#1f2328",
-            muted: "#59636e",
-            edge: "#0969da",
-            edge_accent: "#1a7f37",
-            note_bg: "#fff8c5",
-            gantt_bg: "#f6f8fa",
-            gantt_done: "#1a7f37",
-            gantt_active: "#0969da",
-            gantt_crit: "#cf222e",
-        }
+/// light, dark, or high-contrast diagrams without requiring an external CSS
+/// stylesheet or disallowed `<style>` tags.
+pub fn apply_standalone_theme(svg: &str, appearance: MermaidAppearance) -> String {
+    let p = match appearance {
+        MermaidAppearance::Light => LIGHT,
+        MermaidAppearance::Dark => DARK,
+        MermaidAppearance::HighContrastLight => HIGH_CONTRAST_LIGHT,
+        MermaidAppearance::HighContrastDark => HIGH_CONTRAST_DARK,
     };
 
     let sans = "-apple-system, Helvetica, Arial, sans-serif";
@@ -798,13 +751,55 @@ mod tests {
         svg.text(50.0, 30.0, "Hello", "middle", "md-label");
         let raw = svg.finish();
 
-        for dark in [false, true] {
-            let themed = apply_standalone_theme(&raw, dark);
+        for (appearance, expected_canvas) in [
+            (MermaidAppearance::Light, LIGHT.canvas),
+            (MermaidAppearance::Dark, DARK.canvas),
+            (
+                MermaidAppearance::HighContrastLight,
+                HIGH_CONTRAST_LIGHT.canvas,
+            ),
+            (
+                MermaidAppearance::HighContrastDark,
+                HIGH_CONTRAST_DARK.canvas,
+            ),
+        ] {
+            let themed = apply_standalone_theme(&raw, appearance);
             assert!(
                 sanitize_svg(&themed, 64 * 1024).is_some(),
-                "themed SVG (dark={dark}) must pass sanitizer: {themed}"
+                "themed SVG (appearance={appearance:?}) must pass sanitizer: {themed}"
             );
-            assert!(themed.contains("fill=\"#"));
+            assert!(
+                themed.contains(&format!("fill=\"{expected_canvas}\"")),
+                "themed SVG (appearance={appearance:?}) must use generated canvas {expected_canvas}: {themed}"
+            );
+        }
+    }
+
+    #[test]
+    fn standalone_palette_matches_typed_theme_palettes() {
+        let mut svg = SvgBuilder::new(200.0, 100.0, "PaletteSync");
+        svg.rect(10.0, 10.0, 80.0, 40.0, 5.0, "md-node md-node-muted");
+        svg.line(10.0, 30.0, 90.0, 30.0, "md-node-divider");
+        svg.text(50.0, 30.0, "Node", "middle", "md-label");
+        let raw = svg.finish();
+
+        // The standalone colours come from the typed palettes generated from
+        // contracts/theme/semantic_palette.json (PR #62), which replaced the
+        // export `ThemePalette` as their source.
+        for (appearance, theme) in [
+            (MermaidAppearance::Light, &LIGHT),
+            (MermaidAppearance::Dark, &DARK),
+        ] {
+            let themed = apply_standalone_theme(&raw, appearance);
+            assert!(themed.contains(&format!(r#"fill="{}""#, theme.canvas)));
+            assert!(themed.contains(&format!(r#"fill="{}""#, theme.node_bg)));
+            assert!(themed.contains(&format!(r#"stroke="{}""#, theme.muted_stroke)));
+            assert!(themed.contains(&format!(r#"stroke="{}""#, theme.border)));
+            assert!(themed.contains(&format!(r#"fill="{}""#, theme.text)));
+            assert!(
+                !themed.contains("<style"),
+                "standalone SVG must not emit <style> tags for macOS NSImage compatibility"
+            );
         }
     }
 }

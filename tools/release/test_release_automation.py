@@ -29,6 +29,28 @@ if str(TOOLS_DOCS) not in sys.path:
 import check_site  # noqa: E402
 
 REPO_MANIFEST = json.loads((REPO / "release-manifest.json").read_text(encoding="utf-8"))
+# The release every fixture repository starts at. Fixed, so that the versions the
+# tests expect next do not depend on the release this checkout is at.
+FIXTURE_MANIFEST = {
+    **REPO_MANIFEST,
+    "version": "0.0.5",
+    "build": 11,
+    "tag": "v0.0.5",
+    "published": {
+        "version": "0.0.5",
+        "tag": "v0.0.5",
+        "build": 11,
+        "published_at": "2026-12-15",
+        "minimum_macos": "15.0",
+        "architectures": ["arm64", "x86_64"],
+        "signature": "ad-hoc",
+        "hardened_runtime": False,
+        "notarized": False,
+        "release_url": "https://github.com/bharathvbcr/MarkDev/releases/tag/v0.0.5",
+        "download_url": "https://github.com/bharathvbcr/MarkDev/releases/download/v0.0.5/MarkDev-0.0.5-macos.zip",
+        "archive": "MarkDev-0.0.5-macos.zip",
+    },
+}
 
 
 @contextmanager
@@ -57,8 +79,8 @@ def _create_fixture_repo(root):
     _git(root, "config", "user.name", "Test Maintainer")
     _git(root, "config", "user.email", "maintainer@example.com")
 
-    version = REPO_MANIFEST["version"]
-    build = REPO_MANIFEST["build"]
+    version = FIXTURE_MANIFEST["version"]
+    build = FIXTURE_MANIFEST["build"]
     (root / "project.yml").write_text(
         f'name: MarkDev\nsettings:\n  base:\n    MARKETING_VERSION: "{version}"\n'
         f'    CURRENT_PROJECT_VERSION: "{build}"\n',
@@ -77,13 +99,14 @@ def _create_fixture_repo(root):
 
     (root / "docs/releases").mkdir(parents=True)
     shutil.copy(REPO / "docs/releases/README.md", root / "docs/releases/README.md")
-    notes = f"docs/releases/{REPO_MANIFEST['tag']}.md"
+    notes = f"docs/releases/{FIXTURE_MANIFEST['tag']}.md"
     shutil.copy(REPO / notes, root / notes)
-    shutil.copy(REPO / "release-manifest.json", root / "release-manifest.json")
+    (root / "release-manifest.json").write_text(
+        json.dumps(FIXTURE_MANIFEST, indent=2) + "\n", encoding="utf-8")
 
     (root / "website").mkdir()
-    shutil.copy(REPO / "website/release.json", root / "website/release.json")
     shutil.copy(REPO / "website/index.html", root / "website/index.html")
+    release_metadata.sync_website_files(root)
 
     _git(root, "add", ".")
     _git(root, "commit", "-m", "chore: initial fixture")
@@ -126,6 +149,15 @@ class ReleaseMetadataSchemaTests(unittest.TestCase):
     def test_repository_manifests_and_website_are_consistent(self):
         assert_release_metadata_consistent(self, REPO)
 
+    def test_a_release_updates_every_crate_of_the_workspace(self):
+        # One left behind in Cargo.lock makes every `cargo --locked` build fail.
+        manifests = [REPO / "core/Cargo.toml", *(REPO / "core/crates").glob("*/Cargo.toml")]
+        names = [
+            re.search(r'(?ms)^\[package\]\nname = "([^"]+)"', path.read_text(encoding="utf-8"))[1]
+            for path in manifests
+        ]
+        self.assertEqual(sorted(names), sorted(release_metadata.WORKSPACE_CRATE_NAMES))
+
     def test_metadata_contracts_still_hold_on_the_bots_release_pr(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = _create_fixture_repo(Path(tmp))
@@ -136,7 +168,7 @@ class ReleaseMetadataSchemaTests(unittest.TestCase):
             result = release_prep.prepare_release(root, bump="auto")
 
             self.assertTrue(result["prepared"])
-            self.assertNotEqual(result["tag"], REPO_MANIFEST["tag"])
+            self.assertNotEqual(result["tag"], FIXTURE_MANIFEST["tag"])
             assert_release_metadata_consistent(self, root)
 
     def test_flags_release_docs_that_treat_the_unreleased_tag_as_existing(self):
@@ -227,10 +259,9 @@ class ReleasePrepTests(unittest.TestCase):
             self.assertEqual(manifest["version"], "0.1.0")
             self.assertEqual(manifest["build"], 12)
             self.assertEqual(website_data["source"]["version"], "0.1.0")
-            # Preparing a release must leave the published record as it was
-            # seeded from this repository's manifest.
-            self.assertEqual(
-                website_data["published"]["version"], REPO_MANIFEST["published"]["version"])
+            # Preparing a release must leave the published record alone.
+            self.assertEqual(manifest["published"], FIXTURE_MANIFEST["published"])
+            self.assertEqual(website_data["published"]["version"], "0.0.5")
 
             notes = (root / "docs/releases/v0.1.0.md").read_text(encoding="utf-8")
             self.assertIn("# MarkDev v0.1.0", notes)
