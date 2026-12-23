@@ -14,6 +14,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use markdev_highlight::highlight_bytes_checked;
+use markdev_html::mermaid::{render_mermaid_svg, MermaidError};
 use markdev_html::{render_fragment, DialectPolicy, ExportOptions, FileAccess};
 use markdev_md::{
     options_for, parse_checked_with_extensions, BlockKind, SpanKind, SyntaxExtensions,
@@ -44,6 +45,7 @@ struct Config {
     baseline: Option<PathBuf>,
     max_latency_ratio: f64,
     fail_on_errors: bool,
+    fail_on_mermaid_fallbacks: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -52,6 +54,8 @@ struct CorpusReport {
     summary: CorpusSummary,
     slowest_files: Vec<FileTiming>,
     errors: Vec<FileError>,
+    #[serde(default)]
+    mermaid_failures: Vec<MermaidFailure>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -71,6 +75,8 @@ struct CorpusSummary {
     obsidian: ModeMetrics,
     strict_gfm: ModeMetrics,
     code_blocks: CodeBlockMetrics,
+    #[serde(default)]
+    mermaid: MermaidMetrics,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -102,6 +108,25 @@ struct LanguageStats {
     total: usize,
     highlighted: usize,
     unhighlighted: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct MermaidMetrics {
+    total_blocks: usize,
+    rendered_svgs: usize,
+    unsupported_diagrams: usize,
+    fallback_banners: usize,
+    rendered_by_kind: BTreeMap<String, usize>,
+    fallbacks_by_error: BTreeMap<String, usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct MermaidFailure {
+    root: String,
+    path: String,
+    line: usize,
+    category: String,
+    error: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -176,6 +201,20 @@ fn main() -> ExitCode {
         failed = true;
     }
 
+    if config.fail_on_mermaid_fallbacks && !report.mermaid_failures.is_empty() {
+        eprintln!(
+            "corpus scan recorded {} Mermaid fallback banner(s):",
+            report.mermaid_failures.len()
+        );
+        for failure in &report.mermaid_failures {
+            eprintln!(
+                "  - {}/{}:{} [{}]: {}",
+                failure.root, failure.path, failure.line, failure.category, failure.error
+            );
+        }
+        failed = true;
+    }
+
     if let Some(baseline_path) = &config.baseline {
         match fs::read_to_string(baseline_path)
             .map_err(|e| format!("read {}: {e}", baseline_path.display()))
@@ -214,6 +253,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, String>
     let mut baseline = None;
     let mut max_latency_ratio = 2.5f64;
     let mut fail_on_errors = false;
+    let mut fail_on_mermaid_fallbacks = false;
 
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
@@ -243,6 +283,9 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, String>
             "--fail-on-errors" => {
                 fail_on_errors = true;
             }
+            "--fail-on-mermaid-fallbacks" => {
+                fail_on_mermaid_fallbacks = true;
+            }
             "--help" | "-h" => {
                 return Err(usage().to_string());
             }
@@ -265,11 +308,12 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, String>
         baseline,
         max_latency_ratio,
         fail_on_errors,
+        fail_on_mermaid_fallbacks,
     })
 }
 
 fn usage() -> &'static str {
-    "Usage: markdev-corpus [--root <name>=<path> | <path>]... [--output <json>] [--baseline <json>] [--max-latency-ratio <float>] [--fail-on-errors]"
+    "Usage: markdev-corpus [--root <name>=<path> | <path>]... [--output <json>] [--baseline <json>] [--max-latency-ratio <float>] [--fail-on-errors] [--fail-on-mermaid-fallbacks]"
 }
 
 fn parse_root_spec(raw: &str) -> Result<RootSpec, String> {
@@ -498,8 +542,15 @@ fn run_corpus(roots: &[RootSpec]) -> Result<CorpusReport, String> {
                 });
             }
 
-            // 3. Fenced code block highlight coverage
-            audit_code_blocks(&content, &mut report.summary.code_blocks);
+            // 3. Fenced code block highlight coverage and Mermaid diagram audit
+            audit_code_blocks(
+                &content,
+                &root.name,
+                &rel,
+                &mut report.summary.code_blocks,
+                &mut report.summary.mermaid,
+                &mut report.mermaid_failures,
+            );
 
             file_timings.push(FileTiming {
                 root: root.name.clone(),
@@ -537,36 +588,73 @@ fn run_corpus(roots: &[RootSpec]) -> Result<CorpusReport, String> {
     Ok(report)
 }
 
-fn audit_code_blocks(source: &str, metrics: &mut CodeBlockMetrics) {
-    let mut current_lang: Option<String> = None;
+fn mermaid_error_category(err: &MermaidError) -> &'static str {
+    match err {
+        MermaidError::InputTooLarge { .. } => "input_too_large",
+        MermaidError::UnsupportedDirective(_) => "unsupported_directive",
+        MermaidError::UnsupportedDiagram(_) => "unsupported_diagram",
+        MermaidError::Parse(_) => "parse",
+        MermaidError::BudgetExceeded(_) => "budget_exceeded",
+        MermaidError::SanitizationRejected => "sanitization_rejected",
+    }
+}
+
+fn line_number_at_offset(source: &str, byte_offset: usize) -> usize {
+    let clamped = byte_offset.min(source.len());
+    1 + source[..clamped].bytes().filter(|&b| b == b'\n').count()
+}
+
+fn audit_code_blocks(
+    source: &str,
+    root_name: &str,
+    rel_path: &str,
+    metrics: &mut CodeBlockMetrics,
+    mermaid_metrics: &mut MermaidMetrics,
+    mermaid_failures: &mut Vec<MermaidFailure>,
+) {
+    enum ActiveFence {
+        Highlight(String),
+        Mermaid { start_line: usize },
+    }
+
+    let mut active: Option<ActiveFence> = None;
     let mut current_code = String::new();
 
-    for event in Parser::new_ext(source, options_for(SyntaxExtensions::strict_gfm())) {
+    for (event, range) in
+        Parser::new_ext(source, options_for(SyntaxExtensions::strict_gfm())).into_offset_iter()
+    {
         match event {
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => {
-                let token = info
-                    .trim()
-                    .split([' ', '\t', ','])
+                current_code.clear();
+                let is_mermaid = info
+                    .split_whitespace()
                     .next()
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if !token.is_empty()
-                    && !matches!(
-                        token.as_str(),
-                        "text" | "txt" | "plaintext" | "mermaid" | "math"
-                    )
-                {
-                    current_lang = Some(token);
-                    current_code.clear();
+                    .is_some_and(|token| token.eq_ignore_ascii_case("mermaid"));
+                if is_mermaid {
+                    active = Some(ActiveFence::Mermaid {
+                        start_line: line_number_at_offset(source, range.start),
+                    });
                 } else {
-                    current_lang = None;
+                    let token = info
+                        .trim()
+                        .split([' ', '\t', ','])
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if !token.is_empty()
+                        && !matches!(token.as_str(), "text" | "txt" | "plaintext" | "math")
+                    {
+                        active = Some(ActiveFence::Highlight(token));
+                    } else {
+                        active = None;
+                    }
                 }
             }
-            Event::Text(text) if current_lang.is_some() => {
+            Event::Text(text) if active.is_some() => {
                 current_code.push_str(&text);
             }
-            Event::End(TagEnd::CodeBlock) => {
-                if let Some(lang) = current_lang.take() {
+            Event::End(TagEnd::CodeBlock) => match active.take() {
+                Some(ActiveFence::Highlight(lang)) => {
                     if current_code.trim().is_empty() {
                         continue;
                     }
@@ -585,7 +673,38 @@ fn audit_code_blocks(source: &str, metrics: &mut CodeBlockMetrics) {
                         *metrics.unhighlighted_by_language.entry(lang).or_insert(0) += 1;
                     }
                 }
-            }
+                Some(ActiveFence::Mermaid { start_line }) => {
+                    mermaid_metrics.total_blocks += 1;
+                    match render_mermaid_svg(&current_code) {
+                        Ok((kind, _)) => {
+                            mermaid_metrics.rendered_svgs += 1;
+                            *mermaid_metrics
+                                .rendered_by_kind
+                                .entry(kind.as_str().to_string())
+                                .or_insert(0) += 1;
+                        }
+                        Err(MermaidError::UnsupportedDiagram(_)) => {
+                            mermaid_metrics.unsupported_diagrams += 1;
+                        }
+                        Err(err) => {
+                            let category = mermaid_error_category(&err).to_string();
+                            mermaid_metrics.fallback_banners += 1;
+                            *mermaid_metrics
+                                .fallbacks_by_error
+                                .entry(category.clone())
+                                .or_insert(0) += 1;
+                            mermaid_failures.push(MermaidFailure {
+                                root: root_name.to_string(),
+                                path: rel_path.to_string(),
+                                line: start_line,
+                                category,
+                                error: err.to_string(),
+                            });
+                        }
+                    }
+                }
+                None => {}
+            },
             _ => {}
         }
     }
@@ -692,6 +811,12 @@ fn compare_against_baseline(
             a.code_blocks.unhighlighted_by_language
         ));
     }
+    if a.mermaid.fallback_banners > b.mermaid.fallback_banners {
+        regressions.push(format!(
+            "mermaid.fallback_banners increased: {} > {} ({:?})",
+            a.mermaid.fallback_banners, b.mermaid.fallback_banners, a.mermaid.fallbacks_by_error
+        ));
+    }
 
     if max_latency_ratio > 0.0 {
         for (label, cur, base) in [
@@ -793,5 +918,110 @@ mod tests {
 
         let regressions = compare_against_baseline(&actual, &baseline, 2.0);
         assert_eq!(regressions.len(), 2, "{regressions:?}");
+    }
+
+    #[test]
+    fn mermaid_audit_tracks_rendered_unsupported_and_fallback_blocks() {
+        let dir = TempDir::new("mermaid");
+        fs::write(
+            dir.0.join("diagrams.md"),
+            concat!(
+                "# Diagrams\n\n",
+                "```mermaid\n",
+                "flowchart TD\n",
+                "  A[Start] --> B[End]\n",
+                "```\n\n",
+                "```mermaid\n",
+                "sequenceDiagram\n",
+                "  Alice->>Bob: Hello\n",
+                "```\n\n",
+                "```mermaid\n",
+                "pie\n",
+                "  \"Cats\" : 40\n",
+                "  \"Dogs\" : 60\n",
+                "```\n\n",
+                "```mermaid\n",
+                "flowchart TD\n",
+                "  A[Unclosed\n",
+                "```\n\n",
+                "```mermaid\n",
+                "flowchart TD\n",
+                "  A --> B\n",
+                "  click A \"javascript:alert(1)\"\n",
+                "```\n",
+            ),
+        )
+        .unwrap();
+
+        let report = run_corpus(&[RootSpec {
+            name: "docs".into(),
+            path: dir.0.clone(),
+        }])
+        .unwrap();
+
+        // The `click` directive no longer falls back: the integrated export
+        // strips it to an inert SVG (PR #57), so that block renders. PR #71
+        // was written against a tree that still refused it with
+        // `unsupported_directive`.
+        assert_eq!(report.summary.mermaid.total_blocks, 5);
+        assert_eq!(report.summary.mermaid.rendered_svgs, 3);
+        assert_eq!(report.summary.mermaid.unsupported_diagrams, 1);
+        assert_eq!(report.summary.mermaid.fallback_banners, 1);
+        assert_eq!(
+            report.summary.mermaid.rendered_by_kind.get("flowchart"),
+            Some(&2)
+        );
+        assert_eq!(
+            report.summary.mermaid.rendered_by_kind.get("sequence"),
+            Some(&1)
+        );
+        assert_eq!(
+            report.summary.mermaid.fallbacks_by_error.get("parse"),
+            Some(&1)
+        );
+        assert_eq!(
+            report
+                .summary
+                .mermaid
+                .fallbacks_by_error
+                .get("unsupported_directive"),
+            None
+        );
+
+        assert_eq!(report.mermaid_failures.len(), 1);
+        assert_eq!(report.mermaid_failures[0].root, "docs");
+        assert_eq!(report.mermaid_failures[0].path, "diagrams.md");
+        assert_eq!(report.mermaid_failures[0].line, 19);
+        assert_eq!(report.mermaid_failures[0].category, "parse");
+        assert!(report.mermaid_failures[0].error.contains("syntax error"));
+    }
+
+    #[test]
+    fn baseline_comparison_detects_mermaid_fallback_regression() {
+        let mut baseline = CorpusReport::default();
+        baseline.summary.mermaid.fallback_banners = 2;
+        let mut actual = baseline.clone();
+        actual.summary.mermaid.fallback_banners = 3;
+        actual
+            .summary
+            .mermaid
+            .fallbacks_by_error
+            .insert("parse".into(), 3);
+
+        let regressions = compare_against_baseline(&actual, &baseline, 2.5);
+        assert_eq!(regressions.len(), 1, "{regressions:?}");
+        assert!(regressions[0].contains("mermaid.fallback_banners increased: 3 > 2"));
+    }
+
+    #[test]
+    fn parse_args_supports_fail_on_mermaid_fallbacks_flag() {
+        let cfg = parse_args([
+            "--root".to_string(),
+            "docs=/tmp/docs".to_string(),
+            "--fail-on-mermaid-fallbacks".to_string(),
+        ])
+        .unwrap();
+        assert!(cfg.fail_on_mermaid_fallbacks);
+        assert!(!cfg.fail_on_errors);
     }
 }

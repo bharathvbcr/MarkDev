@@ -19,6 +19,7 @@ MACOS_VERSION_RE = re.compile(r"^[1-9][0-9]*\.[0-9]+$")
 VALID_ARCHITECTURES = ("arm64", "x86_64")
 WORKSPACE_CRATE_NAMES = (
     "markdev",
+    "markdev-corpus",
     "markdev-highlight",
     "markdev-html",
     "markdev-md",
@@ -461,7 +462,7 @@ def render_download_snippet(website_data):
         f'<a class="text-link" href="https://github.com/{REPO_SLUG}">Explore the source <span aria-hidden="true">↗</span></a>'
         f"</div>"
         f'<div class="release-note">'
-        f"<p><strong>Before you download</strong> · macOS {min_macos} or later</p>"
+        f'<p><strong>Before you download</strong> <span aria-hidden="true">·</span> macOS {min_macos} or later</p>'
         f"<p>{status_copy}</p>"
         f'<a href="https://github.com/{REPO_SLUG}/blob/main/docs/releases/README.md">'
         f'Read the version and signing notes <span aria-hidden="true">↗</span></a>'

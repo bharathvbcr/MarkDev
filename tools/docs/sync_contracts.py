@@ -16,6 +16,7 @@ import sys
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MERMAID_LEDGER_PATH = REPO_ROOT / "contracts/conformance/mermaid_capabilities.json"
+COMMANDS_CONTRACT_PATH = REPO_ROOT / "contracts/conformance/workspace_commands.json"
 BASELINE_PATH = REPO_ROOT / "contracts/perf/baseline.json"
 
 
@@ -81,6 +82,31 @@ def render_markdown_support_table(mermaid_ledger: dict) -> str:
     return "\n".join(lines)
 
 
+def render_website_mermaid_html_export(mermaid_ledger: dict) -> str:
+    html_labels = [
+        d["label"]
+        for d in mermaid_ledger["diagrams"]
+        if d["html_export"] == "supported"
+    ]
+    return _oxford_join(html_labels)
+
+
+def render_website_mermaid_feature(mermaid_ledger: dict) -> str:
+    diagrams = mermaid_ledger["diagrams"]
+    native_only_labels = [
+        d["label"]
+        for d in diagrams
+        if d["native_editor"] == "supported" and d["html_export"] != "supported"
+    ]
+    base = (
+        f"Math, Mermaid diagrams ({render_website_mermaid_html_export(mermaid_ledger)}), tables, and local images "
+        "render natively and export as zero-JavaScript inline SVG"
+    )
+    if native_only_labels:
+        return f"<p>{base}; {_oxford_join(native_only_labels)} render in native preview only.</p>"
+    return f"<p>{base}.</p>"
+
+
 def render_performance_budgets_table(baseline: dict) -> str:
     lines = [
         "| Subsystem | Measurement Target | Enforced Gate | Enforced In | Historical Local Sample |",
@@ -97,12 +123,15 @@ def render_performance_budgets_table(baseline: dict) -> str:
 def render_performance_fixture_description(baseline: dict) -> str:
     fixture = baseline["fixture"]
     constructs = _oxford_join(fixture["constructs"])
-    excluded = _oxford_join(fixture["excluded_constructs"])
-    return (
+    excluded_items = fixture.get("excluded_constructs", [])
+    base = (
         f"The Rust parser benchmark parses a synthetic {fixture['lines']:,}-line Markdown document "
-        f"(`{fixture['name']}`) containing {constructs} "
-        f"(it intentionally omits {excluded}, which are covered by dedicated fixtures)."
+        f"(`{fixture['name']}`) containing {constructs}"
     )
+    if excluded_items:
+        excluded = _oxford_join(excluded_items)
+        return f"{base} (it intentionally omits {excluded}, which are covered by dedicated fixtures)."
+    return f"{base}."
 
 
 def render_readme_performance_table(baseline: dict) -> str:
@@ -115,6 +144,34 @@ def render_readme_performance_table(baseline: dict) -> str:
         if not label:
             continue
         lines.append(f"| **{label}** | {gate['target_budget']} | {gate['enforced_gate']} |")
+    return "\n".join(lines)
+
+
+def render_user_guide_shortcuts_table(commands_contract: dict) -> str:
+    lines = [
+        "| Shortcut | Action |",
+        "| --- | --- |",
+    ]
+    for cmd in commands_contract["commands"]:
+        if not cmd.get("in_user_guide", False):
+            continue
+        shortcut = cmd.get("user_guide_shortcut") or f"`{cmd['display']}`"
+        action = cmd.get("user_guide_action") or cmd["title"]
+        lines.append(f"| {shortcut} | {action} |")
+    return "\n".join(lines)
+
+
+def render_readme_shortcuts_table(commands_contract: dict) -> str:
+    lines = [
+        "| Shortcut | Action |",
+        "| --- | --- |",
+    ]
+    for cmd in commands_contract["commands"]:
+        if not cmd.get("in_readme", False):
+            continue
+        shortcut = cmd.get("readme_shortcut") or f"`{cmd['spaced_display']}`"
+        action = cmd.get("readme_action") or cmd["title"]
+        lines.append(f"| {shortcut} | {action} |")
     return "\n".join(lines)
 
 
@@ -134,12 +191,22 @@ def replace_managed_block(content: str, block_name: str, rendered: str) -> str:
 
 def sync_all(check: bool = False) -> int:
     mermaid_ledger = json.loads(MERMAID_LEDGER_PATH.read_text(encoding="utf-8"))
+    commands_contract = json.loads(COMMANDS_CONTRACT_PATH.read_text(encoding="utf-8"))
     baseline = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))
 
     targets: list[tuple[Path, list[tuple[str, str]]]] = [
         (
             REPO_ROOT / "docs/markdown-support.md",
             [("markdown-support-table", render_markdown_support_table(mermaid_ledger))],
+        ),
+        (
+            REPO_ROOT / "docs/user-guide.md",
+            [
+                (
+                    "user-guide-shortcuts-table",
+                    render_user_guide_shortcuts_table(commands_contract),
+                )
+            ],
         ),
         (
             REPO_ROOT / "docs/performance.md",
@@ -153,7 +220,14 @@ def sync_all(check: bool = False) -> int:
         ),
         (
             REPO_ROOT / "README.md",
-            [("readme-performance-table", render_readme_performance_table(baseline))],
+            [
+                ("readme-performance-table", render_readme_performance_table(baseline)),
+                ("readme-shortcuts-table", render_readme_shortcuts_table(commands_contract)),
+            ],
+        ),
+        (
+            REPO_ROOT / "website/index.html",
+            [("website-mermaid-feature", render_website_mermaid_feature(mermaid_ledger))],
         ),
     ]
 

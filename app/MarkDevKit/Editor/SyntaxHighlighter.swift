@@ -230,23 +230,21 @@ public final class SyntaxHighlighter {
 }
 
 extension EditorTheme {
-    /// Colour for a highlighted token.
-    ///
-    /// ``EditorInk`` hues: the system hues, moved only in lightness until each
-    /// clears WCAG AA on the code panel in light, dark and Increase Contrast.
+    /// Colour for a highlighted token, resolved from the AA-verified semantic
+    /// palette manifest across Light, Dark, and Increase Contrast appearances.
     public func color(for kind: HighlightKind) -> NSColor {
         switch kind {
-        case .keyword: EditorInk.pink
-        case .string: EditorInk.red
-        case .number: EditorInk.orange
-        case .comment: EditorInk.secondary
-        case .function: EditorInk.blue
-        case .type: EditorInk.teal
-        case .constant: EditorInk.purple
-        case .variable: .labelColor
-        case .operator: EditorInk.indigo
-        case .punctuation: EditorInk.secondary
-        case .attribute: EditorInk.yellow
+        case .keyword: SemanticPalette.syntaxKeyword
+        case .string: SemanticPalette.syntaxString
+        case .number: SemanticPalette.syntaxNumber
+        case .comment: SemanticPalette.syntaxComment
+        case .function: SemanticPalette.syntaxFunction
+        case .type: SemanticPalette.syntaxType
+        case .constant: SemanticPalette.syntaxConstant
+        case .variable: SemanticPalette.syntaxVariable
+        case .operator: SemanticPalette.syntaxOperator
+        case .punctuation: SemanticPalette.syntaxPunctuation
+        case .attribute: SemanticPalette.syntaxAttribute
         }
     }
 }

@@ -114,6 +114,12 @@ public enum CommandAction: Sendable, Equatable {
     case closePane
     case focusNextPane
     case focusPreviousPane
+    /// Moves keyboard focus to the next interactive document element.
+    case focusNextInteractiveElement
+    /// Moves keyboard focus to the previous interactive document element.
+    case focusPreviousInteractiveElement
+    /// Runs the primary action on the focused interactive block element.
+    case runBlockAction
     /// One case for every writing mode, rather than one case per mode.
     /// ``EditorMode`` already enumerates them, and a fourth mode should not
     /// need a matching action, a matching menu item, and a matching palette
@@ -121,6 +127,16 @@ public enum CommandAction: Sendable, Equatable {
     case setMode(EditorMode)
     /// Apply a Markdown formatting transformation to the focused editor.
     case format(MarkdownFormatAction)
+    /// Toggles the focused task checkbox, or the task checkbox on the caret's line.
+    case toggleTask
+    /// Folds or unfolds the foldable callout at the caret.
+    case toggleCalloutFold
+    /// Copies the code block containing the caret to the pasteboard.
+    case copyCodeBlock
+    /// Opens the rendered block at the caret in the zoom viewer.
+    case zoomRenderedBlock
+    /// Toggles a failed rendered block at the caret between its banner and source.
+    case toggleFailedBlockSource
     /// Open the inline writing panel on the selection.
     case writingTools
     /// Proofread the whole document and underline what it finds.
@@ -182,6 +198,8 @@ public struct CommandAvailability: Equatable, Sendable {
     public let maximumPaneCount: Int
     public let hasDocument: Bool
     public let hasEditorSurface: Bool
+    /// Whether an embedded terminal surface is currently visible.
+    public let hasTerminalSurface: Bool
     /// Whether the focused editor surface is currently editable (false in Reading mode).
     public let isEditorEditable: Bool
     public let hasAttachedWritingSurface: Bool
@@ -201,6 +219,7 @@ public struct CommandAvailability: Equatable, Sendable {
         maximumPaneCount: Int = SplitLayout.maximumPanes,
         hasDocument: Bool,
         hasEditorSurface: Bool,
+        hasTerminalSurface: Bool = false,
         isEditorEditable: Bool = true,
         hasAttachedWritingSurface: Bool,
         hasTextSelection: Bool,
@@ -216,6 +235,7 @@ public struct CommandAvailability: Equatable, Sendable {
         self.maximumPaneCount = max(1, maximumPaneCount)
         self.hasDocument = hasDocument
         self.hasEditorSurface = hasEditorSurface
+        self.hasTerminalSurface = hasTerminalSurface
         self.isEditorEditable = isEditorEditable
         self.hasAttachedWritingSurface = hasAttachedWritingSurface
         self.hasTextSelection = hasTextSelection
@@ -264,6 +284,8 @@ public struct CommandAvailability: Equatable, Sendable {
             return hasFocusedPane && paneCount < maximumPaneCount
         case .closePane, .focusNextPane, .focusPreviousPane:
             return hasFocusedPane && paneCount > 1
+        case .focusNextInteractiveElement, .focusPreviousInteractiveElement, .runBlockAction:
+            return hasDocument && hasEditorSurface
         case .writingTools, .proofreadDocument, .analyzeNote, .askHarness:
             return hasDocument && hasAttachedWritingSurface
         case .clearProofreading:
@@ -271,11 +293,13 @@ public struct CommandAvailability: Equatable, Sendable {
         case .openHarnessTerminal:
             return canRevealHarnessTerminal
         case .zoomIn, .zoomOut, .resetZoom:
-            return hasEditorSurface
+            return hasEditorSurface || hasTerminalSurface
         case .printDocument:
             return hasDocument && hasEditorSurface
-        case .format:
+        case .format, .toggleTask:
             return hasDocument && hasEditorSurface && isEditorEditable
+        case .toggleCalloutFold, .copyCodeBlock, .zoomRenderedBlock, .toggleFailedBlockSource:
+            return hasDocument && hasEditorSurface
         }
     }
 }

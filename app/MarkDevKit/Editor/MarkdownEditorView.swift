@@ -286,7 +286,11 @@ public struct MarkdownEditorView: View {
             }
             #endif
             if textView.mode != mode { textView.mode = mode }
-            if textView.baseTheme.bodyFont != theme.bodyFont || textView.theme.lineSpacing != theme.lineSpacing {
+            if textView.baseTheme.bodyFont != theme.bodyFont
+                || textView.baseTheme.monoFont != theme.monoFont
+                || textView.baseTheme.lineSpacing != theme.lineSpacing
+                || textView.baseTheme.paragraphSpacing != theme.paragraphSpacing
+            {
                 textView.setBaseTheme(theme)
             }
             // Assigning re-renders only on a genuine change; the property guards

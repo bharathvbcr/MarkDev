@@ -42,8 +42,9 @@ struct WorkspaceView: View {
     @AppStorage("shell.showInspector") private var showInspector = true
     @AppStorage("shell.preferredNarrowPanel") private var preferredNarrowPanel:
         WorkspaceNarrowPanelPreference = .sidebar
-    @AppStorage(EditorPreferences.Key.themePreset)
-    private var themePreset: EditorPreferences.ThemePreset = EditorPreferences.defaultThemePreset
+    @AppStorage(EditorPreferences.Key.terminalFontScale)
+    private var storedTerminalFontScale: Double = EditorPreferences.defaultTerminalFontScale
+    private var typography = TypographySettingsStore.shared
     @AppStorage("shell.inspectorTab") private var inspectorTab: InspectorTab = .outline
     @AppStorage("shell.sidebarTab") private var sidebarTab: SidebarTab = .files
     @State private var vaultSearchQuery = ""
@@ -659,6 +660,7 @@ struct WorkspaceView: View {
             if let peek {
                 PeekPanel(
                     url: peek,
+                    theme: typography.resolvedTheme,
                     onOpen: {
                         let target = peek
                         self.peek = nil
@@ -1472,7 +1474,7 @@ struct WorkspaceView: View {
                     }
                 ),
                 mode: state.mode,
-                theme: themePreset.theme,
+                theme: typography.resolvedTheme,
                 prefetchOwner: ContentPrefetcher.Owner(id: pane.id),
                 documentDirectory: workspace.document(in: pane)?.url?
                     .deletingLastPathComponent(),
@@ -3483,6 +3485,7 @@ struct WorkspaceView: View {
             paneCount: workspace.layout.paneCount,
             hasDocument: workspace.document(in: focusedPane) != nil,
             hasEditorSurface: focusedSurface != nil,
+            hasTerminalSurface: isTerminalVisible && terminals.current != nil,
             isEditorEditable: focusedMode != .reading && focusedSurface?.isEditable == true,
             hasAttachedWritingSurface: hasAttachedWritingSurface,
             hasTextSelection: (selectionStats[focusedPane]?.chars ?? 0) > 0,
@@ -3616,6 +3619,46 @@ struct WorkspaceView: View {
             Command(
                 title: "Actual Size", symbol: "1.magnifyingglass",
                 kind: .action(.resetZoom), shortcut: "⌘0"),
+            Command(
+                title: "Focus Next Interactive Element",
+                subtitle: "Jump focus to the next task, callout, link, or block control",
+                symbol: "arrow.down.square",
+                kind: .action(.focusNextInteractiveElement), shortcut: "⌥⌘↓"),
+            Command(
+                title: "Focus Previous Interactive Element",
+                subtitle: "Jump focus to the previous task, callout, link, or block control",
+                symbol: "arrow.up.square",
+                kind: .action(.focusPreviousInteractiveElement), shortcut: "⌥⌘↑"),
+            Command(
+                title: "Toggle Task",
+                subtitle: "Toggle the focused task checkbox or the task on the current line",
+                symbol: "checkmark.square",
+                kind: .action(.toggleTask), shortcut: "⌃⌘T"),
+            Command(
+                title: "Run Block Action",
+                subtitle: "Activate the focused control or run the current block's action",
+                symbol: "play.rectangle",
+                kind: .action(.runBlockAction), shortcut: "⌃⌘↩"),
+            Command(
+                title: "Toggle Callout Fold",
+                subtitle: "Collapse or expand the foldable callout at the caret",
+                symbol: "chevron.down.square",
+                kind: .action(.toggleCalloutFold), shortcut: "⌃⌘L"),
+            Command(
+                title: "Copy Code Block",
+                subtitle: "Copy the active code block to the clipboard",
+                symbol: "doc.on.doc",
+                kind: .action(.copyCodeBlock), shortcut: "⌃⌘C"),
+            Command(
+                title: "Zoom Rendered Block",
+                subtitle: "Open the diagram, formula, or image at the caret in the zoom viewer",
+                symbol: "arrow.up.left.and.arrow.down.right",
+                kind: .action(.zoomRenderedBlock), shortcut: "⌃⌘Z"),
+            Command(
+                title: "Toggle Failed Block Source",
+                subtitle: "Switch a failed diagram or formula between its banner and source",
+                symbol: "chevron.left.forwardslash.chevron.right",
+                kind: .action(.toggleFailedBlockSource), shortcut: "⌃⌘S"),
             Command(
                 title: "Export and Publish…",
                 subtitle: "Configure and preview PDF, HTML, or Vault Website exports",
@@ -3786,8 +3829,13 @@ struct WorkspaceView: View {
             // and the palette's own field holds the keyboard while it is
             // chosen. Hand the keyboard back first: the editor only formats
             // while it is the first responder.
-            if case .format = action {
+            switch action {
+            case .format, .toggleTask, .toggleCalloutFold, .copyCodeBlock,
+                .zoomRenderedBlock, .toggleFailedBlockSource,
+                .focusNextInteractiveElement, .focusPreviousInteractiveElement, .runBlockAction:
                 moveKeyboard(to: workspace.focusedPane)
+            default:
+                break
             }
             run(action)
         }
@@ -3847,9 +3895,25 @@ struct WorkspaceView: View {
         case .closePane: closePane(workspace.focusedPane)
         case .focusNextPane: workspace.focusPane(offset: 1)
         case .focusPreviousPane: workspace.focusPane(offset: -1)
+        case .focusNextInteractiveElement:
+            _ = editorSurfaces.surface(in: workspace.focusedPane)?.focusNextInteractiveElement()
+        case .focusPreviousInteractiveElement:
+            _ = editorSurfaces.surface(in: workspace.focusedPane)?.focusPreviousInteractiveElement()
+        case .runBlockAction:
+            _ = editorSurfaces.surface(in: workspace.focusedPane)?.runBlockActionAtCaretOrFocus()
         case .setMode(let editorMode): setMode(editorMode, for: workspace.focusedPane)
         case .format(let formatAction):
             editorSurfaces.surface(in: workspace.focusedPane)?.applyFormat(formatAction)
+        case .toggleTask:
+            _ = editorSurfaces.surface(in: workspace.focusedPane)?.toggleTaskAtCaretOrFocus()
+        case .toggleCalloutFold:
+            _ = editorSurfaces.surface(in: workspace.focusedPane)?.toggleCalloutFoldAtCaret()
+        case .copyCodeBlock:
+            _ = editorSurfaces.surface(in: workspace.focusedPane)?.copyActiveCodeBlock()
+        case .zoomRenderedBlock:
+            _ = editorSurfaces.surface(in: workspace.focusedPane)?.zoomActiveRenderedBlock()
+        case .toggleFailedBlockSource:
+            _ = editorSurfaces.surface(in: workspace.focusedPane)?.toggleFailedBlockSourceAtCaret()
         case .writingTools: writingTools.inline.open()
         case .proofreadDocument: runProofreading()
         case .clearProofreading: writingTools.document.clearIssues()
@@ -3858,11 +3922,23 @@ struct WorkspaceView: View {
         case .openHarnessTerminal: openHarnessTerminal()
         case .moveTerminal: setTerminalPlacement(terminalPlacement.other)
         case .zoomIn:
-            editorSurfaces.surface(in: workspace.focusedPane)?.zoomIn()
+            if isTerminalFocused {
+                zoomTerminal(by: EditorPreferences.terminalFontScaleStep)
+            } else {
+                typography.zoomIn()
+            }
         case .zoomOut:
-            editorSurfaces.surface(in: workspace.focusedPane)?.zoomOut()
+            if isTerminalFocused {
+                zoomTerminal(by: -EditorPreferences.terminalFontScaleStep)
+            } else {
+                typography.zoomOut()
+            }
         case .resetZoom:
-            editorSurfaces.surface(in: workspace.focusedPane)?.resetZoom()
+            if isTerminalFocused {
+                resetTerminalZoom()
+            } else {
+                typography.resetZoom()
+            }
         case .exportStudio:
             openExportStudio(
                 initialTab: workspace.document(in: workspace.focusedPane) != nil
@@ -3890,6 +3966,37 @@ struct WorkspaceView: View {
         case .showWelcome:
             showWelcome = true
         }
+    }
+
+    private var isTerminalFocused: Bool {
+        guard let responder = (windowForFocus ?? NSApp.keyWindow)?.firstResponder else {
+            return false
+        }
+        if responder is MarkDevTerminalView {
+            return true
+        }
+        if let view = responder as? NSView {
+            var current: NSView? = view
+            while let candidate = current {
+                if candidate is MarkDevTerminalView { return true }
+                current = candidate.superview
+            }
+        }
+        return false
+    }
+
+    private func zoomTerminal(by delta: Double) {
+        let current = EditorPreferences.clampedTerminalFontScale(storedTerminalFontScale)
+        let updated = EditorPreferences.clampedTerminalFontScale(
+            ((current + delta) * 10.0).rounded() / 10.0)
+        storedTerminalFontScale = updated
+        terminals.applyFontScaleToAllHosts(CGFloat(updated))
+    }
+
+    private func resetTerminalZoom() {
+        let reset = EditorPreferences.defaultTerminalFontScale
+        storedTerminalFontScale = reset
+        terminals.applyFontScaleToAllHosts(CGFloat(reset))
     }
 
     private func openVaultSearch(query: String?, expandReplace: Bool) {

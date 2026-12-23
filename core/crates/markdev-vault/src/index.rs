@@ -1759,12 +1759,11 @@ pub(crate) fn fold_vault_path(base_dir: &str, relative: &str) -> Option<String> 
 #[cfg(all(test, target_os = "macos"))]
 mod read_tests {
     use super::read_regular_file;
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::time::{Duration, Instant};
+    use std::sync::mpsc;
+    use std::time::Duration;
 
     #[test]
     fn bounded_reader_rejects_a_fifo_without_waiting_for_a_writer() {
-        const O_NONBLOCK: i32 = 0x0004;
         let root = std::env::temp_dir().join(format!(
             "markdev-vault-fifo-{}-{}",
             std::process::id(),
@@ -1780,27 +1779,20 @@ mod read_tests {
         assert!(status.success(), "mkfifo failed: {status}");
         let fifo = std::fs::canonicalize(fifo).expect("canonical FIFO path");
 
-        // The delayed nonblocking writer exists only to release the old,
-        // vulnerable O_RDONLY open. A hardened reader returns before it runs.
-        let writer_path = fifo.clone();
-        let writer = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(200));
-            let _ = std::fs::OpenOptions::new()
-                .write(true)
-                .custom_flags(O_NONBLOCK)
-                .open(writer_path);
+        // Nothing ever opens the FIFO for writing, so a reader that waits for a
+        // writer waits forever: returning at all is the property, however slow
+        // the machine. The timeout only ends the test when that is broken, and
+        // the blocked thread then dies with the test process.
+        let (finished, outcome) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = finished.send(read_regular_file(&fifo, 1_024, 1_024).is_err());
         });
-
-        let started = Instant::now();
-        let result = read_regular_file(&fifo, 1_024, 1_024);
-        let elapsed = started.elapsed();
-        writer.join().unwrap();
+        let rejected = outcome.recv_timeout(Duration::from_secs(10));
         let _ = std::fs::remove_dir_all(&root);
 
-        assert!(result.is_err(), "a FIFO was accepted as note text");
         assert!(
-            elapsed < Duration::from_millis(100),
-            "opening a FIFO blocked for {elapsed:?}"
+            rejected.expect("opening a FIFO waited for a writer"),
+            "a FIFO was accepted as note text"
         );
     }
 }

@@ -1,0 +1,356 @@
+"""Exercises tools/perf/perf_data_branch.sh against throwaway repositories."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+REPO = Path(__file__).resolve().parents[2]
+SCRIPT = Path(__file__).resolve().parent / "perf_data_branch.sh"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import trend_store
+
+COMMIT = "c0ffee" * 6 + "c0ff"
+# Plays both benchmarks. $FAKE_MS is how long everything took; $FAKE_STOP makes
+# it stop after one Rust stage, or before the Swift report, with that exit code.
+FAKE_BENCHMARK = """\
+import json, os, pathlib, sys
+with open(os.environ["FAKE_LOG"], "a") as log:
+    log.write(" ".join([pathlib.Path(sys.argv[0]).name, *sys.argv[1:]]) + "\\n")
+ms, stop = float(os.environ["FAKE_MS"]), os.environ.get("FAKE_STOP")
+if "--output" in sys.argv:
+    if stop is None:
+        times = dict.fromkeys(["min_ms", "median_ms", "mean_ms", "p95_ms", "max_ms"], ms)
+        report = {"scenarios": {"keystroke": {"samples_ms": [ms] * 5, **times}}}
+        pathlib.Path(sys.argv[sys.argv.index("--output") + 1]).write_text(json.dumps(report))
+else:
+    for stage in json.loads(os.environ["FAKE_STAGES"]):
+        new = pathlib.Path(os.environ["CRITERION_HOME"], *stage, "new")
+        new.mkdir(parents=True)
+        point = {"point_estimate": ms * 1e6}
+        (new / "estimates.json").write_text(json.dumps({"mean": point, "median": point, "std_dev": point}))
+        (new / "sample.json").write_text(json.dumps({"iters": [1, 1], "times": [ms * 1e6] * 2}))
+        if stop is not None:
+            break
+sys.exit(int(stop or 0))
+"""
+
+
+class PerfDataBranchTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.env = {
+            **{k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "GITHUB_"))},
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_SYSTEM": os.devnull,
+            "GIT_TERMINAL_PROMPT": "0",
+            "TMPDIR": str(self.tmp),
+        }
+        self.origin = self.tmp / "origin.git"
+        self.work = self.tmp / "work"
+        self.git("init", "--bare", "-b", "main", self.origin, cwd=self.tmp)
+        self.git("init", "-b", "main", self.work, cwd=self.tmp)
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "--allow-empty", "-m", "x")
+        self.git("remote", "add", "origin", self.origin)
+        self.git("push", "origin", "main")
+
+    def git(self, *args: object, cwd: Path | None = None) -> str:
+        return subprocess.run(
+            ["git", *map(str, args)], cwd=cwd or self.work, env=self.env,
+            check=True, capture_output=True, text=True, timeout=60,
+        ).stdout
+
+    def script(self, *args: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", str(SCRIPT), *map(str, args)], cwd=self.work, env=self.env,
+            capture_output=True, text=True, timeout=60,
+        )
+
+    def snapshot(self, day: int, ms: float) -> Path:
+        path = self.tmp / f"snap-{day}.json"
+        metric = {"mean_ms": ms, "median_ms": ms, "min_ms": ms, "std_dev_ms": 0.01, "sample_count": 5}
+        path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1, "suite": "corpus", "runner": "ubuntu-latest",
+                    "commit": f"commit{day}", "timestamp": f"2026-12-{day:02d}T00:00:00Z",
+                    "metrics": {"m": metric},
+                }
+            ),
+            encoding="utf-8",
+        )
+        return path
+
+    def published(self) -> list[dict]:
+        index = json.loads(self.git("--git-dir", self.origin, "show", "perf-data:index.json"))
+        return index["entries"]
+
+    def test_absent_branch_is_reported_plainly(self) -> None:
+        result = self.script("fetch", "out")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("no perf-data branch yet", result.stdout)
+        self.assertFalse((self.work / "out").exists())
+
+    def test_unreachable_origin_fails_and_never_reads_as_absent(self) -> None:
+        self.git("remote", "set-url", "origin", self.tmp / "nowhere.git")
+        for args in (("fetch", "out"), ("publish", "m", self.snapshot(1, 5.0))):
+            with self.subTest(args[0]):
+                result = self.script(*args)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("::error::", result.stdout)
+                self.assertNotIn("no perf-data branch yet", result.stdout)
+
+    def test_branch_that_cannot_be_fetched_fails(self) -> None:
+        self.assertEqual(self.script("publish", "m", self.snapshot(1, 5.0)).returncode, 0)
+        # origin still advertises the branch, but its objects are gone.
+        shutil.rmtree(self.origin / "objects")
+        (self.origin / "objects").mkdir()
+        self.git("update-ref", "-d", "refs/remotes/origin/perf-data")
+        self.git("gc", "--prune=now")
+        result = self.script("fetch", "out")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("::error::", result.stdout)
+
+    def test_publish_starts_the_branch_then_appends_and_marks_regressions(self) -> None:
+        first = self.script("publish", "first", self.snapshot(1, 5.0))
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        self.git("branch", "-D", "perf-data")  # each CI job starts from a fresh clone
+        second = self.script("publish", "second", self.snapshot(2, 50.0))
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        self.assertEqual([e["status"] for e in self.published()], ["no_baseline", "regression"])
+
+        self.assertEqual(self.script("fetch", "out").returncode, 0)
+        self.assertEqual(len(list((self.work / "out/snapshots/ubuntu-latest").glob("*.json"))), 2)
+
+    def test_publish_records_what_exists_and_names_what_does_not(self) -> None:
+        result = self.script("publish", "m", self.tmp / "absent.json", self.snapshot(1, 5.0))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("::warning::no snapshot to record at", result.stdout)
+        self.assertEqual(len(self.published()), 1)
+
+    def test_publish_with_nothing_to_record_fails(self) -> None:
+        result = self.script("publish", "m", self.tmp / "absent.json")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("::error::no benchmark produced a snapshot", result.stdout)
+
+    def test_bad_arguments_fail(self) -> None:
+        for args in ((), ("fetch",), ("publish", "m"), ("other", "x", "y")):
+            with self.subTest(args):
+                self.assertEqual(self.script(*args).returncode, 2)
+
+
+class WorkflowTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.workflows = {
+            name: (REPO / ".github/workflows" / name).read_text(encoding="utf-8")
+            for name in ("ci.yml", "main.yml", "corpus.yml")
+        }
+
+    def test_history_is_only_reached_through_the_shared_script(self) -> None:
+        for name, source in self.workflows.items():
+            with self.subTest(name):
+                self.assertNotRegex(source, r"git\b.*\bperf-data\b|2>/dev/null; then")
+                self.assertIn("perf_data_branch.sh", source)
+
+    def test_publishing_does_not_wait_for_a_passing_comparison(self) -> None:
+        job = re.search(r"(?ms)^  publish-perf-data:\n(.*?)(?=^  \S|\Z)", self.workflows["main.yml"])
+        assert job is not None
+        self.assertIn("needs: checks", job[1])
+        self.assertRegex(job[1], r"(?m)^    if: \$\{\{ !cancelled\(\) && github\.event_name == 'push'")
+
+    def compare_step(self, suite: str) -> str:
+        """The shell of a compare step, with matrix expressions filled in."""
+        blocks = re.findall(r"(?ms)^        run: \|\n(.*?)(?=^      - |^  \S|\Z)", self.workflows["ci.yml"])
+        step = next(b for b in blocks if "trend_store.py compare" in b and f"/{suite}-" in b)
+        script = re.sub(r"(?m)^ {10}", "", step).replace("${{ matrix.runner }}", "macos-26")
+        return script.replace("${{ github.sha }}", COMMIT)
+
+    def test_compare_steps_turn_each_exit_code_into_the_right_outcome(self) -> None:
+        # exit code of the comparison -> exit code of the step
+        outcomes = {0: 0, 1: 1, 2: 2, 3: 3, 4: 0}
+        for suite in ("rust", "swift"):
+            script = self.compare_step(suite)
+            for code, expected in outcomes.items():
+                with self.subTest(suite=suite, code=code), tempfile.TemporaryDirectory() as tmp:
+                    bin_dir = Path(tmp) / "bin"
+                    bin_dir.mkdir()
+                    (bin_dir / "python3").write_text(f"#!/bin/sh\nexit {code}\n")
+                    (bin_dir / "bash").write_text("#!/bin/sh\nexit 0\n")
+                    for tool in bin_dir.iterdir():
+                        tool.chmod(0o755)
+                    result = subprocess.run(
+                        ["/bin/bash", "-e", "-c", script], cwd=tmp, capture_output=True, text=True,
+                        env={"PATH": f"{bin_dir}:/usr/bin:/bin", "GITHUB_STEP_SUMMARY": f"{tmp}/summary"},
+                        timeout=60,
+                    )
+                    self.assertEqual(result.returncode, expected, result.stderr)
+                    self.assertEqual("::warning::" in result.stdout, code == 4)
+
+    def run_compare_step(self, suite: str, first_ms: float, repeat_ms: float, stop: int | None = None):
+        """Run a compare step for real; only the benchmark programs are fake.
+
+        Every metric is pinned at 10 ms and took `first_ms` in the first run.
+        """
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        tmp = Path(directory.name)
+        stages = list(trend_store.RUST_STAGE_BENCH_MAP.items())
+        section, runner, name, metrics = {
+            "rust": ("rust_stages", "macos-26", "rust-macos-26", [stage for stage, _ in stages]),
+            "swift": ("swift_release_scenarios", "xcode-27", "swift-xcode-27", ["keystroke"]),
+        }[suite]
+        (tmp / "tools").symlink_to(REPO / "tools")
+        shutil.copy(REPO / "justfile", tmp)
+        (tmp / "contracts/perf").mkdir(parents=True)
+        (tmp / "contracts/conformance").symlink_to(REPO / "contracts/conformance")
+        pinned = [
+            {"run_id": i, "commit": "a" * 40, "measured_at": f"2026-12-0{i}T00:00:00Z", "median_ms": 10.0}
+            for i in (1, 2, 3)
+        ]
+        baseline = {"status": "measured", "runs": {runner: pinned}}
+        (tmp / "contracts/perf/baseline.json").write_text(
+            json.dumps({section: {metric: {"baseline": baseline} for metric in metrics}})
+        )
+        (tmp / "core").mkdir()
+        (tmp / "build/perf/spec-results").mkdir(parents=True)
+        (tmp / "build/perf/spec-results/gfm-0.29.json").write_text('{"total": 672, "pass": 672}')
+        metric = {"mean_ms": first_ms, "median_ms": first_ms, "min_ms": first_ms, "std_dev_ms": 0.1}
+        first = {
+            "schema_version": 1, "suite": "rust_core" if suite == "rust" else "swift_release",
+            "runner": runner, "commit": COMMIT, "timestamp": "2026-12-21T00:00:00Z",
+            "metrics": dict.fromkeys(metrics, metric),
+        }
+        (tmp / f"build/perf/{name}.json").write_text(json.dumps(first))
+
+        fake = tmp / "fake_benchmark.py"
+        fake.write_text(FAKE_BENCHMARK)
+        products = tmp / "build/DerivedData/Release/Build/Products/Release"
+        for path, body in {
+            tmp / "bin/bash": "exit 0",  # perf_data_branch.sh fetch: no history yet
+            tmp / "bin/python3": f'exec "{sys.executable}" "$@"',
+            tmp / "bin/just": f'exec "{shutil.which("just")}" "$@"',
+            tmp / "bin/cargo": f'exec "{sys.executable}" "{fake}" "$@"',
+            products / "MarkDevBench": f'exec "{sys.executable}" "{fake}" "$@"',
+        }.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"#!/bin/sh\n{body}\n")
+            path.chmod(0o755)
+        env = {
+            "PATH": f"{tmp}/bin:/usr/bin:/bin", "GITHUB_STEP_SUMMARY": f"{tmp}/summary",
+            "HOME": str(tmp), "FAKE_LOG": f"{tmp}/log", "FAKE_MS": str(repeat_ms),
+            "FAKE_STAGES": json.dumps([bench for _, bench in stages]),
+        }
+        if stop is not None:
+            env["FAKE_STOP"] = str(stop)
+        result = subprocess.run(
+            ["/bin/bash", "-e", "-c", self.compare_step(suite)],
+            cwd=tmp, env=env, capture_output=True, text=True, timeout=120,
+        )
+        log = tmp / "log"
+        runs = log.read_text().splitlines() if log.is_file() else []
+        self.assertEqual(json.loads((tmp / f"build/perf/{name}.json").read_text()), first)
+        return result, runs, (tmp / "summary").read_text(), tmp / f"build/perf/{name}"
+
+    def test_compare_steps_repeat_the_benchmark_only_for_a_regression(self) -> None:
+        commands = {
+            "rust": ["fake_benchmark.py bench --locked --bench pipeline_stages"],
+            "swift": ["fake_benchmark.py --output build/perf/swift-bench-repeat.json"],
+        }
+        for suite, command in commands.items():
+            for name, first, repeat, expected in (
+                ("clean", 10.0, 99.0, 0),
+                ("not confirmed", 15.0, 10.0, 0),
+                ("confirmed", 15.0, 15.0, 1),
+            ):
+                with self.subTest(suite=suite, case=name):
+                    result, runs, summary, prefix = self.run_compare_step(suite, first, repeat)
+                    self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                    self.assertEqual(runs, [] if name == "clean" else command)
+                    self.assertEqual("::warning::" in result.stdout, name == "not confirmed")
+                    self.assertEqual("REGRESSION" in summary, name != "clean")
+                    if name != "clean":
+                        self.assertIn("+50.00%", summary)
+                        report = json.loads(Path(f"{prefix}-compare.json").read_text())
+                        self.assertEqual(report["verdict"], "regression")
+                        repeated = json.loads(Path(f"{prefix}-repeat.json").read_text())
+                        medians = {m["median_ms"] for m in repeated["metrics"].values()}
+                        self.assertEqual(medians, {repeat})
+                        if suite == "rust":
+                            self.assertEqual(repeated["conformance"]["gfm_0_29"]["pass"], 672)
+
+    def test_compare_steps_fail_when_the_repeat_stops_early(self) -> None:
+        # Exit 0 as well: a benchmark that quietly measured less is no better.
+        for suite in ("rust", "swift"):
+            for stop in (0, 1, 101):
+                with self.subTest(suite=suite, stop=stop):
+                    result, runs, summary, _ = self.run_compare_step(suite, 15.0, 10.0, stop=stop)
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertEqual(len(runs), 1)
+                    self.assertIn("REPEAT COULD NOT RUN", summary)
+
+    def test_the_corpus_step_leaves_the_benchmark_build_alone(self) -> None:
+        # Both build the same crates. Cargo rebuilds them when this value changes,
+        # which costs an Intel runner two to five minutes before it can repeat.
+        exported = re.search(
+            r'(?m)^export MACOSX_DEPLOYMENT_TARGET := ("[\d.]+")$', (REPO / "justfile").read_text()
+        )
+        assert exported is not None
+        step = re.search(
+            r"(?ms)^      - name: Run Mermaid & Markdown corpus check.*?(?=^      - )",
+            self.workflows["ci.yml"],
+        )
+        assert step is not None
+        self.assertIn(f"          MACOSX_DEPLOYMENT_TARGET: {exported[1]}\n", step[0])
+
+    def test_every_published_snapshot_is_where_its_artifact_puts_it(self) -> None:
+        # upload-artifact drops the folder that all of an artifact's paths share, so
+        # what one job uploads elsewhere decides where another job finds this file.
+        uploaded = set()
+        uploads = re.findall(
+            r"uses: actions/upload-artifact@.*\n        with:\n          name: (perf-\S.*)\n"
+            r"          path: \|\n((?: {12}\S.*\n)+)",
+            self.workflows["ci.yml"],
+        )
+        for name, block in uploads:
+            for runner in ("macos-26", "macos-26-intel"):
+                artifact, *paths = (
+                    line.strip().replace("${{ matrix.runner }}", runner)
+                    for line in (name, *block.splitlines())
+                )
+                shared = os.path.commonpath(paths)
+                uploaded |= {f"{artifact}/{os.path.relpath(path, shared)}" for path in paths}
+
+        published = re.findall(r"build/downloaded-perf/(\S+\.json)", self.workflows["main.yml"])
+        self.assertEqual(len(published), 5)
+        self.assertEqual([path for path in published if path not in uploaded], [])
+
+    def test_the_repeat_is_uploaded_but_never_published(self) -> None:
+        source = self.workflows["ci.yml"]
+        uploads = re.findall(r"(?ms)^          name: (perf-[^\n]+)\n          path: \|\n(.*?)(?=^      - |^  \S)", source)
+        self.assertEqual([name for name, _ in uploads], ["perf-rust-${{ matrix.runner }}", "perf-swift-xcode-27"])
+        for name, paths in uploads:
+            with self.subTest(name):
+                self.assertRegex(paths, r"(?m)^            build/perf/\S.*-repeat\.json$")
+        self.assertIn("build/perf/criterion-repeat", uploads[0][1])
+        self.assertIn("build/perf/swift-bench-repeat.json", uploads[1][1])
+        # Whichever workflow holds the publishing job.
+        jobs = [
+            job
+            for path in (REPO / ".github/workflows").glob("*.yml")
+            for job in re.findall(r"(?ms)^  publish-perf-data:\n(.*?)(?=^  \S|\Z)", path.read_text())
+        ]
+        self.assertEqual(len(jobs), 1)
+        self.assertNotIn("repeat", jobs[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -90,6 +90,24 @@ const GATES: &[Gate] = &[
         enforced_in: "app/Tests/EditorPerformanceTests.swift",
         assertion: "caret.best, Self.frameBudget",
     },
+    Gate {
+        subsystem: "Focus Transition",
+        documented: Some("`< 50ms` (Debug)"),
+        enforced_in: "app/Tests/EditorPerformanceTests.swift",
+        assertion: "focus.best, 0.050",
+    },
+    Gate {
+        subsystem: "Block Toggle",
+        documented: Some("`< 50ms` (Debug)"),
+        enforced_in: "app/Tests/EditorPerformanceTests.swift",
+        assertion: "toggle.best, 0.050",
+    },
+    Gate {
+        subsystem: "Live Resize (Tables + Math)",
+        documented: Some("`< 50ms` (Debug)"),
+        enforced_in: "app/Tests/EditorPerformanceTests.swift",
+        assertion: "resize.best, 0.050",
+    },
 ];
 
 /// Pull one row out of the performance table by its subsystem name.
@@ -423,6 +441,44 @@ fn markdown_support_table_matches_mermaid_capability_ledger() {
 }
 
 #[test]
+fn website_mermaid_feature_matches_mermaid_capability_ledger() {
+    let ledger: MermaidContract =
+        serde_json::from_str(&read("contracts/conformance/mermaid_capabilities.json"))
+            .expect("parse contracts/conformance/mermaid_capabilities.json");
+    let html: Vec<String> = ledger
+        .diagrams
+        .iter()
+        .filter(|d| d.html_export == "supported")
+        .map(|d| d.label.clone())
+        .collect();
+    let native_only: Vec<String> = ledger
+        .diagrams
+        .iter()
+        .filter(|d| d.native_editor == "supported" && d.html_export != "supported")
+        .map(|d| d.label.clone())
+        .collect();
+
+    let base = format!(
+        "Math, Mermaid diagrams ({}), tables, and local images render natively and export as zero-JavaScript inline SVG",
+        oxford_join(&html)
+    );
+    let expected = if native_only.is_empty() {
+        format!("<p>{base}.</p>")
+    } else {
+        format!(
+            "<p>{base}; {} render in native preview only.</p>",
+            oxford_join(&native_only)
+        )
+    };
+
+    let actual = extract_managed_block(&read("website/index.html"), "website-mermaid-feature");
+    assert_eq!(
+        actual, expected,
+        "website/index.html Mermaid feature card drifted from contracts/conformance/mermaid_capabilities.json — run `just sync-docs`"
+    );
+}
+
+#[test]
 fn performance_doc_and_readme_managed_blocks_match_baseline_manifest() {
     let baseline: PerfBaselineContract =
         serde_json::from_str(&read("contracts/perf/baseline.json"))
@@ -446,13 +502,22 @@ fn performance_doc_and_readme_managed_blocks_match_baseline_manifest() {
         "docs/performance.md budgets table drifted from contracts/perf/baseline.json — run `just sync-docs`"
     );
 
-    let expected_fixture_desc = format!(
-        "The Rust parser benchmark parses a synthetic {}-line Markdown document (`{}`) containing {} (it intentionally omits {}, which are covered by dedicated fixtures).",
-        format_with_commas(baseline.fixture.lines),
-        baseline.fixture.name,
-        oxford_join(&baseline.fixture.constructs),
-        oxford_join(&baseline.fixture.excluded_constructs),
-    );
+    let expected_fixture_desc = if baseline.fixture.excluded_constructs.is_empty() {
+        format!(
+            "The Rust parser benchmark parses a synthetic {}-line Markdown document (`{}`) containing {}.",
+            format_with_commas(baseline.fixture.lines),
+            baseline.fixture.name,
+            oxford_join(&baseline.fixture.constructs),
+        )
+    } else {
+        format!(
+            "The Rust parser benchmark parses a synthetic {}-line Markdown document (`{}`) containing {} (it intentionally omits {}, which are covered by dedicated fixtures).",
+            format_with_commas(baseline.fixture.lines),
+            baseline.fixture.name,
+            oxford_join(&baseline.fixture.constructs),
+            oxford_join(&baseline.fixture.excluded_constructs),
+        )
+    };
     assert_eq!(
         extract_managed_block(&perf_doc, "performance-fixture-description"),
         expected_fixture_desc,
@@ -488,4 +553,269 @@ fn format_with_commas(n: usize) -> String {
         out.push(ch);
     }
     out.chars().rev().collect()
+}
+
+#[derive(serde::Deserialize)]
+struct WorkspaceCommandsContract {
+    groups: Vec<WorkspaceCommandGroupContract>,
+    commands: Vec<WorkspaceCommandEntryContract>,
+}
+
+#[derive(serde::Deserialize)]
+struct WorkspaceCommandGroupContract {
+    id: String,
+    title: String,
+}
+
+#[derive(serde::Deserialize)]
+struct WorkspaceCommandEntryContract {
+    id: String,
+    title: String,
+    group: String,
+    key: Option<String>,
+    modifiers: Vec<String>,
+    display: String,
+    spaced_display: String,
+    user_guide_shortcut: Option<String>,
+    readme_shortcut: Option<String>,
+    user_guide_action: Option<String>,
+    readme_action: Option<String>,
+    menu_wired: bool,
+    in_settings: bool,
+    in_user_guide: bool,
+    in_readme: bool,
+}
+
+#[test]
+fn workspace_command_managed_blocks_match_contract() {
+    let contract: WorkspaceCommandsContract =
+        serde_json::from_str(&read("contracts/conformance/workspace_commands.json"))
+            .expect("parse contracts/conformance/workspace_commands.json");
+
+    let mut expected_user_guide = vec![
+        "| Shortcut | Action |".to_string(),
+        "| --- | --- |".to_string(),
+    ];
+    let mut expected_readme = vec![
+        "| Shortcut | Action |".to_string(),
+        "| --- | --- |".to_string(),
+    ];
+
+    for cmd in &contract.commands {
+        if cmd.in_user_guide {
+            let shortcut = cmd
+                .user_guide_shortcut
+                .clone()
+                .unwrap_or_else(|| format!("`{}`", cmd.display));
+            let action = cmd
+                .user_guide_action
+                .clone()
+                .unwrap_or_else(|| cmd.title.clone());
+            expected_user_guide.push(format!("| {shortcut} | {action} |"));
+        }
+        if cmd.in_readme {
+            let shortcut = cmd
+                .readme_shortcut
+                .clone()
+                .unwrap_or_else(|| format!("`{}`", cmd.spaced_display));
+            let action = cmd
+                .readme_action
+                .clone()
+                .unwrap_or_else(|| cmd.title.clone());
+            expected_readme.push(format!("| {shortcut} | {action} |"));
+        }
+    }
+
+    assert_eq!(
+        extract_managed_block(&read("docs/user-guide.md"), "user-guide-shortcuts-table"),
+        expected_user_guide.join("\n"),
+        "docs/user-guide.md shortcuts table drifted from contracts/conformance/workspace_commands.json — run `just sync-docs`"
+    );
+    assert_eq!(
+        extract_managed_block(&read("README.md"), "readme-shortcuts-table"),
+        expected_readme.join("\n"),
+        "README.md shortcuts table drifted from contracts/conformance/workspace_commands.json — run `just sync-docs`"
+    );
+}
+
+#[test]
+fn swift_command_catalog_menus_and_settings_match_workspace_commands_contract() {
+    let contract: WorkspaceCommandsContract =
+        serde_json::from_str(&read("contracts/conformance/workspace_commands.json"))
+            .expect("parse contracts/conformance/workspace_commands.json");
+    let catalog = read("app/MarkDevKit/Workspace/WorkspaceCommandCatalog.swift");
+    let menu = read("app/MarkDev/WorkspaceCommands.swift");
+    let settings = read("app/MarkDev/SettingsView.swift");
+
+    for group in &contract.groups {
+        assert!(
+            catalog.contains(&format!("\"{}\"", group.id)),
+            "WorkspaceCommandCatalog.swift missing group rawValue {:?}",
+            group.id
+        );
+        assert!(
+            catalog.contains(&format!("\"{}\"", group.title)),
+            "WorkspaceCommandCatalog.swift missing group title {:?}",
+            group.title
+        );
+    }
+
+    let (_, descriptor_body) = catalog
+        .split_once("public static func descriptor(for id: WorkspaceCommandID)")
+        .expect("WorkspaceCommandCatalog.swift must define descriptor(for:)");
+
+    for cmd in &contract.commands {
+        if cmd.in_settings {
+            let case_marker = format!("case .{}:", cmd.id);
+            let (_, after_case) = descriptor_body.split_once(&case_marker).unwrap_or_else(|| {
+                panic!(
+                    "WorkspaceCommandCatalog.swift missing `{case_marker}` for contract command `{}`",
+                    cmd.id
+                )
+            });
+            let case_block = after_case
+                .split("\n        case .")
+                .next()
+                .unwrap_or(after_case);
+            assert!(
+                case_block.contains(&format!("title: \"{}\"", cmd.title)),
+                "WorkspaceCommandCatalog.swift title drifted for `{}` (expected {:?})",
+                cmd.id,
+                cmd.title
+            );
+            let expected_group = match cmd.group.as_str() {
+                "workspace" => "group: .workspace",
+                "file" => "group: .file",
+                "export_and_share" => "group: .exportAndShare",
+                "find_and_replace" => "group: .findAndReplace",
+                "view_and_panes" => "group: .viewAndPanes",
+                "writing_tools" => "group: .writingTools",
+                other => panic!("unexpected command group {other:?} in workspace_commands.json"),
+            };
+            assert!(
+                case_block.contains(expected_group),
+                "WorkspaceCommandCatalog.swift group drifted for `{}` (expected `{expected_group}`)",
+                cmd.id
+            );
+            if let Some(key) = &cmd.key {
+                let expected_key = match key.as_str() {
+                    "leftArrow" => "key: .leftArrow".to_string(),
+                    "rightArrow" => "key: .rightArrow".to_string(),
+                    "\\" => "CommandShortcut(\"\\\\\"".to_string(),
+                    other => format!("CommandShortcut(\"{other}\""),
+                };
+                assert!(
+                    case_block.contains(&expected_key),
+                    "WorkspaceCommandCatalog.swift key drifted for `{}` (expected `{expected_key}` in block:\n{case_block})",
+                    cmd.id
+                );
+                for modifier in &cmd.modifiers {
+                    if !(cmd.modifiers.len() == 1 && modifier == "command") {
+                        assert!(
+                            case_block.contains(&format!(".{modifier}")),
+                            "WorkspaceCommandCatalog.swift modifier `.{modifier}` missing for `{}`",
+                            cmd.id
+                        );
+                    }
+                }
+            } else {
+                assert!(
+                    case_block.contains(&format!("shortcutDisplay: \"{}\"", cmd.display)),
+                    "WorkspaceCommandCatalog.swift shortcutDisplay drifted for `{}` (expected {:?})",
+                    cmd.id,
+                    cmd.display
+                );
+            }
+        }
+
+        if cmd.menu_wired {
+            let wired = menu.contains(&format!("actionButton(.{},", cmd.id))
+                || menu.contains(&format!("findButton(.{},", cmd.id))
+                || menu.contains(&format!(".commandShortcut(.{})", cmd.id));
+            assert!(
+                wired,
+                "WorkspaceCommands.swift does not wire contract command `{}` through WorkspaceCommandCatalog",
+                cmd.id
+            );
+        }
+    }
+
+    for find_action in [
+        ".showFindInterface",
+        ".showReplaceInterface",
+        ".nextMatch",
+        ".previousMatch",
+        ".setSearchString",
+    ] {
+        assert!(
+            menu.contains(find_action),
+            "WorkspaceCommands.swift must preserve responder-chain Find action {find_action}"
+        );
+    }
+
+    let (_, after_shortcuts) = settings
+        .split_once("private var shortcutsTab: some View")
+        .expect("SettingsView.swift must define shortcutsTab");
+    let shortcuts_block = after_shortcuts
+        .split("private var diagnosticsTab: some View")
+        .next()
+        .unwrap_or(after_shortcuts);
+    assert!(
+        shortcuts_block.contains("WorkspaceCommandGroup.allCases")
+            && shortcuts_block.contains("WorkspaceCommandCatalog.descriptors(in: group)"),
+        "SettingsView.swift shortcutsTab must render from WorkspaceCommandCatalog"
+    );
+    for glyph in ['⌘', '⌥', '⇧', '⌃'] {
+        assert!(
+            !shortcuts_block.contains(glyph),
+            "SettingsView.swift shortcutsTab must not hard-code shortcut glyph `{glyph}`"
+        );
+    }
+}
+
+#[test]
+fn user_guide_and_website_prose_reflect_export_mermaid_and_assist_panel_manvi() {
+    let user_guide = read("docs/user-guide.md");
+    assert!(
+        !user_guide.contains("Mermaid diagrams appear as source"),
+        "docs/user-guide.md must not claim Mermaid diagrams appear as source in HTML export"
+    );
+    assert!(
+        !user_guide.contains("authority in Settings"),
+        "docs/user-guide.md must not place MANVI configuration in Settings"
+    );
+    for required in [
+        "Export and Publish…",
+        "Export as PDF…",
+        "Copy as Rich Text",
+        "Copy as HTML",
+        "Share…",
+        "MANVI settings",
+        "Assist panel",
+        "Gantt",
+    ] {
+        assert!(
+            user_guide.contains(required),
+            "docs/user-guide.md missing expected capability documentation: {required:?}"
+        );
+    }
+
+    let website = read("website/index.html");
+    for required in [
+        "Export and Publish…",
+        "Export as PDF…",
+        "Copy as Rich Text",
+        "Copy as HTML",
+        "Share…",
+        "MANVI settings",
+    ] {
+        assert!(
+            website.contains(required),
+            "website/index.html missing expected capability documentation: {required:?}"
+        );
+    }
+    assert!(
+        !website.contains("ER, and XY charts"),
+        "website/index.html must not claim XY charts export as inline SVG"
+    );
 }

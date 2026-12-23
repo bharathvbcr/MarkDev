@@ -114,14 +114,15 @@ enum InlineMathTypesetter {
     ) {
         guard !document.inlineMathSpans.isEmpty, storage.length > 0 else { return }
         let full = NSRange(location: 0, length: storage.length)
-        let target = scope ?? full
+        let target = scope.map { NSIntersectionRange($0, full) } ?? full
+        guard target.length > 0 else { return }
         let text = storage.string as NSString
+        let window = document.inlineMathSpanIndices(overlapping: target)
 
-        for span in document.inlineMathSpans {
+        for span in document.inlineMathSpans[window] {
             let body = NSIntersectionRange(span.range, full)
             guard body.length > 0 else { continue }
-            if NSMaxRange(body) <= target.location { continue }
-            if body.location >= NSMaxRange(target) { break }
+            guard NSIntersectionRange(body, target).length > 0 else { continue }
 
             guard let (openingMarker, closingMarker) = Self.delimiters(around: body, in: text)
             else { continue }
@@ -345,10 +346,10 @@ public enum MarkdownStyler {
 
         applyBase(to: storage, range: target, theme: theme)
         applyBlocks(
-            document.blocks, document: document, to: storage, limit: full, scope: target,
+            document: document, to: storage, limit: full, scope: target,
             theme: theme)
-        applyBlockSpacing(document.blocks, to: storage, limit: full, scope: target, theme: theme)
-        applySpans(document.spans, to: storage, limit: full, scope: target, theme: theme)
+        applyBlockSpacing(document, to: storage, limit: full, scope: target, theme: theme)
+        applySpans(document, to: storage, limit: full, scope: target, theme: theme)
         applyLinkTargets(document, to: storage, limit: full, scope: target)
         // Marker styling must win over the span attributes it overlaps, or a
         // heading's `# ` would be re-inflated to heading size.
@@ -423,21 +424,17 @@ public enum MarkdownStyler {
 
     @MainActor
     private static func applyBlocks(
-        _ blocks: [BlockDescriptor],
         document: ParsedDocument,
         to storage: NSTextStorage,
         limit: NSRange,
         scope: NSRange,
         theme: EditorTheme
     ) {
-        // Built once, then searched per list item. Re-filtering or scanning
-        // all blocks in that inner loop is quadratic for list-heavy notes.
-        let listBlocks = document.blocks.filter { block in
-            block.kind == .list || block.kind == .listItem
-        }
+        let listBlocks = document.listBlocks
         let text = storage.string as NSString
+        let window = document.blockIndices(overlapping: scope)
 
-        for block in blocks {
+        for block in document.blocks[window] {
             // Paragraph attributes are decided per *line*: TextKit lays a line
             // out with the style of its first character. A nested list item's
             // parsed range begins after the spaces that indent it, so applying
@@ -523,7 +520,7 @@ public enum MarkdownStyler {
                 let own = ownText(of: block, among: listBlocks, limit: limit)
                 let marker = document.taskMarker(overlapping: own)
                 if marker != nil {
-                    indent += MarkdownLayoutFragment.Metrics.checkboxGutter
+                    indent += MarkdownLayoutFragment.Metrics.checkboxGutter(scale: theme.scaleFactor)
                 }
                 paragraph.firstLineHeadIndent = indent
                 paragraph.headIndent = indent
@@ -555,7 +552,7 @@ public enum MarkdownStyler {
     /// and paying it per item turns a tight list into a spaced one.
     @MainActor
     private static func applyBlockSpacing(
-        _ blocks: [BlockDescriptor],
+        _ document: ParsedDocument,
         to storage: NSTextStorage,
         limit: NSRange,
         scope: NSRange,
@@ -563,11 +560,9 @@ public enum MarkdownStyler {
     ) {
         guard theme.paragraphSpacing > 0 else { return }
         let text = storage.string as NSString
+        let window = document.topLevelBlockIndices(overlapping: scope)
 
-        for block in topLevel(blocks) {
-            // Cheapest test first: a block the scope cannot reach is skipped
-            // before it costs a line lookup. This pass walks every block in
-            // the document, and it runs on the keystroke path.
+        for block in document.topLevelBlocks[window] {
             guard NSIntersectionRange(clamp(block.range, to: limit), scope).length > 0
             else { continue }
             // A block that paints a panel already carries its own padding,
@@ -690,43 +685,16 @@ public enum MarkdownStyler {
         return HiddenRanges.contentRange(of: next, in: text).length == 0
     }
 
-    /// The blocks no other block contains, in document order.
-    ///
-    /// A linear sweep rather than a containment test per pair. At a shared
-    /// start the parent is the longest block: a List and its first ListItem
-    /// open at the same offset, and taking the child first made every item
-    /// look top-level (paragraph spacing per bullet) whenever the parse
-    /// array was rematerialised.
-    private static func topLevel(_ blocks: [BlockDescriptor]) -> [BlockDescriptor] {
-        var result: [BlockDescriptor] = []
-        var end = Int.min
-        var index = 0
-        while index < blocks.count {
-            let block = blocks[index]
-            index += 1
-            guard block.range.length > 0, block.range.location >= end else { continue }
-            var best = block
-            while index < blocks.count, blocks[index].range.location == best.range.location {
-                if blocks[index].range.length > best.range.length {
-                    best = blocks[index]
-                }
-                index += 1
-            }
-            result.append(best)
-            end = NSMaxRange(best.range)
-        }
-        return result
-    }
-
     @MainActor
     private static func applySpans(
-        _ spans: [StyleSpan],
+        _ document: ParsedDocument,
         to storage: NSTextStorage,
         limit: NSRange,
         scope: NSRange,
         theme: EditorTheme
     ) {
-        for span in spans {
+        let window = document.spanIndices(overlapping: scope)
+        for span in document.spans[window] {
             let range = NSIntersectionRange(clamp(span.range, to: limit), scope)
             guard range.length > 0 else { continue }
 
@@ -849,7 +817,8 @@ public enum MarkdownStyler {
         limit: NSRange,
         scope: NSRange
     ) {
-        for span in document.spans {
+        let window = document.spanIndices(overlapping: scope)
+        for span in document.spans[window] {
             let range = NSIntersectionRange(clamp(span.range, to: limit), scope)
             guard range.length > 0 else { continue }
 
@@ -882,6 +851,11 @@ public enum MarkdownStyler {
 
             case .link:
                 guard let target = document.target(for: span), !target.isEmpty else { continue }
+                // The Rust policy reads the destination as written, before any
+                // encoding below can disguise it; a refused link gets no
+                // `.link` attribute, so there is nothing to click, open from
+                // the context menu, or follow with the keyboard.
+                guard URLPolicy.classify(target) != .disallowed else { continue }
                 let url: URL?
                 if let direct = URL(string: target), direct.scheme != nil {
                     url = direct
@@ -916,10 +890,10 @@ public enum MarkdownStyler {
         theme: EditorTheme
     ) {
         // Visible markers: dimmed, so revealed syntax reads as scaffolding.
-        // `covers` binary-searches; testing each marker against every hidden
-        // range made styling quadratic and cost seconds per keystroke on a
-        // large document.
-        for marker in document.markers {
+        // Binary-searched window avoids scanning every marker in the document
+        // during scoped restyles.
+        let markerWindow = document.markerIndices(overlapping: scope)
+        for marker in document.markers[markerWindow] {
             let full = clamp(marker.range, to: limit)
             let range = NSIntersectionRange(full, scope)
             guard range.length > 0, !hidden.covers(full) else { continue }
@@ -927,7 +901,8 @@ public enum MarkdownStyler {
         }
 
         // Hidden markers: shrunk to nothing but still present in storage.
-        for range in hidden.ranges {
+        let hiddenWindow = hidden.rangeIndices(overlapping: scope)
+        for range in hidden.ranges[hiddenWindow] {
             let clamped = NSIntersectionRange(clamp(range, to: limit), scope)
             guard clamped.length > 0 else { continue }
             storage.addAttributes(
@@ -966,7 +941,8 @@ public enum MarkdownStyler {
         let font = NSFont.systemFont(ofSize: EditorTheme.hiddenMarkerFontSize)
 
         var previousLine = NSRange(location: NSNotFound, length: 0)
-        for range in hidden.ranges {
+        let hiddenWindow = hidden.rangeIndices(overlapping: scope)
+        for range in hidden.ranges[hiddenWindow] {
             let clamped = NSIntersectionRange(clamp(range, to: limit), scope)
             guard clamped.length > 0 else { continue }
 
@@ -1033,8 +1009,25 @@ public enum MarkdownStyler {
             collapsed.insert(separator.location)
         }
 
-        for range in hidden.ranges {
-            let clamped = clamp(range, to: limit)
+        // A hidden line can collapse an immediately adjacent separator inside
+        // `scope`, so widen the lookup by one line in each direction and clip
+        // every walk to that expanded window.
+        let expandedStart =
+            scope.location > 0
+            ? text.lineRange(for: NSRange(location: scope.location - 1, length: 0)).location
+            : scope.location
+        let scopeEnd = NSMaxRange(scope)
+        let expandedEnd =
+            scopeEnd < text.length
+            ? NSMaxRange(text.lineRange(for: NSRange(location: scopeEnd, length: 0)))
+            : scopeEnd
+        let expanded = clamp(
+            NSRange(location: expandedStart, length: max(0, expandedEnd - expandedStart)),
+            to: limit)
+        let hiddenWindow = hidden.rangeIndices(overlapping: expanded)
+
+        for range in hidden.ranges[hiddenWindow] {
+            let clamped = NSIntersectionRange(clamp(range, to: limit), expanded)
             guard clamped.length > 0 else { continue }
             var cursor = clamped.location
             while cursor < NSMaxRange(clamped) {

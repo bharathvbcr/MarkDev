@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 
 use markdev_html::mermaid::{
     render_mermaid_block, render_mermaid_standalone_svg, render_mermaid_svg, DiagramKind,
-    MermaidError,
+    MermaidAppearance, MermaidError,
 };
 
 fn fixtures_dir() -> PathBuf {
@@ -101,16 +101,18 @@ fn corpus_matches_deterministic_golden_svgs() {
             "fixture `{stem}` contains javascript:"
         );
 
-        // Standalone themed renders (light & dark) must also succeed and pass sanitizer.
-        for dark in [false, true] {
-            let (s_kind, standalone) = render_mermaid_standalone_svg(&source, dark)
-                .unwrap_or_else(|e| panic!("standalone render `{stem}` (dark={dark}) failed: {e}"));
+        // Standalone themed renders (all 4 appearances) must also succeed and pass sanitizer.
+        for appearance in MermaidAppearance::all() {
+            let (s_kind, standalone) = render_mermaid_standalone_svg(&source, appearance)
+                .unwrap_or_else(|e| {
+                    panic!("standalone render `{stem}` (appearance={appearance:?}) failed: {e}")
+                });
             assert_eq!(s_kind, expected_kind);
             assert!(standalone.starts_with("<svg "));
             assert!(standalone.ends_with("</svg>"));
             assert!(
                 standalone.contains("fill=") || standalone.contains("stroke="),
-                "standalone SVG for `{stem}` (dark={dark}) must carry inline theme attributes"
+                "standalone SVG for `{stem}` (appearance={appearance:?}) must carry inline theme attributes"
             );
         }
 
@@ -231,7 +233,7 @@ fn adversarial_and_security_inputs_are_inert_or_rejected() {
     assert!(svg.contains("&lt;script&gt;"));
     assert!(svg.contains("&lt;b onclick="));
 
-    // 2. Multiline malicious %%{init:...}%% directive must be rejected.
+    // 2. Multiline %%{init:...}%% directive with remote themeURL is stripped to inert SVG.
     let multiline_evil_init = "\
 %%{init: {
   'theme': 'base',
@@ -239,17 +241,26 @@ fn adversarial_and_security_inputs_are_inert_or_rejected() {
 }}%%
 flowchart TD
   A --> B";
-    assert!(matches!(
-        render_mermaid_svg(multiline_evil_init),
-        Err(MermaidError::UnsupportedDirective(_))
-    ));
+    let (kind, svg) =
+        render_mermaid_svg(multiline_evil_init).expect("multiline init directive should strip");
+    assert_eq!(kind, DiagramKind::Flowchart);
+    let lower_init = svg
+        .to_ascii_lowercase()
+        .replace("xmlns=\"http://www.w3.org/2000/svg\"", "");
+    assert!(!lower_init.contains("evil.example"));
+    assert!(!lower_init.contains("https://"));
+    assert!(!lower_init.contains("http://"));
+    assert!(!lower_init.contains("<script"));
 
-    // 3. Click callbacks must be rejected.
+    // 3. Click callbacks are stripped to inert SVG with no links or event handlers.
     let click_cb = "flowchart TD\n  A --> B\n  click A call evilFn()";
-    assert!(matches!(
-        render_mermaid_svg(click_cb),
-        Err(MermaidError::UnsupportedDirective(_))
-    ));
+    let (kind, svg) = render_mermaid_svg(click_cb).expect("click callback should strip");
+    assert_eq!(kind, DiagramKind::Flowchart);
+    let lower_click = svg.to_ascii_lowercase();
+    assert!(!lower_click.contains("evilfn"));
+    assert!(!lower_click.contains("onclick"));
+    assert!(!lower_click.contains("<a "));
+    assert!(!lower_click.contains("<script"));
 
     // 4. Unsupported diagram types stay plain escaped code blocks without error banner.
     for unsupported in [
@@ -261,7 +272,7 @@ flowchart TD
             Err(MermaidError::UnsupportedDiagram(_))
         ));
         let html = render_mermaid_block(unsupported);
-        assert!(html.starts_with("<pre><code class=\"language-mermaid\">"));
+        assert!(html.starts_with("<pre tabindex=\"0\"><code class=\"language-mermaid\">"));
         assert!(!html.contains("mermaid-error"));
     }
 }

@@ -43,6 +43,11 @@ import Foundation
 /// a thousand lines above it, and nothing about the blocks moves. Comparing
 /// the spans and markers as well makes the guarantee a simple one: **the scope
 /// covers every element the two parses disagree about**, wherever it is.
+///
+/// Two things are drawn from more than the elements under them, and are looked
+/// at as well: a block of rendered content, which can be several blocks of the
+/// parse stitched together, and a table, whose every row is laid out in columns
+/// that all of its rows decide.
 enum ParseDivergence {
     /// How much of the parse can have changed.
     enum Depth {
@@ -61,9 +66,16 @@ enum ParseDivergence {
     ///   - edited: the range the new text occupies, after the edit.
     ///   - delta: how much longer the document became.
     ///   - documentLength: the post-edit length, which the result is clamped to.
+    ///   - renderedBefore: what each parse draws in place of its source.
+    ///   - showsSource: whether the table at an index into both parses' blocks
+    ///     is on screen as Markdown after the edit. The default says every table
+    ///     is drawn, which costs a wider scope, never a stale one.
     static func restyleScope(
         from previous: ParsedDocument,
         to current: ParsedDocument,
+        renderedBefore: RenderedBlocks = .none,
+        renderedAfter: RenderedBlocks = .none,
+        showsSource: (Int) -> Bool = { _ in false },
         edited: NSRange,
         delta: Int,
         documentLength: Int,
@@ -75,19 +87,30 @@ enum ParseDivergence {
         var lower = Int.max
         var upper = Int.min
 
-        /// Narrows the scope to include one list's disagreement, if it has any.
+        let grown = depth == .reparsed
+            ? grownTable(from: previous, to: current, edited: edited, delta: delta) : nil
+        let typedInto = grown.flatMap { showsSource($0) ? $0 : nil }
+
+        /// Narrows the scope to include one list's disagreement, if it has any,
+        /// and returns how many elements the two lists share at each end.
+        ///
+        /// `grown` is an element that holds the edit and is otherwise the same,
+        /// where that alone is no reason to restyle what is inside it.
+        @discardableResult
         func consider<Element: ParseElement>(
             _ old: [Element],
             _ new: [Element],
+            grown: Int? = nil,
             _ matches: (Element, Element, Int) -> Bool
-        ) {
+        ) -> (head: Int, tail: Int) {
             // Leading run: elements that end before the edit and came through
             // it unchanged. An edit at offset `n` moves no offset below `n`,
             // so these are compared as they are.
             var head = 0
             while head < old.count, head < new.count,
-                NSMaxRange(old[head].range) <= edited.location,
-                matches(old[head], new[head], 0)
+                head == grown
+                    || (NSMaxRange(old[head].range) <= edited.location
+                        && matches(old[head], new[head], 0))
             {
                 head += 1
             }
@@ -102,7 +125,7 @@ enum ParseDivergence {
             }
 
             // Every element accounted for: this list has no opinion.
-            guard head + tail < old.count || head + tail < new.count else { return }
+            guard head + tail < old.count || head + tail < new.count else { return (head, tail) }
 
             // What is left in the middle is what changed, and the scope has to
             // reach around all of it — *extent*, not merely start offset.
@@ -122,24 +145,100 @@ enum ParseDivergence {
                 lower = min(lower, min(range.location, range.location + delta))
                 upper = max(upper, max(NSMaxRange(range), NSMaxRange(range) + delta))
             }
+            return (head, tail)
         }
 
-        consider(previous.blocks, current.blocks) { old, new, delta in
+        let blocks = consider(previous.blocks, current.blocks, grown: typedInto) {
+            old, new, delta in
             matches(old, new, shiftedBy: delta)
         }
         if depth == .reparsed {
             consider(previous.spans, current.spans) { old, new, delta in
                 matches(old, new, shiftedBy: delta, from: previous, to: current)
             }
+            let added = current.blocks.count - previous.blocks.count
+            let trailing = previous.blocks.count - blocks.tail
             consider(previous.markers, current.markers) { old, new, delta in
-                matches(old, new, shiftedBy: delta)
+                // Where the marker's block is in the new parse. A block added or
+                // removed renumbers every one after it, so comparing the numbers
+                // themselves would call every later marker changed and restyle
+                // the rest of the file for one new paragraph.
+                let block: Int?
+                if added == 0 || old.block < blocks.head {
+                    block = old.block
+                } else if old.block >= trailing {
+                    block = old.block + added
+                } else {
+                    block = nil
+                }
+                return old.range.location + delta == new.range.location
+                    && old.range.length == new.range.length
+                    && block == new.block
+            }
+            // Typing `<table>` above rows that were HTML blocks already draws
+            // them all as one table, without changing a thing about their parse.
+            consider(renderedBefore.entries, renderedAfter.entries) { old, new, delta in
+                old.range.location + delta == new.range.location
+                    && old.range.length == new.range.length
+                    && old.content == new.content
             }
         }
 
         guard lower <= upper else { return edited }
         let start = max(0, min(lower, documentLength))
         let end = min(max(upper, start), documentLength)
-        return NSUnionRange(edited, NSRange(location: start, length: end - start))
+        let scope = NSUnionRange(edited, NSRange(location: start, length: end - start))
+        guard depth == .reparsed, typedInto == nil else { return scope }
+        return coveringWholeTables(scope, in: current)
+    }
+
+    /// The table an edit was made in, as an index into both parses' blocks, if
+    /// the edit left it the same table with the same rows and cells.
+    ///
+    /// A table's length changes with every letter typed into it, and restyling it
+    /// whole for that costs what the table is long: 500 ms a letter in 10,000
+    /// rows. While its Markdown is on screen a row is styled from nothing but
+    /// itself, so the row is enough. Not so for a table that is drawn, whose
+    /// columns every row shares, or one that gained or lost a row, which can move
+    /// the edge that marks the last one.
+    private static func grownTable(
+        from previous: ParsedDocument, to current: ParsedDocument, edited: NSRange, delta: Int
+    ) -> Int? {
+        guard previous.blocks.count == current.blocks.count, edited.location > 0 else { return nil }
+        let before = NSRange(location: edited.location - 1, length: 1)
+        let index = previous.blockIndices(overlapping: before).first {
+            previous.blocks[$0].kind == .table
+                && NSIntersectionRange(previous.blocks[$0].range, before).length > 0
+        }
+        guard let index else { return nil }
+        let old = previous.blocks[index]
+        let new = current.blocks[index]
+        guard NSMaxRange(old.range) >= edited.location + edited.length - delta,
+            new.range.location == old.range.location,
+            new.range.length == old.range.length + delta,
+            new.kind == old.kind, new.depth == old.depth, new.data == old.data,
+            new.info == old.info
+        else { return nil }
+        return index
+    }
+
+    /// `scope`, reaching around the whole of a table it begins or ends in.
+    ///
+    /// A column is as wide as its widest cell, and a row keeps the columns it was
+    /// laid out with. A cell restyled from outside its table — its link lost the
+    /// definition it named — can therefore move the columns of rows that did not
+    /// change at all.
+    private static func coveringWholeTables(
+        _ scope: NSRange, in document: ParsedDocument
+    ) -> NSRange {
+        guard scope.length > 0 else { return scope }
+        var whole = scope
+        for edge in [scope.location, NSMaxRange(scope) - 1] {
+            if let table = document.table(containing: NSRange(location: edge, length: 1)) {
+                whole = NSUnionRange(whole, table.range)
+            }
+        }
+        return whole
     }
 
     // MARK: - Matching
@@ -153,14 +252,6 @@ enum ParseDivergence {
             && old.depth == new.depth
             && old.data == new.data
             && old.info == new.info
-    }
-
-    private static func matches(
-        _ old: SyntaxMarker, _ new: SyntaxMarker, shiftedBy delta: Int
-    ) -> Bool {
-        old.range.location + delta == new.range.location
-            && old.range.length == new.range.length
-            && old.block == new.block
     }
 
     private static func matches(
@@ -194,6 +285,7 @@ protocol ParseElement {
     var range: NSRange { get }
 }
 
+extension RenderedBlocks.Entry: ParseElement {}
 extension BlockDescriptor: ParseElement {}
 extension StyleSpan: ParseElement {}
 extension SyntaxMarker: ParseElement {}
