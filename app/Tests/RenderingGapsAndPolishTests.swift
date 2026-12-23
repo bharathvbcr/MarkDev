@@ -127,6 +127,24 @@ final class RenderingGapsAndPolishTests: XCTestCase {
         XCTAssertLessThanOrEqual(maxClamped.bodyFont.pointSize, base.bodyFont.pointSize * 3.0 + 1)
     }
 
+    /// A preview zooms a theme that already carries the reader's font scale, so
+    /// checkboxes and gutters have to grow with the text, not from 1.0 again.
+    func testScalingAScaledThemeCompounds() {
+        let reader = EditorTheme.standard.scaled(by: 1.5)
+        let zoomed = reader.scaled(by: 1.2)
+        XCTAssertEqual(zoomed.scaleFactor, 1.8, accuracy: 0.001)
+        XCTAssertEqual(zoomed.lineSpacing, EditorTheme.standard.lineSpacing * 1.8, accuracy: 0.01)
+
+        // Both scales together stay in range, for the text as well.
+        let largest = reader.scaled(by: 3.0)
+        XCTAssertEqual(largest.scaleFactor, 3.0, accuracy: 0.001)
+        XCTAssertEqual(
+            largest.lineSpacing, EditorTheme.standard.lineSpacing * 3.0, accuracy: 0.01)
+
+        // Not a number changes nothing.
+        XCTAssertEqual(reader.scaled(by: .nan).scaleFactor, 1.5, accuracy: 0.001)
+    }
+
     func testThemePresets() {
         XCTAssertNotNil(EditorTheme.standard)
         XCTAssertNotNil(EditorTheme.serif)

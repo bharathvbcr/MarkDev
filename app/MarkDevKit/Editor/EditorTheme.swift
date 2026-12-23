@@ -194,10 +194,16 @@ public struct EditorTheme {
     }
 
     /// Returns a new theme with font sizes and line spacings scaled by `factor`.
+    ///
+    /// Scales compound: a theme already carrying the reader's font scale keeps
+    /// it when a preview zooms further, and the two together stay inside
+    /// ``EditorPreferences/fontScaleRange``.
     public func scaled(by factor: CGFloat) -> EditorTheme {
-        let clampedFactor = factor.isFinite
-            ? min(max(factor, EditorPreferences.fontScaleRange.lowerBound), EditorPreferences.fontScaleRange.upperBound)
-            : 1.0
+        let range = EditorPreferences.fontScaleRange
+        let current = scaleFactor.isFinite && scaleFactor > 0 ? scaleFactor : 1.0
+        let requested = factor.isFinite ? current * factor : current
+        let combined = min(max(requested, range.lowerBound), range.upperBound)
+        let clampedFactor = combined / current
         if abs(clampedFactor - 1.0) < 0.0001 {
             return self
         }
@@ -208,7 +214,7 @@ public struct EditorTheme {
         copy.monoFont = scaledMono
         copy.lineSpacing = max(lineSpacing * clampedFactor, 1)
         copy.paragraphSpacing = max(paragraphSpacing * clampedFactor, 2)
-        copy.scaleFactor = clampedFactor
+        copy.scaleFactor = combined
         return copy
     }
 
