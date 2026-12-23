@@ -399,6 +399,8 @@ impl ThemePalette {
              --border: {}; --link: {}; --mark: {}; --accent: {}; \
              --note: {}; --tip: {}; --important: {}; --warning: {}; --caution: {}; \
              --cyan: {}; --orange: {}; --gray: {}; \
+             --task-in-progress: var(--note); --task-cancelled: var(--muted); --task-deferred: var(--orange); \
+             --task-scheduled: var(--cyan); --task-question: var(--warning); --task-important: var(--important); \
              --hl-keyword: {}; --hl-string: {}; --hl-number: {}; --hl-comment: {}; \
              --hl-function: {}; --hl-type: {}; --hl-constant: {}; --hl-variable: {}; \
              --hl-operator: {}; --hl-punctuation: {}; --hl-attribute: {}; \
@@ -455,6 +457,8 @@ impl ThemePalette {
          --border: CanvasText; --link: LinkText; --mark: Mark; --accent: Highlight; \
          --note: LinkText; --tip: CanvasText; --important: Highlight; --warning: CanvasText; --caution: CanvasText; \
          --cyan: CanvasText; --orange: CanvasText; --gray: GrayText; \
+         --task-in-progress: var(--note); --task-cancelled: var(--muted); --task-deferred: var(--orange); \
+         --task-scheduled: var(--cyan); --task-question: var(--warning); --task-important: var(--important); \
          --hl-keyword: CanvasText; --hl-string: CanvasText; --hl-number: CanvasText; --hl-comment: GrayText; \
          --hl-function: CanvasText; --hl-type: CanvasText; --hl-constant: CanvasText; --hl-variable: CanvasText; \
          --hl-operator: CanvasText; --hl-punctuation: GrayText; --hl-attribute: CanvasText; \

@@ -50,7 +50,7 @@ Wikilink anchor navigation resolves supported headings and Obsidian block ids (`
 | `![[Note]]`, `![[Note#Heading]]`, `![[Note#^id]]` | Standing alone in a paragraph: a read-only card with the start of the note, section, or block (opens large; refreshed when the note changes). Inside a sentence: a wikilink. Always counted as a backlink | The note, section, or block transcluded in a frame (three levels deep, 2 MiB per note, 8 MiB per export, cycles become links) |
 | `![[picture.png]]`, `![[picture.png\|300]]`, or a Markdown image whose alt text ends in `\|300x200` | The picture, at the requested width when it stands alone in a paragraph; found beside the note, in attachment folders, or anywhere in the vault by name | Embedded picture with `width`/`height` |
 | `![[song.mp3]]`, `![[clip.mp4]]`, `![[file.pdf]]` | PDF drawn; audio and video are links that open in the system player | `<audio>` / `<video>` players and a PDF link |
-| `- [/]`, `- [-]`, `- [>]`, any single status character | A done checkbox showing the status character in place of the tick; clicking unticks to `[ ]` | A checked, struck-through item |
+| `- [/]`, `- [-]`, `- [>]`, any single status character | A done checkbox showing the status character in place of the tick; clicking unticks to `[ ]` | An unchecked box showing the status glyph, labelled for screen readers ("In progress", "Cancelled", …); only `[-]` is struck through |
 
 Not supported: Dataview and other plugin query blocks, Canvas and Excalidraw files, editable transclusion (the editor's embed card is a read-only excerpt), and in-editor audio/video playback.
 
