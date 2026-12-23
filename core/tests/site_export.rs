@@ -277,9 +277,9 @@ fn site_export_wraps_linked_svgs_in_csp_protected_html_pages() {
     let wrapper = read(&wrapper_path);
     assert!(
         wrapper.contains(
-            "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src 'self' data: file:; media-src 'self' data: file:; style-src 'unsafe-inline'; font-src data:; object-src 'none'; base-uri 'none'; form-action 'none'\">"
+            "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src 'self' data:; media-src 'self' data:; style-src 'unsafe-inline'; font-src data:; object-src 'none'; base-uri 'none'; form-action 'none'\">"
         ),
-        "wrapper must include full document CSP meta tag: {wrapper}"
+        "wrapper must include confined vault CSP meta tag without file:: {wrapper}"
     );
     assert!(
         wrapper.contains("<img src=\"data:image/svg+xml;base64,"),
@@ -393,8 +393,11 @@ fn site_export_preserves_index_md_bundles_assets_and_emits_nav_backlinks_search_
     let index_html = read(&out.join("index.html"));
     assert!(index_html.contains("MarkDev Documentation Vault"));
     assert!(index_html.contains("Custom homepage."));
-    // 2. Remote media allowed when opted in, with no-referrer
-    assert!(index_html.contains("img-src 'self' data: file: https: http:;"));
+    // 2. Remote media allowed when opted in, with no-referrer, and without file:
+    assert!(index_html.contains("img-src 'self' data: https: http:;"));
+    assert!(index_html.contains("media-src 'self' data: https: http:;"));
+    assert!(!index_html.contains("img-src 'self' data: file:"));
+    assert!(!index_html.contains("file:"));
     assert!(index_html.contains("referrerpolicy=\"no-referrer\""));
     // 3. CSP allows only 'self' scripts, never 'unsafe-inline'
     assert!(index_html.contains("script-src 'self'; connect-src 'self';"));
@@ -955,7 +958,11 @@ fn site_export_includes_reduced_motion_css_accessible_tasks_and_footnotes() {
 
     let page = read(&out.join("Notes.html"));
     assert!(
-        page.contains("@media (prefers-reduced-motion: reduce) {\n  .anchor, details.callout > summary::after { transition: none; }\n}"),
+        page.contains("@media (prefers-reduced-motion: reduce) {"),
+        "site pages inherit reduced-motion CSS from DOCUMENT_MIDDLE"
+    );
+    assert!(
+        page.contains(".anchor, details.callout > summary::after { transition: none; }"),
         "site pages inherit reduced-motion CSS from DOCUMENT_MIDDLE"
     );
     assert!(
@@ -969,4 +976,100 @@ fn site_export_includes_reduced_motion_css_accessible_tasks_and_footnotes() {
     ));
     assert!(page.contains("role=\"doc-backlink\""));
     assert!(page.contains("fn-markdev-inline-1"));
+}
+
+#[test]
+fn static_site_pages_emit_skip_link_focus_styles_and_accessible_search() {
+    let vault = Scratch::new("site-a11y");
+    vault.write("Home.md", b"# Home\n\nWelcome to [[Notes]].\n");
+    vault.write("Notes.md", b"# Notes\n\n| A | B |\n|---|---|\n| 1 | 2 |\n");
+    let out = vault.0.join("_site");
+
+    let options = SiteExportOptions {
+        navigation: true,
+        search: true,
+        backlinks: true,
+        ..Default::default()
+    };
+    let report = export_site(&vault.0, &out, &options).expect("site export should succeed");
+    assert_eq!(report.pages, 2);
+
+    let home = read(&out.join("Home.html"));
+    let skip_pos = home
+        .find("<a class=\"site-skip-link\" href=\"#main-content\">Skip to main content</a>")
+        .expect("skip link must be present");
+    let header_pos = home
+        .find("<header class=\"site-header\">")
+        .expect("site header must be present");
+    assert!(
+        skip_pos < header_pos,
+        "skip link must appear before <header class=\"site-header\">"
+    );
+    assert!(home.contains("<main id=\"main-content\" class=\"site-main\" tabindex=\"-1\">"));
+
+    // Focus styles and print hiding for skip link.
+    assert!(home.contains(".site-skip-link:focus, .site-skip-link:focus-visible"));
+    assert!(home.contains(".site-brand:focus-visible"));
+    assert!(home.contains(
+        ".site-skip-link, .site-header, .site-nav, .site-search { display: none !important; }"
+    ));
+
+    // Search combobox, listbox, and polite live status region.
+    assert!(home.contains("id=\"markdev-search-input\""));
+    assert!(home.contains("role=\"combobox\""));
+    assert!(home.contains("aria-controls=\"markdev-search-results\""));
+    assert!(home.contains("aria-expanded=\"false\""));
+    assert!(home.contains(
+        "<div id=\"markdev-search-status\" class=\"sr-only\" role=\"status\" aria-live=\"polite\" aria-atomic=\"true\"></div>"
+    ));
+    assert!(home.contains(
+        "<div id=\"markdev-search-results\" class=\"site-search-results\" role=\"listbox\" aria-label=\"Search results\" hidden></div>"
+    ));
+
+    // Search script supports ArrowDown, ArrowUp, Enter, Escape, aria-activedescendant, and status updates.
+    let search_js = read(&out.join("search.js"));
+    assert!(search_js.contains("markdev-search-status"));
+    assert!(search_js.contains("aria-expanded"));
+    assert!(search_js.contains("aria-activedescendant"));
+    assert!(search_js.contains("aria-selected"));
+    assert!(search_js.contains("role\", \"option\""));
+    assert!(search_js.contains("ArrowDown"));
+    assert!(search_js.contains("ArrowUp"));
+    assert!(search_js.contains("Enter"));
+    assert!(search_js.contains("Escape"));
+}
+
+#[test]
+fn vault_site_export_blocks_file_urls_backslash_paths_and_omits_file_from_csp() {
+    let scratch = Scratch::new("site-url-policy");
+    let vault = Scratch::new("vault-url-policy");
+    vault.write(
+        "Home.md",
+        br"# Home
+
+[Secret](file:///etc/passwd) ![Leak](file:///etc/passwd) ![Tracker](/\evil.com/tracker.png) [UNC](\\\\evil.com/share) [Mixed](\\/evil.com/x)
+",
+    );
+
+    let out = scratch.0.join("site");
+    let report = export_site(&vault.0, &out, &SiteExportOptions::default()).unwrap();
+    assert_eq!(report.pages, 1);
+
+    let home = read(&out.join("Home.html"));
+    assert!(
+        home.contains("img-src 'self' data:; media-src 'self' data:;"),
+        "vault site CSP must omit file:: {home}"
+    );
+    assert!(
+        !home.contains("file:"),
+        "vault site must not emit file: URLs or CSP: {home}"
+    );
+    assert!(
+        !home.contains("evil.com"),
+        "vault site must rewrite backslash network-path URLs to #: {home}"
+    );
+    assert!(
+        !home.contains("data-withheld-src"),
+        "disallowed backslash URLs must not emit data-withheld-src: {home}"
+    );
 }

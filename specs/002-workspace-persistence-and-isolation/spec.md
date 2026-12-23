@@ -1,6 +1,6 @@
 # Feature: 002 - Workspace, Persistence and Isolation
 
-**Status**: Active Specification | **Canonical Owner**: MarkDev (`app/`) | **Implementation State**: Shipped as app version 0.0.5 (build 11 in `project.yml`); Quick Look delivery on another Mac and Release-mode editor performance are explicitly not established.
+**Status**: Active Specification | **Canonical Owner**: MarkDev (`app/`) | **Implementation State**: Shipped as app version 0.0.5 (build 11); 1.2.0 (build 12 in `project.yml`) is prepared and not published; Quick Look delivery on another Mac and Release-mode editor performance are explicitly not established.
 
 ## 1. Problem Statement & Motivation
 

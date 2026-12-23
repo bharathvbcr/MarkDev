@@ -124,6 +124,66 @@ final class RevealPolicyTests: XCTestCase {
         XCTAssertTrue(hidden.ranges.isEmpty)
     }
 
+    /// The answer comes from a window around the selection. It has to be the one
+    /// a look at every block gives, wherever the selection is.
+    func testTheRevealedBlocksAreTheOnesAFullScanFinds() {
+        let source = """
+            # Title
+
+            Text **bold**.
+            > quote
+            > - nested
+            >   - deeper
+
+            | a | b |
+            |---|---|
+            | | x |
+            | c | d |
+            - [ ] task
+
+            ```
+            code
+            ```
+            | e |
+            |---|
+
+            [ref]: x.md
+            Last.
+            """
+        let document = ParsedDocument.parse(source)
+        let length = (source as NSString).length
+        func scan(_ selection: NSRange) -> Set<Int> {
+            func touches(_ block: NSRange) -> Bool {
+                selection.length == 0
+                    ? selection.location >= block.location
+                        && selection.location <= NSMaxRange(block)
+                    : selection.location < NSMaxRange(block)
+                        && NSMaxRange(selection) > block.location
+            }
+            var found = Set(
+                document.blocks.indices.filter { touches(document.blocks[$0].range) })
+            let tables = found.filter { document.blocks[$0].kind == .table }
+            for index in document.blocks.indices
+            where tables.contains(where: {
+                NSIntersectionRange(document.blocks[$0].range, document.blocks[index].range)
+                    .length > 0
+            }) { found.insert(index) }
+            return found
+        }
+        XCTAssertGreaterThan(document.tables.count, 1)
+        for start in 0...length + 2 {
+            for size in [0, 1, 2, 7, 40, length] {
+                let selection = NSRange(location: start, length: size)
+                XCTAssertEqual(
+                    RevealPolicy.revealedBlocks(in: document, selection: selection),
+                    scan(selection), "\(selection)")
+            }
+        }
+        XCTAssertEqual(
+            RevealPolicy.revealedBlocks(
+                in: document, selection: NSRange(location: NSNotFound, length: 0)), [])
+    }
+
     func testEmptyDocumentIsHandled() {
         let hidden = HiddenRanges(
             document: .empty, selection: NSRange(location: 0, length: 0))

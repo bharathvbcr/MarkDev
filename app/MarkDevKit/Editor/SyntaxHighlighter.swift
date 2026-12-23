@@ -230,24 +230,21 @@ public final class SyntaxHighlighter {
 }
 
 extension EditorTheme {
-    /// Colour for a highlighted token.
-    ///
-    /// Semantic system colours rather than a hand-picked palette: they track
-    /// light and dark, and they match the colours the reader already sees in
-    /// Xcode and Terminal.
+    /// Colour for a highlighted token, resolved from the AA-verified semantic
+    /// palette manifest across Light, Dark, and Increase Contrast appearances.
     public func color(for kind: HighlightKind) -> NSColor {
         switch kind {
-        case .keyword: .systemPink
-        case .string: .systemRed
-        case .number: .systemOrange
-        case .comment: .secondaryLabelColor
-        case .function: .systemBlue
-        case .type: .systemTeal
-        case .constant: .systemPurple
-        case .variable: .labelColor
-        case .operator: .systemIndigo
-        case .punctuation: .tertiaryLabelColor
-        case .attribute: .systemYellow
+        case .keyword: SemanticPalette.syntaxKeyword
+        case .string: SemanticPalette.syntaxString
+        case .number: SemanticPalette.syntaxNumber
+        case .comment: SemanticPalette.syntaxComment
+        case .function: SemanticPalette.syntaxFunction
+        case .type: SemanticPalette.syntaxType
+        case .constant: SemanticPalette.syntaxConstant
+        case .variable: SemanticPalette.syntaxVariable
+        case .operator: SemanticPalette.syntaxOperator
+        case .punctuation: SemanticPalette.syntaxPunctuation
+        case .attribute: SemanticPalette.syntaxAttribute
         }
     }
 }

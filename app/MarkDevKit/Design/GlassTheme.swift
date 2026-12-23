@@ -272,9 +272,9 @@ public struct GlassChromeContainer<Content: View>: View {
     }
 }
 
-/// Applies Liquid Glass to an arbitrary chrome shape on macOS 26+, and a
-/// standard SwiftUI material (or opaque fallback under Reduce Transparency)
-/// on macOS 15.
+/// Applies Liquid Glass to an arbitrary chrome shape on macOS 26+ unless
+/// Reduce Transparency is enabled, and a standard SwiftUI material (or opaque
+/// fallback under Reduce Transparency) on macOS 15.
 private struct GlassChromeSurfaceModifier<S: InsettableShape>: ViewModifier {
     let shape: S
     let tint: Color?
@@ -292,9 +292,7 @@ private struct GlassChromeSurfaceModifier<S: InsettableShape>: ViewModifier {
 
     @ViewBuilder
     func body(content: Content) -> some View {
-        if #available(macOS 26.0, *) {
-            content.glassEffect(glassStyle, in: shape)
-        } else if reduceTransparency {
+        if reduceTransparency {
             content
                 .background(
                     shape.fill(Color(nsColor: .windowBackgroundColor))
@@ -306,9 +304,11 @@ private struct GlassChromeSurfaceModifier<S: InsettableShape>: ViewModifier {
                 }
                 .overlay(
                     shape
-                        .strokeBorder(Color.primary.opacity(0.16), lineWidth: 0.5)
+                        .strokeBorder(Color(nsColor: SemanticPalette.chromeOpaqueBorder), lineWidth: 0.5)
                         .allowsHitTesting(false)
                 )
+        } else if #available(macOS 26.0, *) {
+            content.glassEffect(glassStyle, in: shape)
         } else {
             content
                 .background(
@@ -321,7 +321,7 @@ private struct GlassChromeSurfaceModifier<S: InsettableShape>: ViewModifier {
                 }
                 .overlay(
                     shape
-                        .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5)
+                        .strokeBorder(Color(nsColor: SemanticPalette.chromeMaterialBorder), lineWidth: 0.5)
                         .allowsHitTesting(false)
                 )
         }

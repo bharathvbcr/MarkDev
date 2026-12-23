@@ -18,11 +18,13 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
+use std::sync::LazyLock;
 
 use pulldown_cmark::{
-    html, BlockQuoteKind, CodeBlockKind, CowStr, Event, LinkType, Parser, Tag, TagEnd,
+    html, Alignment, BlockQuoteKind, CodeBlockKind, CowStr, Event, LinkType, Parser, Tag, TagEnd,
 };
 
+use markdev_md::autolink::scan_gfm_autolinks;
 use markdev_md::model::{BlockKind, CalloutKind, SpanKind, Utf16Mapper, CALLOUT_FOLD_COLLAPSED};
 use markdev_md::obsidian;
 use markdev_md::parse::{
@@ -31,8 +33,10 @@ use markdev_md::parse::{
 };
 pub use markdev_md::SyntaxExtensions;
 
+pub mod a11y;
 #[cfg(feature = "mermaid")]
 pub mod mermaid;
+pub mod palette;
 pub mod site;
 pub mod svg;
 pub mod url_policy;
@@ -41,7 +45,7 @@ pub use svg::{
     sanitize_svg, sanitize_svg_checked, SanitizedSvg, SvgError, MAX_SVG_ATTRIBUTES, MAX_SVG_BYTES,
     MAX_SVG_DEPTH, MAX_SVG_ELEMENTS,
 };
-pub use url_policy::{classify_url, UrlPolicyClass, MAX_URL_BYTES};
+pub use url_policy::{classify_url, ExportSecurityPolicy, UrlPolicyClass, MAX_URL_BYTES};
 
 /// Rendering is linear but necessarily allocates output proportional to the
 /// document. Refuse pathological inputs before duplicating them across the
@@ -347,7 +351,8 @@ pub fn render_document_with_options(
         .min(MAX_OUTPUT_BYTES);
     let mut output = BoundedHTMLWriter::new(MAX_OUTPUT_BYTES, initial_capacity);
     // Single-file HTML exports always remain script-free (`site_search = false`).
-    let prefix = build_document_prefix(export.remote_media, false, export.theme);
+    let policy = ExportSecurityPolicy::from_export_options(export, false);
+    let prefix = build_document_prefix(policy, export.theme);
     output
         .write_all(prefix.as_bytes())
         .map_err(|_| output.error())?;
@@ -357,7 +362,7 @@ pub fn render_document_with_options(
     )
     .map_err(|_| output.error())?;
     output
-        .write_all(DOCUMENT_MIDDLE.as_bytes())
+        .write_all(document_middle().as_bytes())
         .map_err(|_| output.error())?;
     let extra_css = build_theme_and_print_css(export.theme, export.paper_size, export.margins);
     if !extra_css.is_empty() {
@@ -472,8 +477,8 @@ struct Body {
     referenced_assets: BTreeSet<PathBuf>,
 }
 
-/// Renders `source` into `output`: the one body pipeline both entry points
-/// share.
+/// Renders `source` into `output`: the one body pipeline all entry points
+/// share, followed by the shared WCAG 2.2 accessibility post-processor.
 fn write_body(
     output: &mut BoundedHTMLWriter,
     source: &str,
@@ -487,10 +492,15 @@ fn write_body(
         export.asset_base.map(Path::to_path_buf),
         &mut context,
     );
-    html::write_html_io(&mut *output, &mut events).map_err(|_| output.error())?;
+    let remaining = output.remaining();
+    let initial_capacity = source.len().saturating_add(4 * 1024).min(remaining);
+    let mut raw = BoundedHTMLWriter::new(remaining, initial_capacity);
+    html::write_html_io(&mut raw, &mut events).map_err(|_| raw.error())?;
     let headings = std::mem::take(&mut events.outline);
     let frontmatter = events.frontmatter.take();
     drop(events);
+    let raw_html = String::from_utf8(raw.into_bytes()).expect("HTML writer emitted invalid UTF-8");
+    a11y::normalize_html(&raw_html, &mut *output).map_err(|_| output.error())?;
     Ok(Body {
         headings,
         frontmatter,
@@ -994,6 +1004,18 @@ fn attributes_are_safe(attributes: &str) -> bool {
     true
 }
 
+/// Formats an HTML-escaped `aria-label` attribute from LaTeX source, collapsing
+/// runs of whitespace into single spaces. Returns an empty string if the source
+/// has no visible characters.
+fn math_aria_label_attr(latex: &str) -> String {
+    let normalized: String = latex.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        String::new()
+    } else {
+        format!(" aria-label=\"{}\"", escape_html(&normalized))
+    }
+}
+
 /// A formula for the page: MathML when it typesets, else its source.
 fn math_html(latex: &str, display: bool) -> String {
     let class = if display {
@@ -1001,11 +1023,15 @@ fn math_html(latex: &str, display: bool) -> String {
     } else {
         "math math-inline"
     };
+    let tabindex = if display { " tabindex=\"0\"" } else { "" };
+    let aria_label = math_aria_label_attr(latex);
+    let escaped_latex = escape_html(latex);
     match render_math(latex, display) {
-        Some(mathml) => format!("<span class=\"{class}\">{mathml}</span>"),
+        Some(mathml) => format!(
+            "<span class=\"{class}\"{tabindex}{aria_label} data-latex=\"{escaped_latex}\">{mathml}</span>"
+        ),
         None => format!(
-            "<span class=\"{class} math-source\">{}</span>",
-            escape_html(latex)
+            "<span class=\"{class} math-source\"{tabindex}{aria_label} data-latex=\"{escaped_latex}\">{escaped_latex}</span>"
         ),
     }
 }
@@ -1031,7 +1057,7 @@ struct ExportContext {
     /// `None` there means no root was given or it cannot be resolved, and
     /// then nothing is read.
     vault_canonical: Option<PathBuf>,
-    remote_media: bool,
+    policy: ExportSecurityPolicy,
     extensions: SyntaxExtensions,
     copy_assets: bool,
     linked_notes: BTreeSet<PathBuf>,
@@ -1160,7 +1186,7 @@ impl ExportContext {
             file_urls,
             access: export.file_access,
             vault_canonical,
-            remote_media: export.remote_media,
+            policy: ExportSecurityPolicy::from_export_options(export, false),
             extensions,
             copy_assets: export.copy_assets,
             linked_notes: BTreeSet::new(),
@@ -1566,7 +1592,7 @@ fn render_highlighted_code(language: &str, code: &str) -> Option<String> {
     }
 
     let mut out = String::with_capacity(code.len().saturating_mul(2) + 64);
-    out.push_str("<pre><code class=\"language-");
+    out.push_str("<pre tabindex=\"0\"><code class=\"language-");
     escape_html_into(language, &mut out);
     out.push_str("\">");
 
@@ -1609,6 +1635,13 @@ enum Quote {
     Callout { foldable: bool },
 }
 
+/// Active table column alignments and header state while streaming table events.
+struct TableState {
+    alignments: Vec<Alignment>,
+    in_head: bool,
+    cell_index: usize,
+}
+
 /// Streams parser events through sanitization, heading anchors, and the
 /// Obsidian dialect.
 ///
@@ -1632,8 +1665,10 @@ struct ExportEvents<'a, 'c> {
     /// The events of a highlight in progress, held for [`place_marks`].
     mark: Option<Vec<Event<'a>>>,
     slugs: HashMap<String, usize>,
-    heading_anchor: Option<String>,
+    /// `(slug, plain_heading_text)` for the heading currently being emitted.
+    heading_anchor: Option<(String, String)>,
     quotes: Vec<Quote>,
+    tables: Vec<TableState>,
     /// Source bytes whose events are dropped: a callout's `[!type] Title`
     /// line, or the `[/] ` of a custom task.
     skip: Option<Range<usize>>,
@@ -1660,6 +1695,9 @@ struct ExportEvents<'a, 'c> {
     footnote_def_order: Vec<String>,
     /// Whether the endnotes `<section>` has been queued at EOF.
     footnotes_emitted: bool,
+    /// When true, `coalesce_text` may only peek `self.replay` and must not
+    /// pull ahead from `self.inner` (e.g., inside `emit_task_checkbox`).
+    scoped_replay: bool,
 }
 
 impl<'a, 'c> ExportEvents<'a, 'c> {
@@ -1683,6 +1721,7 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
             slugs: HashMap::new(),
             heading_anchor: None,
             quotes: Vec::new(),
+            tables: Vec::new(),
             skip: None,
             outline: Vec::new(),
             frontmatter: None,
@@ -1695,7 +1734,28 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
             footnote_defs: HashMap::new(),
             footnote_def_order: Vec::new(),
             footnotes_emitted: false,
+            scoped_replay: false,
         }
+    }
+
+    fn emit_plain_code_block(&mut self, language: Option<&str>, body: Vec<Event<'a>>) {
+        let lang = language
+            .and_then(|info| info.trim().split([' ', '\t', ',']).next())
+            .unwrap_or("");
+        if lang.is_empty() {
+            self.html("<pre tabindex=\"0\"><code>".to_owned());
+        } else {
+            self.html(format!(
+                "<pre tabindex=\"0\"><code class=\"language-{}\">",
+                escape_html(lang)
+            ));
+        }
+        for event in body {
+            if !matches!(event, Event::End(TagEnd::CodeBlock)) {
+                self.pending.push_back(event);
+            }
+        }
+        self.html("</code></pre>\n".to_owned());
     }
 
     fn pull(&mut self) -> Option<(Event<'a>, Range<usize>)> {
@@ -1857,7 +1917,7 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
             }
 
             self.html(format!(
-                "<li id=\"fn-{slug}\" class=\"footnote-definition\">\n"
+                "<li id=\"fn-{slug}\" class=\"footnote-definition\" role=\"doc-footnote\">\n"
             ));
 
             if !backlinks.is_empty() && matches!(events.last(), Some(Event::End(TagEnd::Paragraph)))
@@ -1950,12 +2010,13 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                 // Heading attributes are not enabled, so the parser never
                 // supplies an id; derive one so in-page links resolve.
                 let slug = self.unique_slug(name);
+                let heading_text = name.trim().to_owned();
                 self.outline.push(FragmentHeading {
                     level: level as u8,
-                    text: name.trim().to_owned(),
+                    text: heading_text.clone(),
                     id: slug.clone(),
                 });
-                self.heading_anchor = Some(slug.clone());
+                self.heading_anchor = Some((slug.clone(), heading_text));
                 for item in body.into_iter().rev() {
                     self.replay.push_front(item);
                 }
@@ -1967,14 +2028,73 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                 }));
             }
             Event::End(TagEnd::Heading(level)) => {
-                if let Some(slug) = self.heading_anchor.take() {
+                if let Some((slug, heading_text)) = self.heading_anchor.take() {
                     // Slugs are built from alphanumerics, `-` and `_` only,
-                    // so they need no escaping inside the attribute.
+                    // so they need no escaping inside the attribute; heading
+                    // text is untrusted Markdown and must be escaped.
+                    let label = if heading_text.is_empty() {
+                        "Link to this section".to_owned()
+                    } else {
+                        format!("Link to section: {}", escape_html(&heading_text))
+                    };
                     self.html(format!(
-                        "<a class=\"anchor\" href=\"#{slug}\" aria-label=\"Link to this section\">#</a>"
+                        "<a class=\"anchor\" href=\"#{slug}\" aria-label=\"{label}\">#</a>"
                     ));
                 }
                 self.pending.push_back(Event::End(TagEnd::Heading(level)));
+            }
+            Event::Start(Tag::Table(alignments)) => {
+                self.tables.push(TableState {
+                    alignments: alignments.clone(),
+                    in_head: false,
+                    cell_index: 0,
+                });
+                self.html("<div class=\"table-wrap\" tabindex=\"0\">\n".to_owned());
+                self.pending.push_back(Event::Start(Tag::Table(alignments)));
+            }
+            Event::End(TagEnd::Table) => {
+                self.tables.pop();
+                self.pending.push_back(Event::End(TagEnd::Table));
+                self.html("</div>\n".to_owned());
+            }
+            Event::Start(Tag::TableHead) => {
+                if let Some(table) = self.tables.last_mut() {
+                    table.in_head = true;
+                    table.cell_index = 0;
+                }
+                self.pending.push_back(Event::Start(Tag::TableHead));
+            }
+            Event::End(TagEnd::TableHead) => {
+                if let Some(table) = self.tables.last_mut() {
+                    table.in_head = false;
+                }
+                self.pending.push_back(Event::End(TagEnd::TableHead));
+            }
+            Event::Start(Tag::TableCell) => {
+                if let Some(table) = self.tables.last_mut().filter(|t| t.in_head) {
+                    let alignment = table
+                        .alignments
+                        .get(table.cell_index)
+                        .copied()
+                        .unwrap_or(Alignment::None);
+                    table.cell_index += 1;
+                    let open = match alignment {
+                        Alignment::None => "<th scope=\"col\">",
+                        Alignment::Left => "<th scope=\"col\" style=\"text-align: left\">",
+                        Alignment::Center => "<th scope=\"col\" style=\"text-align: center\">",
+                        Alignment::Right => "<th scope=\"col\" style=\"text-align: right\">",
+                    };
+                    self.html(open.to_owned());
+                } else {
+                    self.pending.push_back(Event::Start(Tag::TableCell));
+                }
+            }
+            Event::End(TagEnd::TableCell) => {
+                if self.tables.last().is_some_and(|t| t.in_head) {
+                    self.html("</th>".to_owned());
+                } else {
+                    self.pending.push_back(Event::End(TagEnd::TableCell));
+                }
             }
             Event::Start(Tag::BlockQuote(kind)) => {
                 if self
@@ -2125,7 +2245,12 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                 let dest_url = if matches!(link_type, LinkType::WikiLink { .. }) {
                     CowStr::Boxed(self.wikilink_href(&dest_url).into_boxed_str())
                 } else {
-                    let safe = sanitize_destination(dest_url, true, link_type);
+                    let safe = sanitize_destination(
+                        dest_url,
+                        self.context.policy,
+                        DestinationKind::Link,
+                        link_type,
+                    );
                     match self.rebase_relative(&safe) {
                         Some(rebased) => CowStr::Boxed(rebased.into_boxed_str()),
                         None => safe,
@@ -2176,13 +2301,14 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                 }
                 match render_math(&latex, true) {
                     Some(mathml) => {
-                        self.html(format!("<p class=\"math math-display\">{mathml}</p>\n"))
+                        let aria_label = math_aria_label_attr(&latex);
+                        let escaped_latex = escape_html(&latex);
+                        self.html(format!(
+                            "<p class=\"math math-display\" tabindex=\"0\"{aria_label} data-latex=\"{escaped_latex}\">{mathml}</p>\n"
+                        ))
                     }
                     None => {
-                        self.pending.push_back(Event::Start(Tag::CodeBlock(
-                            CodeBlockKind::Fenced(language),
-                        )));
-                        self.pending.extend(body);
+                        self.emit_plain_code_block(Some(&language), body);
                     }
                 }
             }
@@ -2222,12 +2348,20 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                 match render_highlighted_code(lang, &code) {
                     Some(markup) => self.html(markup),
                     None => {
-                        self.pending.push_back(Event::Start(Tag::CodeBlock(
-                            CodeBlockKind::Fenced(language),
-                        )));
-                        self.pending.extend(body);
+                        self.emit_plain_code_block(Some(&language), body);
                     }
                 }
+            }
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Indented)) => {
+                let mut body: Vec<Event<'a>> = Vec::new();
+                while let Some((event, _)) = self.pull() {
+                    let end = matches!(event, Event::End(TagEnd::CodeBlock));
+                    body.push(event);
+                    if end {
+                        break;
+                    }
+                }
+                self.emit_plain_code_block(None, body);
             }
             Event::Start(Tag::MetadataBlock(kind)) => {
                 // The writer prints nothing inside a metadata block; keep its
@@ -2275,6 +2409,8 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                 let saved_replay = std::mem::take(&mut self.replay);
                 let saved_skip = self.skip.take();
                 let saved_outline = std::mem::take(&mut self.outline);
+                let prev_scoped = self.scoped_replay;
+                self.scoped_replay = true;
                 self.replay.extend(raw_body);
                 while let Some((ev, r)) = self.replay.pop_front() {
                     let Some((ev, r)) = self.apply_skip(ev, r) else {
@@ -2282,6 +2418,7 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                     };
                     self.handle(ev, r);
                 }
+                self.scoped_replay = prev_scoped;
                 let processed: Vec<Event<'a>> = std::mem::take(&mut self.pending).into();
                 let def_outline = std::mem::take(&mut self.outline);
                 self.pending = saved_pending;
@@ -2296,7 +2433,10 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                 }
             }
             Event::End(TagEnd::FootnoteDefinition) => {}
-            Event::Text(value) => self.push_text(value, range),
+            Event::Text(value) => {
+                let (merged_value, merged_range) = self.coalesce_text(value, range);
+                self.push_text(merged_value, merged_range);
+            }
             // Preserve what the author typed, but never interpret it in the
             // browser. `push_html` escapes Text events for us.
             Event::Html(value) | Event::InlineHtml(value) => {
@@ -2372,6 +2512,15 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
         }
 
         let plain = self.plain_text(&raw_text);
+        if !has_interactive_or_embed
+            && self
+                .context
+                .extensions
+                .contains(SyntaxExtensions::GFM_AUTOLINKS)
+            && !scan_gfm_autolinks(&plain).is_empty()
+        {
+            has_interactive_or_embed = true;
+        }
         let label_text: String = plain.split_whitespace().collect::<Vec<_>>().join(" ");
         let use_label_wrapper = !has_interactive_or_embed && !label_text.is_empty();
 
@@ -2426,10 +2575,13 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
         // any previously queued replay events out of reach of inner `pull()`
         // loops (e.g. `Tag::Image`).
         let saved_replay = std::mem::take(&mut self.replay);
+        let prev_scoped = self.scoped_replay;
+        self.scoped_replay = true;
         self.replay.extend(inline_events);
         while let Some((ev, r)) = self.replay.pop_front() {
             self.handle(ev, r);
         }
+        self.scoped_replay = prev_scoped;
         if use_label_wrapper {
             self.html("</label>".to_owned());
         }
@@ -2439,8 +2591,50 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
         self.replay.extend(saved_replay);
     }
 
-    /// Plain text, with `==highlights==`, `#tags`, and a trailing
-    /// `^block-id` turned into markup.
+    /// Coalesces consecutive contiguous `Event::Text` events when text
+    /// extensions are active, so `pulldown-cmark` splits at `_`, `&`, `<`, etc.
+    /// never sever GFM §6.9 bare autolinks, highlights, or tags.
+    fn coalesce_text(
+        &mut self,
+        first: CowStr<'a>,
+        mut range: Range<usize>,
+    ) -> (CowStr<'a>, Range<usize>) {
+        if self.skip.is_some()
+            || !self.context.extensions.intersects(
+                SyntaxExtensions::GFM_AUTOLINKS
+                    | SyntaxExtensions::HIGHLIGHTS
+                    | SyntaxExtensions::TAGS,
+            )
+        {
+            return (first, range);
+        }
+        let mut combined: Option<String> = None;
+        while let Some((next_event, next_range)) = if self.scoped_replay {
+            self.replay.pop_front()
+        } else {
+            self.pull()
+        } {
+            if let Event::Text(next_val) = next_event {
+                if next_range.start == range.end {
+                    let buf = combined.get_or_insert_with(|| first.as_ref().to_owned());
+                    buf.push_str(next_val.as_ref());
+                    range.end = next_range.end;
+                    continue;
+                }
+                self.replay.push_front((Event::Text(next_val), next_range));
+                break;
+            }
+            self.replay.push_front((next_event, next_range));
+            break;
+        }
+        match combined {
+            Some(buf) => (CowStr::Boxed(buf.into_boxed_str()), range),
+            None => (first, range),
+        }
+    }
+
+    /// Plain text, with `==highlights==`, GFM §6.9 bare autolinks, `#tags`, and
+    /// a trailing `^block-id` turned into markup.
     fn push_text(&mut self, value: CowStr<'a>, range: Range<usize>) {
         let extensions = self.context.extensions;
         let text: &str = value.as_ref();
@@ -2457,20 +2651,25 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
             (text, None)
         };
         let allow_tags = extensions.contains(SyntaxExtensions::TAGS) && self.in_link == 0;
+        let allow_autolinks =
+            extensions.contains(SyntaxExtensions::GFM_AUTOLINKS) && self.in_link == 0;
         let has_math = body.contains(MATH_OPEN);
         let has_highlight = extensions.contains(SyntaxExtensions::HIGHLIGHTS)
             && body.contains([MARK_OPEN, MARK_CLOSE]);
         let has_tag = allow_tags && body.contains('#') && !scan_tags(body).is_empty();
-        if !has_math && !has_highlight && !has_tag && block_id.is_none() {
+        let has_autolink = allow_autolinks && !scan_gfm_autolinks(body).is_empty();
+        if !has_math && !has_highlight && !has_tag && !has_autolink && block_id.is_none() {
             self.pending.push_back(Event::Text(value));
             return;
         }
 
-        let effective_ext = if allow_tags {
-            extensions
-        } else {
-            extensions - SyntaxExtensions::TAGS
-        };
+        let mut effective_ext = extensions;
+        if !allow_tags {
+            effective_ext -= SyntaxExtensions::TAGS;
+        }
+        if !allow_autolinks {
+            effective_ext -= SyntaxExtensions::GFM_AUTOLINKS;
+        }
 
         let mut pieces: Vec<Event<'a>> = Vec::new();
         let mut rest = body;
@@ -2483,7 +2682,12 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                 .parse::<usize>()
                 .ok()
                 .and_then(|index| self.math.get(index));
-            push_rich(&rest[..open], &mut pieces, effective_ext);
+            push_rich(
+                &rest[..open],
+                &mut pieces,
+                effective_ext,
+                self.context.policy,
+            );
             match token {
                 Some(token) => pieces.push(Event::Html(CowStr::Boxed(
                     math_html(&token.latex, token.display).into_boxed_str(),
@@ -2494,7 +2698,7 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
             }
             rest = &after[close + MATH_CLOSE.len_utf8()..];
         }
-        push_rich(rest, &mut pieces, effective_ext);
+        push_rich(rest, &mut pieces, effective_ext, self.context.policy);
         if let Some(id) = block_id {
             // Ids are `[A-Za-z0-9-]`, safe inside the attribute as written.
             pieces.push(Event::Html(CowStr::Boxed(
@@ -2686,7 +2890,8 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
         };
         let safe = sanitize_destination(
             CowStr::Borrowed(destination),
-            self.context.remote_media,
+            self.context.policy,
+            DestinationKind::Embed,
             link_type,
         );
         let found = match (&self.base, safe.as_ref()) {
@@ -2747,7 +2952,7 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
         };
         // Withheld by `remote_media`, not refused for its scheme: say so, and
         // keep the address as inert data for the embedder to report.
-        let withheld = if !self.context.remote_media && is_remote(destination) {
+        let withheld = if self.context.policy.should_withhold_embed(destination) {
             format!(" data-withheld-src=\"{}\"", escape_html(destination))
         } else {
             String::new()
@@ -2778,14 +2983,11 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
             .unwrap_or(href);
         // A remote picture is a request on the reader's behalf; it need not
         // also tell the server which note asked for it.
-        let lower = src.to_ascii_lowercase();
-        let referrer =
-            if lower.starts_with("http:") || lower.starts_with("https:") || lower.starts_with("//")
-            {
-                " referrerpolicy=\"no-referrer\""
-            } else {
-                ""
-            };
+        let referrer = if ExportSecurityPolicy::is_remote(&src) {
+            " referrerpolicy=\"no-referrer\""
+        } else {
+            ""
+        };
         format!(
             "<img src=\"{src}\"{withheld} alt=\"{}\"{title_attr}{size_attrs} loading=\"lazy\"{referrer} />",
             escape_html(alt_text)
@@ -3087,17 +3289,30 @@ fn is_block_markup(markup: &str) -> bool {
         "<label",
         "</label",
         "<input",
+        "<th",
+        "</th",
+        "<pre",
+        "</code></pre>",
+        "<figure",
+        "</figure",
     ]
     .iter()
     .any(|prefix| markup.starts_with(prefix))
 }
 
-/// Text with highlight placeholders and `#tags` turned into markup.
-fn push_rich<'a>(body: &str, pieces: &mut Vec<Event<'a>>, extensions: SyntaxExtensions) {
+/// Text with highlight placeholders, GFM §6.9 bare autolinks, and `#tags`
+/// turned into markup.
+fn push_rich<'a>(
+    body: &str,
+    pieces: &mut Vec<Event<'a>>,
+    extensions: SyntaxExtensions,
+    policy: ExportSecurityPolicy,
+) {
     let highlights = extensions.contains(SyntaxExtensions::HIGHLIGHTS);
+    let autolinks = extensions.contains(SyntaxExtensions::GFM_AUTOLINKS);
     let tags = extensions.contains(SyntaxExtensions::TAGS);
     if !highlights {
-        push_maybe_tagged(body, pieces, tags);
+        push_maybe_autolinked_and_tagged(body, pieces, autolinks, tags, policy);
         return;
     }
     let mut at = 0;
@@ -3107,11 +3322,60 @@ fn push_rich<'a>(body: &str, pieces: &mut Vec<Event<'a>>, extensions: SyntaxExte
             MARK_CLOSE => MARK_END_TAG,
             _ => continue,
         };
-        push_maybe_tagged(&body[at..index], pieces, tags);
+        push_maybe_autolinked_and_tagged(&body[at..index], pieces, autolinks, tags, policy);
         pieces.push(Event::Html(CowStr::Borrowed(markup)));
         at = index + character.len_utf8();
     }
-    push_maybe_tagged(&body[at..], pieces, tags);
+    push_maybe_autolinked_and_tagged(&body[at..], pieces, autolinks, tags, policy);
+}
+
+fn push_maybe_autolinked_and_tagged<'a>(
+    text: &str,
+    pieces: &mut Vec<Event<'a>>,
+    autolinks: bool,
+    tags: bool,
+    policy: ExportSecurityPolicy,
+) {
+    if text.is_empty() {
+        return;
+    }
+    if !autolinks {
+        push_maybe_tagged(text, pieces, tags);
+        return;
+    }
+    let matches = scan_gfm_autolinks(text);
+    if matches.is_empty() {
+        push_maybe_tagged(text, pieces, tags);
+        return;
+    }
+    let mut at = 0;
+    for m in matches {
+        if m.range.start > at {
+            push_maybe_tagged(&text[at..m.range.start], pieces, tags);
+        }
+        // Route every synthesized destination through `sanitize_destination`
+        // and the export's link policy, exactly as a written link is. Use
+        // `LinkType::Autolink` so `pulldown-cmark` does not double-prefix
+        // `mailto:` and every scheme is verified by `url_policy`.
+        let safe_dest = sanitize_destination(
+            CowStr::Boxed(m.url.into_boxed_str()),
+            policy,
+            DestinationKind::Link,
+            LinkType::Autolink,
+        );
+        pieces.push(Event::Start(Tag::Link {
+            link_type: LinkType::Autolink,
+            dest_url: safe_dest,
+            title: CowStr::Borrowed(""),
+            id: CowStr::Borrowed(""),
+        }));
+        pieces.push(Event::Text(CowStr::Boxed(text[m.range.clone()].into())));
+        pieces.push(Event::End(TagEnd::Link));
+        at = m.range.end;
+    }
+    if at < text.len() {
+        push_maybe_tagged(&text[at..], pieces, tags);
+    }
 }
 
 fn push_maybe_tagged<'a>(text: &str, pieces: &mut Vec<Event<'a>>, tags: bool) {
@@ -3331,14 +3595,14 @@ fn callout_icon(kind: CalloutKind) -> String {
 }
 
 /// A hard allocation boundary around pulldown-cmark's streaming renderer.
-struct BoundedHTMLWriter {
+pub(crate) struct BoundedHTMLWriter {
     bytes: Vec<u8>,
     maximum: usize,
     attempted: usize,
 }
 
 impl BoundedHTMLWriter {
-    fn new(maximum: usize, initial_capacity: usize) -> Self {
+    pub(crate) fn new(maximum: usize, initial_capacity: usize) -> Self {
         Self {
             bytes: Vec::with_capacity(initial_capacity.min(maximum)),
             maximum,
@@ -3346,14 +3610,18 @@ impl BoundedHTMLWriter {
         }
     }
 
-    fn error(&self) -> HTMLExportError {
+    pub(crate) fn remaining(&self) -> usize {
+        self.maximum.saturating_sub(self.bytes.len())
+    }
+
+    pub(crate) fn error(&self) -> HTMLExportError {
         HTMLExportError::OutputTooLarge {
             actual: self.attempted.max(self.maximum.saturating_add(1)),
             maximum: self.maximum,
         }
     }
 
-    fn into_bytes(self) -> Vec<u8> {
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
         self.bytes
     }
 }
@@ -3392,30 +3660,31 @@ pub fn slugify(text: &str) -> String {
     slug
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DestinationKind {
+    Link,
+    Embed,
+}
+
 fn sanitize_destination<'a>(
     destination: CowStr<'a>,
-    allow_remote: bool,
+    policy: ExportSecurityPolicy,
+    kind: DestinationKind,
     link_type: LinkType,
 ) -> CowStr<'a> {
     if link_type == LinkType::Email {
         return destination;
     }
 
-    if url_policy::classify_url(&destination).allowed_in_html(allow_remote) {
+    let allowed = match kind {
+        DestinationKind::Link => policy.allows_link(&destination),
+        DestinationKind::Embed => policy.allows_embed(&destination),
+    };
+    if allowed {
         destination
     } else {
         CowStr::Borrowed("#")
     }
-}
-
-/// Whether `destination` is a network address — `http(s):` or a
-/// protocol-relative `//host` — read the way [`sanitize_destination`] reads
-/// it, so the two can never disagree about what `remote_media` withheld.
-fn is_remote(destination: &str) -> bool {
-    matches!(
-        url_policy::classify_url(destination),
-        url_policy::UrlPolicyClass::ExternalHttp | url_policy::UrlPolicyClass::ProtocolRelative
-    )
 }
 
 /// Copies local pictures into the export as `data:` URIs.
@@ -3490,7 +3759,11 @@ fn local_image_path(destination: &str, base: &Path) -> Option<PathBuf> {
         return None;
     }
     let decoded = percent_decode(trimmed)?;
-    if decoded.starts_with("//") || decoded.ends_with('/') || decoded.contains('\0') {
+    if decoded.starts_with("//")
+        || url_policy::has_backslash_network_prefix(&decoded)
+        || decoded.ends_with('/')
+        || decoded.contains('\0')
+    {
         return None;
     }
     let lower = decoded.to_ascii_lowercase();
@@ -3624,38 +3897,13 @@ fn is_copyable_site_asset_ext(ext: &str) -> bool {
     )
 }
 
-/// Builds the Content-Security-Policy header value for an exported HTML page.
-///
-/// Single-file HTML exports always pass `site_search = false` and stay strictly
-/// script-free. When `site_search` is enabled for a vault website, scripts are
-/// restricted to `'self'` (never `'unsafe-inline'` or remote script origins).
-pub(crate) fn build_csp(remote_media: bool, site_search: bool) -> String {
-    let media_sources = if remote_media {
-        "'self' data: file: https: http:"
-    } else {
-        "'self' data: file:"
-    };
-    let script_directives = if site_search {
-        " script-src 'self'; connect-src 'self';"
-    } else {
-        ""
-    };
-    format!(
-        "default-src 'none';{script_directives} img-src {media_sources}; media-src {media_sources}; style-src 'unsafe-inline'; font-src data:; object-src 'none'; base-uri 'none'; form-action 'none'"
-    )
-}
-
-pub(crate) fn build_document_prefix(
-    remote_media: bool,
-    site_search: bool,
-    theme: ExportTheme,
-) -> String {
+pub(crate) fn build_document_prefix(policy: ExportSecurityPolicy, theme: ExportTheme) -> String {
     let color_scheme = match theme {
         ExportTheme::Auto => "light dark",
         ExportTheme::Light => "light",
         ExportTheme::Dark => "dark",
     };
-    let csp = build_csp(remote_media, site_search);
+    let csp = policy.build_csp();
     format!(
         "<!doctype html>\n\
 <html lang=\"en\">\n\
@@ -3670,6 +3918,30 @@ pub(crate) fn build_document_prefix(
     )
 }
 
+static LIGHT_THEME_OVERRIDE_CSS: LazyLock<String> = LazyLock::new(|| {
+    let mut css = String::with_capacity(2048);
+    css.push_str("@media screen { :root { color-scheme: light; ");
+    palette::ThemePalette::LIGHT.write_css_vars(&mut css);
+    css.push_str(" } }\n@media screen and (prefers-contrast: more) { :root { ");
+    palette::ThemePalette::HIGH_CONTRAST_LIGHT.write_css_vars(&mut css);
+    css.push_str(" } }\n@media (forced-colors: active) { :root { ");
+    css.push_str(palette::ThemePalette::forced_colors_css_vars());
+    css.push_str(" } }\n");
+    css
+});
+
+static DARK_THEME_OVERRIDE_CSS: LazyLock<String> = LazyLock::new(|| {
+    let mut css = String::with_capacity(2048);
+    css.push_str("@media screen { :root { color-scheme: dark; ");
+    palette::ThemePalette::DARK.write_css_vars(&mut css);
+    css.push_str(" } }\n@media screen and (prefers-contrast: more) { :root { ");
+    palette::ThemePalette::HIGH_CONTRAST_DARK.write_css_vars(&mut css);
+    css.push_str(" } }\n@media (forced-colors: active) { :root { ");
+    css.push_str(palette::ThemePalette::forced_colors_css_vars());
+    css.push_str(" } }\n");
+    css
+});
+
 pub(crate) fn build_theme_and_print_css(
     theme: ExportTheme,
     paper_size: Option<PrintPaperSize>,
@@ -3678,16 +3950,8 @@ pub(crate) fn build_theme_and_print_css(
     let mut css = String::new();
     match theme {
         ExportTheme::Auto => {}
-        ExportTheme::Light => {
-            css.push_str(
-                ":root { color-scheme: light; --text: #1f2328; --muted: #59636e; --bg: #ffffff; --subtle: #f6f8fa; --border: #d1d9e0; --link: #0969da; --mark: #fff8c5; --accent: #b91c1c; --note: #0969da; --tip: #1a7f37; --important: #8250df; --warning: #9a6700; --caution: #cf222e; --cyan: #0a8f8c; --orange: #c2410c; --gray: #6e7781; --hl-keyword: #cf222e; --hl-string: #0a3069; --hl-number: #0550ae; --hl-comment: #59636e; --hl-function: #8250df; --hl-type: #953800; --hl-constant: #0550ae; --hl-variable: #1f2328; --hl-operator: #cf222e; --hl-punctuation: #59636e; --hl-attribute: #116329; --md-canvas: #fafbfc; --md-node-bg: #ffffff; --md-node-stroke: #0969da; --md-accent-stroke: #0a8f8c; --md-muted-stroke: #8c959f; --md-edge: #0969da; --md-edge-accent: #1a7f37; --md-note-bg: #fff8c5; --md-gantt-bg: #f6f8fa; --md-gantt-done: #1a7f37; --md-gantt-active: #0969da; --md-gantt-crit: #cf222e; }\n",
-            );
-        }
-        ExportTheme::Dark => {
-            css.push_str(
-                "@media screen { :root { color-scheme: dark; --text: #e6edf3; --muted: #9198a1; --bg: #0d1117; --subtle: #151b23; --border: #3d444d; --link: #4493f8; --mark: #bb800926; --accent: #f87171; --note: #4493f8; --tip: #3fb950; --important: #ab7df8; --warning: #d29922; --caution: #f85149; --cyan: #2cc7c3; --orange: #fb923c; --gray: #9198a1; --hl-keyword: #ff7b72; --hl-string: #a5d6ff; --hl-number: #79c0ff; --hl-comment: #8b949e; --hl-function: #d2a8ff; --hl-type: #ffa657; --hl-constant: #79c0ff; --hl-variable: #e6edf3; --hl-operator: #ff7b72; --hl-punctuation: #9198a1; --hl-attribute: #7ee787; --md-canvas: #060e20; --md-node-bg: #131b2e; --md-node-stroke: #38bdf8; --md-accent-stroke: #34d399; --md-muted-stroke: #3e484f; --md-edge: #38bdf8; --md-edge-accent: #34d399; --md-note-bg: #222a3d; --md-gantt-bg: #131b2e; --md-gantt-done: #34d399; --md-gantt-active: #38bdf8; --md-gantt-crit: #f87171; } }\n",
-            );
-        }
+        ExportTheme::Light => css.push_str(&LIGHT_THEME_OVERRIDE_CSS),
+        ExportTheme::Dark => css.push_str(&DARK_THEME_OVERRIDE_CSS),
     }
     if paper_size.is_some() || margins.is_some() {
         let size_css = match paper_size.unwrap_or_default() {
@@ -3711,54 +3975,82 @@ pub(crate) fn escape_html_text(text: &str) -> String {
     escape_html(text)
 }
 
-const DOCUMENT_PREFIX: &str = r#"<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light dark">
-<meta name="generator" content="MarkDev">
-<meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data: file:; media-src 'self' data: file:; style-src 'unsafe-inline'; font-src data:; object-src 'none'; base-uri 'none'; form-action 'none'">
-<title>"#;
-
 /// Plain CSS that works in every current browser engine (Safari, Chrome,
-/// Edge, Firefox) without script, fonts, or network access. Colours are
-/// custom properties so the dark palette and print styles only swap values.
-pub(crate) const DOCUMENT_MIDDLE: &str = r#"</title>
-<style>
-:root {
-  color-scheme: light dark;
-  --text: #1f2328; --muted: #59636e; --bg: #ffffff; --subtle: #f6f8fa;
-  --border: #d1d9e0; --link: #0969da; --mark: #fff8c5; --accent: #b91c1c;
-  --note: #0969da; --tip: #1a7f37; --important: #8250df; --warning: #9a6700; --caution: #cf222e;
-  --cyan: #0a8f8c; --orange: #c2410c; --gray: #6e7781;
-  --hl-keyword: #cf222e; --hl-string: #0a3069; --hl-number: #0550ae; --hl-comment: #59636e;
-  --hl-function: #8250df; --hl-type: #953800; --hl-constant: #0550ae; --hl-variable: #1f2328;
-  --hl-operator: #cf222e; --hl-punctuation: #59636e; --hl-attribute: #116329;
-  --md-canvas: #fafbfc; --md-node-bg: #ffffff; --md-node-stroke: #0969da;
-  --md-accent-stroke: #0a8f8c; --md-muted-stroke: #8c959f; --md-edge: #0969da;
-  --md-edge-accent: #1a7f37; --md-note-bg: #fff8c5; --md-gantt-bg: #f6f8fa;
-  --md-gantt-done: #1a7f37; --md-gantt-active: #0969da; --md-gantt-crit: #cf222e;
-  font: 17px/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif;
-  -webkit-text-size-adjust: 100%; text-size-adjust: 100%;
+/// Edge, Firefox) without script, fonts, or network access. All color tokens
+/// are generated from [`palette::ThemePalette`] and cached once per process.
+///
+/// Order matters. Token blocks come first; the component rules for
+/// `prefers-contrast` and `forced-colors` come after [`DOCUMENT_RULES_CSS`]
+/// so they win over the base rules they adjust; `@media print` is last so
+/// paper always gets the full print palette, whatever the reader's screen
+/// preferences.
+pub(crate) fn document_middle() -> &'static str {
+    static DOCUMENT_MIDDLE: LazyLock<String> = LazyLock::new(|| {
+        let mut css = String::with_capacity(16 * 1024);
+        css.push_str("</title>\n<style>\n:root {\n  color-scheme: light dark;\n  ");
+        palette::ThemePalette::LIGHT.write_css_vars(&mut css);
+        css.push_str(
+            "\n  font: 1.0625rem/1.65 -apple-system, BlinkMacSystemFont, \"Segoe UI\", \"Helvetica Neue\", Helvetica, Arial, sans-serif;\n  \
+             -webkit-text-size-adjust: 100%; text-size-adjust: 100%;\n}\n\
+             @media screen and (prefers-color-scheme: dark) {\n  :root {\n    ",
+        );
+        palette::ThemePalette::DARK.write_css_vars(&mut css);
+        css.push_str(
+            "\n  }\n}\n\
+             @media (prefers-contrast: more) {\n  :root {\n    ",
+        );
+        palette::ThemePalette::HIGH_CONTRAST_LIGHT.write_css_vars(&mut css);
+        css.push_str(
+            "\n  }\n}\n\
+             @media screen and (prefers-color-scheme: dark) and (prefers-contrast: more) {\n  :root {\n    ",
+        );
+        palette::ThemePalette::HIGH_CONTRAST_DARK.write_css_vars(&mut css);
+        css.push_str("\n  }\n}\n");
+        css.push_str(DOCUMENT_RULES_CSS);
+        css.push_str(&format!(
+            ".svg-viewer {{ display: flex; justify-content: center; padding: 1.25rem; border: 1px solid var(--border); border-radius: 10px; background: {}; }}\n",
+            palette::ThemePalette::LIGHT.bg
+        ));
+        css.push_str(DOCUMENT_HIGH_CONTRAST_RULES_CSS);
+        css.push_str("@media (forced-colors: active) {\n  :root {\n    ");
+        css.push_str(palette::ThemePalette::forced_colors_css_vars());
+        css.push_str("\n  }\n");
+        css.push_str(DOCUMENT_FORCED_COLORS_RULES_CSS);
+        css.push_str("}\n");
+        css.push_str("@media print {\n  :root { color-scheme: light; ");
+        palette::ThemePalette::PRINT.write_css_vars(&mut css);
+        css.push_str(" font-size: 11pt; }\n");
+        css.push_str(DOCUMENT_PRINT_RULES_CSS);
+        css.push_str("}\n</style>\n");
+        css
+    });
+    &DOCUMENT_MIDDLE
 }
-@media (prefers-color-scheme: dark) {
-  :root {
-    --text: #e6edf3; --muted: #9198a1; --bg: #0d1117; --subtle: #151b23;
-    --border: #3d444d; --link: #4493f8; --mark: #bb800926; --accent: #f87171;
-    --note: #4493f8; --tip: #3fb950; --important: #ab7df8; --warning: #d29922; --caution: #f85149;
-    --cyan: #2cc7c3; --orange: #fb923c; --gray: #9198a1;
-    --hl-keyword: #ff7b72; --hl-string: #a5d6ff; --hl-number: #79c0ff; --hl-comment: #8b949e;
-    --hl-function: #d2a8ff; --hl-type: #ffa657; --hl-constant: #79c0ff; --hl-variable: #e6edf3;
-    --hl-operator: #ff7b72; --hl-punctuation: #9198a1; --hl-attribute: #7ee787;
-    --md-canvas: #060e20; --md-node-bg: #131b2e; --md-node-stroke: #38bdf8;
-    --md-accent-stroke: #34d399; --md-muted-stroke: #3e484f; --md-edge: #38bdf8;
-    --md-edge-accent: #34d399; --md-note-bg: #222a3d; --md-gantt-bg: #131b2e;
-    --md-gantt-done: #34d399; --md-gantt-active: #38bdf8; --md-gantt-crit: #f87171;
-  }
+
+/// Component rules for `prefers-contrast: more`; the tokens are the
+/// high-contrast palettes above.
+const DOCUMENT_HIGH_CONTRAST_RULES_CSS: &str = "@media (prefers-contrast: more) {
+  a:focus-visible, summary:focus-visible, input:focus-visible, button:focus-visible, [tabindex]:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+  .callout, .tag, pre, .mermaid-diagram, th, td { border-width: 1.5px; }
 }
-*, *::before, *::after { box-sizing: border-box; }
+";
+
+/// Component rules inside `@media (forced-colors: active)`, after its system
+/// colour tokens.
+const DOCUMENT_FORCED_COLORS_RULES_CSS: &str = "  mark { color: MarkText; }
+  a:focus-visible, summary:focus-visible, input:focus-visible, button:focus-visible, [tabindex]:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+  .callout, .tag, .site-nav-link.active, .svg-viewer { border: 1px solid ButtonBorder; }
+  .callout { border-color: CanvasText; border-inline-start: 4px solid Highlight; }
+  .tag { border-color: CanvasText; }
+  .svg-viewer { background: Canvas; border-color: CanvasText; }
+  .mermaid-svg .md-node { fill: Canvas; stroke: CanvasText; }
+  .mermaid-svg .md-node-accent { stroke: Highlight; }
+  .mermaid-svg .md-edge, .mermaid-svg .md-lifeline, .mermaid-svg .md-node-divider { stroke: CanvasText; }
+  .mermaid-svg .md-arrow { fill: CanvasText; }
+  .mermaid-svg .md-label, .mermaid-svg .md-label-muted, .mermaid-svg .md-edge-label, .mermaid-svg .md-er-name, .mermaid-svg .md-er-type, .mermaid-svg .md-subgraph-title { fill: CanvasText; }
+";
+
+const DOCUMENT_RULES_CSS: &str = r#"*, *::before, *::after { box-sizing: border-box; }
 html { background: var(--bg); }
 body { max-width: 780px; margin: 0 auto; padding: 3rem 1.5rem 5rem; color: var(--text); background: var(--bg); overflow-wrap: break-word; }
 h1, h2, h3, h4, h5, h6 { position: relative; margin: 1.8em 0 .6em; line-height: 1.25; font-weight: 650; scroll-margin-top: 1rem; }
@@ -3767,10 +4059,11 @@ h2 { font-size: 1.5em; padding-bottom: .3em; border-bottom: 1px solid var(--bord
 h3 { font-size: 1.25em; } h4 { font-size: 1em; } h5 { font-size: .9em; } h6 { font-size: .85em; color: var(--muted); }
 main > :first-child { margin-top: 0; }
 .anchor { margin-inline-start: .35em; color: var(--muted); text-decoration: none; font-weight: 400; opacity: 0; transition: opacity .15s; }
-h1:hover .anchor, h2:hover .anchor, h3:hover .anchor, h4:hover .anchor, h5:hover .anchor, h6:hover .anchor, .anchor:focus { opacity: 1; }
+h1:hover .anchor, h2:hover .anchor, h3:hover .anchor, h4:hover .anchor, h5:hover .anchor, h6:hover .anchor, .anchor:focus, .anchor:focus-visible { opacity: 1; }
 p, ul, ol, dl, table, pre, blockquote, figure { margin: 0 0 1em; }
-a { color: var(--link); text-underline-offset: .15em; }
-a:not(:hover) { text-decoration: none; }
+a { color: var(--link); text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: .15em; }
+:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+a:focus-visible, summary:focus-visible, input:focus-visible, button:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; border-radius: 3px; }
 strong { font-weight: 650; }
 mark { background: var(--mark); color: inherit; padding: 0 .15em; border-radius: 3px; }
 del { color: var(--muted); }
@@ -3901,12 +4194,15 @@ input[type="checkbox"][data-task="*"]::before { content: "\2605"; }
 li:has(> input[type="checkbox"]:checked, > label > input[type="checkbox"]:checked, > p > input[type="checkbox"]:checked, > p > label > input[type="checkbox"]:checked, > input[type="checkbox"][data-task="-"], > label > input[type="checkbox"][data-task="-"], > p > input[type="checkbox"][data-task="-"], > p > label > input[type="checkbox"][data-task="-"]) { color: var(--muted); text-decoration: line-through; }
 li:has(> input[type="checkbox"]:checked, > label > input[type="checkbox"]:checked, > p > input[type="checkbox"]:checked, > p > label > input[type="checkbox"]:checked, > input[type="checkbox"][data-task="-"], > label > input[type="checkbox"][data-task="-"], > p > input[type="checkbox"][data-task="-"], > p > label > input[type="checkbox"][data-task="-"]) li { color: var(--text); text-decoration: none; }
 .block-id { scroll-margin-top: 1rem; }
-table { display: block; width: max-content; max-width: 100%; overflow-x: auto; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.table-wrap { overflow-x: auto; max-width: 100%; margin: 0 0 1em; }
+.table-wrap > table { margin: 0; }
+table { width: max-content; border-collapse: collapse; font-variant-numeric: tabular-nums; }
 th, td { padding: .45rem .8rem; border: 1px solid var(--border); text-align: start; vertical-align: top; }
 th { font-weight: 650; background: var(--subtle); }
 tbody tr:nth-child(even) { background: color-mix(in srgb, var(--subtle) 60%, transparent); }
 img { max-width: 100%; height: auto; border-radius: 4px; }
 img[src$=".svg"], img[src^="data:image/svg+xml"] { border-radius: 0; }
+.svg-viewer img { display: block; max-width: 100%; height: auto; }
 sup { line-height: 0; }
 .footnote-reference a { text-decoration: underline; }
 .footnotes { margin-top: 2.5em; padding-top: 1em; border-top: 1px solid var(--border); font-size: .9em; color: var(--muted); }
@@ -3919,25 +4215,27 @@ sup { line-height: 0; }
 :target { scroll-margin-top: 1rem; }
 .footnote-definition:target, h1:target, h2:target, h3:target, h4:target { background: var(--mark); }
 @media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition-duration: 0.001ms !important; animation-duration: 0.001ms !important; scroll-behavior: auto !important; }
   .anchor, details.callout > summary::after { transition: none; }
 }
 @media (max-width: 600px) {
-  :root { font-size: 16px; }
+  :root { font-size: 1rem; }
   body { padding: 1.5rem 1rem 3rem; }
   pre { margin-inline: -1rem; border-radius: 0; border-inline: 0; }
 }
-@media print {
-  :root { --text: #000; --muted: #444; --bg: #fff; --subtle: #f5f5f5; --border: #bbb; --link: #000; --md-canvas: #fff; --md-node-bg: #fff; --md-node-stroke: #111; --md-accent-stroke: #333; --md-muted-stroke: #666; --md-edge: #111; --md-edge-accent: #222; --md-gantt-bg: #fff; --md-gantt-done: #444; --md-gantt-active: #222; --md-gantt-crit: #000; font-size: 11pt; }
-  body { max-width: none; padding: 0; }
-  .anchor { display: none; }
+"#;
+
+const DOCUMENT_PRINT_RULES_CSS: &str = r#"  body { max-width: none; padding: 0; }
+  .anchor, .footnote-backref { display: none; }
   .mermaid-source { display: none; }
   input[type="checkbox"][data-task] { background: none; }
+  .svg-viewer { background: var(--bg); }
+  .table-wrap { overflow: visible; }
+  table { width: 100%; }
   a[href^="http"]::after { content: " (" attr(href) ")"; font-size: .85em; color: var(--muted); overflow-wrap: anywhere; }
   pre { white-space: pre-wrap; }
   pre, blockquote, table, img, figure { break-inside: avoid; }
   h1, h2, h3, h4, h5, h6 { break-after: avoid; }
-}
-</style>
 "#;
 
 const DOCUMENT_BODY_OPEN: &str = "</head>\n<body>\n<main>\n";
@@ -3960,20 +4258,25 @@ pub(crate) fn render_svg_wrapper_page(title: &str, sanitized_svg_bytes: &[u8]) -
     uri.push_str("data:image/svg+xml;base64,");
     base64_encode_into(sanitized_svg_bytes, &mut uri);
 
+    let prefix = build_document_prefix(
+        ExportSecurityPolicy::new(FileAccess::Vault, false, false),
+        ExportTheme::Auto,
+    );
     let escaped_title = escape_html(title);
+    let middle = document_middle();
     let mut out = String::with_capacity(
-        DOCUMENT_PREFIX.len()
-            + DOCUMENT_MIDDLE.len()
+        prefix.len()
+            + middle.len()
             + DOCUMENT_SUFFIX.len()
             + uri.len()
             + escaped_title.len() * 2
-            + 96,
+            + 128,
     );
-    out.push_str(DOCUMENT_PREFIX);
+    out.push_str(&prefix);
     out.push_str(&escaped_title);
-    out.push_str(DOCUMENT_MIDDLE);
+    out.push_str(middle);
     out.push_str(DOCUMENT_BODY_OPEN);
-    out.push_str("<figure><img src=\"");
+    out.push_str("<figure class=\"svg-viewer\"><img src=\"");
     out.push_str(&uri);
     out.push_str("\" alt=\"");
     out.push_str(&escaped_title);
@@ -3984,8 +4287,22 @@ pub(crate) fn render_svg_wrapper_page(title: &str, sanitized_svg_bytes: &[u8]) -
 
 #[cfg(test)]
 mod tests {
-    use super::BoundedHTMLWriter;
+    use super::{
+        render_document_with_options, render_fragment, BoundedHTMLWriter, ExportOptions,
+        ExportSecurityPolicy, FileAccess,
+    };
     use std::io::Write;
+
+    /// The CSP for the export a caller describes in flags: `file:` follows
+    /// unrestricted file access, exactly as [`ExportSecurityPolicy`] decides it.
+    fn build_csp(remote_media: bool, site_search: bool, allow_file_urls: bool) -> String {
+        let access = if allow_file_urls {
+            FileAccess::Unrestricted
+        } else {
+            FileAccess::Vault
+        };
+        ExportSecurityPolicy::new(access, remote_media, site_search).build_csp()
+    }
 
     #[test]
     fn bounded_writer_refuses_before_allocating_the_first_excess_byte() {
@@ -3994,6 +4311,91 @@ mod tests {
         assert!(writer.write_all(b"5").is_err());
         assert_eq!(writer.bytes, b"1234");
         assert_eq!(writer.attempted, 5);
+    }
+
+    #[test]
+    fn build_csp_gates_file_scheme_on_allow_file_urls() {
+        let with_file_local = build_csp(false, false, true);
+        assert!(with_file_local.contains("img-src 'self' data: file:;"));
+        assert!(with_file_local.contains("media-src 'self' data: file:;"));
+
+        let with_file_remote = build_csp(true, false, true);
+        assert!(with_file_remote.contains("img-src 'self' data: file: https: http:;"));
+        assert!(with_file_remote.contains("media-src 'self' data: file: https: http:;"));
+
+        let without_file_local = build_csp(false, false, false);
+        assert!(without_file_local.contains("img-src 'self' data:;"));
+        assert!(without_file_local.contains("media-src 'self' data:;"));
+        assert!(!without_file_local.contains("file:"));
+
+        let without_file_remote = build_csp(true, true, false);
+        assert!(without_file_remote.contains("img-src 'self' data: https: http:;"));
+        assert!(without_file_remote.contains("media-src 'self' data: https: http:;"));
+        assert!(without_file_remote.contains("script-src 'self'; connect-src 'self';"));
+        assert!(!without_file_remote.contains("file:"));
+    }
+
+    #[test]
+    fn exports_gate_file_urls_and_reject_backslash_network_paths() {
+        // CommonMark unescapes `\\` -> `\` and `\/` -> `/` inside link
+        // destinations, so double the backslashes in Markdown source to feed
+        // literal `\\evil.com/x`, `/\evil.com/x`, and `\/evil.com/x` to the
+        // HTML sanitizer.
+        let md = concat!(
+            "[secret](file:///etc/passwd)\n\n",
+            "![secret-img](file:///etc/passwd)\n\n",
+            r"[bs1](<\\\\evil.com/x>)",
+            "\n\n",
+            r"[bs2](</\evil.com/x>)",
+            "\n\n",
+            r"[bs3](<\\/evil.com/x>)",
+            "\n\n",
+            r"![tracker](</\evil.com/tracker.png>)",
+            "\n",
+        );
+
+        for access in [FileAccess::None, FileAccess::Vault] {
+            let opts = ExportOptions {
+                file_access: access,
+                remote_media: false,
+                ..Default::default()
+            };
+            let doc = render_document_with_options(md, "Confined", &opts).unwrap();
+            assert!(
+                !doc.contains("file:///etc/passwd"),
+                "access={access:?}: {doc}"
+            );
+            assert!(
+                !doc.contains("file:"),
+                "CSP must omit file: for {access:?}: {doc}"
+            );
+            assert!(!doc.contains("evil.com"), "access={access:?}: {doc}");
+            assert!(doc.contains("href=\"#\""), "{doc}");
+            assert!(doc.contains("src=\"#\""), "{doc}");
+
+            let frag = render_fragment(md, &opts).unwrap();
+            assert!(
+                !frag.html.contains("file:///etc/passwd"),
+                "access={access:?}: {}",
+                frag.html
+            );
+            assert!(
+                !frag.html.contains("evil.com"),
+                "access={access:?}: {}",
+                frag.html
+            );
+        }
+
+        let unrestricted = ExportOptions {
+            file_access: FileAccess::Unrestricted,
+            remote_media: false,
+            ..Default::default()
+        };
+        let doc = render_document_with_options(md, "Unrestricted", &unrestricted).unwrap();
+        assert!(doc.contains("href=\"file:///etc/passwd\""), "{doc}");
+        assert!(doc.contains("src=\"file:///etc/passwd\""), "{doc}");
+        assert!(doc.contains("img-src 'self' data: file:;"), "{doc}");
+        assert!(!doc.contains("evil.com"), "{doc}");
     }
 }
 
@@ -4036,7 +4438,7 @@ mod highlight_tests {
         assert!(
             fragment
                 .html
-                .contains("<pre><code class=\"language-rust\">"),
+                .contains("<pre tabindex=\"0\"><code class=\"language-rust\">"),
             "{}",
             fragment.html
         );
@@ -4069,7 +4471,7 @@ mod highlight_tests {
         let empty = render_fragment("```\nplain <text>\n```\n", &ExportOptions::default()).unwrap();
         assert!(empty
             .html
-            .contains("<pre><code>plain &lt;text&gt;\n</code></pre>"));
+            .contains("<pre tabindex=\"0\"><code>plain &lt;text&gt;\n</code></pre>"));
         assert!(!empty.html.contains("hl-"));
     }
 
