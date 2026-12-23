@@ -632,9 +632,13 @@ fn wikilinks_resolve_to_notes_in_other_folders() {
 fn dollar_math_is_typeset_as_mathml() {
     let html = render_document("Euler: $e^{i\\pi}+1=0$\n\n$$\\int_0^1 x^2\\,dx$$", "Math").unwrap();
     let body = main_of(&html);
-    assert!(body.contains("<span class=\"math math-inline\"><math display=\"inline\">"));
+    assert!(body.contains(
+        "<span class=\"math math-inline\" aria-label=\"e^{i\\pi}+1=0\" data-latex=\"e^{i\\pi}+1=0\" role=\"math\"><math display=\"inline\">"
+    ));
     assert!(body.contains("<mi>π</mi>"));
-    assert!(body.contains("<span class=\"math math-display\"><math display=\"block\">"));
+    assert!(body.contains(
+        "<span class=\"math math-display\" tabindex=\"0\" aria-label=\"\\int_0^1 x^2\\,dx\" data-latex=\"\\int_0^1 x^2\\,dx\" role=\"math\"><math display=\"block\">"
+    ));
     assert!(body.contains("∫"));
     assert!(!body.contains("math-source"));
 }
@@ -668,7 +672,9 @@ fn currency_is_prose_and_unknown_commands_fall_back_to_source() {
     .unwrap();
     let body = main_of(&html);
     assert!(body.contains("It costs $5 and $10 today."));
-    assert!(body.contains("<span class=\"math math-inline math-source\">\\notacommand{x}</span>"));
+    assert!(body.contains(
+        "<span class=\"math math-inline math-source\" aria-label=\"\\notacommand{x}\" data-latex=\"\\notacommand{x}\" role=\"math\">\\notacommand{x}</span>"
+    ));
     assert!(!body.contains("merror"));
 }
 
@@ -707,8 +713,12 @@ fn without_mathml_formulas_stay_as_source() {
     let html = render_document("$x^2$ and \\(y\\)", "Plain").unwrap();
     let body = main_of(&html);
     assert!(!body.contains("<math"));
-    assert!(body.contains("<span class=\"math math-inline math-source\">x^2</span>"));
-    assert!(body.contains("<span class=\"math math-inline math-source\">y</span>"));
+    assert!(body.contains(
+        "<span class=\"math math-inline math-source\" aria-label=\"x^2\" data-latex=\"x^2\" role=\"math\">x^2</span>"
+    ));
+    assert!(body.contains(
+        "<span class=\"math math-inline math-source\" aria-label=\"y\" data-latex=\"y\" role=\"math\">y</span>"
+    ));
 }
 
 // MARK: - Link bases
@@ -1033,9 +1043,10 @@ flowchart TD
     let html = render_document(md, "Fallback").expect("export should not fail");
     assert!(!html.to_ascii_lowercase().contains("<script>"));
     assert!(!html.to_ascii_lowercase().contains("foreignobject"));
-    assert_eq!(html.matches("class=\"mermaid-fallback\"").count(), 2);
-    assert_eq!(html.matches("<figure class=\"mermaid-diagram\"").count(), 1);
-    assert!(html.contains("<pre><code class=\"language-mermaid\">"));
+    assert!(!html.to_ascii_lowercase().contains("href=\"javascript:"));
+    assert_eq!(html.matches("class=\"mermaid-fallback\"").count(), 1);
+    assert_eq!(html.matches("<figure class=\"mermaid-diagram\"").count(), 2);
+    assert!(html.contains("<pre tabindex=\"0\"><code class=\"language-mermaid\">"));
 }
 
 #[cfg(feature = "mermaid")]
@@ -1252,7 +1263,7 @@ fn ffi_configured_renders_honor_the_dialect_policy_and_refuse_unknown_bits() {
     assert!(obsidian.contains("<mark>hi</mark>"), "{obsidian}");
 
     assert!(
-        render(r#"{"dialect_policy":{"mode":"explicit","extensions":262144}}"#).is_none(),
+        render(r#"{"dialect_policy":{"mode":"explicit","extensions":524288}}"#).is_none(),
         "unknown extension bits must be refused, not truncated"
     );
     assert!(
@@ -1311,7 +1322,7 @@ fn footnotes_emit_accessible_landmarks_prefixed_ids_backlinks_and_underlines() {
 
     // Endnotes landmark, prefixed definition IDs, and doc-backlink return links.
     assert!(
-        body.contains("<section class=\"footnotes\" role=\"doc-endnotes\">\n<ol>\n<li class=\"footnote-definition\" id=\"fn-a\" value=\"1\">"),
+        body.contains("<section class=\"footnotes\" role=\"doc-endnotes\">\n<ol>\n<li class=\"footnote-definition\" id=\"fn-a\" value=\"1\" role=\"doc-footnote\">"),
         "{body}"
     );
     assert!(
@@ -1327,7 +1338,7 @@ fn footnotes_emit_accessible_landmarks_prefixed_ids_backlinks_and_underlines() {
         "{body}"
     );
     assert!(
-        body.contains("<li class=\"footnote-definition\" id=\"fn-markdev-inline-1\" value=\"2\">"),
+        body.contains("<li class=\"footnote-definition\" id=\"fn-markdev-inline-1\" value=\"2\" role=\"doc-footnote\">"),
         "{body}"
     );
     assert!(
@@ -1337,7 +1348,9 @@ fn footnotes_emit_accessible_landmarks_prefixed_ids_backlinks_and_underlines() {
 
     // Unreferenced definition stays in author order without a dangling backlink.
     assert!(
-        body.contains("<li class=\"footnote-definition\" id=\"fn-b\" value=\"3\">"),
+        body.contains(
+            "<li class=\"footnote-definition\" id=\"fn-b\" value=\"3\" role=\"doc-footnote\">"
+        ),
         "{body}"
     );
     assert!(!body.contains("href=\"#fnref-b\""), "{body}");
@@ -1350,6 +1363,252 @@ fn footnotes_emit_accessible_landmarks_prefixed_ids_backlinks_and_underlines() {
     assert!(
         !html.contains(".footnote-reference a { text-decoration: none; }"),
         "footnote reference links must not strip underline"
+    );
+}
+
+#[test]
+fn typed_palette_css_isolates_screen_themes_emits_full_print_and_accessibility_modes() {
+    use markdev::html::palette::ThemePalette;
+    use markdev::html::site::{export_site, SiteExportOptions};
+    use markdev::html::ExportTheme;
+
+    let auto = render_document("# Palette Test\n\n[Link](https://example.com) #tag", "Auto")
+        .expect("auto render");
+
+    // Exact CSP preserved (script-free).
+    assert!(auto.contains(
+        "default-src 'none'; img-src 'self' data: file:; media-src 'self' data: file:; style-src 'unsafe-inline'; font-src data:; object-src 'none'; base-uri 'none'; form-action 'none'"
+    ));
+
+    // Dark mode is scoped to @media screen so it cannot leak into @media print.
+    assert!(auto.contains("@media screen and (prefers-color-scheme: dark)"));
+    assert!(!auto.contains("@media (prefers-color-scheme: dark)"));
+
+    // High-contrast and forced-colors media blocks are emitted.
+    assert!(auto.contains("@media (prefers-contrast: more)"));
+    assert!(auto
+        .contains("@media screen and (prefers-color-scheme: dark) and (prefers-contrast: more)"));
+    assert!(auto.contains("@media (forced-colors: active)"));
+    assert!(auto.contains("--bg: Canvas;"));
+    assert!(auto.contains("--text: CanvasText;"));
+
+    // Print block contains the complete PRINT ThemePalette (syntax, callouts, Mermaid).
+    let print_idx = auto.find("@media print {").expect("@media print block");
+    let print_block = &auto[print_idx..];
+    assert!(print_block.contains(&format!(
+        "--hl-keyword: {};",
+        ThemePalette::PRINT.hl_keyword
+    )));
+    assert!(print_block.contains(&format!("--caution: {};", ThemePalette::PRINT.caution)));
+    assert!(print_block.contains(&format!(
+        "--md-note-bg: {};",
+        ThemePalette::PRINT.md_note_bg
+    )));
+    assert!(print_block.contains(&format!("--border: {};", ThemePalette::PRINT.border)));
+
+    // Links are underlined by default (WCAG 2.2 SC 1.4.1).
+    assert!(auto.contains("a { color: var(--link); text-decoration: underline;"));
+    assert!(!auto.contains("a:not(:hover) { text-decoration: none; }"));
+
+    // Explicit ExportTheme::Light and ExportTheme::Dark overrides are scoped to @media screen.
+    let light = render_document_with_options(
+        "# Light",
+        "Light",
+        &ExportOptions {
+            theme: ExportTheme::Light,
+            ..Default::default()
+        },
+    )
+    .expect("light render");
+    assert!(light.contains("@media screen { :root { color-scheme: light;"));
+    assert!(!light.contains("\n:root { color-scheme: light;"));
+
+    // Static site export shares screen-scoped theme overrides and SVG wrapper canvas.
+    let scratch = Scratch::new("site_palette");
+    scratch.write("index.md", b"# Home\n\n[Diagram](diagram.svg)\n\n#tag\n");
+    scratch.write(
+        "diagram.svg",
+        br##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect width="40" height="40" fill="#111111"/></svg>"##,
+    );
+    let out_dir = scratch.0.join("site_out");
+    let site_opts = SiteExportOptions {
+        theme: ExportTheme::Light,
+        ..Default::default()
+    };
+    export_site(&scratch.0, &out_dir, &site_opts).expect("site export");
+
+    let index_html = std::fs::read_to_string(out_dir.join("index.html")).expect("index.html");
+    assert!(index_html.contains("@media screen { :root { color-scheme: light;"));
+    assert!(index_html.contains(".site-nav-link.active"));
+    assert!(index_html.contains("border-inline-start: 2px solid var(--link);"));
+
+    let svg_wrapper =
+        std::fs::read_to_string(out_dir.join("diagram.svg.html")).expect("diagram.svg.html");
+    assert!(svg_wrapper.contains("<figure class=\"svg-viewer\">"));
+    assert!(svg_wrapper.contains(".svg-viewer {"));
+}
+
+#[test]
+fn exported_document_satisfies_wcag_semantics_and_css_contracts() {
+    let md = "\
+# Overview & \"Quotes\"
+
+Read the [guide](https://example.com) and check note[^alpha].
+
+## Data Table
+
+| Name | Score |
+|:-----|------:|
+| Ada  | 100   |
+
+```rust
+fn demo() -> usize { 42 }
+```
+
+    indented_code()
+
+$$E = mc^2$$
+
+```math
+a^2 + b^2 = c^2
+```
+
+[^alpha]: Reference details.
+";
+    let html = render_document(md, "Accessibility Contract").expect("document should export");
+
+    // Single-file exports stay script-free.
+    assert!(
+        !html.contains("<script"),
+        "single-file export must stay script-free"
+    );
+
+    // Typography uses relative root units instead of hardcoded 17px/16px.
+    assert!(
+        html.contains("font: 1.0625rem/1.65"),
+        "root font should use rem"
+    );
+    assert!(
+        html.contains(":root { font-size: 1rem; }"),
+        "mobile root font should use rem"
+    );
+    assert!(
+        !html.contains("17px/1.65"),
+        "must not hardcode 17px root font"
+    );
+    assert!(
+        !html.contains("font-size: 16px"),
+        "must not hardcode 16px root font"
+    );
+
+    // Focus-visible, reduced motion, link underlines, and print cleanup.
+    assert!(
+        html.contains(":focus-visible"),
+        "must define :focus-visible rules"
+    );
+    assert!(
+        html.contains("@media (prefers-reduced-motion: reduce)"),
+        "must define prefers-reduced-motion rule"
+    );
+    assert!(
+        !html.contains("a:not(:hover) { text-decoration: none; }"),
+        "default link underlines must not be stripped"
+    );
+    assert!(html.contains(".table-wrap { overflow-x: auto;"));
+    assert!(
+        !html.contains("table { display: block;"),
+        "table must not use display: block"
+    );
+    assert!(html.contains(".anchor, .footnote-backref { display: none; }"));
+
+    // Tables wrapped in focusable .table-wrap with scope="col".
+    assert!(html.contains("<div class=\"table-wrap\" tabindex=\"0\">\n<table>"));
+    assert!(html.contains("<th scope=\"col\" style=\"text-align: left\">Name</th>"));
+    assert!(html.contains("<th scope=\"col\" style=\"text-align: right\">Score</th>"));
+
+    // Heading anchors carry escaped heading text rather than generic text.
+    assert!(html.contains("aria-label=\"Link to section: Overview &amp; &quot;Quotes&quot;\""));
+    assert!(html.contains("aria-label=\"Link to section: Data Table\""));
+    assert!(!html.contains("aria-label=\"Link to this section\""));
+
+    // Code blocks (highlighted and indented) and display math carry tabindex="0".
+    assert!(html.contains("<pre tabindex=\"0\"><code class=\"language-rust\">"));
+    assert!(html.contains("<pre tabindex=\"0\"><code>indented_code()"));
+    assert!(
+        html.contains("class=\"math math-display\" tabindex=\"0\" aria-label=\"E = mc^2\"")
+            || html.contains(
+                "class=\"math math-display math-source\" tabindex=\"0\" aria-label=\"E = mc^2\""
+            )
+    );
+    #[cfg(feature = "mathml")]
+    assert!(html.contains(
+        "<p class=\"math math-display\" tabindex=\"0\" aria-label=\"a^2 + b^2 = c^2\" data-latex="
+    ));
+
+    // Footnotes emit accessible labels and back-links.
+    assert!(html.contains(
+        "<sup class=\"footnote-reference\"><a id=\"fnref-alpha\" href=\"#fn-alpha\" role=\"doc-noteref\" aria-label=\"Footnote 1\">1</a></sup>"
+    ));
+    assert!(html.contains(
+        "<a class=\"footnote-backref\" href=\"#fnref-alpha\" role=\"doc-backlink\" aria-label=\"Back to reference 1\">↩</a>"
+    ));
+}
+
+#[cfg(feature = "mermaid")]
+#[test]
+fn mermaid_export_canvas_and_source_blocks_are_keyboard_focusable() {
+    let md = "```mermaid\nflowchart LR\n  A --> B\n```\n";
+    let html = render_document(md, "Mermaid A11y").expect("mermaid should export");
+    assert!(html.contains("<div class=\"mermaid-canvas\" tabindex=\"0\">"));
+    assert!(html.contains("<pre tabindex=\"0\"><code class=\"language-mermaid\">"));
+}
+
+#[test]
+fn high_contrast_and_forced_colors_focus_rings_cover_every_focusable_export_element() {
+    // Code blocks, table wraps and display math are focusable through
+    // `tabindex="0"`; the base focus rule covers them, so the overrides that
+    // repaint focus rings for `prefers-contrast` and `forced-colors` must too,
+    // or those elements keep a ring in a colour the mode has replaced.
+    let html = render_document("```rust\nfn f() {}\n```\n", "Focus").expect("render");
+    let forced = &html[html
+        .find("@media (forced-colors: active)")
+        .expect("forced-colors block")..];
+    let forced = &forced[..forced
+        .find("@media print")
+        .expect("print after forced-colors")];
+    assert!(
+        forced.contains("[tabindex]:focus-visible, ")
+            || forced.contains("[tabindex]:focus-visible {")
+    );
+    assert!(forced.contains("button:focus-visible"));
+    let contrast_rules = html
+        .match_indices("@media (prefers-contrast: more)")
+        .map(|(i, _)| {
+            let block = &html[i..];
+            &block[..block.find("\n}\n").expect("block end")]
+        })
+        .find(|block| block.contains("outline: 2px solid currentColor"))
+        .expect("prefers-contrast focus rules");
+    assert!(contrast_rules.contains("[tabindex]:focus-visible"));
+    assert!(contrast_rules.contains("button:focus-visible"));
+}
+
+#[test]
+fn footnote_reference_ids_are_unique_and_backlinks_carry_their_role() {
+    // The emitter (#56) and the shared a11y post-processor (#61) both label
+    // footnotes. Each reference id must exist once, on the link the backref
+    // returns to, and the backref keeps its DPUB-ARIA role, whichever of the
+    // two wrote it.
+    let html = render_document("A[^n] and again[^n].\n\n[^n]: Note.\n", "Notes").expect("render");
+    assert_eq!(html.matches("id=\"fnref-n\"").count(), 1, "{html}");
+    assert_eq!(html.matches("id=\"fnref-n-2\"").count(), 1, "{html}");
+    assert!(
+        html.contains("<a id=\"fnref-n\" href=\"#fn-n\" role=\"doc-noteref\""),
+        "{html}"
+    );
+    assert!(
+        html.contains("<a class=\"footnote-backref\" href=\"#fnref-n\" role=\"doc-backlink\""),
+        "{html}"
     );
 }
 
@@ -1388,5 +1647,83 @@ fn css_transitions_are_guarded_by_prefers_reduced_motion() {
     assert!(
         inside_media.contains("details.callout > summary::after { transition: transform .15s; }"),
         "{inside_media}"
+    );
+}
+
+#[test]
+fn file_access_confinement_blocks_file_urls_and_csp_file_sources() {
+    use markdev::html::{render_fragment, FileAccess};
+
+    let md = r"[Passwd](file:///etc/passwd) [Localhost](file://localhost/etc/hosts) ![Pic](file:///etc/passwd) ![Backslash](/\evil.com/tracker.png) [UNC](\\\\evil.com/share) [Mixed](\\/evil.com/x)";
+
+    for confined in [FileAccess::None, FileAccess::Vault] {
+        let opts = ExportOptions {
+            file_access: confined,
+            remote_media: false,
+            ..Default::default()
+        };
+        let doc = render_document_with_options(md, "Confined", &opts).expect("confined doc");
+        assert!(
+            !doc.contains("file:///etc/passwd"),
+            "file: URL must be rewritten under {confined:?}: {doc}"
+        );
+        assert!(
+            !doc.contains("file://localhost/etc/hosts"),
+            "file://localhost URL must be rewritten under {confined:?}: {doc}"
+        );
+        assert!(
+            !doc.contains("evil.com"),
+            "backslash network-path URLs must be rewritten to # without data-withheld-src: {doc}"
+        );
+        assert!(
+            !doc.contains("data-withheld-src"),
+            "disallowed backslash URLs must not be treated as withheld remote media: {doc}"
+        );
+        assert!(
+            doc.contains("img-src 'self' data:; media-src 'self' data:;"),
+            "confined CSP must omit file: from img-src/media-src: {doc}"
+        );
+        assert!(
+            !doc.contains("file:"),
+            "no file: source should remain: {doc}"
+        );
+
+        let frag = render_fragment(md, &opts).expect("confined fragment");
+        assert!(!frag.html.contains("file:///etc/passwd"));
+        assert!(!frag.html.contains("file://localhost/etc/hosts"));
+        assert!(!frag.html.contains("evil.com"));
+
+        let remote_opts = ExportOptions {
+            file_access: confined,
+            remote_media: true,
+            ..Default::default()
+        };
+        let remote_doc =
+            render_document_with_options(md, "Confined Remote", &remote_opts).expect("remote doc");
+        assert!(
+            remote_doc.contains(
+                "img-src 'self' data: https: http:; media-src 'self' data: https: http:;"
+            ),
+            "confined remote CSP must omit file:: {remote_doc}"
+        );
+        assert!(!remote_doc.contains("file:"));
+        assert!(!remote_doc.contains("evil.com"));
+    }
+
+    let unrestricted = render_document_with_options(
+        md,
+        "Unrestricted",
+        &ExportOptions {
+            file_access: FileAccess::Unrestricted,
+            remote_media: false,
+            ..Default::default()
+        },
+    )
+    .expect("unrestricted doc");
+    assert!(unrestricted.contains("href=\"file:///etc/passwd\""));
+    assert!(unrestricted.contains("img-src 'self' data: file:; media-src 'self' data: file:;"));
+    assert!(
+        !unrestricted.contains("evil.com"),
+        "backslash network-path URLs remain blocked even under Unrestricted: {unrestricted}"
     );
 }

@@ -111,8 +111,31 @@ enum SupportLevel {
 struct MermaidSecurityCase {
     id: String,
     input: String,
-    expected_error: String,
+    #[serde(default)]
+    expected_error: Option<String>,
+    #[serde(default)]
+    expected_outcome: Option<String>,
     status: ExpectedStatus,
+}
+
+fn is_inert_svg(svg: &str) -> bool {
+    if !svg.starts_with("<svg ") || !svg.ends_with("</svg>") {
+        return false;
+    }
+    let lower = svg.to_ascii_lowercase();
+    let without_xmlns = lower.replace("xmlns=\"http://www.w3.org/2000/svg\"", "");
+    !(lower.contains("<script")
+        || lower.contains("<foreignobject")
+        || lower.contains("<a ")
+        || lower.contains("<a>")
+        || lower.contains("href=")
+        || lower.contains("onclick")
+        || lower.contains("onload")
+        || lower.contains("onerror")
+        || lower.contains("javascript:")
+        || without_xmlns.contains("http://")
+        || without_xmlns.contains("https://")
+        || without_xmlns.contains("url("))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -346,20 +369,30 @@ fn mermaid_capability_and_divergence_ledger_matches_html_renderer() {
 
     let mut violations = Vec::new();
     for case in &ledger.security_cases {
-        let actual_passed = matches!(
-            (
-                render_mermaid_svg(&case.input),
-                case.expected_error.as_str(),
-            ),
-            (
-                Err(MermaidError::UnsupportedDirective(_)),
-                "UnsupportedDirective"
-            ) | (
-                Err(MermaidError::UnsupportedDiagram(_)),
-                "UnsupportedDiagram"
-            ) | (Err(MermaidError::Parse(_)), "Parse")
-        );
-        let detail = format!("expected error {}", case.expected_error);
+        let rendered = render_mermaid_svg(&case.input);
+        let (actual_passed, detail) = match (
+            case.expected_outcome.as_deref(),
+            case.expected_error.as_deref(),
+        ) {
+            (Some("SanitizedSvg"), _) => {
+                let passed = matches!(rendered, Ok((_, ref svg)) if is_inert_svg(svg));
+                (passed, "expected sanitized inert SVG".to_string())
+            }
+            (_, Some(expected_error)) => {
+                let passed = matches!(
+                    (rendered, expected_error),
+                    (
+                        Err(MermaidError::UnsupportedDirective(_)),
+                        "UnsupportedDirective"
+                    ) | (
+                        Err(MermaidError::UnsupportedDiagram(_)),
+                        "UnsupportedDiagram"
+                    ) | (Err(MermaidError::Parse(_)), "Parse")
+                );
+                (passed, format!("expected error {expected_error}"))
+            }
+            (other_outcome, None) => (false, format!("unknown expected_outcome {other_outcome:?}")),
+        };
         match evaluate_expectation(&case.id, case.status, actual_passed, &detail) {
             LedgerVerdict::Ok => {}
             LedgerVerdict::UnlistedFailure(msg) | LedgerVerdict::UnexpectedPass(msg) => {

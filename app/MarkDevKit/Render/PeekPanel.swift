@@ -16,6 +16,9 @@ import SwiftUI
 /// preview is not a second renderer. See ``MarkdownPreviewController``.
 public struct PeekPanel: View {
     public let url: URL
+    /// Resolved typography theme. When `nil`, reads the shared
+    /// ``TypographySettingsStore`` so Peek matches editor panes and Quick Look.
+    public var theme: EditorTheme?
     /// Opens the note properly, dismissing the peek.
     public var onOpen: (() -> Void)?
     /// Dismisses without opening.
@@ -26,12 +29,18 @@ public struct PeekPanel: View {
 
     public init(
         url: URL,
+        theme: EditorTheme? = nil,
         onOpen: (() -> Void)? = nil,
         onDismiss: (() -> Void)? = nil
     ) {
         self.url = url
+        self.theme = theme
         self.onOpen = onOpen
         self.onDismiss = onDismiss
+    }
+
+    public var resolvedTheme: EditorTheme {
+        theme ?? TypographySettingsStore.shared.resolvedTheme
     }
 
     public var body: some View {
@@ -84,6 +93,7 @@ public struct PeekPanel: View {
             MarkdownEditorView(
                 text: .constant(text),
                 mode: .reading,
+                theme: resolvedTheme,
                 documentDirectory: url.deletingLastPathComponent()
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)

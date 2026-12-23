@@ -9,6 +9,8 @@ set shell := ["zsh", "-cu"]
 # xcode-select on this machine points at CommandLineTools, whose SDK cannot
 # build a macOS app. Setting DEVELOPER_DIR per-invocation fixes that without
 # needing sudo.
+# In CI, tools/ci/select-pinned-xcode.sh hands its choice to later steps through
+# this same variable, which this default must not override.
 export DEVELOPER_DIR := env_var_or_default("DEVELOPER_DIR", "/Applications/Xcode.app/Contents/Developer")
 # C-backed tree-sitter grammars inherit the host SDK version unless this is
 # explicit, producing objects that cannot actually run on the app's 15.0
@@ -62,19 +64,41 @@ build-core-debug:
 
 test-core:
     cd core && cargo test --locked
+    cd core && cargo test --locked -p markdev-corpus
 
 bench-core:
     cd core && cargo bench --locked --bench pipeline_stages
 
+# CI repeats a regressed benchmark once (docs/performance.md, section 5). Criterion
+# gets an empty directory, so a repeat that stops early cannot pass off the first
+# run's leftover results as its own.
+#
+# Measure the Rust stages again and collect them into OUTPUT
+bench-core-repeat $RUNNER $COMMIT $OUTPUT:
+    #!/usr/bin/env zsh
+    set -euo pipefail
+    export CRITERION_HOME="$PWD/build/perf/criterion-repeat"
+    rm -rf "$CRITERION_HOME"
+    (cd core && cargo bench --locked --bench pipeline_stages)
+    python3 tools/perf/trend_store.py collect-rust \
+        --criterion-dir "$CRITERION_HOME" \
+        --conformance-dir contracts/conformance \
+        --spec-results-dir build/perf/spec-results \
+        --runner "$RUNNER" --commit "$COMMIT" --output "$OUTPUT"
+
 # Exercise every optional-library configuration used by embedding hosts.
 # Default ffi+highlight is covered by test-core; these cover the other three.
+# markdev-corpus is a scanning tool, not an embedder-facing crate, and it depends
+# on markdev-html and markdev-highlight with their default features. Selecting it
+# would unify `highlight` back on for every crate in the run, so it is excluded.
 test-core-features:
-    cd core && cargo test --locked --no-default-features
-    cd core && cargo test --locked --no-default-features --features highlight
-    cd core && cargo test --locked --no-default-features --features ffi
+    cd core && cargo test --locked --no-default-features --workspace --exclude markdev-corpus
+    cd core && cargo test --locked --no-default-features --features highlight --workspace --exclude markdev-corpus
+    cd core && cargo test --locked --no-default-features --features ffi --workspace --exclude markdev-corpus
 
 lint-core:
     cd core && cargo clippy --locked --all-targets -- -D warnings
+    cd core && cargo clippy --locked -p markdev-corpus --all-targets -- -D warnings
 
 fmt:
     cd core && cargo fmt
@@ -141,9 +165,11 @@ generate: icons
 build: build-core-debug generate
     xcodebuild -project MarkDev.xcodeproj -scheme MarkDev -configuration Debug {{ locked_package_flags }} -skipPackagePluginValidation -derivedDataPath build/DerivedData/Debug build
 
+# The generic destination is what makes a Release universal. Without one,
+# xcodebuild picks this Mac and builds only its own architecture.
 build-release: verify-toolchain build-core generate
     python3 tools/release/project_contract.py -v
-    xcodebuild -project MarkDev.xcodeproj -scheme MarkDev -configuration Release MARKDEV_SOURCE_COMMIT="$(git rev-parse HEAD)" {{ locked_package_flags }} -skipPackagePluginValidation -derivedDataPath build/DerivedData/Release clean build
+    xcodebuild -project MarkDev.xcodeproj -scheme MarkDev -configuration Release -destination 'generic/platform=macOS' MARKDEV_SOURCE_COMMIT="$(git rev-parse HEAD)" {{ locked_package_flags }} -skipPackagePluginValidation -derivedDataPath build/DerivedData/Release clean build
 
 # A Release signed with a real identity.
 #
@@ -174,10 +200,14 @@ build-release-signed IDENTITY="Apple Development": verify-toolchain build-core g
     echo "signing with exact certificate $fingerprint (team $team)"
     # Manual signing: a Mac app with no team-restricted entitlements needs no
     # provisioning profile, and automatic signing would insist on fetching one.
+    # The App Group is Team-ID-prefixed (`$team.dev.markdev.MarkDev`), which
+    # macOS grants without registration or a profile.
     xcodebuild -project MarkDev.xcodeproj -scheme MarkDev -configuration Release \
+        -destination 'generic/platform=macOS' \
         MARKDEV_SOURCE_COMMIT="$(git rev-parse HEAD)" \
         CODE_SIGN_IDENTITY="$fingerprint" \
         DEVELOPMENT_TEAM="$team" \
+        MARKDEV_APP_GROUP_SIGNING=YES \
         CODE_SIGN_STYLE=Manual \
         ENABLE_HARDENED_RUNTIME=YES \
         {{ locked_package_flags }} \
@@ -224,6 +254,19 @@ bench-app-release OUTPUT="build/perf/swift-bench.json": verify-toolchain build-c
     xcodebuild -project MarkDev.xcodeproj -scheme MarkDevBench -configuration Release {{ locked_package_flags }} -skipPackagePluginValidation -derivedDataPath build/DerivedData/Release build
     mkdir -p "$(dirname "{{ OUTPUT }}")"
     build/DerivedData/Release/Build/Products/Release/MarkDevBench --output "{{ OUTPUT }}"
+
+# The Swift counterpart of `bench-core-repeat`. Builds nothing: it runs the
+# MarkDevBench that `bench-app-release` built.
+#
+# Measure the Release Swift editor again and collect it into OUTPUT
+bench-app-repeat $RUNNER $COMMIT $OUTPUT:
+    #!/usr/bin/env zsh
+    set -euo pipefail
+    raw=build/perf/swift-bench-repeat.json
+    rm -f "$raw"
+    build/DerivedData/Release/Build/Products/Release/MarkDevBench --output "$raw"
+    python3 tools/perf/trend_store.py collect-swift --input "$raw" \
+        --runner "$RUNNER" --commit "$COMMIT" --output "$OUTPUT"
 
 # Build the test bundle with Xcode 27 so a macOS 15 runner can execute
 # `xcodebuild test-without-building` and verify runtime compatibility on Sequoia.
@@ -325,16 +368,41 @@ release-cask $TAG:
 test-release:
     python3 -m unittest discover -s tools/release -p 'test_*.py' -v
 
+# The release tests that exercise the system itself: atomic renames, file locks
+# and codesign. Naming them makes a renamed test an error instead of zero tests,
+# and the first command fails when tests have gone missing from the module.
+#
+# The part of `test-release` whose result can depend on the CPU
+test-release-native:
+    python3 tools/release/project_contract.py -v ProjectVersionTests.test_native_release_tests_all_exist_and_run
+    PYTHONPATH=tools/release python3 -m unittest -v test_atomic_install test_signing_identity.EmbeddedCertificateTests.test_leaf_fingerprint_is_read_from_a_real_signature
+
 # --- Housekeeping ----------------------------------------------------------
 
 clean:
     cd core && cargo clean
     rm -rf build/ app/MarkDev/Assets.xcassets app/MarkDev/Resources
 
-check: check-site check-specs test-release fmt-check lint-core test
+check-palette:
+    python3 tools/theme/generate_palette.py --check
+    python3 -m unittest discover -s tools/theme -p 'test_*.py' -v
 
-# Run full CI suite locally (matches GitHub Actions CI workflow)
-ci-core: verify-core-toolchain check-site test-release fmt-check lint-core test-core test-core-features build-core
+generate-palette:
+    python3 tools/theme/generate_palette.py --generate
+
+check: check-palette check-site check-specs test-release fmt-check lint-core test
+
+# The full hosted core job (local runs include the release tests everywhere)
+ci-core: verify-core-toolchain test-release ci-core-shared
+
+# All of `test-release` takes 10 to 17 minutes on a hosted Intel runner; the native
+# part takes seconds.
+#
+# `ci-core` for the macos-26-intel CI leg, with only the native release tests
+ci-core-intel: verify-core-toolchain test-release-native ci-core-shared
+
+# What `ci-core` and `ci-core-intel` have in common
+ci-core-shared: verify-core-toolchain check-palette check-site fmt-check lint-core test-core test-core-features build-core
     python3 tools/docs/sync_contracts.py --check
     python3 -m unittest discover -s tools/perf -p 'test_*.py' -v
     host_target=$(rustc -vV | awk -F': ' '/^host:/ {print $2}') && cd core && cargo test --locked --release --target "$host_target" --test performance --test export_performance -- --nocapture
@@ -345,7 +413,7 @@ verify-core-toolchain:
     set -euo pipefail
     expected_rust='rustc 1.100.0 (0ef1bc386 2026-11-09)'
     expected_cargo='cargo 1.100.0 (3acc79c0c 2026-11-05)'
-    expected_just='just 1.58.0'
+    expected_just='just 1.59.0'
     actual_rust=$(rustc --version)
     actual_cargo=$(cargo --version)
     actual_just=$(just --version)

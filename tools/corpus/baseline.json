@@ -2,32 +2,44 @@
   "roots": [
     {
       "name": "MarkDev",
-      "files": 38,
-      "bytes": 171414,
-      "lines": 2426
+      "files": 49,
+      "bytes": 230580,
+      "lines": 3723
     },
     {
       "name": "GitPulse",
       "files": 148,
       "bytes": 3692661,
       "lines": 45038
+    },
+    {
+      "name": "DevType",
+      "files": 66,
+      "bytes": 707937,
+      "lines": 7561
+    },
+    {
+      "name": "Portfolio-VBCR",
+      "files": 106,
+      "bytes": 799140,
+      "lines": 14270
     }
   ],
   "summary": {
-    "files_scanned": 186,
-    "total_bytes": 3864075,
-    "total_lines": 47464,
+    "files_scanned": 369,
+    "total_bytes": 5430318,
+    "total_lines": 70592,
     "fallback_syntect_enabled": true,
     "obsidian": {
       "parse_errors": 0,
       "html_errors": 0,
-      "inline_math_spans": 2,
-      "display_math_blocks": 1,
-      "tag_spans": 2,
-      "total_parse_ms": 168.97,
+      "inline_math_spans": 4,
+      "display_math_blocks": 2,
+      "tag_spans": 12,
+      "total_parse_ms": 218.88,
       "p95_parse_ms": 3.11,
       "max_parse_ms": 25.59,
-      "total_html_ms": 534.28,
+      "total_html_ms": 631.24,
       "p95_html_ms": 4.34,
       "max_html_ms": 299.23
     },
@@ -37,18 +49,20 @@
       "inline_math_spans": 0,
       "display_math_blocks": 0,
       "tag_spans": 0,
-      "total_parse_ms": 116.5,
+      "total_parse_ms": 155.0,
       "p95_parse_ms": 2.26,
       "max_parse_ms": 20.73,
-      "total_html_ms": 98.75,
+      "total_html_ms": 170.0,
       "p95_html_ms": 2.2,
       "max_html_ms": 13.43
     },
     "code_blocks": {
-      "total_fenced_non_text": 181,
-      "highlighted": 181,
-      "unhighlighted": 0,
-      "unhighlighted_by_language": {},
+      "total_fenced_non_text": 471,
+      "highlighted": 470,
+      "unhighlighted": 1,
+      "unhighlighted_by_language": {
+        "jsonl": 1
+      },
       "by_language": {
         "bash": {
           "total": 75,
@@ -131,6 +145,20 @@
           "unhighlighted": 0
         }
       }
+    },
+    "mermaid": {
+      "total_blocks": 83,
+      "rendered_svgs": 81,
+      "unsupported_diagrams": 0,
+      "fallback_banners": 2,
+      "rendered_by_kind": {
+        "flowchart": 68,
+        "sequence": 12,
+        "state": 1
+      },
+      "fallbacks_by_error": {
+        "parse": 2
+      }
     }
   },
   "slowest_files": [
@@ -180,5 +208,21 @@
       "strict_gfm_html_ms": 5.85
     }
   ],
-  "errors": []
+  "errors": [],
+  "mermaid_failures": [
+    {
+      "root": "Portfolio-VBCR",
+      "path": "public/ScholarLM/docs/dev/UNIFIED_INTELLIGENCE_ARCHITECTURE.md",
+      "line": 302,
+      "category": "parse",
+      "error": "syntax error: invalid flowchart node identifier `par Parallel Execution`"
+    },
+    {
+      "root": "Portfolio-VBCR",
+      "path": "public/ScholarLM/docs/dev/UNIFIED_INTELLIGENCE_ARCHITECTURE.md",
+      "line": 892,
+      "category": "parse",
+      "error": "syntax error: invalid flowchart node identifier `par Parallel Execution`"
+    }
+  ]
 }

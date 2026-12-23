@@ -245,17 +245,31 @@ elif name == "codesign":
     def option(key, default=False):
         return state.get(f"{architecture}_{key}", state.get(key, default))
     if "--entitlements" in args:
+        # Xcode grants `<team>.dev.markdev.MarkDev` only to identity-signed
+        # builds; an ad-hoc signature carries no App Group.
+        def app_group(target):
+            if option(target + "_app_group") is not False:
+                return {"com.apple.security.application-groups": [option(target + "_app_group")]}
+            team = option(target + "_team", "not set")
+            if team == "not set":
+                return {}
+            return {"com.apple.security.application-groups": [team + ".dev.markdev.MarkDev"]}
         if "MarkDevQuickLook.appex" in args[-1]:
             entitlements = {
                 "com.apple.security.app-sandbox": not option("quicklook_unsandboxed"),
+                **app_group("quicklook"),
                 "com.apple.security.files.user-selected.read-only": not option("quicklook_no_read"),
             }
             if option("quicklook_read_write"):
                 entitlements["com.apple.security.files.user-selected.read-write"] = True
             if option("quicklook_get_task_allow"):
                 entitlements["com.apple.security.get-task-allow"] = True
+        elif "MarkDevKit.framework" in args[-1]:
+            entitlements = {}
         else:
-            entitlements = {"com.apple.security.app-sandbox": True} if option("main_sandboxed") else {}
+            entitlements = app_group("main")
+            if option("main_sandboxed"):
+                entitlements["com.apple.security.app-sandbox"] = True
             if option("main_get_task_allow"):
                 entitlements["com.apple.security.get-task-allow"] = True
         print(plistlib.dumps(entitlements).decode())
@@ -1203,6 +1217,60 @@ release.stage("v0.1.4")
             missing.unlink()
             with self.assertRaises(release_module.ReleaseError):
                 release_module.verify_bundle(self.app, expected, identity_signed=True)
+
+    def test_app_group_exists_only_for_the_signing_team(self):
+        main_info = plistlib.loads(self.plists[0].read_bytes())
+        expected = {
+            "version": "0.1.4",
+            "build": "9",
+            "commit": main_info["MarkDevSourceCommit"],
+        }
+        group = "ABCDE12345.dev.markdev.MarkDev"
+        with self.direct_release_context():
+            # Ad-hoc: no team, so no App Group in the signatures or Info.plist.
+            release_module.verify_bundle(self.app, expected)
+            self.change_plist(0, "MarkDevAppGroupIdentifier", "")
+            self.change_plist(1, "MarkDevAppGroupIdentifier", "")
+            release_module.verify_bundle(self.app, expected)
+
+            # A `group.` App Group needs a provisioning profile an ad-hoc build
+            # cannot have (Xcode refuses to build), so an ad-hoc signature must
+            # never claim one.
+            for target in ("main", "quicklook"):
+                with self.subTest(adhoc_group=target):
+                    self.state(**{target + "_app_group": "group.dev.markdev.MarkDev"})
+                    with self.assertRaises(release_module.ReleaseError):
+                        release_module.verify_bundle(self.app, expected)
+            self.state()
+
+            # The code opens the group Info.plist names; ad-hoc must name none.
+            self.change_plist(1, "MarkDevAppGroupIdentifier", group)
+            with self.assertRaises(release_module.ReleaseError):
+                release_module.verify_bundle(self.app, expected)
+
+            # Identity-signed by one team: that team's group, in both places.
+            signed = {"signature_verifier": lambda bundle: None}
+            self.state(main_team="ABCDE12345", quicklook_team="ABCDE12345")
+            self.change_plist(1, "MarkDevAppGroupIdentifier", "")
+            with self.assertRaises(release_module.ReleaseError, msg="Info.plist must name the group"):
+                release_module.verify_bundle(self.app, expected, **signed)
+            self.change_plist(0, "MarkDevAppGroupIdentifier", group)
+            self.change_plist(1, "MarkDevAppGroupIdentifier", group)
+            release_module.verify_bundle(self.app, expected, **signed)
+
+            self.state(main_team="ABCDE12345", quicklook_team="ABCDE12345",
+                       main_app_group="group.dev.markdev.MarkDev")
+            with self.assertRaises(release_module.ReleaseError):
+                release_module.verify_bundle(self.app, expected, **signed)
+
+            self.state(main_team="ABCDE12345", quicklook_team="ZYXWV98765")
+            with self.assertRaises(release_module.ReleaseError, msg="one team signs both bundles"):
+                release_module.verify_bundle(self.app, expected, **signed)
+
+            self.state(arm64_main_team="ABCDE12345", x86_64_main_team="ZYXWV98765",
+                       quicklook_team="ABCDE12345")
+            with self.assertRaises(release_module.ReleaseError, msg="one team signs every slice"):
+                release_module.verify_bundle(self.app, expected, **signed)
 
     def test_starter_vault_contract_matches_the_source_tree(self):
         source = REPO / "app/StarterVault"

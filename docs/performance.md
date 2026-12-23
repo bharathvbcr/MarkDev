@@ -24,6 +24,9 @@ the gate column cannot drift from what the suite really does.
 | **Incremental Shift** | 10,000 lines single-word edit | *correctness only — no timing gate* | `core/tests/incremental.rs` | **0.01ms** |
 | **Editor Keystroke** | 10,000 lines prose edit (Swift) | `< 50ms` (Debug) | `app/Tests/EditorPerformanceTests.swift` | **14.0ms** |
 | **Caret Navigation** | Movement across collapsed runs | `< 16.6ms` (one frame) | `app/Tests/EditorPerformanceTests.swift` | **0.6ms** |
+| **Focus Transition** | 10,000 lines focus gain/loss (Swift) | `< 50ms` (Debug) | `app/Tests/EditorPerformanceTests.swift` | *not yet recorded* |
+| **Block Toggle** | 10,000 lines callout/failed-block toggle | `< 50ms` (Debug) | `app/Tests/EditorPerformanceTests.swift` | *not yet recorded* |
+| **Live Resize (Tables + Math)** | 10,000 lines viewport-scoped resize tick | `< 50ms` (Debug) | `app/Tests/EditorPerformanceTests.swift` | *not yet recorded* |
 <!-- END GENERATED: performance-budgets-table -->
 
 The sample column records earlier observations on one development machine. It
@@ -54,7 +57,7 @@ property; nothing asserts the duration directly.
 ## 1. Parser Performance Gate (`cargo test --locked`)
 
 <!-- BEGIN GENERATED: performance-fixture-description -->
-The Rust parser benchmark parses a synthetic 10,000-line Markdown document (`large_document(10_000)`) containing ATX headings, inline bold, italic, code, and wikilinks, Obsidian tags and highlights, GFM task list items and bullet links, Swift fenced code blocks, and Obsidian note callouts (it intentionally omits tables and nested lists, which are covered by dedicated fixtures).
+The Rust parser benchmark parses a synthetic 10,000-line Markdown document (`large_document(10_000)`) containing ATX headings, inline bold, italic, code, and wikilinks, Obsidian tags and highlights, GFM task list items, bullet links, and multi-level nested lists, GFM tables, Swift fenced code blocks, and Obsidian note callouts.
 <!-- END GENERATED: performance-fixture-description -->
 
 ### Running the Benchmark:
@@ -72,19 +75,17 @@ cd core && cargo test --locked --release --test performance
 
 ---
 
-## 2. Editor Keystroke Performance Gate (`EditorPerformanceTests`)
+## 2. Editor Keystroke, Focus, Toggle, & Live Resize Gates (`EditorPerformanceTests`)
 
-The editor gate measures the full TextKit 2 restyling pass in `app/Tests/EditorPerformanceTests.swift`:
-1. Simulates typing a character in a 10,000-line document.
-2. Measures scoped attribute application (`MarkdownStyler`).
-3. Measures Tree-sitter syntax highlighting token spans (`SyntaxHighlighter`).
-4. Measures layout fragment invalidation.
+The editor suite in `app/Tests/EditorPerformanceTests.swift` enforces scoped-work and latency gates on 10,000-line fixtures:
+1. **Keystrokes**: Simulates typing in a 10,000-line document, measuring scoped attribute application (`MarkdownStyler`), Tree-sitter syntax highlighting (`SyntaxHighlighter`), and layout fragment invalidation while subtracting the measured debug FFI parse duration so Swift regressions cannot hide behind Rust variations.
+2. **Sub-linear scoped styling**: Measures single-block `MarkdownStyler.apply` on 2,500 vs 10,000 lines to verify binary-searched range slicing over blocks, spans, markers, and hidden ranges scales with scope size rather than document size.
+3. **Focus transitions & block toggles**: Verifies `becomeFirstResponder()`, `resignFirstResponder()`, `toggleCalloutFold(startingAt:)`, and `toggleFailedBlockSource(startingAt:)` restyle only the affected block ranges (`< 50ms` Debug) and skip restyling in `.source` and `.reading` modes where reveal does not follow the caret.
+4. **Viewport-scoped live resize**: Verifies live pane resizing on a 10,000-line table-and-math fixture re-resolves only fragments intersecting the active viewport without invalidating `manager.documentRange` (`< 50ms` Debug), and lazily updates off-screen fragments and inline math on scroll. Inline math is typeset on the main actor; a formula that fits its column is drawn once and reused at every width.
 
 ```bash
 just test-app MarkDevKitTests/EditorPerformanceTests
 ```
-
-To isolate regressions in the Swift framework, the test subtracts the measured debug FFI parse duration so that Swift framework regressions cannot hide behind Rust variations.
 
 ---
 
@@ -93,11 +94,37 @@ To isolate regressions in the Swift framework, the test subtracts the measured d
 The Rust and Swift gates deliberately use different sampling rules, and neither
 rule should be generalized to the whole suite:
 
-- `core/tests/performance.rs` asserts the **median** of seven full-parse samples (and five samples for the scaling ratio).
+- `core/tests/performance.rs` asserts the **median** wall-clock time of seven full-parse samples. Its two scaling gates time 4x the input against the original size, in alternation, and compare the **fastest CPU time** of each.
+- `core/tests/export_performance.rs` times each Release stage 20 times, or 40 for the quicker ones, and holds the **median** and the **95th percentile** of CPU time to the budgets in `core/tests/perf_baselines.json`. The **fastest wall-clock** run must meet the median budget too. Its highlighting scaling gate uses the same rule as the two above.
 - `EditorPerformanceTests` asserts the **fastest** of several deterministic Swift samples and prints the worst sample. Background contention can add latency, so the fastest sample is used as the closest estimate of code cost for those debug-only gates.
 
+The Rust gates share one sampler, `core/tests/timing/mod.rs`, which times one
+test at a time and reads two clocks around every sample. A busy machine suspends
+a thread for 10 to 20ms, several times what most stages take, and CPU time does
+not advance while it does. On a Mac with four times more work than cores, both the
+wall-clock median and the wall-clock 95th percentile went over budget on unchanged
+code.
+
+| Slowdown | Caught by |
+|---|---|
+| Every call works longer | CPU median |
+| One call in ten works longer | CPU 95th percentile |
+| Every call waits longer, on a lock or a disk | Fastest wall-clock run |
+| Only some calls wait longer | Nothing. The gated stages use no locks, files or threads |
+
+Twenty is the fewest samples whose 95th percentile is not simply the worst one.
+At 20, one outlier is tolerated and the second fails; at 40, two are tolerated.
+A stage that is slow on every tenth call therefore always fails. If each call has
+a 10% chance of being slow, one run of the suite catches it with a probability of
+61% at 20 samples and 78% at 40.
+
+The gates still fail when a runner stays slow for as long as a stage is being
+sampled, because that looks the same as slow code. It happened in two logged
+Intel CI jobs, where even the fastest of seven samples was over the median budget
+for some stages.
+
 > [!TIP]
-> For Swift tests, inspect the printed `worst` latency alongside the asserted fastest latency. A large divergence on an otherwise idle machine can indicate first-keystroke cache misses or allocation spikes. For Rust, inspect the printed median and scaling ratio.
+> For Swift tests, inspect the printed `worst` latency alongside the asserted fastest latency. A large divergence on an otherwise idle machine can indicate first-keystroke cache misses or allocation spikes. For Rust, compare the wall-clock and CPU figures: a wide gap between them means the machine was busy.
 
 ---
 
@@ -111,4 +138,78 @@ The incremental parser in `core/crates/markdev-md/src/incremental.rs` uses a **s
 Before modifying incremental parsing behavior, run the 1,500-case property test suite:
 ```bash
 cd core && cargo test --locked --test incremental
+```
+
+---
+
+## 5. CI Performance Trend Check
+
+CI benchmarks the Rust stages on `macos-26` and `macos-26-intel` and the Release
+Swift editor on `xcode-27`, then compares each metric with earlier runs from the
+**same runner**. `tools/perf/trend_store.py` is the only comparison; the Rust,
+Swift and corpus suites all go through it. The gates in section 1 and 2 are
+separate assertions inside the test suites.
+
+A metric's baseline is its last ten usable runs: the measured runs pinned in
+`contracts/perf/baseline.json`, followed by the history on the `perf-data` branch.
+
+| Status | Meaning | CI job |
+|---|---|---|
+| `OK` | Compared, and not 10% slower than the baseline | passes |
+| `SLOWER, UNCONFIRMED` | At least 10% slower, but within what a busy runner produces | passes, reported |
+| `NO BASELINE` | Nothing trustworthy to compare with, so nothing was checked | passes with a warning |
+| `REGRESSION` | Slower by more than runner noise explains | repeats the benchmark once, and fails if that confirms it |
+| `NOT MEASURED`, `MISSING` | The benchmark recorded no duration, or left the metric out | fails |
+
+A run is a regression when its **median** sample is at least 10% above the
+median baseline run, beyond the spread between baseline runs, and its fastest
+sample moved too. A busy machine delays some samples; slower code delays all of
+them. The run's own scatter never counts in its favour, and a median three times
+the baseline fails regardless. The fastest-sample check is skipped for a metric
+that records none, such as the corpus totals.
+
+Hosted runners are shared, which limits what one run can show. Judging each of
+the 17 recorded jobs by the others, with identical code, wrongly fails three:
+two of thirteen on `macos-26` (`stage4_highlight`, +63% and +71%) and one of
+four on `macos-26-intel` (`stage2_incremental`, +16%). In all three the fastest
+sample was slower too, so the whole job ran on a slow machine. The same exercise
+with the figures doubled fails every job.
+
+### The repeat
+
+When the comparison finds a regression, CI runs that benchmark once more on the
+same machine, with the same build and baseline. The job fails if the **same
+metric** regresses in both runs, whichever rule it broke: code 3.1 times slower may
+measure 2.9 times slower the second time. Otherwise it passes with a warning, and
+the job summary shows both runs. A metric that either run did not measure, or a
+repeat that did not finish, still fails the job.
+
+A repeat clears a slow spell that has ended, not a machine that stays slow. Two
+limits follow: a real slowdown close to a threshold can pass if one of the two
+runs lands below it, and how many false alarms the repeat prevents on hosted
+runners has not been measured.
+
+The **Target** column repeats `budget_ms` and is not enforced.
+
+### How the baseline changes
+
+Every push to `main` records its results, even when the comparison failed,
+because the check cannot start without history. A regressed run is recorded and
+never used as a baseline. An unconfirmed one widens the spread but does not move
+the level. Only the first run is ever recorded, so a regression that the repeat did
+not confirm is still recorded as one, and the better of two runs never becomes the
+baseline.
+
+To accept a deliberate slowdown, edit that run's snapshot on the `perf-data`
+branch: in `snapshots/<runner>/<file>.json`, change the metric under
+`verdict.metrics` from `regression` to `accepted`. Its baseline restarts there.
+
+To compare a local Swift run with the pinned baseline:
+
+```bash
+just bench-app-release build/perf/swift-bench.json
+python3 tools/perf/trend_store.py collect-swift --input build/perf/swift-bench.json \
+  --runner xcode-27 --commit local --output build/perf/swift.json
+python3 tools/perf/trend_store.py compare --candidate build/perf/swift.json \
+  --baseline contracts/perf/baseline.json --fail-on-regression
 ```

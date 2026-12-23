@@ -42,12 +42,18 @@ public enum RevealPolicy {
         case .reading:
             return []
         case .livePreview:
-            var revealed: Set<Int> = []
-            for (index, block) in document.blocks.enumerated()
-            where intersects(block: block.range, selection: selection) {
-                revealed.insert(index)
+            // A character wider at each end: a caret touching a block's edge
+            // reveals it, and the window holds only what overlaps.
+            let (end, overflow) = selection.location.addingReportingOverflow(selection.length)
+            guard selection.location >= 0, selection.length >= 0, !overflow, end < Int.max
+            else { return [] }
+            let start = max(selection.location - 1, 0)
+            let window = document.blockIndices(
+                overlapping: NSRange(location: start, length: end + 1 - start))
+            let revealed = window.filter {
+                intersects(block: document.blocks[$0].range, selection: selection)
             }
-            return expandingTables(revealed, in: document)
+            return expandingTables(Set(revealed), in: document)
         }
     }
 
@@ -83,15 +89,12 @@ public enum RevealPolicy {
     private static func expandingTables(
         _ revealed: Set<Int>, in document: ParsedDocument
     ) -> Set<Int> {
-        let tables = document.blocks.enumerated()
-            .filter { $0.element.kind == .table && revealed.contains($0.offset) }
-            .map(\.element.range)
-        guard !tables.isEmpty else { return revealed }
-
         var expanded = revealed
-        for (index, block) in document.blocks.enumerated() where !expanded.contains(index) {
-            if tables.contains(where: { NSIntersectionRange($0, block.range).length > 0 }) {
-                expanded.insert(index)
+        for index in revealed where document.blocks[index].kind == .table {
+            let table = document.blocks[index].range
+            for inside in document.blockIndices(overlapping: table)
+            where NSIntersectionRange(document.blocks[inside].range, table).length > 0 {
+                expanded.insert(inside)
             }
         }
         return expanded

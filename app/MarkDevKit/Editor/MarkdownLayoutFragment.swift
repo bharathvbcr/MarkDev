@@ -14,10 +14,12 @@ import os
 /// may be nonisolated, so the renderer must not retain NSColor or NSFont.
 struct BlockDecorationPalette: Sendable {
     let codeBackground: CGColor
+    let inlineCodeFill: CGColor
     /// Hairline around a code panel, so it reads as a card.
     let codeBorder: CGColor
     let tableHeader: CGColor
     let tableBorder: CGColor
+    let ruleColor: CGColor
     let quoteColor: CGColor
     let secondaryColor: CGColor
     let labelFont: CTFont
@@ -32,36 +34,50 @@ struct BlockDecorationPalette: Sendable {
     let controlBackground: CGColor
     let controlHighlight: CGColor
     let controlBorder: CGColor
+    let checkboxUncheckedBorder: CGColor
     let accent: CGColor
     /// Contrasts with `accent`, for the tick inside a filled checkbox.
     let checkmark: CGColor
     /// One accent per ``CalloutKind``, indexed by raw value.
     let callouts: [CGColor]
     let highlightFill: CGColor
+    /// Outline of a highlight, or `nil` where the fill stands out on its own.
+    let highlightOutline: CGColor?
     let tagFill: CGColor
+    /// Zoom scale factor captured from the theme (1.0 at 100%).
+    let scale: CGFloat
 
     @MainActor
     init(theme: EditorTheme) {
+        let zoom = BlockControlLayout.clampedScale(theme.scaleFactor)
+        scale = zoom
         codeBackground = theme.codeBackground.cgColor
+        inlineCodeFill = theme.inlineCodeBackground.cgColor
         codeBorder = theme.codeBorder.cgColor
         tableHeader = theme.tableHeaderBackground.cgColor
         tableBorder = theme.tableBorder.cgColor
+        ruleColor = theme.ruleColor.cgColor
         quoteColor = theme.quoteColor.cgColor
         secondaryColor = theme.secondaryColor.cgColor
-        labelFont = CTFontCreateUIFontForLanguage(.smallSystem, 9, nil)
-            ?? CTFontCreateWithName("Helvetica" as CFString, 9, nil)
-        failureFont = CTFontCreateUIFontForLanguage(.smallSystem, 11, nil)
-            ?? CTFontCreateWithName("Helvetica" as CFString, 11, nil)
+        let labelSize = max((9 * zoom).rounded(), 7)
+        labelFont = CTFontCreateUIFontForLanguage(.smallSystem, labelSize, nil)
+            ?? CTFontCreateWithName("Helvetica" as CFString, labelSize, nil)
+        let failureSize = max((11 * zoom).rounded(), 8)
+        failureFont = CTFontCreateUIFontForLanguage(.smallSystem, failureSize, nil)
+            ?? CTFontCreateWithName("Helvetica" as CFString, failureSize, nil)
         listMarkerFont = CTFontCreateUIFontForLanguage(
             .system, theme.bodyFont.pointSize * 0.85, nil)
             ?? CTFontCreateWithName("Helvetica" as CFString, theme.bodyFont.pointSize * 0.85, nil)
         controlBackground = theme.controlBackground.cgColor
         controlHighlight = theme.controlHighlight.cgColor
         controlBorder = theme.controlBorder.cgColor
+        checkboxUncheckedBorder = theme.checkboxUncheckedBorder.cgColor
         accent = theme.accentColor.cgColor
-        checkmark = NSColor.white.cgColor
+        checkmark = theme.checkmarkColor.cgColor
         callouts = CalloutKind.allCases.map { theme.calloutAccent($0).cgColor }
         highlightFill = theme.highlightBackground.cgColor
+        let outline = theme.highlightBorder.cgColor
+        highlightOutline = outline.alpha > 0 ? outline : nil
         tagFill = theme.tagBackground.cgColor
     }
 
@@ -172,8 +188,14 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
 
     func accessibilityRole() -> NSAccessibility.Role? {
         switch decoration.rendered?.kind {
-        case .htmlComment, nil: return nil
-        default: return .image
+        case .htmlComment, nil:
+            return nil
+        case .htmlFlow(let flow):
+            return flow.rows != nil ? .table : .group
+        case .noteEmbed:
+            return .group
+        case .math, .diagram, .image:
+            return .image
         }
     }
 
@@ -196,6 +218,9 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
     /// it was resolved under on any fragment TextKit keeps alive, which is
     /// exactly how bullets ended up drawn in light ink on a dark page.
     private var palette: BlockDecorationPalette? { paletteStore?.current }
+
+    /// Current zoom scale factor for decoration geometry.
+    var decorationScale: CGFloat { palette?.scale ?? 1.0 }
 
     /// Content standing in for the block's text, resolved by the delegate.
     ///
@@ -236,6 +261,10 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
     /// fragment must ask again before painting it. Zero means never stamped —
     /// a state only a hand-built fragment can be in, and treated as stale.
     var stampedGeneration: Int = 0
+    /// Width generation this fragment's table, frontmatter, or HTML flow layout
+    /// was solved against. Stale off-screen fragments re-resolve lazily when
+    /// scrolled into view or before draw.
+    var stampedWidthGeneration: UInt64 = 0
     /// Why rendering failed, when it did.
     var renderFailure: RenderFailure?
 
@@ -346,14 +375,15 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
     /// labelled, and whether or not the caret is inside it, so moving the caret
     /// through a fence no longer reflows the page around it.
     private var topStrip: CGFloat {
-        blockLabel == nil && !offersCopy && !offersSourceToggle ? 0 : Metrics.labelHeight
+        blockLabel == nil && !offersCopy && !offersSourceToggle
+            ? 0 : Metrics.labelHeight(scale: decorationScale)
     }
 
     /// Vertical band the strip's contents are centred in — the strip itself
     /// plus the padding beneath it, which is empty until the block's first line
     /// of text.
     private var stripBand: CGFloat {
-        Metrics.labelHeight + Metrics.blockPadding
+        Metrics.labelHeight(scale: decorationScale) + Metrics.blockPadding
     }
 
     override var bottomMargin: CGFloat {
@@ -408,13 +438,22 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
     var gutterRect: CGRect? {
         let gutter: CGFloat
         let inset: CGFloat
+        // How far past the gutter's leading edge the marker's own glyphs
+        // reach. The marker is right-aligned in a fixed gutter, so a wide one
+        // ("10." — or any number once the text is scaled to 200%) grows
+        // leftwards, and a surface that stops at the gutter clips it.
+        var overhang: CGFloat = 0
         switch (decoration.taskChecked, listMarker) {
         case (.some, _):
-            gutter = Metrics.checkboxGutter
-            inset = Metrics.checkboxInset
-        case (nil, .some):
+            gutter = Metrics.checkboxGutter(scale: decorationScale)
+            inset = Metrics.checkboxInset(scale: decorationScale)
+        case (nil, .some(let marker)):
             gutter = Metrics.listMarkerGutter
             inset = 0
+            if let palette {
+                let width = Self.typographicWidth(of: marker, font: palette.listMarkerFont)
+                overhang = max(0, (width ?? 0) + Metrics.listMarkerGap - gutter)
+            }
         default:
             return nil
         }
@@ -423,7 +462,28 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
             textIndent: textIndent, indentCarriedByFragment: indentCarriedByFragment,
             gutter: gutter, inset: inset)
         guard x.isFinite else { return nil }
-        return CGRect(x: x, y: 0, width: gutter, height: max(layoutFragmentFrame.height, 1))
+        return CGRect(
+            x: x - overhang, y: 0, width: gutter + overhang,
+            height: max(layoutFragmentFrame.height, 1))
+    }
+
+    /// The drawn checkbox rectangle in fragment-local coordinates, if this
+    /// fragment represents a task item.
+    var checkboxRect: CGRect? {
+        guard decoration.taskChecked != nil else { return nil }
+        let scale = decorationScale
+        let side = Metrics.checkboxSide(scale: scale)
+        let x = Self.checkboxX(
+            textIndent: textIndent,
+            indentCarriedByFragment: indentCarriedByFragment,
+            gutter: Metrics.checkboxGutter(scale: scale),
+            inset: Metrics.checkboxInset(scale: scale))
+        guard x.isFinite else { return nil }
+        return CGRect(
+            x: x,
+            y: (layoutFragmentFrame.height - side) / 2,
+            width: side,
+            height: side)
     }
 
     /// The chips this fragment draws, with the rects they occupy in the space
@@ -433,14 +493,19 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
     /// both read it, so a chip cannot be painted in one place and clicked in
     /// another — which is a control that looks like nothing at all.
     var controlRects: [(control: BlockControl, rect: CGRect)] {
+        let scale = decorationScale
         var found: [(BlockControl, CGRect)] = []
         if offersCopy {
-            found.append(
-                (.copy, BlockControlLayout.copyRect(inPanel: decorationRect, stripHeight: stripBand)))
+            found.append((
+                .copy,
+                BlockControlLayout.copyRect(
+                    inPanel: decorationRect, stripHeight: stripBand, scale: scale)))
         }
         if offersZoom, let content = renderedContentRect {
-            found.append(
-                (.zoom, BlockControlLayout.zoomRect(forContent: content, inPanel: decorationRect)))
+            found.append((
+                .zoom,
+                BlockControlLayout.zoomRect(
+                    forContent: content, inPanel: decorationRect, scale: scale)))
         }
         if offersSourceToggle {
             let chipWidth = sourceToggleChipWidth
@@ -451,13 +516,15 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
                         inCodePanel: decorationRect,
                         stripHeight: stripBand,
                         width: chipWidth,
-                        hasCopyChip: offersCopy)))
+                        hasCopyChip: offersCopy,
+                        scale: scale)))
             } else if let panel = failurePanelRect {
                 found.append((
                     .toggleSource,
                     BlockControlLayout.sourceToggleRect(
                         inFailurePanel: panel,
-                        width: chipWidth)))
+                        width: chipWidth,
+                        scale: scale)))
             }
         }
         return found
@@ -466,8 +533,9 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
     /// The control a click at `point` — in fragment-local coordinates — lands
     /// on, if any.
     func control(at point: CGPoint) -> BlockControl? {
+        let scale = decorationScale
         for (control, rect) in controlRects
-        where BlockControlLayout.hitArea(of: rect).contains(point) {
+        where BlockControlLayout.hitArea(of: rect, scale: scale).contains(point) {
             return control
         }
         return nil
@@ -602,15 +670,22 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
             let fragment = reference.fragment
             guard let store = fragment.paletteStore else { return }
             let generation = store.generation
-            guard fragment.stampedGeneration != generation else { return }
+            let paletteStale = fragment.stampedGeneration != generation
+            let widthStale = fragment.stampedWidthGeneration != view.widthGeneration
+            guard paletteStale || widthStale else { return }
 
             // Drawing runs on the main thread — AppKit's display and event
             // paths both — but the override is formally nonisolated. Keep all
             // mutable fragment access within the checked actor boundary.
             let heightBefore = fragment.contentHeight
-            view.resolveRenderedContent(for: fragment)
+            if paletteStale {
+                view.resolveRenderedContent(for: fragment)
+                fragment.stampedGeneration = generation
+            }
+            if widthStale {
+                view.refreshFragmentForCurrentWidth(fragment)
+            }
             if fragment.contentHeight != heightBefore { view.needsLayout = true }
-            fragment.stampedGeneration = generation
         }
     }
 
@@ -628,13 +703,14 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
             // offset that depends on how long the language happens to be —
             // `javascript` would have run into the chip.
             drawBlockLabel(
-                in: context, at: point, colour: palette?.secondaryColor.copy(alpha: 0.75),
+                in: context, at: point,
+                colour: palette.map { Self.readableSecondaryInk($0.secondaryColor) },
                 alignment: .leading)
         case .callout(let kind, let edge):
             let accent = palette?.calloutAccent(kind)
             drawPanel(
                 in: context, at: point, edge: edge,
-                fill: accent?.copy(alpha: 0.12), border: nil, bar: accent)
+                fill: accent?.copy(alpha: SemanticPalette.calloutFillAlpha), border: nil, bar: accent)
             drawBlockLabel(in: context, at: point, colour: accent, alignment: .leading)
         case .quote(_, let depth):
             drawQuoteBars(in: context, at: point, depth: depth)
@@ -845,12 +921,20 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
     /// A fragment repaints often — hover ticks, copy confirmations, scroll
     /// damage — and every pass used to build an attributed string, a Core
     /// Text line, and its metrics again. Colour is deliberately absent from
-    /// the key: the cached line carries none, and ``CTLineDraw`` falls back
-    /// to the context's fill colour, so one line serves every tint the
-    /// palette can produce. It lives on the fragment and dies with it, so
-    /// nothing here needs a bound of its own. Draw-time only; layout metrics
-    /// never consult it.
+    /// the key: the cached line sets `kCTForegroundColorFromContextAttributeName`,
+    /// so ``CTLineDraw`` reads the context's fill colour and one line serves
+    /// every tint the palette can produce. It lives on the fragment and dies
+    /// with it, so nothing here needs a bound of its own. Draw-time only;
+    /// layout metrics never consult it.
     var measuredLines: [LineKey: MeasuredLine] = [:]
+
+    /// Secondary ink with at least 0.75 opacity so small Core Text glyphs
+    /// (code block labels, list markers, and source-toggle chip labels) meet
+    /// WCAG 2.2 SC 1.4.3 (>= 4.5:1) while preserving higher Increase Contrast
+    /// opacities.
+    private static func readableSecondaryInk(_ secondary: CGColor) -> CGColor {
+        secondary.alpha >= 0.75 ? secondary : (secondary.copy(alpha: 0.75) ?? secondary)
+    }
 
     /// The line for `text`, measuring it on first use.
     private func measuredLine(text: String, font: CTFont, kern: Double) -> MeasuredLine {
@@ -861,7 +945,10 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
             kern: kern)
         if let cached = measuredLines[key] { return cached }
 
-        var attributes: [CFString: Any] = [kCTFontAttributeName: font]
+        var attributes: [CFString: Any] = [
+            kCTFontAttributeName: font,
+            kCTForegroundColorFromContextAttributeName: kCFBooleanTrue as CFBoolean,
+        ]
         if kern != 0 { attributes[kCTKernAttributeName] = kern as CFNumber }
         guard
             let attributed = CFAttributedStringCreate(
@@ -904,7 +991,7 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
         }
         // Centred in the strip the label's own height bought.
         let top = rect.minY
-            + (Metrics.labelHeight + Metrics.blockPadding - measured.ascent - measured.descent) / 2
+            + (stripBand - measured.ascent - measured.descent) / 2
 
         context.saveGState()
         defer { context.restoreGState() }
@@ -939,7 +1026,7 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
 
         context.saveGState()
         defer { context.restoreGState() }
-        context.setFillColor(palette.secondaryColor)
+        context.setFillColor(Self.readableSecondaryInk(palette.secondaryColor))
         context.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
         context.textPosition = CGPoint(x: right - measured.width, y: baseline)
         CTLineDraw(measured.line, context)
@@ -955,14 +1042,17 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
     /// would otherwise be painted over by its own block's control.
     private func drawControls(in context: CGContext, at point: CGPoint) {
         guard let palette else { return }
+        let scale = palette.scale
+        let cornerRadius = BlockControlLayout.radius(scale: scale)
+        let glyphInset = Metrics.controlGlyphInset(scale: scale)
         for (control, rect) in controlRects {
             let placed = rect.offsetBy(dx: point.x, dy: point.y)
             guard placed.width > 0, placed.height > 0 else { continue }
 
             context.saveGState()
             let path = CGPath(
-                roundedRect: placed, cornerWidth: BlockControlLayout.radius,
-                cornerHeight: BlockControlLayout.radius, transform: nil)
+                roundedRect: placed, cornerWidth: cornerRadius,
+                cornerHeight: cornerRadius, transform: nil)
             context.addPath(path)
             context.setFillColor(
                 hoveredControl == control ? palette.controlHighlight : palette.controlBackground)
@@ -971,15 +1061,15 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
             context.addPath(
                 CGPath(
                     roundedRect: placed.insetBy(dx: 0.5, dy: 0.5),
-                    cornerWidth: BlockControlLayout.radius,
-                    cornerHeight: BlockControlLayout.radius, transform: nil))
+                    cornerWidth: cornerRadius,
+                    cornerHeight: cornerRadius, transform: nil))
             context.setStrokeColor(palette.controlBorder)
             context.setLineWidth(1)
             context.strokePath()
 
             // The glyph is drawn in a square inside the chip, so both controls
             // are the same weight however wide their chip is.
-            let side = min(placed.height - Metrics.controlGlyphInset * 2, placed.width)
+            let side = min(placed.height - glyphInset * 2, placed.width)
             let glyph = CGRect(
                 x: placed.midX - side / 2, y: placed.midY - side / 2,
                 width: side, height: side)
@@ -999,7 +1089,7 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
             case .toggleSource:
                 let measured = measuredLine(
                     text: sourceToggleTitle, font: palette.labelFont, kern: 0)
-                context.setFillColor(palette.secondaryColor)
+                context.setFillColor(Self.readableSecondaryInk(palette.secondaryColor))
                 context.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
                 context.textPosition = CGPoint(
                     x: placed.midX - measured.width / 2,
@@ -1076,26 +1166,102 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
     /// occupies rather than one box spanning the gap between them.
     private func drawInlinePills(in context: CGContext, at point: CGPoint) {
         guard let palette else { return }
-        drawPills(inlineCodeRects, fill: palette.codeBackground, in: context, at: point)
-        drawPills(highlightRects, fill: palette.highlightFill, in: context, at: point)
-        drawPills(tagRects, fill: palette.tagFill, in: context, at: point)
+        drawPills(inlineCodeRects, fill: palette.inlineCodeFill, in: context, at: point)
+        let highlights = highlightRects
+        if let outline = palette.highlightOutline, !highlights.isEmpty {
+            context.saveGState()
+            clipOutSelection(in: context, at: point)
+            drawPills(highlights, fill: palette.highlightFill, in: context, at: point)
+            context.restoreGState()
+            drawPills(tagRects, fill: palette.tagFill, in: context, at: point)
+            // Last, so a tag that ends the highlight does not cover its edge.
+            for rect in highlights {
+                Self.strokePill(
+                    rect.offsetBy(dx: point.x, dy: point.y), colour: outline, in: context)
+            }
+        } else {
+            drawPills(highlights, fill: palette.highlightFill, in: context, at: point)
+            drawPills(tagRects, fill: palette.tagFill, in: context, at: point)
+        }
     }
 
     private func drawPills(
         _ rects: [CGRect], fill: CGColor, in context: CGContext, at point: CGPoint
     ) {
-        guard !rects.isEmpty else { return }
+        for rect in rects {
+            Self.fillPill(rect.offsetBy(dx: point.x, dy: point.y), colour: fill, in: context)
+        }
+    }
+
+    private static func fillPill(_ rect: CGRect, colour: CGColor, in context: CGContext) {
         context.saveGState()
         defer { context.restoreGState() }
-        context.setFillColor(fill)
-        for rect in rects {
-            context.addPath(
-                CGPath(
-                    roundedRect: rect.offsetBy(dx: point.x, dy: point.y),
-                    cornerWidth: Metrics.inlineCodeRadius,
-                    cornerHeight: Metrics.inlineCodeRadius, transform: nil))
-            context.fillPath()
+        context.setFillColor(colour)
+        context.addPath(pillPath(in: rect, radius: Metrics.inlineCodeRadius))
+        context.fillPath()
+    }
+
+    /// Strokes the inside edge of a pill, so the outline takes no more room than
+    /// the fill does and nothing that clips to the fill can cut it.
+    private static func strokePill(_ rect: CGRect, colour: CGColor, in context: CGContext) {
+        let inset = Metrics.highlightOutlineWidth / 2
+        context.saveGState()
+        defer { context.restoreGState() }
+        context.setStrokeColor(colour)
+        context.setLineWidth(Metrics.highlightOutlineWidth)
+        context.addPath(
+            pillPath(
+                in: rect.insetBy(dx: inset, dy: inset),
+                radius: Metrics.inlineCodeRadius - inset))
+        context.strokePath()
+    }
+
+    /// `CGPath` traps on a corner larger than half a side, so a pill narrower
+    /// than its corners gets smaller ones.
+    private static func pillPath(in rect: CGRect, radius: CGFloat) -> CGPath {
+        let corner = max(min(radius, rect.width / 2, rect.height / 2), 0)
+        return CGPath(
+            roundedRect: rect, cornerWidth: corner, cornerHeight: corner, transform: nil)
+    }
+
+    /// Keeps what is drawn next off the selected characters.
+    ///
+    /// AppKit paints the selection under the fragment, and a dark highlight is
+    /// opaque enough to bury it. Leaving the fill out there makes selected words
+    /// look the same inside a highlight as anywhere else, and the outline still
+    /// says where the highlight is. Without an outline nothing would, so this
+    /// is only for appearances that draw one.
+    ///
+    /// Nothing has to ask for the repaint: the cut-out never leaves the selected
+    /// text, which AppKit redraws whenever the selection changes.
+    private func clipOutSelection(in context: CGContext, at point: CGPoint) {
+        for rect in selectionRects {
+            let hole = rect.offsetBy(dx: point.x, dy: point.y)
+            context.addRect(context.boundingBoxOfClipPath.union(hole))
+            context.addRect(hole)
+            context.clip(using: .evenOdd)
         }
+    }
+
+    /// Where AppKit paints the selection within this fragment, in the same
+    /// space as ``highlightRects``.
+    var selectionRects: [CGRect] {
+        guard let manager = textLayoutManager else { return [] }
+        let frame = layoutFragmentFrame
+        var rects: [CGRect] = []
+        for selected in manager.textSelections.flatMap(\.textRanges) where !selected.isEmpty {
+            // Clamped first: a selection can run the length of the document.
+            guard let here = selected.intersection(rangeInElement), !here.isEmpty else { continue }
+            manager.enumerateTextSegments(
+                in: here, type: .selection, options: [.rangeNotRequired]
+            ) { _, segment, _, _ in
+                if segment.width > 0, segment.height > 0 {
+                    rects.append(segment.offsetBy(dx: -frame.minX, dy: -frame.minY))
+                }
+                return true
+            }
+        }
+        return rects
     }
 
     /// Draws typeset inline formulae over the transparent source runs that
@@ -1264,7 +1430,7 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
     /// `super.layoutFragmentFrame` and not from the override: the override has
     /// already added the content's own height, and measuring from it would put
     /// the content below the room reserved for it.
-    private var contentTop: CGFloat {
+    var contentTop: CGFloat {
         super.layoutFragmentFrame.height + Metrics.blockPadding
     }
 
@@ -1371,7 +1537,7 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
     }
 
     /// Label drawn inside the source-toggle disclosure chip.
-    private var sourceToggleTitle: String {
+    var sourceToggleTitle: String {
         sourceToggleShowingSource ? "Hide source" : "Show source"
     }
 
@@ -1392,21 +1558,22 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
     /// draw time.
     private var sourceToggleChipWidth: CGFloat {
         let font = palette?.labelFont ?? Self.fallbackLabelFont
-        let attributes: [CFString: Any] = [kCTFontAttributeName: font]
-        let textWidth: CGFloat
-        if let attributed = CFAttributedStringCreate(
-            nil, sourceToggleTitle as CFString, attributes as CFDictionary)
-        {
-            let line = CTLineCreateWithAttributedString(attributed)
-            textWidth = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
-        } else {
-            textWidth = 64
-        }
-        return ceil(textWidth) + BlockControlLayout.toggleHorizontalPadding * 2
+        let textWidth = Self.typographicWidth(of: sourceToggleTitle, font: font) ?? 64
+        return ceil(textWidth) + BlockControlLayout.toggleHorizontalPadding(scale: decorationScale) * 2
+    }
+
+    /// Width of `text` set in `font`, measured without `measuredLines` so
+    /// geometry read outside draw time can use it.
+    private static func typographicWidth(of text: String, font: CTFont) -> CGFloat? {
+        guard let attributed = CFAttributedStringCreate(
+            nil, text as CFString, [kCTFontAttributeName: font] as CFDictionary)
+        else { return nil }
+        let line = CTLineCreateWithAttributedString(attributed)
+        return CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
     }
 
     /// The full diagnostic text shown in a failure banner.
-    private var failureText: String? {
+    var failureText: String? {
         guard let reason = renderFailure?.reason else { return nil }
         return failureSubject.map { "\($0): \(reason)" } ?? reason
     }
@@ -1431,7 +1598,8 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
             text: text,
             font: font,
             panelWidth: panelWidth,
-            reservedChipWidth: reservedChipWidth)
+            reservedChipWidth: reservedChipWidth,
+            scale: decorationScale)
     }
 
     /// Fragment-local rectangle of the failure banner panel, if this fragment
@@ -1486,11 +1654,14 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
         text: String,
         font: CTFont,
         panelWidth: CGFloat,
-        reservedChipWidth: CGFloat
+        reservedChipWidth: CGFloat,
+        scale: CGFloat = 1.0
     ) -> FailureBannerLayout {
         let clampedPanelWidth = max(panelWidth, 80)
         let horizontalInset = Metrics.panelInset
         let verticalInset = Metrics.blockPadding
+        let chipInset = BlockControlLayout.inset(scale: scale)
+        let chipHeight = BlockControlLayout.height(scale: scale)
 
         let textOrigin: CGPoint
         let textWidth: CGFloat
@@ -1504,7 +1675,7 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
                 textWidth = max(clampedPanelWidth - horizontalInset * 2, 40)
                 textOrigin = CGPoint(
                     x: horizontalInset,
-                    y: BlockControlLayout.inset + BlockControlLayout.height + Metrics.blockPadding)
+                    y: chipInset + chipHeight + Metrics.blockPadding)
             }
         } else {
             textWidth = max(clampedPanelWidth - horizontalInset * 2, 40)
@@ -1531,7 +1702,7 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
         }
 
         let chipFloor: CGFloat = reservedChipWidth > 0
-            ? BlockControlLayout.inset * 2 + BlockControlLayout.height
+            ? chipInset * 2 + chipHeight
             : 0
         let panelHeight = max(
             textOrigin.y + textHeight + verticalInset,
@@ -1617,17 +1788,9 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
     /// takes back out whatever the fragment's own origin contributed, so both
     /// land in one column.
     private func drawCheckbox(checked: Bool, in context: CGContext, at point: CGPoint) {
-        guard let palette else { return }
-        let side = Metrics.checkboxSide
-        let rect = CGRect(
-            x: point.x
-                + Self.checkboxX(
-                    textIndent: textIndent,
-                    indentCarriedByFragment: indentCarriedByFragment,
-                    gutter: Metrics.checkboxGutter,
-                    inset: Metrics.checkboxInset),
-            y: point.y + (layoutFragmentFrame.height - side) / 2,
-            width: side, height: side)
+        guard let palette, let localRect = checkboxRect else { return }
+        let side = localRect.width
+        let rect = localRect.offsetBy(dx: point.x, dy: point.y)
         context.saveGState()
         defer { context.restoreGState() }
 
@@ -1663,8 +1826,7 @@ final class MarkdownLayoutFragment: NSTextLayoutFragment {
             context.strokePath()
         } else {
             context.addPath(path)
-            context.setStrokeColor(
-                palette.secondaryColor.copy(alpha: 0.55) ?? palette.secondaryColor)
+            context.setStrokeColor(palette.checkboxUncheckedBorder)
             context.setLineWidth(1.2)
             context.strokePath()
         }
@@ -1728,21 +1890,22 @@ extension MarkdownLayoutFragment {
                 for pill in cell.pills {
                     let fill: CGColor
                     switch pill.kind {
-                    case .code: fill = palette.codeBackground
+                    case .code: fill = palette.inlineCodeFill
                     case .highlight: fill = palette.highlightFill
                     case .tag: fill = palette.tagFill
                     }
                     let placed = pill.rect.offsetBy(dx: at.x, dy: at.y)
                         .insetBy(dx: -Metrics.inlineCodePadding, dy: 0)
                     guard placed.width > 0, placed.height > 0 else { continue }
-                    context.setFillColor(fill)
-                    context.addPath(
-                        CGPath(
-                            roundedRect: placed,
-                            cornerWidth: Metrics.inlineCodeRadius,
-                            cornerHeight: Metrics.inlineCodeRadius,
-                            transform: nil))
-                    context.fillPath()
+                    Self.fillPill(placed, colour: fill, in: context)
+                }
+                if let outline = palette.highlightOutline {
+                    for pill in cell.pills where pill.kind == .highlight {
+                        let placed = pill.rect.offsetBy(dx: at.x, dy: at.y)
+                            .insetBy(dx: -Metrics.inlineCodePadding, dy: 0)
+                        guard placed.width > 0, placed.height > 0 else { continue }
+                        Self.strokePill(placed, colour: outline, in: context)
+                    }
                 }
             }
 
@@ -1791,7 +1954,7 @@ extension MarkdownLayoutFragment {
         let y = rect.midY
         context.saveGState()
         defer { context.restoreGState() }
-        guard let color = palette?.secondaryColor.copy(alpha: 0.35) else { return }
+        guard let color = palette?.ruleColor else { return }
         context.setStrokeColor(color)
         context.setLineWidth(1)
         context.move(to: CGPoint(x: rect.minX, y: y))
@@ -1828,6 +1991,26 @@ extension MarkdownLayoutFragment {
         static let labelHeight: CGFloat = 11
         /// Space between a chip's edge and the glyph inside it.
         static let controlGlyphInset: CGFloat = 3
+
+        static func checkboxSide(scale: CGFloat) -> CGFloat {
+            (checkboxSide * BlockControlLayout.clampedScale(scale)).rounded()
+        }
+
+        static func checkboxInset(scale: CGFloat) -> CGFloat {
+            (checkboxInset * BlockControlLayout.clampedScale(scale)).rounded()
+        }
+
+        static func checkboxGutter(scale: CGFloat) -> CGFloat {
+            (checkboxGutter * BlockControlLayout.clampedScale(scale)).rounded()
+        }
+
+        static func labelHeight(scale: CGFloat) -> CGFloat {
+            (labelHeight * BlockControlLayout.clampedScale(scale)).rounded()
+        }
+
+        static func controlGlyphInset(scale: CGFloat) -> CGFloat {
+            (controlGlyphInset * BlockControlLayout.clampedScale(scale)).rounded()
+        }
         /// Gutter a list bullet or number is set in, ending just before the
         /// item's text. Narrower than the 16pt a list item is indented by, so
         /// it always fits inside the indent the styler already reserves.
@@ -1837,6 +2020,8 @@ extension MarkdownLayoutFragment {
         /// Breathing room either side of an inline code run.
         static let inlineCodePadding: CGFloat = 3
         static let inlineCodeRadius: CGFloat = 4
+        /// Outline of a highlight, in the appearances that draw one.
+        static let highlightOutlineWidth: CGFloat = 1
 
         /// Height of the pill behind a run set in `font`.
         ///
@@ -1857,27 +2042,27 @@ extension EditorTheme {
     /// `draw(at:in:)` outside main-actor isolation, and these read only
     /// `NSColor` statics.
     public nonisolated func calloutBackground(_ kind: CalloutKind) -> NSColor {
-        calloutAccent(kind).withAlphaComponent(0.12)
+        calloutAccent(kind).withAlphaComponent(SemanticPalette.calloutFillAlpha)
     }
 
-    /// Accent colour for a GFM alert, matching GitHub's own semantics so the
-    /// meaning carries over from where these notes are usually read.
+    /// Accent colour for a GFM alert, resolved from the AA-verified semantic
+    /// palette manifest across Light, Dark, and Increase Contrast appearances.
     public nonisolated func calloutAccent(_ kind: CalloutKind) -> NSColor {
         switch kind {
-        case .note: .systemBlue
-        case .tip: .systemGreen
-        case .important: .systemPurple
-        case .warning: .systemOrange
-        case .caution: .systemRed
+        case .note: SemanticPalette.calloutBlue
+        case .tip: SemanticPalette.calloutGreen
+        case .important: SemanticPalette.calloutPurple
+        case .warning: SemanticPalette.calloutOrange
+        case .caution: SemanticPalette.calloutRed
         // Obsidian's own palette for its built-in types.
-        case .abstract: .systemTeal
-        case .info, .todo: .systemBlue
-        case .success: .systemGreen
-        case .question: .systemYellow
-        case .failure, .danger: .systemRed
-        case .bug: .systemPink
-        case .example: .systemIndigo
-        case .quote: .systemGray
+        case .abstract: SemanticPalette.calloutTeal
+        case .info, .todo: SemanticPalette.calloutBlue
+        case .success: SemanticPalette.calloutGreen
+        case .question: SemanticPalette.calloutYellow
+        case .failure, .danger: SemanticPalette.calloutRed
+        case .bug: SemanticPalette.calloutPink
+        case .example: SemanticPalette.calloutIndigo
+        case .quote: SemanticPalette.calloutGray
         }
     }
 }

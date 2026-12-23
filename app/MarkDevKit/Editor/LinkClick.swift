@@ -79,15 +79,37 @@ extension LinkClick {
     /// Anything that is not a URL is `.blocked`, not passed on. AppKit would
     /// otherwise receive a link nothing here has classified, which is exactly
     /// the path the scheme allowlist exists to close.
+    ///
+    /// A `String` is the link text itself, so the Rust policy reads it before
+    /// `URL(string:)` gets the chance to percent-encode it: Foundation turns
+    /// `\\host/x` into `%5C%5Chost/x`, which no longer looks like the network
+    /// path it is.
     public static func classify(link: Any) -> LinkClick {
-        let url = (link as? URL) ?? (link as? String).flatMap(URL.init(string:))
-        guard let url else { return .blocked }
+        if let raw = link as? String {
+            guard URLPolicy.classify(raw) != .disallowed, let url = URL(string: raw) else {
+                return .blocked
+            }
+            return classify(url)
+        }
+        guard let url = link as? URL else { return .blocked }
         return classify(url)
     }
 
     /// Classifies `url` without side effects — tests exercise this directly.
+    ///
+    /// The `URL` a click carries is not the text that was written: the styler
+    /// percent-encodes scheme-less destinations and Foundation encodes what it
+    /// cannot parse, so `\\evil.com/x` arrives as `%5C%5Cevil.com/x`. The
+    /// written text is recovered by decoding once (the inverse of both
+    /// encodings), and the Rust policy must accept it as well as the encoded
+    /// form. Decoding only ever adds a refusal: a URL whose text cannot be
+    /// recovered is blocked, and the action still follows the encoded form.
     public static func classify(_ url: URL) -> LinkClick {
-        switch URLPolicy.classify(url.absoluteString) {
+        let encoded = url.absoluteString
+        guard let written = encoded.removingPercentEncoding,
+            URLPolicy.classify(written) != .disallowed
+        else { return .blocked }
+        switch URLPolicy.classify(encoded) {
         case .internalWiki:
             let target = (url.host(percentEncoded: false) ?? url.absoluteString)
                 .replacingOccurrences(of: "\(MarkdownStyler.wikiLinkScheme)://", with: "")
