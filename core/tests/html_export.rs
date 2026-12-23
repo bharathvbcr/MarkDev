@@ -1591,6 +1591,35 @@ fn high_contrast_and_forced_colors_focus_rings_cover_every_focusable_export_elem
 }
 
 #[test]
+fn footnote_labels_match_whatever_their_case() {
+    // The parser matches labels without regard to case, so the export must too:
+    // `[^Note]` and `[^note]:` are one footnote, with one number and one target.
+    for source in [
+        "One[^Note], two[^NOTE].\n\n[^note]: Body.",
+        "[^note]: Body.\n\nOne[^Note], two[^NOTE].",
+        "One[^\u{c9}tude], two[^\u{e9}tude].\n\n[^\u{c9}TUDE]: Body.",
+    ] {
+        let html = render_document(source, "Footnotes").unwrap();
+        let body = main_of(&html);
+        assert_eq!(body.matches("role=\"doc-noteref\"").count(), 2, "{body}");
+        assert_eq!(
+            body.matches("aria-label=\"Footnote 1\"").count(),
+            2,
+            "{body}"
+        );
+        assert_eq!(body.matches("role=\"doc-backlink\"").count(), 2, "{body}");
+        for href in body.split("href=\"#").skip(1) {
+            let target = href.split('"').next().unwrap();
+            assert_eq!(
+                body.matches(&format!(" id=\"{target}\"")).count(),
+                1,
+                "#{target} must exist once: {body}"
+            );
+        }
+    }
+}
+
+#[test]
 fn footnote_reference_ids_are_unique_and_backlinks_carry_their_role() {
     // The emitter (#56) and the shared a11y post-processor (#61) both label
     // footnotes. Each reference id must exist once, on the link the backref

@@ -32,6 +32,7 @@ struct FootnoteEntry<'a> {
 /// Tracks footnote references and definitions for a single note export.
 pub(crate) struct FootnoteCollector<'a> {
     entries: Vec<FootnoteEntry<'a>>,
+    /// Entry index per [`label_key`].
     label_to_index: HashMap<String, usize>,
     /// Next suffix to try per sanitized label, so many labels that sanitize to
     /// the same ID do not probe from the start each time.
@@ -89,7 +90,7 @@ impl<'a> FootnoteCollector<'a> {
     /// Whether a definition for `label` has already been recorded.
     pub(crate) fn has_definition(&self, label: &str) -> bool {
         self.label_to_index
-            .get(label)
+            .get(&label_key(label))
             .is_some_and(|&index| self.entries[index].definition.is_some())
     }
 
@@ -173,7 +174,8 @@ impl<'a> FootnoteCollector<'a> {
     }
 
     fn entry_index(&mut self, label: &str, slugs: &mut HashMap<String, usize>) -> usize {
-        if let Some(&index) = self.label_to_index.get(label) {
+        let key = label_key(label);
+        if let Some(&index) = self.label_to_index.get(&key) {
             return index;
         }
         let id = self.allocate_id(label, slugs);
@@ -186,7 +188,7 @@ impl<'a> FootnoteCollector<'a> {
             headings: Vec::new(),
             order,
         });
-        self.label_to_index.insert(label.to_owned(), order);
+        self.label_to_index.insert(key, order);
         order
     }
 
@@ -208,6 +210,12 @@ impl<'a> FootnoteCollector<'a> {
             }
         }
     }
+}
+
+/// The form a label is matched in. The parser ignores case, so `[^Note]` and
+/// `[^note]:` must find the same entry.
+fn label_key(label: &str) -> String {
+    label.to_lowercase()
 }
 
 fn format_backlinks(number: Option<usize>, ref_ids: &[String]) -> String {
