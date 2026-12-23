@@ -41,6 +41,8 @@ pub mod site;
 pub mod svg;
 pub mod url_policy;
 
+#[cfg(feature = "mathml")]
+use svg::ascii_lowercase;
 pub use svg::{
     sanitize_svg, sanitize_svg_checked, SanitizedSvg, SvgError, MAX_SVG_ATTRIBUTES, MAX_SVG_BYTES,
     MAX_SVG_DEPTH, MAX_SVG_ELEMENTS,
@@ -500,6 +502,8 @@ fn write_body(
     let frontmatter = events.frontmatter.take();
     drop(events);
     let raw_html = String::from_utf8(raw.into_bytes()).expect("HTML writer emitted invalid UTF-8");
+    // The pass copies nearly all of it through, so make room once.
+    output.reserve(raw_html.len());
     a11y::normalize_html(&raw_html, &mut *output).map_err(|_| output.error())?;
     Ok(Body {
         headings,
@@ -867,37 +871,40 @@ fn render_math(_latex: &str, _display: bool) -> Option<String> {
 
 /// Elements a typeset formula may contain.
 #[cfg(feature = "mathml")]
-const MATHML_ELEMENTS: &[&str] = &[
-    "math",
-    "semantics",
-    "mrow",
-    "mi",
-    "mn",
-    "mo",
-    "ms",
-    "mtext",
-    "mspace",
-    "msup",
-    "msub",
-    "msubsup",
-    "mfrac",
-    "msqrt",
-    "mroot",
-    "munder",
-    "mover",
-    "munderover",
-    "mtable",
-    "mtr",
-    "mtd",
-    "mlabeledtr",
-    "mstyle",
-    "mpadded",
-    "mphantom",
-    "menclose",
-    "mmultiscripts",
-    "mprescripts",
-    "none",
-];
+fn is_mathml_element(name: &str) -> bool {
+    matches!(
+        name,
+        "math"
+            | "semantics"
+            | "mrow"
+            | "mi"
+            | "mn"
+            | "mo"
+            | "ms"
+            | "mtext"
+            | "mspace"
+            | "msup"
+            | "msub"
+            | "msubsup"
+            | "mfrac"
+            | "msqrt"
+            | "mroot"
+            | "munder"
+            | "mover"
+            | "munderover"
+            | "mtable"
+            | "mtr"
+            | "mtd"
+            | "mlabeledtr"
+            | "mstyle"
+            | "mpadded"
+            | "mphantom"
+            | "menclose"
+            | "mmultiscripts"
+            | "mprescripts"
+            | "none"
+    )
+}
 
 /// Re-validates typesetter output against an allowlist.
 ///
@@ -921,7 +928,7 @@ fn sanitize_mathml(markup: &str) -> Option<String> {
                     j += 1;
                 }
                 let name = &markup[name_start..j];
-                if name.is_empty() || !MATHML_ELEMENTS.contains(&name) {
+                if !is_mathml_element(name) {
                     out.push_str("&lt;");
                     i += 1;
                     continue;
@@ -975,11 +982,11 @@ fn attributes_are_safe(attributes: &str) -> bool {
         let Some(eq) = rest.find('=') else {
             return false;
         };
-        let name = rest[..eq].trim().to_ascii_lowercase();
+        let name = ascii_lowercase(rest[..eq].trim());
         if name.is_empty()
             || !name.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-')
             || name.starts_with("on")
-            || matches!(name.as_str(), "href" | "src" | "xlink" | "xmlns")
+            || matches!(name.as_ref(), "href" | "src" | "xlink" | "xmlns")
         {
             return false;
         }
@@ -991,7 +998,7 @@ fn attributes_are_safe(attributes: &str) -> bool {
             return false;
         };
         let value = &value_and_rest[..close];
-        let lower = value.to_ascii_lowercase();
+        let lower = ascii_lowercase(value);
         if value.contains(['<', '>', '\\', '@'])
             || lower.contains("url")
             || lower.contains("expression")
@@ -1008,12 +1015,19 @@ fn attributes_are_safe(attributes: &str) -> bool {
 /// runs of whitespace into single spaces. Returns an empty string if the source
 /// has no visible characters.
 fn math_aria_label_attr(latex: &str) -> String {
-    let normalized: String = latex.split_whitespace().collect::<Vec<_>>().join(" ");
-    if normalized.is_empty() {
-        String::new()
-    } else {
-        format!(" aria-label=\"{}\"", escape_html(&normalized))
+    let mut words = latex.split_whitespace();
+    let Some(first) = words.next() else {
+        return String::new();
+    };
+    let mut out = String::with_capacity(latex.len() + 16);
+    out.push_str(" aria-label=\"");
+    escape_html_into(first, &mut out);
+    for word in words {
+        out.push(' ');
+        escape_html_into(word, &mut out);
     }
+    out.push('"');
+    out
 }
 
 /// A formula for the page: MathML when it typesets, else its source.
@@ -1026,14 +1040,27 @@ fn math_html(latex: &str, display: bool) -> String {
     let tabindex = if display { " tabindex=\"0\"" } else { "" };
     let aria_label = math_aria_label_attr(latex);
     let escaped_latex = escape_html(latex);
-    match render_math(latex, display) {
-        Some(mathml) => format!(
-            "<span class=\"{class}\"{tabindex}{aria_label} data-latex=\"{escaped_latex}\">{mathml}</span>"
-        ),
-        None => format!(
-            "<span class=\"{class} math-source\"{tabindex}{aria_label} data-latex=\"{escaped_latex}\">{escaped_latex}</span>"
-        ),
+    let mathml = render_math(latex, display);
+    let source = if mathml.is_some() { "" } else { " math-source" };
+    let content = mathml.as_deref().unwrap_or(&escaped_latex);
+    let mut out =
+        String::with_capacity(content.len() + aria_label.len() + escaped_latex.len() + 96);
+    for part in [
+        "<span class=\"",
+        class,
+        source,
+        "\"",
+        tabindex,
+        &aria_label,
+        " data-latex=\"",
+        &escaped_latex,
+        "\">",
+        content,
+        "</span>",
+    ] {
+        out.push_str(part);
     }
+    out
 }
 
 /// State shared by the top-level render and every transcluded note.
@@ -1568,17 +1595,24 @@ fn escape_html(text: &str) -> String {
     out
 }
 
+/// Copies the runs between markup characters whole. Every character replaced
+/// is ASCII, so each run starts and ends on a boundary.
 fn escape_html_into(text: &str, out: &mut String) {
-    for character in text.chars() {
-        match character {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(character),
-        }
+    let mut copied = 0;
+    for (at, byte) in text.bytes().enumerate() {
+        let escaped = match byte {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&#39;",
+            _ => continue,
+        };
+        out.push_str(&text[copied..at]);
+        out.push_str(escaped);
+        copied = at + 1;
     }
+    out.push_str(&text[copied..]);
 }
 
 #[cfg(feature = "highlight")]
@@ -3392,6 +3426,11 @@ impl BoundedHTMLWriter {
 
     pub(crate) fn remaining(&self) -> usize {
         self.maximum.saturating_sub(self.bytes.len())
+    }
+
+    /// Makes room for `additional` more bytes, never past the limit.
+    fn reserve(&mut self, additional: usize) {
+        self.bytes.reserve(additional.min(self.remaining()));
     }
 
     pub(crate) fn error(&self) -> HTMLExportError {
