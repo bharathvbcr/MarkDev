@@ -13,7 +13,7 @@
 //! sized pictures, audio/video embeds, and `![[note]]` transclusion.
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::ops::Range;
@@ -1709,6 +1709,11 @@ struct ExportEvents<'a, 'c> {
     footnote_ref_counts: HashMap<String, usize>,
     /// Stack of currently open footnote definition labels for emitting back-links.
     active_footnotes: Vec<String>,
+    /// Labels whose definition has been written, so a repeat gets no second id.
+    defined_footnotes: HashSet<String>,
+    /// Every referenced label, found the first time a definition closes before
+    /// any reference to it. `None` until then: most notes never need it.
+    referenced_footnotes: Option<HashSet<String>>,
     /// Source bytes whose events are dropped: a callout's `[!type] Title`
     /// line, or the `[/] ` of a custom task.
     skip: Option<Range<usize>>,
@@ -1749,12 +1754,32 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
             footnote_numbers: HashMap::new(),
             footnote_ref_counts: HashMap::new(),
             active_footnotes: Vec::new(),
+            defined_footnotes: HashSet::new(),
+            referenced_footnotes: None,
             skip: None,
             outline: Vec::new(),
             frontmatter: None,
             in_link: 0,
             scoped_replay: false,
         }
+    }
+
+    /// Whether anything in the note refers to `key`, before or after this point.
+    fn footnote_is_referenced(&mut self, key: &str) -> bool {
+        if self.footnote_ref_counts.contains_key(key) {
+            return true;
+        }
+        let (source, options) = (self.source, options_for(self.context.extensions));
+        self.referenced_footnotes
+            .get_or_insert_with(|| {
+                Parser::new_ext(source, options)
+                    .filter_map(|event| match event {
+                        Event::FootnoteReference(name) => Some(footnote_key(&name)),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .contains(key)
     }
 
     fn footnote_number(&mut self, name: &str) -> usize {
@@ -1974,11 +1999,9 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                 }
             }
             Event::FootnoteReference(name) => {
+                let name = footnote_key(&name);
                 let num = self.footnote_number(&name);
-                let count = self
-                    .footnote_ref_counts
-                    .entry(name.to_string())
-                    .or_insert(0);
+                let count = self.footnote_ref_counts.entry(name.clone()).or_insert(0);
                 *count += 1;
                 let escaped_name = escape_html(&name);
                 let ref_id = if *count == 1 {
@@ -1987,22 +2010,33 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                     format!("fnref-{escaped_name}-{count}")
                 };
                 self.html(format!(
-                    "<sup class=\"footnote-reference\"><a href=\"#fn-{escaped_name}\" id=\"{ref_id}\" role=\"doc-noteref\" aria-label=\"Footnote {escaped_name}\">{num}</a></sup>"
+                    "<sup class=\"footnote-reference\"><a href=\"#fn-{escaped_name}\" id=\"{ref_id}\" role=\"doc-noteref\" aria-label=\"Footnote {num}\">{num}</a></sup>"
                 ));
             }
             Event::Start(Tag::FootnoteDefinition(name)) => {
+                let name = footnote_key(&name);
                 let num = self.footnote_number(&name);
-                let escaped_name = escape_html(&name);
-                self.active_footnotes.push(name.into_string());
+                // References go to the first definition of a label.
+                let id = if self.defined_footnotes.insert(name.clone()) {
+                    format!(" id=\"fn-{}\"", escape_html(&name))
+                } else {
+                    String::new()
+                };
+                self.active_footnotes.push(name);
                 self.html(format!(
-                    "<div class=\"footnote-definition\" id=\"fn-{escaped_name}\"><sup class=\"footnote-definition-label\">{num}</sup>"
+                    "<div class=\"footnote-definition\"{id}><sup class=\"footnote-definition-label\">{num}</sup>"
                 ));
             }
             Event::End(TagEnd::FootnoteDefinition) => {
-                if let Some(name) = self.active_footnotes.pop() {
+                if let Some(name) = self
+                    .active_footnotes
+                    .pop()
+                    .filter(|name| self.footnote_is_referenced(name))
+                {
+                    let num = self.footnote_number(&name);
                     let escaped_name = escape_html(&name);
                     self.html(format!(
-                        "<a class=\"footnote-backref\" href=\"#fnref-{escaped_name}\" role=\"doc-backlink\" aria-label=\"Back to footnote {escaped_name} reference\">↩</a>"
+                        "<a class=\"footnote-backref\" href=\"#fnref-{escaped_name}\" role=\"doc-backlink\" aria-label=\"Back to footnote {num} reference\">↩</a>"
                     ));
                 }
                 self.html("</div>\n".to_owned());
@@ -3094,6 +3128,12 @@ fn is_inline_end(end: &TagEnd) -> bool {
     )
 }
 
+/// The form a footnote label is matched in. Labels are case-insensitive, so
+/// `[^Note]` and `[^note]:` must share a number and an id.
+fn footnote_key(label: &str) -> String {
+    label.to_lowercase()
+}
+
 /// Whether a tag may stay inside a task item's `<label class="task-item">`
 /// inline run (phrasing content only, never block-level elements).
 fn is_task_inline_tag(tag: &Tag<'_>) -> bool {
@@ -3907,6 +3947,7 @@ li + li { margin-top: .25em; }
 li > ul, li > ol { margin-bottom: 0; }
 li:has(> input[type="checkbox"], > label > input[type="checkbox"], > p > input[type="checkbox"], > p > label > input[type="checkbox"]) { list-style: none; margin-inline-start: -1.4em; }
 input[type="checkbox"] { width: 1em; height: 1em; margin: 0 .45em 0 0; vertical-align: -.1em; accent-color: var(--accent); }
+input[type="checkbox"][data-task] { outline: 1.5px solid var(--gray); outline-offset: -1px; border-radius: 3px; }
 input[type="checkbox"][data-task="/"] { outline: 1.5px solid var(--note); outline-offset: -1px; border-radius: 3px; }
 input[type="checkbox"][data-task=">"] { outline: 1.5px solid var(--orange); outline-offset: -1px; border-radius: 3px; }
 input[type="checkbox"][data-task="<"] { outline: 1.5px solid var(--cyan); outline-offset: -1px; border-radius: 3px; }

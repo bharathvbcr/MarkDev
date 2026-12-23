@@ -481,7 +481,7 @@ fn inline_footnotes_become_numbered_notes() {
 }
 
 #[test]
-fn footnote_ids_never_collide_with_heading_anchors() {
+fn a_footnote_labelled_like_a_heading_has_its_own_id() {
     // A heading's anchor is its bare slug. A note labelled the same way used
     // to claim that id too, so its reference jumped to the heading.
     let html = render_document(
@@ -507,6 +507,37 @@ fn footnote_ids_never_collide_with_heading_anchors() {
         );
         assert!(body.contains(&format!("href=\"#fn-{slug}\"")), "{body}");
     }
+}
+
+#[test]
+fn footnote_links_always_have_one_target() {
+    let page = |source: &str| {
+        let html = render_document(source, "Footnotes").unwrap();
+        main_of(&html).to_owned()
+    };
+
+    // Nothing refers to this note, so there is nowhere to go back to.
+    let unused = page("Text.\n\n[^x]: Unused.");
+    assert!(unused.contains("Unused."), "{unused}");
+    assert!(!unused.contains("fnref-"), "{unused}");
+
+    // A definition written above its reference still links back to it.
+    let above = page("[^x]: Above.\n\nText[^x].");
+    assert!(above.contains("href=\"#fnref-x\""), "{above}");
+    assert_eq!(above.matches(" id=\"fnref-x\"").count(), 1, "{above}");
+
+    // A repeated definition keeps its text but not a second id.
+    let twice = page("Text[^1].\n\n[^1]: First.\n\n[^1]: Second.");
+    assert_eq!(twice.matches(" id=\"fn-1\"").count(), 1, "{twice}");
+
+    // Labels match whatever their case.
+    let cased = page("Text[^Note].\n\n[^note]: Body.");
+    assert!(cased.contains("href=\"#fn-note\""), "{cased}");
+    assert_eq!(cased.matches(" id=\"fn-note\"").count(), 1, "{cased}");
+
+    // An inline note is announced by its number, not its internal label.
+    let inline = page("Claim^[Source].");
+    assert!(inline.contains("aria-label=\"Footnote 1\""), "{inline}");
 }
 
 #[test]
@@ -1471,10 +1502,10 @@ a^2 + b^2 = c^2
 
     // Footnotes emit accessible labels and back-links.
     assert!(html.contains(
-        "<sup class=\"footnote-reference\"><a href=\"#fn-alpha\" id=\"fnref-alpha\" role=\"doc-noteref\" aria-label=\"Footnote alpha\">1</a></sup>"
+        "<sup class=\"footnote-reference\"><a href=\"#fn-alpha\" id=\"fnref-alpha\" role=\"doc-noteref\" aria-label=\"Footnote 1\">1</a></sup>"
     ));
     assert!(html.contains(
-        "<a class=\"footnote-backref\" href=\"#fnref-alpha\" role=\"doc-backlink\" aria-label=\"Back to footnote alpha reference\">↩</a>"
+        "<a class=\"footnote-backref\" href=\"#fnref-alpha\" role=\"doc-backlink\" aria-label=\"Back to footnote 1 reference\">↩</a>"
     ));
 }
 
