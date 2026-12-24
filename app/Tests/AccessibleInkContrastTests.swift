@@ -394,8 +394,17 @@ final class AccessibleInkContrastTests: XCTestCase {
 
     /// The view's pixels over a flat page of `page`, which the view itself
     /// never paints (the host's material shows through).
+    ///
+    /// Always two pixels to a point. `bitmapImageRepForCachingDisplay` follows
+    /// the screen, and at one pixel (a CI runner) letters outnumber the
+    /// background they sit on and a hairline is averaged with its neighbours.
     private func capture(_ view: MarkdownTextView, page: RGB) throws -> NSBitmapImageRep {
-        let rep = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        let rep = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: Int(view.bounds.width) * 2, pixelsHigh: Int(view.bounds.height) * 2,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        rep.size = view.bounds.size
         if let data = rep.bitmapData {
             let r = UInt8(page.r * 255), g = UInt8(page.g * 255), b = UInt8(page.b * 255)
             for y in 0..<rep.pixelsHigh {
