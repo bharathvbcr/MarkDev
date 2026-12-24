@@ -35,7 +35,7 @@ public struct HiddenRanges: Sendable, Equatable {
     /// a panel's padding and a full invisible source line.
     let compactsReplacedBlockSeparators: Bool
 
-    public static let none = HiddenRanges(ranges: [])
+    public static let none = HiddenRanges(merging: [])
 
     /// Merges and sorts `input`, discarding empty ranges.
     public init(merging input: [NSRange]) {
@@ -43,39 +43,71 @@ public struct HiddenRanges: Sendable, Equatable {
     }
 
     init(merging input: [NSRange], compactsReplacedBlockSeparators: Bool) {
-        let sorted = input.filter { $0.length > 0 }.sorted {
-            $0.location == $1.location ? $0.length < $1.length : $0.location < $1.location
-        }
-
-        var merged: [NSRange] = []
-        for range in sorted {
-            if let last = merged.last, range.location <= last.location + last.length {
-                // Overlapping or adjacent: extend rather than append, so
-                // `**bold**` never yields two touching marker runs that the
-                // caret would have to step through twice.
-                let end = max(last.location + last.length, range.location + range.length)
-                merged[merged.count - 1] = NSRange(location: last.location, length: end - last.location)
-            } else {
-                merged.append(range)
-            }
-        }
         self.init(
-            ranges: merged,
+            ascending: Self.ascending(input), and: [],
             compactsReplacedBlockSeparators: compactsReplacedBlockSeparators)
     }
 
-    /// Assumes `ranges` is already normalised.
-    private init(ranges: [NSRange], compactsReplacedBlockSeparators: Bool = false) {
-        self.ranges = ranges
-        self.compactsReplacedBlockSeparators = compactsReplacedBlockSeparators
-        var running = 0
-        var prefix: [Int] = []
-        prefix.reserveCapacity(ranges.count)
-        for range in ranges {
-            prefix.append(running)
-            running += range.length
+    /// Merges two lists that each already ascend by location.
+    ///
+    /// One pass and no sort: a parse hands its markers over in order, and this
+    /// runs for the whole document on every keystroke, focus change and fold.
+    init(
+        ascending first: [NSRange], and second: [NSRange],
+        compactsReplacedBlockSeparators: Bool
+    ) {
+        var merged: [NSRange] = []
+        var before: [Int] = []
+        merged.reserveCapacity(first.count + second.count)
+        before.reserveCapacity(first.count + second.count)
+        var hidden = 0
+        var open: (start: Int, end: Int)?
+        func close() {
+            guard let run = open else { return }
+            merged.append(NSRange(location: run.start, length: run.end - run.start))
+            before.append(hidden)
+            hidden += run.end - run.start
         }
-        self.hiddenBefore = prefix
+
+        var i = 0
+        var j = 0
+        while i < first.count || j < second.count {
+            let range: NSRange
+            if j == second.count || (i < first.count && first[i].location <= second[j].location) {
+                range = first[i]
+                i += 1
+            } else {
+                range = second[j]
+                j += 1
+            }
+            guard range.length > 0 else { continue }
+            let end = range.location + range.length
+            if let run = open, range.location <= run.end {
+                // Overlapping or adjacent: extend rather than append, so
+                // `**bold**` never yields two touching marker runs that the
+                // caret would have to step through twice.
+                if end > run.end { open = (run.start, end) }
+            } else {
+                close()
+                open = (range.location, end)
+            }
+        }
+        close()
+        self.ranges = merged
+        self.hiddenBefore = before
+        self.compactsReplacedBlockSeparators = compactsReplacedBlockSeparators
+    }
+
+    /// `ranges` ordered by location, sorted only if they are not already.
+    static func ascending(_ ranges: [NSRange]) -> [NSRange] {
+        var index = 1
+        while index < ranges.count {
+            if ranges[index].location < ranges[index - 1].location {
+                return ranges.sorted { $0.location < $1.location }
+            }
+            index += 1
+        }
+        return ranges
     }
 
     /// Total number of hidden characters.
