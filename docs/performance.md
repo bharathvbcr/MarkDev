@@ -176,10 +176,15 @@ sample was slower too, so the whole job ran on a slow machine. The same exercise
 with the figures doubled fails every job.
 
 The spread is measured once three baseline runs exist, and assumed to be 15%
-before that. `macos-26-intel` needs ten: its first four runs all landed on quiet
-machines and spread by 3%, so an unchanged highlighter 10% slower, then 23% slower
-in the repeat, failed the job (run 51467748240). Until that runner has ten runs of a
-metric, a slowdown there has to reach about 33% to fail.
+before that.
+
+On `macos-26-intel` only a median three times the baseline fails, in both runs;
+anything smaller is reported as `SLOWER, UNCONFIRMED`. Those machines are too uneven
+for more: three jobs on 2026-12-24 (runs 51467748240, 51471134691 and 51516313002)
+measured the same parser and highlighter code 9% to 65% slower than the pinned runs,
+and each failed. So a slowdown that affects only Intel, stays under three times and
+fits the section 1 budgets is a line in the job summary, not a failure. The tests and
+budgets still fail on Intel, and the full comparison still fails on `macos-26`.
 
 ### The repeat
 

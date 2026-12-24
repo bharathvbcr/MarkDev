@@ -1075,8 +1075,9 @@ class CiWorkflowTests(unittest.TestCase):
         repo_root = Path(__file__).resolve().parents[2]
         manifest = trend_store.read_json(repo_root / "contracts" / "perf" / "baseline.json")
         # The previous pin, 1.85 ms, let the highlighter slow down tenfold unnoticed.
-        for runner, usual in (("macos-26", 0.185), ("macos-26-intel", 0.326)):
-            for factor, expected in ((1.0, "ok"), (2.0, "regression")):
+        # Intel machines are too uneven for a doubling to count; see GROSS_ONLY_RUNNERS.
+        for runner, usual, slower in (("macos-26", 0.185, 2.0), ("macos-26-intel", 0.326, 3.1)):
+            for factor, expected in ((1.0, "ok"), (slower, "regression")):
                 snapshot = _make_rust_snapshot("c", "2026-12-22T00:00:00Z", 4.0, runner=runner)
                 snapshot["metrics"] = {
                     "stage4_highlight": {
@@ -1088,44 +1089,76 @@ class CiWorkflowTests(unittest.TestCase):
                     report = trend_store.compare_snapshot(snapshot, [], manifest)
                     self.assertEqual(_status(report, "stage4_highlight"), expected)
 
-    def test_a_slow_intel_machine_does_not_fail_but_a_slower_highlighter_does(self) -> None:
+    def test_real_intel_runs_of_unchanged_code_do_not_fail(self) -> None:
         repo_root = Path(__file__).resolve().parents[2]
         manifest = trend_store.read_json(repo_root / "contracts" / "perf" / "baseline.json")
+        # (stage2, stage4) medians and fastest-sample changes, first run then repeat.
+        # The parser and highlighter were the same code in all three jobs.
+        jobs = {
+            51467748240: (((0.000347, 5.14), (0.3593, 6.57)), ((0.000352, 1.61), (0.4004, 5.52))),
+            51471134691: (((0.000371, 3.22), (0.3694, 11.50)), ((0.00041, 24.12), (0.5362, 44.96))),
+            51516313002: (((0.000516, 48.23), (0.4575, 20.28)), ((0.000474, 33.44), (0.3787, 3.33))),
+        }
+        for run_id, attempts in jobs.items():
+            for attempt, measured in zip(("first", "repeat"), attempts):
+                with self.subTest(run=run_id, attempt=attempt):
+                    report = self._compare_on("macos-26-intel", manifest, *measured)
+                    self.assertFalse(report["has_regression"])
+                    self.assertIn(report["verdict"], {"pass", "unconfirmed"})
+        # A slowdown that is let through is still named, with its size and why.
+        report = self._compare_on("macos-26-intel", manifest, *jobs[51516313002][0])
+        reasons = {row["metric"]: row["reason"] for row in report["comparisons"]}
+        self.assertIn("+63%, but this runner is too uneven", reasons["stage2_incremental"])
+        self.assertIn("+41%, but this runner is too uneven", reasons["stage4_highlight"])
+        self.assertIn("too uneven", trend_store.format_comparison_markdown(report))
+        # The same figures still fail on Apple silicon.
+        limits = {
+            "stage2_incremental": _measured("macos-26", 0.000316, 0.000318, 0.000315, 0.000368),
+            "stage4_highlight": _measured("macos-26", 0.3256, 0.3252, 0.3233, 0.343),
+        }
+        report = self._compare_on("macos-26", {"rust_stages": limits}, *jobs[51516313002][0])
+        self.assertTrue(report["has_regression"])
 
-        def status(median: float, fastest: float) -> str:
-            snapshot = _make_rust_snapshot(
-                "c", "2026-12-24T00:00:00Z", 4.0, runner="macos-26-intel"
-            )
-            snapshot["metrics"] = {
-                "stage4_highlight": {
-                    "mean_ms": median, "median_ms": median, "min_ms": fastest,
-                    "std_dev_ms": 0.004, "sample_count": 30,
-                }
+    def test_tripled_intel_benchmark_still_fails(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        manifest = trend_store.read_json(repo_root / "contracts" / "perf" / "baseline.json")
+        for factor, expected in ((2.9, "unconfirmed"), (3.1, "regression")):
+            with self.subTest(factor=factor):
+                slower = (factor - 1) * 100
+                report = self._compare_on(
+                    "macos-26-intel", manifest, (0.000317, 0.0), (0.3254 * factor, slower)
+                )
+                self.assertEqual(_status(report, "stage4_highlight"), expected)
+                self.assertEqual(report["has_regression"], expected == "regression")
+
+    def test_slow_drift_does_not_fail_intel_either(self) -> None:
+        for runner, expected in (("macos-26", "regression"), ("macos-26-intel", "unconfirmed")):
+            runs = {"stage4_highlight": _measured(runner, 1.0, 1.06, 1.06, 1.07)}
+            with self.subTest(runner=runner):
+                report = self._compare_on(runner, {"rust_stages": runs}, None, (1.15, 15.0))
+                self.assertEqual(_status(report, "stage4_highlight"), expected)
+
+    def _compare_on(self, runner: str, manifest: dict, stage2, stage4) -> dict:
+        """Compare (median, percent change of the fastest sample) for each stage."""
+        snapshot = _make_rust_snapshot("c", "2026-12-24T00:00:00Z", 4.0, runner=runner)
+        snapshot["metrics"] = {}
+        for name, figures in (("stage2_incremental", stage2), ("stage4_highlight", stage4)):
+            if figures is None:
+                continue
+            median, fastest_pct = figures
+            runs = manifest["rust_stages"][name]["baseline"]["runs"][runner]
+            fastest = statistics.median(run.get("min_ms") or run["mean_ms"] for run in runs)
+            snapshot["metrics"][name] = {
+                "mean_ms": median, "median_ms": median,
+                "min_ms": fastest * (1 + fastest_pct / 100),
+                "std_dev_ms": median * 0.01, "sample_count": 30,
             }
-            report = trend_store.compare_snapshot(snapshot, [], manifest)
-            return _status(report, "stage4_highlight")
-
-        # Run 51467748240 and its repeat: the highlighter had not changed.
-        self.assertEqual(status(0.3593, 0.3427), "unconfirmed")
-        self.assertEqual(status(0.4004, 0.3393), "unconfirmed")
-        # Where the check draws the line until ten runs are on record.
-        self.assertEqual(status(0.326 * 1.30, 0.32 * 1.30), "unconfirmed")
-        self.assertEqual(status(0.326 * 1.35, 0.32 * 1.35), "regression")
-
-    def test_only_the_intel_runner_waits_for_a_full_window(self) -> None:
-        runs = [0.326, 0.325, 0.323, 0.343, 0.326, 0.325, 0.324, 0.327, 0.326, 0.325]
-        for runner, count, expected in (
-            ("macos-26-intel", 9, "unconfirmed"),
-            ("macos-26-intel", 10, "regression"),
-            ("macos-26", 3, "regression"),
-        ):
-            contract = {"rust_stages": {"stage3_html": _measured(runner, *runs[:count])}}
-            candidate = _make_rust_snapshot("c", "2026-12-24T00:00:00Z", 0.326 * 1.2, 0.004, runner)
-            del candidate["metrics"]["stage1_parse"]
-            candidate["metrics"]["stage3_html"]["min_ms"] = 0.326 * 1.18
-            with self.subTest(runner=runner, count=count):
-                report = trend_store.compare_snapshot(candidate, [], contract)
-                self.assertEqual(_status(report, "stage3_html"), expected)
+        contract = {
+            name: entry
+            for name, entry in manifest["rust_stages"].items()
+            if name in snapshot["metrics"]
+        }
+        return trend_store.compare_snapshot(snapshot, [], {"rust_stages": contract})
 
     def test_baseline_manifest_covers_all_swift_bench_scenarios_and_rich_fixture(self) -> None:
         import re
