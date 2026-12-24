@@ -20,11 +20,16 @@ import trend_store
 COMMIT = "c0ffee" * 6 + "c0ff"
 # Plays both benchmarks. $FAKE_MS is how long everything took; $FAKE_STOP makes
 # it stop after one Rust stage, or before the Swift report, with that exit code.
+# $FAKE_PREVIOUS_MS is how long the previous commit takes, from its own directory.
 FAKE_BENCHMARK = """\
 import json, os, pathlib, sys
 with open(os.environ["FAKE_LOG"], "a") as log:
     log.write(" ".join([pathlib.Path(sys.argv[0]).name, *sys.argv[1:]]) + "\\n")
+if "--no-run" in sys.argv:
+    sys.exit(0)
 ms, stop = float(os.environ["FAKE_MS"]), os.environ.get("FAKE_STOP")
+if "control-source" in os.getcwd():
+    ms = float(os.environ["FAKE_PREVIOUS_MS"])
 if "--output" in sys.argv:
     if stop is None:
         times = dict.fromkeys(["min_ms", "median_ms", "mean_ms", "p95_ms", "max_ms"], ms)
@@ -195,10 +200,14 @@ class WorkflowTests(unittest.TestCase):
                     self.assertEqual(result.returncode, expected, result.stderr)
                     self.assertEqual("::warning::" in result.stdout, code == 4)
 
-    def run_compare_step(self, suite: str, first_ms: float, repeat_ms: float, stop: int | None = None):
+    def run_compare_step(
+        self, suite: str, first_ms: float, repeat_ms: float, stop: int | None = None,
+        previous_ms: float | None = None, benchmark_changed: bool = False,
+    ):
         """Run a compare step for real; only the benchmark programs are fake.
 
-        Every metric is pinned at 10 ms and took `first_ms` in the first run.
+        Every metric is pinned at 10 ms and took `first_ms` in the first run. With
+        `previous_ms` there is a repository, whose previous commit takes that long.
         """
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -221,12 +230,15 @@ class WorkflowTests(unittest.TestCase):
             json.dumps({section: {metric: {"baseline": baseline} for metric in metrics}})
         )
         (tmp / "core").mkdir()
+        commit = COMMIT
+        if previous_ms is not None:
+            commit = self.commit_twice(tmp, benchmark_changed)
         (tmp / "build/perf/spec-results").mkdir(parents=True)
         (tmp / "build/perf/spec-results/gfm-0.29.json").write_text('{"total": 672, "pass": 672}')
         metric = {"mean_ms": first_ms, "median_ms": first_ms, "min_ms": first_ms, "std_dev_ms": 0.1}
         first = {
             "schema_version": 1, "suite": "rust_core" if suite == "rust" else "swift_release",
-            "runner": runner, "commit": COMMIT, "timestamp": "2026-12-21T00:00:00Z",
+            "runner": runner, "commit": commit, "timestamp": "2026-12-21T00:00:00Z",
             "metrics": dict.fromkeys(metrics, metric),
         }
         (tmp / f"build/perf/{name}.json").write_text(json.dumps(first))
@@ -251,14 +263,68 @@ class WorkflowTests(unittest.TestCase):
         }
         if stop is not None:
             env["FAKE_STOP"] = str(stop)
+        if previous_ms is not None:
+            env["FAKE_PREVIOUS_MS"] = str(previous_ms)
         result = subprocess.run(
-            ["/bin/bash", "-e", "-c", self.compare_step(suite)],
+            ["/bin/bash", "-e", "-c", self.compare_step(suite).replace(COMMIT, commit)],
             cwd=tmp, env=env, capture_output=True, text=True, timeout=120,
         )
         log = tmp / "log"
         runs = log.read_text().splitlines() if log.is_file() else []
         self.assertEqual(json.loads((tmp / f"build/perf/{name}.json").read_text()), first)
         return result, runs, (tmp / "summary").read_text(), tmp / f"build/perf/{name}"
+
+    def commit_twice(self, repository: Path, benchmark_changed: bool) -> str:
+        """Make two commits that differ in code, or in the benchmark; return the second."""
+
+        def git(*args: str) -> str:
+            env = {"PATH": "/usr/bin:/bin", "HOME": str(repository), "GIT_CONFIG_NOSYSTEM": "1"}
+            identity = ("-c", "user.name=t", "-c", "user.email=t@example.com")
+            return subprocess.run(
+                ["git", *identity, *args], cwd=repository, env=env,
+                check=True, capture_output=True, text=True, timeout=60,
+            ).stdout.strip()
+
+        git("init", "-b", "main")
+        (repository / "core/benches").mkdir()
+        for version in ("one", "two"):
+            (repository / "core/code.rs").write_text(version)
+            (repository / "core/benches/stages.rs").write_text(version if benchmark_changed else "")
+            git("add", "core")
+            git("commit", "-m", version)
+        return git("rev-parse", "HEAD")
+
+    def test_rust_step_tells_a_slow_machine_from_slower_code(self) -> None:
+        for name, previous, expected, outcome in (
+            ("the previous commit is as slow", 15.0, 0, "SLOW MACHINE"),
+            ("only this commit is slow", 10.0, 1, "REGRESSION CONFIRMED"),
+        ):
+            with self.subTest(name):
+                result, runs, summary, prefix = self.run_compare_step(
+                    "rust", 15.0, 15.0, previous_ms=previous
+                )
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                # The repeat, the build of the previous commit, and three runs of each.
+                self.assertEqual(len(runs), 1 + 1 + 6)
+                self.assertIn(outcome, summary)
+                self.assertEqual("::warning::" in result.stdout, expected == 0)
+                control = json.loads(Path(f"{prefix}-compare.json").read_text())["repeat"]["control"]
+                self.assertIsNone(control["error"])
+                self.assertTrue(control["comparisons"])
+                for row in control["comparisons"]:
+                    self.assertEqual((row["current_ms"], row["previous_ms"]), (15.0, previous))
+
+    def test_a_changed_benchmark_cannot_excuse_a_regression(self) -> None:
+        result, runs, summary, _ = self.run_compare_step(
+            "rust", 15.0, 15.0, previous_ms=15.0, benchmark_changed=True
+        )
+        self.assertEqual((result.returncode, len(runs)), (1, 1), result.stdout + result.stderr)
+        self.assertIn("the benchmark itself changed", result.stderr)
+        self.assertIn("the regression stands", summary)
+
+    def test_the_previous_commit_is_checked_out_for_the_rust_step(self) -> None:
+        job = self.workflows["ci.yml"].split("\n  macos-app:\n")[0]
+        self.assertIn("          fetch-depth: 2\n", job)
 
     def test_compare_steps_repeat_the_benchmark_only_for_a_regression(self) -> None:
         commands = {
@@ -275,7 +341,11 @@ class WorkflowTests(unittest.TestCase):
                     result, runs, summary, prefix = self.run_compare_step(suite, first, repeat)
                     self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
                     self.assertEqual(runs, [] if name == "clean" else command)
-                    self.assertEqual("::warning::" in result.stdout, name == "not confirmed")
+                    # No repository here, so the Rust step cannot measure the previous
+                    # commit. It says so, and the regression stands.
+                    no_control = (suite, name) == ("rust", "confirmed")
+                    self.assertEqual("::warning::" in result.stdout, name == "not confirmed" or no_control)
+                    self.assertEqual("the regression stands" in summary, no_control)
                     self.assertEqual("REGRESSION" in summary, name != "clean")
                     if name != "clean":
                         self.assertIn("+50.00%", summary)

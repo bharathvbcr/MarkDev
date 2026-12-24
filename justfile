@@ -86,6 +86,42 @@ bench-core-repeat $RUNNER $COMMIT $OUTPUT:
         --spec-results-dir build/perf/spec-results \
         --runner "$RUNNER" --commit "$COMMIT" --output "$OUTPUT"
 
+# When the repeat confirms a regression, CI asks whether the code or the machine is
+# slow (docs/performance.md, section 5). COMMIT must be checked out, and its first
+# parent fetched. The parent gets its own source and target directories, so neither
+# build disturbs the other, and it must hold the same benchmark to be comparable.
+#
+# Alternate this commit's Rust stages with the previous commit's, into DIRECTORY
+bench-core-control $RUNNER $COMMIT $DIRECTORY:
+    #!/usr/bin/env zsh
+    set -euo pipefail
+    test "$(git rev-parse HEAD)" = "$(git rev-parse "$COMMIT^{commit}")"
+    previous=$(git rev-parse --verify "$COMMIT^1")
+    if ! git diff --quiet "$previous" "$COMMIT" -- core/benches; then
+        echo "error: the benchmark itself changed since $previous, so the two cannot be compared" >&2
+        exit 1
+    fi
+    root=$PWD
+    source=$root/build/perf/control-source
+    results=$root/build/perf/criterion-control
+    mkdir -p "$DIRECTORY" "$source"
+    git archive "$previous" core | tar -x -C "$source"
+    measure() {
+        local side=$1 commit=$2 round=$3 core=$4 target=$5
+        export CRITERION_HOME="$results/$side-$round"
+        (cd "$core" && CARGO_TARGET_DIR="$target" cargo bench --locked --bench pipeline_stages)
+        python3 tools/perf/trend_store.py collect-rust \
+            --criterion-dir "$CRITERION_HOME" \
+            --conformance-dir contracts/conformance \
+            --runner "$RUNNER" --commit "$commit" --output "$DIRECTORY/$side-$round.json"
+    }
+    rm -rf "$results"
+    (cd "$source/core" && CARGO_TARGET_DIR="$root/build/perf/control-target" cargo bench --locked --bench pipeline_stages --no-run)
+    for round in 1 2 3; do
+        measure previous "$previous" "$round" "$source/core" "$root/build/perf/control-target"
+        measure current "$COMMIT" "$round" "$root/core" "$root/core/target"
+    done
+
 # Exercise every optional-library configuration used by embedding hosts.
 # Default ffi+highlight is covered by test-core; these cover the other three.
 # markdev-corpus is a scanning tool, not an embedder-facing crate, and it depends
