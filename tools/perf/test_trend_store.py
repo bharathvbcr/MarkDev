@@ -1062,6 +1062,45 @@ class CiWorkflowTests(unittest.TestCase):
                     report = trend_store.compare_snapshot(snapshot, [], manifest)
                     self.assertEqual(_status(report, "stage4_highlight"), expected)
 
+    def test_a_slow_intel_machine_does_not_fail_but_a_slower_highlighter_does(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        manifest = trend_store.read_json(repo_root / "contracts" / "perf" / "baseline.json")
+
+        def status(median: float, fastest: float) -> str:
+            snapshot = _make_rust_snapshot(
+                "c", "2026-12-24T00:00:00Z", 4.0, runner="macos-26-intel"
+            )
+            snapshot["metrics"] = {
+                "stage4_highlight": {
+                    "mean_ms": median, "median_ms": median, "min_ms": fastest,
+                    "std_dev_ms": 0.004, "sample_count": 30,
+                }
+            }
+            report = trend_store.compare_snapshot(snapshot, [], manifest)
+            return _status(report, "stage4_highlight")
+
+        # Run 51467748240 and its repeat: the highlighter had not changed.
+        self.assertEqual(status(0.3593, 0.3427), "unconfirmed")
+        self.assertEqual(status(0.4004, 0.3393), "unconfirmed")
+        # Where the check draws the line until ten runs are on record.
+        self.assertEqual(status(0.326 * 1.30, 0.32 * 1.30), "unconfirmed")
+        self.assertEqual(status(0.326 * 1.35, 0.32 * 1.35), "regression")
+
+    def test_only_the_intel_runner_waits_for_a_full_window(self) -> None:
+        runs = [0.326, 0.325, 0.323, 0.343, 0.326, 0.325, 0.324, 0.327, 0.326, 0.325]
+        for runner, count, expected in (
+            ("macos-26-intel", 9, "unconfirmed"),
+            ("macos-26-intel", 10, "regression"),
+            ("macos-26", 3, "regression"),
+        ):
+            contract = {"rust_stages": {"stage3_html": _measured(runner, *runs[:count])}}
+            candidate = _make_rust_snapshot("c", "2026-12-24T00:00:00Z", 0.326 * 1.2, 0.004, runner)
+            del candidate["metrics"]["stage1_parse"]
+            candidate["metrics"]["stage3_html"]["min_ms"] = 0.326 * 1.18
+            with self.subTest(runner=runner, count=count):
+                report = trend_store.compare_snapshot(candidate, [], contract)
+                self.assertEqual(_status(report, "stage3_html"), expected)
+
     def test_baseline_manifest_covers_all_swift_bench_scenarios_and_rich_fixture(self) -> None:
         import re
 

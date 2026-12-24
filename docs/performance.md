@@ -175,6 +175,12 @@ four on `macos-26-intel` (`stage2_incremental`, +16%). In all three the fastest
 sample was slower too, so the whole job ran on a slow machine. The same exercise
 with the figures doubled fails every job.
 
+The spread is measured once three baseline runs exist, and assumed to be 15%
+before that. `macos-26-intel` needs ten: its first four runs all landed on quiet
+machines and spread by 3%, so an unchanged highlighter 10% slower, then 23% slower
+in the repeat, failed the job (run 51467748240). Until that runner has ten runs of a
+metric, a slowdown there has to reach about 33% to fail.
+
 ### The repeat
 
 When the comparison finds a regression, CI runs that benchmark once more on the

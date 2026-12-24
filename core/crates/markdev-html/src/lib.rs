@@ -747,6 +747,12 @@ const MAX_MATH_BYTES: usize = 16 * 1024;
 #[cfg(feature = "mathml")]
 const MAX_MATH_NESTING: usize = 48;
 
+/// Room set aside for a formula's MathML, so that ordinary ones are written
+/// without the buffer growing. It is a guess: a formula may need more, and
+/// [`MAX_MATH_BYTES`] keeps the most this asks for under 200 KiB.
+#[cfg(feature = "mathml")]
+const MATHML_BYTES_PER_LATEX_BYTE: usize = 12;
+
 /// A formula as browser-native MathML, or `None` when it is not something
 /// the typesetter fully understands — the caller then shows the source, the
 /// same bargain the editor makes.
@@ -754,6 +760,8 @@ const MAX_MATH_NESTING: usize = 48;
 fn render_math(latex: &str, display: bool) -> Option<String> {
     use pulldown_latex::config::DisplayMode;
     use pulldown_latex::{push_mathml, Parser as LatexParser, RenderConfig, Storage};
+    use std::cell::Cell;
+    use std::convert::Infallible;
 
     if latex.trim().is_empty() || latex.len() > MAX_MATH_BYTES {
         return None;
@@ -774,15 +782,19 @@ fn render_math(latex: &str, display: bool) -> Option<String> {
     // A typesetting bug must cost one formula, not the export.
     let rendered = std::panic::catch_unwind(|| {
         let storage = Storage::new();
-        // Sized up front: growing both buffers from empty was two fifths of the
-        // allocations in a page of formulas. Few formulas make an event for
-        // every two bytes, or more than a dozen bytes of MathML for each one.
-        let mut events = Vec::with_capacity(latex.len() / 2 + 8);
-        for event in LatexParser::new(latex, &storage) {
-            let mut event = event.ok()?;
-            bound_spacing(&mut event);
-            events.push(Ok::<_, std::convert::Infallible>(event));
-        }
+        // Written as it is parsed. The first error ends the formula, and what
+        // was written of it by then is thrown away.
+        let failed = Cell::new(false);
+        let events = LatexParser::new(latex, &storage).map_while(|event| match event {
+            Ok(mut event) => {
+                bound_spacing(&mut event);
+                Some(Ok::<_, Infallible>(event))
+            }
+            Err(_) => {
+                failed.set(true);
+                None
+            }
+        });
         let config = RenderConfig {
             display_mode: if display {
                 DisplayMode::Block
@@ -793,13 +805,17 @@ fn render_math(latex: &str, display: bool) -> Option<String> {
             annotation: None,
             ..RenderConfig::default()
         };
-        let mut out = String::with_capacity(latex.len() * 12 + 128);
-        push_mathml(&mut out, events.into_iter(), config).ok()?;
-        Some(out)
+        let mut out = String::with_capacity(latex.len() * MATHML_BYTES_PER_LATEX_BYTE + 128);
+        push_mathml(&mut out, events, config).ok()?;
+        (!failed.get()).then_some(out)
     })
     .ok()
     .flatten()?;
-    sanitize_mathml(&rendered)
+    let escaped = match sanitize_mathml(&rendered)? {
+        Cow::Borrowed(_) => None,
+        Cow::Owned(escaped) => Some(escaped),
+    };
+    Some(escaped.unwrap_or(rendered))
 }
 
 /// Most space one LaTeX spacing command may add or take away, in em.
@@ -917,10 +933,19 @@ fn is_mathml_element(name: &str) -> bool {
 /// MathML with plain attributes (no event handlers, links, or `url()`
 /// styles); every other `<`, `>` or `&` is escaped. Anything that does not
 /// fit returns `None`, and the caller shows the formula's source instead.
+/// Markup with nothing to escape comes back as it is, without a copy.
 #[cfg(feature = "mathml")]
-fn sanitize_mathml(markup: &str) -> Option<String> {
+fn sanitize_mathml(markup: &str) -> Option<Cow<'_, str>> {
     let bytes = markup.as_bytes();
-    let mut out = String::with_capacity(markup.len() + 32);
+    let mut out = String::new();
+    // Everything before this is in `out`; the run after it is copied whole
+    // when something in it has to be replaced.
+    let mut copied = 0;
+    let mut escape = |at: usize, replacement: &str| {
+        out.push_str(&markup[copied..at]);
+        out.push_str(replacement);
+        copied = at + 1;
+    };
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
@@ -933,11 +958,12 @@ fn sanitize_mathml(markup: &str) -> Option<String> {
                 }
                 let name = &markup[name_start..j];
                 if !is_mathml_element(name) {
-                    out.push_str("&lt;");
+                    escape(i, "&lt;");
                     i += 1;
                     continue;
                 }
-                let end = i + markup[i..].find('>')?;
+                // Most tags end at their name, so a plain scan beats `find`.
+                let end = j + bytes[j..].iter().position(|&b| b == b'>')?;
                 let attributes = markup[j..end].trim_end_matches('/').trim();
                 if closing && !attributes.is_empty() {
                     return None;
@@ -945,11 +971,10 @@ fn sanitize_mathml(markup: &str) -> Option<String> {
                 if !attributes_are_safe(attributes) {
                     return None;
                 }
-                out.push_str(&markup[i..=end]);
                 i = end + 1;
             }
             b'>' => {
-                out.push_str("&gt;");
+                escape(i, "&gt;");
                 i += 1;
             }
             b'&' => {
@@ -960,22 +985,19 @@ fn sanitize_mathml(markup: &str) -> Option<String> {
                             .bytes()
                             .all(|b| b.is_ascii_alphanumeric() || b == b'#')
                 });
-                match entity {
-                    Some(_) => out.push('&'),
-                    None => out.push_str("&amp;"),
+                if entity.is_none() {
+                    escape(i, "&amp;");
                 }
                 i += 1;
             }
-            _ => {
-                let next = markup[i..]
-                    .find(['<', '>', '&'])
-                    .map_or(markup.len(), |n| i + n);
-                out.push_str(&markup[i..next]);
-                i = next;
-            }
+            _ => i += 1,
         }
     }
-    Some(out)
+    if copied == 0 {
+        return Some(Cow::Borrowed(markup));
+    }
+    out.push_str(&markup[copied..]);
+    Some(Cow::Owned(out))
 }
 
 /// `name="value"` pairs with inert names and values.
@@ -1015,26 +1037,30 @@ fn attributes_are_safe(attributes: &str) -> bool {
     true
 }
 
-/// Formats an HTML-escaped `aria-label` attribute from LaTeX source, collapsing
+/// Formats an `aria-label` attribute from HTML-escaped LaTeX source, collapsing
 /// runs of whitespace into single spaces. Returns an empty string if the source
 /// has no visible characters.
-fn math_aria_label_attr(latex: &str) -> String {
-    let mut words = latex.split_whitespace();
+fn math_aria_label_attr(escaped_latex: &str) -> String {
+    // Escaping neither adds nor removes whitespace.
+    let mut words = escaped_latex.split_whitespace();
     let Some(first) = words.next() else {
         return String::new();
     };
-    let mut out = String::with_capacity(latex.len() + 16);
+    let mut out = String::with_capacity(escaped_latex.len() + 16);
     out.push_str(" aria-label=\"");
-    escape_html_into(first, &mut out);
+    out.push_str(first);
     for word in words {
         out.push(' ');
-        escape_html_into(word, &mut out);
+        out.push_str(word);
     }
     out.push('"');
     out
 }
 
 /// A formula for the page: MathML when it typesets, else its source.
+///
+/// The tag carries everything [`a11y::normalize_html`] asks of a formula, in
+/// the order it would add it, so the pass can copy it instead of rewriting it.
 fn math_html(latex: &str, display: bool) -> String {
     let class = if display {
         "math math-display"
@@ -1042,14 +1068,12 @@ fn math_html(latex: &str, display: bool) -> String {
         "math math-inline"
     };
     let tabindex = if display { " tabindex=\"0\"" } else { "" };
-    let aria_label = math_aria_label_attr(latex);
     let escaped_latex = escape_html(latex);
+    let aria_label = math_aria_label_attr(&escaped_latex);
     let mathml = render_math(latex, display);
     let source = if mathml.is_some() { "" } else { " math-source" };
     let content = mathml.as_deref().unwrap_or(&escaped_latex);
-    // `role` is written here, where the accessibility pass would add it, so
-    // that pass can copy the tag instead of rebuilding it.
-    let parts = [
+    [
         "<span class=\"",
         class,
         source,
@@ -1061,9 +1085,8 @@ fn math_html(latex: &str, display: bool) -> String {
         "\" role=\"math\">",
         content,
         "</span>",
-    ];
-    // `concat` allocates the exact length, so boxing the result copies nothing.
-    parts.concat()
+    ]
+    .concat()
 }
 
 /// State shared by the top-level render and every transcluded note.
@@ -2172,10 +2195,10 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                 }
                 match render_math(&latex, true) {
                     Some(mathml) => {
-                        let aria_label = math_aria_label_attr(&latex);
                         let escaped_latex = escape_html(&latex);
+                        let aria_label = math_aria_label_attr(&escaped_latex);
                         self.html(format!(
-                            "<p class=\"math math-display\" tabindex=\"0\"{aria_label} data-latex=\"{escaped_latex}\">{mathml}</p>\n"
+                            "<p class=\"math math-display\" tabindex=\"0\"{aria_label} data-latex=\"{escaped_latex}\" role=\"math\">{mathml}</p>\n"
                         ))
                     }
                     None => {
@@ -3511,6 +3534,14 @@ impl Write for BoundedHTMLWriter {
         Ok(buffer.len())
     }
 
+    /// `write` takes all of a buffer or fails, so there is nothing to retry.
+    fn write_all(&mut self, buffer: &[u8]) -> io::Result<()> {
+        if buffer.is_empty() {
+            return Ok(());
+        }
+        self.write(buffer).map(drop)
+    }
+
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
@@ -3957,7 +3988,79 @@ mod tests {
 
 #[cfg(all(test, feature = "mathml"))]
 mod mathml_tests {
-    use super::sanitize_mathml;
+    use super::{a11y, math_html, render_fragment, render_math, sanitize_mathml, ExportOptions};
+    use std::borrow::Cow;
+
+    #[test]
+    fn markup_with_nothing_to_escape_is_not_copied() {
+        for clean in [
+            "",
+            "<math><mi>x</mi></math>",
+            "<mi>a &amp; b &#60; é漢</mi>",
+        ] {
+            assert!(
+                matches!(sanitize_mathml(clean), Some(Cow::Borrowed(same)) if same == clean),
+                "{clean}"
+            );
+        }
+        // The first and the last byte are the easy ones to lose.
+        for (markup, expected) in [
+            ("<", "&lt;"),
+            (">é", "&gt;é"),
+            ("é&", "é&amp;"),
+            ("<mi>é<</mi>é>", "<mi>é&lt;</mi>é&gt;"),
+        ] {
+            assert_eq!(
+                sanitize_mathml(markup).as_deref(),
+                Some(expected),
+                "{markup}"
+            );
+        }
+        // Inside an unclosed tag, and in an end tag that says more than a name.
+        assert_eq!(sanitize_mathml("<mi>x</mi"), None);
+        assert_eq!(sanitize_mathml("<mi>x</mi class=\"a\">"), None);
+    }
+
+    #[test]
+    fn a_formula_that_breaks_part_way_leaves_nothing_typeset() {
+        for (latex, display) in [
+            ("\\frac{a}{b} + \\nosuchcommand", false),
+            ("\\frac{a}{b} + \\nosuchcommand", true),
+            ("x^2 + \\left( y", false),
+        ] {
+            assert_eq!(render_math(latex, display), None, "{latex}");
+            let html = math_html(latex, display);
+            assert!(html.contains("math-source"), "{html}");
+            assert!(!html.contains("<m"), "{html}");
+        }
+        assert!(render_math("\\frac{a}{b}", false).is_some());
+    }
+
+    /// Rewriting each formula's tag was a fifth of the cost of a page of them.
+    #[test]
+    fn the_accessibility_pass_has_nothing_to_add_to_a_formula() {
+        for latex in [
+            "x^2",
+            "\n  a <  b \\text{\"q\" 'é'}\n",
+            "\\nosuchcommand & <b>",
+        ] {
+            for display in [false, true] {
+                let html = math_html(latex, display);
+                assert_eq!(html.matches(" role=\"math\"").count(), 1, "{html}");
+                let normalized = a11y::normalize_html_bounded(&html, 64 * 1024).unwrap();
+                assert_eq!(normalized, html);
+            }
+        }
+        let fence = render_fragment("```math\nx^2\n```\n", &ExportOptions::default()).unwrap();
+        assert!(
+            fence.html.starts_with(
+                "<p class=\"math math-display\" tabindex=\"0\" aria-label=\"x^2\" \
+                 data-latex=\"x^2\n\" role=\"math\"><math"
+            ),
+            "{}",
+            fence.html
+        );
+    }
 
     #[test]
     fn sanitizer_escapes_stray_markup_and_refuses_active_attributes() {
