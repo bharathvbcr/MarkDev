@@ -249,6 +249,250 @@
       "conformance": null,
       "corpus": {
         "code_blocks": {
+          "highlighted": 62,
+          "total_fenced_non_text": 64,
+          "unhighlighted": 2
+        },
+        "errors": 0,
+        "files_scanned": 50,
+        "mermaid": {
+          "fallback_banners": 0,
+          "fallbacks_by_error": {},
+          "rendered_by_kind": {
+            "flowchart": 11,
+            "sequence": 3
+          },
+          "rendered_svgs": 14,
+          "total_blocks": 14,
+          "unsupported_diagrams": 0
+        },
+        "roots": [
+          "MarkDev"
+        ],
+        "total_bytes": 245052,
+        "total_lines": 3978
+      },
+      "metrics": {
+        "obsidian_html": {
+          "mean_ms": 16.61,
+          "median_ms": 16.61
+        },
+        "obsidian_parse": {
+          "mean_ms": 6.99,
+          "median_ms": 6.99
+        },
+        "strict_gfm_html": {
+          "mean_ms": 12.64,
+          "median_ms": 12.64
+        },
+        "strict_gfm_parse": {
+          "mean_ms": 5.11,
+          "median_ms": 5.11
+        }
+      },
+      "path": "snapshots/macos-26-intel/20261224T144030Z_afe1f9e12418_corpus.json",
+      "runner": "macos-26-intel",
+      "status": "pass",
+      "suite": "corpus",
+      "timestamp": "2026-12-24T14:40:30Z"
+    },
+    {
+      "commit": "afe1f9e12418415b2732f20ff68c430b7e51a022",
+      "conformance": {
+        "commonmark_0_31_2": {
+          "pass": 508,
+          "policy_deviation": 144,
+          "total": 652,
+          "xfail": 0
+        },
+        "commonmark_gfm_obsidian": {
+          "by_suite": {
+            "commonmark": {
+              "pass": 3,
+              "xfail": 2
+            },
+            "gfm": {
+              "pass": 8,
+              "xfail": 1
+            },
+            "obsidian": {
+              "pass": 7,
+              "xfail": 1
+            }
+          },
+          "pass": 18,
+          "total": 22,
+          "xfail": 4
+        },
+        "gfm_0_29": {
+          "pass": 506,
+          "policy_deviation": 166,
+          "total": 672,
+          "xfail": 0
+        },
+        "mermaid": {
+          "divergences": 1,
+          "html_supported": 6,
+          "native_supported": 7,
+          "security_cases": 2,
+          "total_diagrams": 10
+        }
+      },
+      "metrics": {
+        "stage1_parse": {
+          "mean_ms": 11.572873,
+          "median_ms": 11.536125
+        },
+        "stage2_incremental": {
+          "mean_ms": 0.000415,
+          "median_ms": 0.000404
+        },
+        "stage3_html": {
+          "mean_ms": 4.323481,
+          "median_ms": 4.302109
+        },
+        "stage4_highlight": {
+          "mean_ms": 0.326221,
+          "median_ms": 0.324494
+        },
+        "stage5_mermaid": {
+          "mean_ms": 0.341552,
+          "median_ms": 0.286867
+        }
+      },
+      "path": "snapshots/macos-26-intel/20261224T144030Z_afe1f9e12418_rust_core.json",
+      "runner": "macos-26-intel",
+      "status": "unconfirmed",
+      "suite": "rust_core",
+      "timestamp": "2026-12-24T14:40:30Z"
+    },
+    {
+      "commit": "afe1f9e12418415b2732f20ff68c430b7e51a022",
+      "conformance": null,
+      "corpus": {
+        "code_blocks": {
+          "highlighted": 62,
+          "total_fenced_non_text": 64,
+          "unhighlighted": 2
+        },
+        "errors": 0,
+        "files_scanned": 50,
+        "mermaid": {
+          "fallback_banners": 0,
+          "fallbacks_by_error": {},
+          "rendered_by_kind": {
+            "flowchart": 11,
+            "sequence": 3
+          },
+          "rendered_svgs": 14,
+          "total_blocks": 14,
+          "unsupported_diagrams": 0
+        },
+        "roots": [
+          "MarkDev"
+        ],
+        "total_bytes": 245052,
+        "total_lines": 3978
+      },
+      "metrics": {
+        "obsidian_html": {
+          "mean_ms": 12.14,
+          "median_ms": 12.14
+        },
+        "obsidian_parse": {
+          "mean_ms": 5.96,
+          "median_ms": 5.96
+        },
+        "strict_gfm_html": {
+          "mean_ms": 7.17,
+          "median_ms": 7.17
+        },
+        "strict_gfm_parse": {
+          "mean_ms": 3.89,
+          "median_ms": 3.89
+        }
+      },
+      "path": "snapshots/macos-26/20261224T144217Z_afe1f9e12418_corpus.json",
+      "runner": "macos-26",
+      "status": "pass",
+      "suite": "corpus",
+      "timestamp": "2026-12-24T14:42:17Z"
+    },
+    {
+      "commit": "afe1f9e12418415b2732f20ff68c430b7e51a022",
+      "conformance": {
+        "commonmark_0_31_2": {
+          "pass": 508,
+          "policy_deviation": 144,
+          "total": 652,
+          "xfail": 0
+        },
+        "commonmark_gfm_obsidian": {
+          "by_suite": {
+            "commonmark": {
+              "pass": 3,
+              "xfail": 2
+            },
+            "gfm": {
+              "pass": 8,
+              "xfail": 1
+            },
+            "obsidian": {
+              "pass": 7,
+              "xfail": 1
+            }
+          },
+          "pass": 18,
+          "total": 22,
+          "xfail": 4
+        },
+        "gfm_0_29": {
+          "pass": 506,
+          "policy_deviation": 166,
+          "total": 672,
+          "xfail": 0
+        },
+        "mermaid": {
+          "divergences": 1,
+          "html_supported": 6,
+          "native_supported": 7,
+          "security_cases": 2,
+          "total_diagrams": 10
+        }
+      },
+      "metrics": {
+        "stage1_parse": {
+          "mean_ms": 5.831957,
+          "median_ms": 5.890917
+        },
+        "stage2_incremental": {
+          "mean_ms": 0.000286,
+          "median_ms": 0.000285
+        },
+        "stage3_html": {
+          "mean_ms": 2.066352,
+          "median_ms": 2.024048
+        },
+        "stage4_highlight": {
+          "mean_ms": 0.190328,
+          "median_ms": 0.184963
+        },
+        "stage5_mermaid": {
+          "mean_ms": 0.123392,
+          "median_ms": 0.122821
+        }
+      },
+      "path": "snapshots/macos-26/20261224T144217Z_afe1f9e12418_rust_core.json",
+      "runner": "macos-26",
+      "status": "pass",
+      "suite": "rust_core",
+      "timestamp": "2026-12-24T14:42:17Z"
+    },
+    {
+      "commit": "afe1f9e12418415b2732f20ff68c430b7e51a022",
+      "conformance": null,
+      "corpus": {
+        "code_blocks": {
           "highlighted": 261,
           "total_fenced_non_text": 261,
           "unhighlighted": 0
