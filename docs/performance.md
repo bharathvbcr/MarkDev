@@ -190,10 +190,30 @@ measure 2.9 times slower the second time. Otherwise it passes with a warning, an
 the job summary shows both runs. A metric that either run did not measure, or a
 repeat that did not finish, still fails the job.
 
-A repeat clears a slow spell that has ended, not a machine that stays slow. Two
-limits follow: a real slowdown close to a threshold can pass if one of the two
-runs lands below it, and how many false alarms the repeat prevents on hosted
-runners has not been measured.
+### The previous commit
+
+A repeat clears a slow spell that has ended, not a machine that stays slow: three
+Intel jobs on 2026-12-24 measured unchanged code up to 65% slower. So when the repeat
+confirms a Rust regression, `just bench-core-control` builds the previous commit on
+that machine and runs both commits three times, in alternation. The regression counts
+only if this commit's best run is also slower than the previous commit's best: by 10%
+in the median and 5% in the fastest sample. Otherwise the job passes with a warning
+that names the metric.
+
+It fails safe. The regression stands if the previous commit cannot be built or
+measured, if `core/benches` changed between the two, or if it is cumulative drift,
+which one commit adds too little of to show. "Previous" is the first parent, which for
+a pull request or a merge is `main` without the change. After a direct push of several
+commits it is only the last one's parent, so a slowdown in an earlier one just warns.
+
+So a slowdown fails the change that brings it in, and no longer every later run on
+`main`; from then on it is a warning. The check costs a build and six runs, only
+after a confirmed regression. The Swift benchmarks have no such check.
+
+### What the repeat cannot tell
+
+A real slowdown close to a threshold can pass if one of the two runs lands below it.
+How many false alarms the two checks prevent on hosted runners has not been measured.
 
 The **Target** column repeats `budget_ms` and is not enforced.
 
