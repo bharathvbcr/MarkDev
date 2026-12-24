@@ -1115,12 +1115,12 @@ class ProjectVersionTests(unittest.TestCase):
         self.assertIn("actions/create-github-app-token@", tag_body)
         self.assertIn("git tag -a", tag_body)
 
-        pages_yml = Path(".github/workflows/pages.yml").read_text(encoding="utf-8")
-        self.assertIn("tools/release/release_metadata.py render-site", pages_yml)
+        website_yml = Path(".github/workflows/website.yml").read_text(encoding="utf-8")
+        self.assertIn("tools/release/release_metadata.py render-site", website_yml)
         self.assertLess(
-            pages_yml.index("tools/release/release_metadata.py render-site"),
-            pages_yml.index("tools/docs/check_site.py"),
-            "Pages build must bake website/release.json into website/index.html before check_site.py",
+            website_yml.index("tools/release/release_metadata.py render-site"),
+            website_yml.index("tools/docs/check_site.py"),
+            "the website check must bake website/release.json into website/index.html before check_site.py",
         )
 
     def test_release_manifest_minimum_macos_is_the_release_floor(self):
