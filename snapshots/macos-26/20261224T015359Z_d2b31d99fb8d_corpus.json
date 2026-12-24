@@ -1,0 +1,75 @@
+{
+  "commit": "d2b31d99fb8d560b0f574860de6f21a37241bf3b",
+  "corpus": {
+    "code_blocks": {
+      "highlighted": 62,
+      "total_fenced_non_text": 64,
+      "unhighlighted": 2
+    },
+    "errors": 0,
+    "files_scanned": 50,
+    "mermaid": {
+      "fallback_banners": 0,
+      "fallbacks_by_error": {},
+      "rendered_by_kind": {
+        "flowchart": 11,
+        "sequence": 3
+      },
+      "rendered_svgs": 14,
+      "total_blocks": 14,
+      "unsupported_diagrams": 0
+    },
+    "roots": [
+      "MarkDev"
+    ],
+    "total_bytes": 244238,
+    "total_lines": 3965
+  },
+  "metrics": {
+    "obsidian_html": {
+      "max_ms": 1.55,
+      "mean_ms": 14.55,
+      "median_ms": 14.55,
+      "p95_ms": 1.0,
+      "sample_count": 50,
+      "std_dev_ms": 0.0
+    },
+    "obsidian_parse": {
+      "max_ms": 1.02,
+      "mean_ms": 7.08,
+      "median_ms": 7.08,
+      "p95_ms": 0.43,
+      "sample_count": 50,
+      "std_dev_ms": 0.0
+    },
+    "strict_gfm_html": {
+      "max_ms": 1.43,
+      "mean_ms": 7.71,
+      "median_ms": 7.71,
+      "p95_ms": 0.46,
+      "sample_count": 50,
+      "std_dev_ms": 0.0
+    },
+    "strict_gfm_parse": {
+      "max_ms": 0.38,
+      "mean_ms": 3.98,
+      "median_ms": 3.98,
+      "p95_ms": 0.24,
+      "sample_count": 50,
+      "std_dev_ms": 0.0
+    }
+  },
+  "runner": "macos-26",
+  "schema_version": 1,
+  "suite": "corpus",
+  "timestamp": "2026-12-24T01:53:59Z",
+  "verdict": {
+    "metrics": {
+      "obsidian_html": "no_baseline",
+      "obsidian_parse": "no_baseline",
+      "strict_gfm_html": "no_baseline",
+      "strict_gfm_parse": "no_baseline"
+    },
+    "status": "no_baseline"
+  }
+}

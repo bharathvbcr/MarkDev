@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>MarkDev Performance & Conformance Trend Dashboard</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; margin: 2rem; color: #111; }
+    table { border-collapse: collapse; width: 100%; font-size: 0.9rem; }
+    th, td { border: 1px solid #ddd; padding: 0.5rem 0.75rem; text-align: left; }
+    th { background: #f5f5f5; }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  </style>
+</head>
+<body>
+  <h1>MarkDev Performance &amp; Conformance Trend Dashboard</h1>
+  <p>Total recorded snapshots: <strong>4</strong></p>
+  <table>
+    <thead><tr><th>Timestamp</th><th>Commit</th><th>Runner</th><th>Suite</th><th>Verdict</th><th>Medians</th><th>Corpus / Mermaid</th></tr></thead>
+    <tbody>
+<tr><td>2026-12-24T02:11:52Z</td><td><code>d2b31d99fb</code></td><td>macos-26-intel</td><td>rust_core</td><td>regression</td><td>stage1_parse: 11.676 ms, stage2_incremental: 0.000371 ms, stage3_html: 4.983 ms, stage4_highlight: 0.3694 ms, stage5_mermaid: 0.3048 ms</td><td>—</td></tr>
+<tr><td>2026-12-24T02:11:52Z</td><td><code>d2b31d99fb</code></td><td>macos-26-intel</td><td>corpus</td><td>no_baseline</td><td>obsidian_html: 24.350 ms, obsidian_parse: 10.130 ms, strict_gfm_html: 19.150 ms, strict_gfm_parse: 8.000 ms</td><td>50 files (MarkDev) · Mermaid: 14 pass / 0 fallback / 0 unsupported (14 total)</td></tr>
+<tr><td>2026-12-24T01:53:59Z</td><td><code>d2b31d99fb</code></td><td>macos-26</td><td>rust_core</td><td>no_baseline</td><td>stage1_parse: 6.321 ms, stage2_incremental: 0.000293 ms, stage3_html: 2.291 ms, stage4_highlight: 0.2214 ms, stage5_mermaid: 0.1487 ms</td><td>—</td></tr>
+<tr><td>2026-12-24T01:53:59Z</td><td><code>d2b31d99fb</code></td><td>macos-26</td><td>corpus</td><td>no_baseline</td><td>obsidian_html: 14.550 ms, obsidian_parse: 7.080 ms, strict_gfm_html: 7.710 ms, strict_gfm_parse: 3.980 ms</td><td>50 files (MarkDev) · Mermaid: 14 pass / 0 fallback / 0 unsupported (14 total)</td></tr>
+    </tbody>
+  </table>
+</body>
+</html>
