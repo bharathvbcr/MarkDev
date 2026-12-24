@@ -25,6 +25,10 @@ jobs:
     runs-on: ${{ matrix.runner }}
     # Slow Intel runners need an estimated 36 to 38 minutes; most jobs take 18 to 30.
     timeout-minutes: 45
+    # One name per runner: matrix jobs would overwrite each other's shared output.
+    outputs:
+      checked_macos_26: ${{ steps.checked.outputs.checked_macos_26 }}
+      checked_macos_26_intel: ${{ steps.checked.outputs.checked_macos_26_intel }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -83,6 +87,13 @@ jobs:
             --runner "${{ matrix.runner }}" \
             --commit "${{ github.sha }}" \
             --output "build/perf/corpus-${{ matrix.runner }}.json"
+      # Every test, lint, budget and release check has passed by now. Only the
+      # comparison with earlier runs is left, and `macos-app` does not wait for it.
+      - name: Record that the checks passed
+        id: checked
+        run: |
+          runner="${{ matrix.runner }}"
+          echo "checked_${runner//-/_}=true" >> "$GITHUB_OUTPUT"
       - name: Compare against rolling 10-commit baseline window
         run: |
           bash tools/perf/perf_data_branch.sh fetch build/perf-data
@@ -133,6 +144,13 @@ jobs:
     name: macOS App (Debug Tests + Universal Release, xcode-27)
     runs-on: xcode-27
     needs: rust-checks
+    # A benchmark slower than earlier runs still fails `rust-checks`, and so the
+    # whole run, but says nothing about whether the app builds. Any other Rust
+    # failure skips this job.
+    if: >-
+      ${{ !cancelled() &&
+      needs.rust-checks.outputs.checked_macos_26 == 'true' &&
+      needs.rust-checks.outputs.checked_macos_26_intel == 'true' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -223,6 +241,8 @@ jobs:
     name: macOS 15 Sequoia Compatibility Tests
     runs-on: macos-15
     needs: macos-app
+    # Without this, a failed `rust-checks` would skip the job even after the app built.
+    if: ${{ !cancelled() && needs.macos-app.result == 'success' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5

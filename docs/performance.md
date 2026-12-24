@@ -197,6 +197,9 @@ runners has not been measured.
 
 The **Target** column repeats `budget_ms` and is not enforced.
 
+A confirmed regression fails the Rust job and the run, but the macOS app is still
+built and tested, as long as every other Rust check passed on both runners.
+
 ### How the baseline changes
 
 Every push to `main` records its results, even when the comparison failed,

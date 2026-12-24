@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import re
 import math
 from pathlib import Path
 import shlex
@@ -947,6 +948,31 @@ class CiWorkflowTests(unittest.TestCase):
             2,
             "both rust-checks and macos-app must pass --fail-on-regression",
         )
+
+    def test_a_slower_benchmark_does_not_keep_the_app_from_being_built(self) -> None:
+        workflow = (
+            Path(__file__).resolve().parents[2] / ".github" / "workflows" / "ci.yml"
+        ).read_text(encoding="utf-8")
+        rust, rest = workflow.split("\n  macos-app:\n")
+        app, compat = rest.split("\n  macos-15-compat:\n")
+        # The marker comes after everything that can fail except the comparison.
+        steps = [line.strip() for line in rust.splitlines() if line.startswith("      - ")]
+        marker = steps.index("- name: Record that the checks passed")
+        self.assertEqual(
+            steps[marker + 1 :],
+            [
+                "- name: Compare against rolling 10-commit baseline window",
+                "- name: Upload Rust benchmark and Criterion artifacts",
+            ],
+        )
+        self.assertNotIn("continue-on-error", workflow)
+        runners = re.search(r"runner: \[(.+)\]", rust).group(1).split(", ")
+        self.assertEqual(len(runners), 2)
+        for runner in runners:
+            output = "checked_" + runner.replace("-", "_")
+            self.assertIn(f"{output}: ${{{{ steps.checked.outputs.{output} }}}}", rust)
+            self.assertIn(f"needs.rust-checks.outputs.{output} == 'true'", app)
+        self.assertIn("needs.macos-app.result == 'success'", compat)
 
     def test_cli_exits_one_on_simulated_rust_and_swift_regressions(self) -> None:
         # A baseline of its own: this checks the gate, not which of the repository's
