@@ -160,10 +160,10 @@ public enum SemanticPalette {
         )
         public static let code = Token(
             name: "code",
-            light: RGBA(r: 0.721569, g: 0.113725, b: 0.309804, a: 1.000000),
-            dark: RGBA(r: 1.000000, g: 0.478431, b: 0.658824, a: 1.000000),
-            highContrastLight: RGBA(r: 0.600000, g: 0.058824, b: 0.239216, a: 1.000000),
-            highContrastDark: RGBA(r: 1.000000, g: 0.607843, b: 0.752941, a: 1.000000)
+            light: RGBA(r: 0.705882, g: 0.137255, b: 0.094118, a: 1.000000),
+            dark: RGBA(r: 1.000000, g: 0.501961, b: 0.439216, a: 1.000000),
+            highContrastLight: RGBA(r: 0.560784, g: 0.101961, b: 0.070588, a: 1.000000),
+            highContrastDark: RGBA(r: 1.000000, g: 0.631373, b: 0.596078, a: 1.000000)
         )
         public static let codeBackground = Token(
             name: "codeBackground",
