@@ -14,6 +14,7 @@
 
 use std::hint::black_box;
 
+use markdev::md::parse::options;
 use markdev::parse_checked;
 
 mod timing;
@@ -117,6 +118,32 @@ fn parse_scales_linearly_not_quadratically() {
         }),
     );
     assert_scales_linearly("[perf] parse", timings, SCALING_CEILING);
+}
+
+/// RUSTSEC-2026-0433: with wikilinks on, pulldown-cmark before 0.13.6 scanned
+/// nested `![[ … ]]` again from every opener, which is quadratic.
+///
+/// The parser alone is timed, since the document stops at one of our own caps.
+#[test]
+fn nested_wikilinks_scale_linearly() {
+    let turn = Turn::take();
+    let nested = |n: usize| format!("{}{}", "![[".repeat(n), "]]".repeat(n));
+    let (small, large) = (nested(5_000), nested(20_000));
+    let parse = |source: &str| {
+        black_box(pulldown_cmark::Parser::new_ext(source, options()).count());
+    };
+    let timings = turn.time_millis(
+        if cfg!(debug_assertions) { 5 } else { 15 },
+        [Box::new(|| parse(&small)), Box::new(|| parse(&large))],
+    );
+    // An unoptimised parser measures 4x here too, so it needs no more than 10x.
+    assert_scales_linearly(
+        "[perf] nested wikilinks",
+        timings,
+        SCALING_CEILING.min(10.0),
+    );
+    // The production entry point must also finish (Ok or a cap error).
+    let _ = parse_checked(&large);
 }
 
 /// A note dense with `\(…\)` formulae and `==highlights==` that cross inline
