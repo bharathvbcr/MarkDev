@@ -47,12 +47,12 @@ GROSS_REGRESSION_PCT = 200.0
 # same thirteen runs spread by 9-30% of the median across the five Rust stages.
 ASSUMED_RUN_SPREAD = 0.15
 MIN_RUNS_FOR_SPREAD = 3
-# A few runs can all land on quiet machines and hide what the runner really
-# varies by. The four pinned Intel runs of stage4_highlight spread by 3%, and the
-# next job (run 51467748240, 2026-12-24) measured identical highlighter code 10%
-# and then 23% slower. So this runner needs a full window before its own spread is
-# trusted. Until then a slowdown has to reach about 33% to count, not 10%.
-MIN_RUNS_FOR_SPREAD_ON = {"macos-26-intel": DEFAULT_WINDOW}
+# Runners too uneven to tell a slowdown from a slow machine. Only a gross
+# regression fails there; anything smaller is reported. Three Intel jobs on
+# 2026-12-24 (runs 51467748240, 51471134691 and 51516313002) measured the same
+# parser and highlighter code 9% to 65% slower than the pinned runs, and the
+# repeat on the same machine often agreed. Budgets and tests still fail there.
+GROSS_ONLY_RUNNERS = frozenset({"macos-26-intel"})
 # Corpus totals are only comparable while the corpus stays about the same size.
 CORPUS_SIZE_TOLERANCE = 0.02
 
@@ -586,7 +586,7 @@ def _judge(
     step_pct: float,
     drift_pct: float,
     alpha_z: float,
-    min_runs_for_spread: int = MIN_RUNS_FOR_SPREAD,
+    gross_only: bool = False,
 ) -> dict[str, Any]:
     """Compare one measured metric with its baseline runs.
 
@@ -603,7 +603,7 @@ def _judge(
     value = float(metric[f"{statistic}_ms"])
     fastest = _duration(metric.get("min_ms"))
     level = statistics.median(run[statistic] for run in level_runs)
-    if len(runs) >= min_runs_for_spread:
+    if len(runs) >= MIN_RUNS_FOR_SPREAD:
         spread = statistics.stdev(run[statistic] for run in runs)
     else:
         spread = level * ASSUMED_RUN_SPREAD
@@ -627,8 +627,13 @@ def _judge(
     # In mean mode one cold sample could triple the mean, so ask the median too.
     typical_delta = min(delta, _excess_pct(metric["median_ms"], level))
     reason = None
-    if typical_delta >= GROSS_REGRESSION_PCT or step_regressed or drift_regressed:
+    if typical_delta >= GROSS_REGRESSION_PCT:
         status = "regression"
+    elif step_regressed or drift_regressed:
+        status = "unconfirmed" if gross_only else "regression"
+        if gross_only:
+            slowdown = max(delta, drift)
+            reason = f"{slowdown:+.0f}%, but this runner is too uneven to fail below three times slower"
     elif delta >= step_pct:
         status = "unconfirmed"
         reason = (
@@ -710,7 +715,7 @@ def compare_snapshot(
             row.update(
                 _judge(
                     metric, runs, step_regression_pct, cumulative_drift_pct, alpha_z,
-                    MIN_RUNS_FOR_SPREAD_ON.get(runner, MIN_RUNS_FOR_SPREAD),
+                    gross_only=runner in GROSS_ONLY_RUNNERS,
                 )
             )
         else:
