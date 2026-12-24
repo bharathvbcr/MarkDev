@@ -1,0 +1,45 @@
+# Checks website/ only. markdev.vbcr.dev is hosted outside this repository, so
+# nothing here publishes the site; see website/README.md.
+name: Website Checks
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: website
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Validate website
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Render static release metadata into website
+        run: python3 tools/release/release_metadata.py render-site
+      - name: Validate static website
+        run: python3 tools/docs/check_site.py
+      - name: Setup Node.js for accessibility tests
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: tools/docs/a11y/package-lock.json
+      - name: Install Playwright accessibility test dependencies
+        working-directory: tools/docs/a11y
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+      - name: Run Playwright and axe-core accessibility gate
+        working-directory: tools/docs/a11y
+        run: npm test
+      - name: Test live website verifier
+        run: python3 -m unittest discover -s tools/docs -p 'test_*.py' -v
