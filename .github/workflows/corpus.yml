@@ -3,10 +3,17 @@ name: Cross-Repo Corpus Scan
 on:
   schedule:
     # Run daily at 06:00 UTC to catch parser, highlighter, Mermaid, or latency regressions
-    # across live MarkDev, GitPulse, DevType, and Portfolio-VBCR Markdown documentation.
+    # by running today's MarkDev over pinned MarkDev, GitPulse, and DevType documentation.
+    # The pins and tools/corpus/baseline.json move together: a baseline only judges the
+    # documents it was recorded from, and the scan fails as "not compared" on any others.
+    # To move a pin, run the scan step below with --output on the baseline's path.
     - cron: "0 6 * * *"
   workflow_dispatch:
     inputs:
+      markdev_docs_ref:
+        description: "MarkDev commit SHA or ref whose documentation to scan"
+        required: false
+        default: "2807227d6ccc7fc76853ea8f3d168cdbbd6a50ce"
       gitpulse_ref:
         description: "GitPulse commit SHA or ref to scan"
         required: false
@@ -15,10 +22,6 @@ on:
         description: "DevType commit SHA or ref to scan"
         required: false
         default: "49c5ced4a56f17e5c7e50ab954c5ce5c6b0c5800"
-      portfolio_vbcr_ref:
-        description: "Portfolio-VBCR commit SHA or ref to scan"
-        required: false
-        default: "7872154779773a591b27bd91ebb41d5d7a6eb1f6"
       max_latency_ratio:
         description: "Maximum allowed total latency multiplier vs baseline (0 disables)"
         required: false
@@ -43,13 +46,19 @@ jobs:
           path: MarkDev
           persist-credentials: false
 
+      - name: Checkout pinned MarkDev documentation
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ inputs.markdev_docs_ref || '2807227d6ccc7fc76853ea8f3d168cdbbd6a50ce' }}
+          path: MarkDev-docs
+          persist-credentials: false
+
       - name: Checkout pinned GitPulse ref
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: bharathvbcr/GitPulse
           ref: ${{ inputs.gitpulse_ref || '0cbecaf59962430e44ab7f47fb831b8d2c5a460f' }}
           path: GitPulse
-          token: ${{ secrets.CORPUS_REPO_TOKEN || github.token }}
           persist-credentials: false
 
       - name: Checkout pinned DevType ref
@@ -58,16 +67,6 @@ jobs:
           repository: bharathvbcr/DevType
           ref: ${{ inputs.devtype_ref || '49c5ced4a56f17e5c7e50ab954c5ce5c6b0c5800' }}
           path: DevType
-          token: ${{ secrets.CORPUS_REPO_TOKEN || github.token }}
-          persist-credentials: false
-
-      - name: Checkout pinned Portfolio-VBCR ref
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          repository: bharathvbcr/Portfolio-VBCR
-          ref: ${{ inputs.portfolio_vbcr_ref || '7872154779773a591b27bd91ebb41d5d7a6eb1f6' }}
-          path: Portfolio-VBCR
-          token: ${{ secrets.CORPUS_REPO_TOKEN || github.token }}
           persist-credentials: false
 
       - name: Install Rust toolchain
@@ -79,14 +78,13 @@ jobs:
         with:
           workspaces: MarkDev/core
 
-      - name: Run markdev-corpus against MarkDev, GitPulse, DevType, and Portfolio-VBCR
+      - name: Run markdev-corpus against MarkDev, GitPulse, and DevType
         working-directory: MarkDev/core
         run: |
           cargo run --locked --release -p markdev-corpus --features fallback-syntect -- \
-            --root MarkDev="$GITHUB_WORKSPACE/MarkDev" \
+            --root MarkDev="$GITHUB_WORKSPACE/MarkDev-docs" \
             --root GitPulse="$GITHUB_WORKSPACE/GitPulse" \
             --root DevType="$GITHUB_WORKSPACE/DevType" \
-            --root Portfolio-VBCR="$GITHUB_WORKSPACE/Portfolio-VBCR" \
             --baseline "$GITHUB_WORKSPACE/MarkDev/tools/corpus/baseline.json" \
             --max-latency-ratio "${{ inputs.max_latency_ratio || '3.0' }}" \
             --output "$GITHUB_WORKSPACE/corpus-report.json" \

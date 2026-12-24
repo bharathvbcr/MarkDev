@@ -5,8 +5,14 @@
 //! modes, checks fenced code block syntax-highlighting coverage, emits a
 //! structured JSON report, and optionally compares counts and latencies against
 //! a tracked baseline JSON file.
+//!
+//! Counts only say something about MarkDev when both scans read the same
+//! documents, so each root is compared on its own and only when its content
+//! hash matches the baseline's. A root whose documents changed is reported as
+//! not compared, which fails the check without blaming the parser: record a new
+//! baseline by running the scan with `--output` on the baseline's path.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -50,6 +56,8 @@ struct Config {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct CorpusReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    baseline_comparison: Option<BaselineComparison>,
     roots: Vec<RootSummary>,
     summary: CorpusSummary,
     slowest_files: Vec<FileTiming>,
@@ -64,7 +72,90 @@ struct RootSummary {
     files: usize,
     bytes: usize,
     lines: usize,
+    /// Hash of every scanned path and its text. Absent from older baselines.
+    #[serde(default)]
+    content_hash: Option<String>,
+    /// This root's share of each count in `GATED_COUNTS`.
+    #[serde(default)]
+    counts: BTreeMap<String, usize>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+struct BaselineComparison {
+    /// The same documents gave a worse result: MarkDev changed.
+    regressions: Vec<String>,
+    /// What could not be judged, and why. Never a pass.
+    not_compared: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CountRule {
+    /// A fault count: a rise is a regression and a fall is a fix.
+    NoIncrease,
+    /// Recognised syntax: the same text must give the same count, because
+    /// losing real tags is as wrong as inventing them.
+    Unchanged,
+}
+
+struct GatedCount {
+    label: &'static str,
+    rule: CountRule,
+    read: fn(&CorpusSummary) -> usize,
+}
+
+const fn gated(
+    label: &'static str,
+    rule: CountRule,
+    read: fn(&CorpusSummary) -> usize,
+) -> GatedCount {
+    GatedCount { label, rule, read }
+}
+
+const UNHIGHLIGHTED: &str = "code_blocks.unhighlighted";
+
+const GATED_COUNTS: &[GatedCount] = &[
+    gated("obsidian.parse_errors", CountRule::NoIncrease, |s| {
+        s.obsidian.parse_errors
+    }),
+    gated("obsidian.html_errors", CountRule::NoIncrease, |s| {
+        s.obsidian.html_errors
+    }),
+    gated("obsidian.inline_math_spans", CountRule::Unchanged, |s| {
+        s.obsidian.inline_math_spans
+    }),
+    gated("obsidian.display_math_blocks", CountRule::Unchanged, |s| {
+        s.obsidian.display_math_blocks
+    }),
+    gated("obsidian.tag_spans", CountRule::Unchanged, |s| {
+        s.obsidian.tag_spans
+    }),
+    gated("strict_gfm.parse_errors", CountRule::NoIncrease, |s| {
+        s.strict_gfm.parse_errors
+    }),
+    gated("strict_gfm.html_errors", CountRule::NoIncrease, |s| {
+        s.strict_gfm.html_errors
+    }),
+    gated("strict_gfm.inline_math_spans", CountRule::Unchanged, |s| {
+        s.strict_gfm.inline_math_spans
+    }),
+    gated(
+        "strict_gfm.display_math_blocks",
+        CountRule::Unchanged,
+        |s| s.strict_gfm.display_math_blocks,
+    ),
+    gated("strict_gfm.tag_spans", CountRule::Unchanged, |s| {
+        s.strict_gfm.tag_spans
+    }),
+    gated(UNHIGHLIGHTED, CountRule::NoIncrease, |s| {
+        s.code_blocks.unhighlighted
+    }),
+    gated("mermaid.fallback_banners", CountRule::NoIncrease, |s| {
+        s.mermaid.fallback_banners
+    }),
+    gated("mermaid.unsupported_diagrams", CountRule::NoIncrease, |s| {
+        s.mermaid.unsupported_diagrams
+    }),
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct CorpusSummary {
@@ -158,13 +249,30 @@ fn main() -> ExitCode {
         }
     };
 
-    let report = match run_corpus(&config.roots) {
+    let mut report = match run_corpus(&config.roots) {
         Ok(report) => report,
         Err(err) => {
             eprintln!("corpus scan failed: {err}");
             return ExitCode::from(1);
         }
     };
+
+    let mut failed = false;
+
+    if let Some(baseline_path) = &config.baseline {
+        match load_baseline(baseline_path) {
+            Ok(baseline) => {
+                let comparison =
+                    compare_against_baseline(&report, &baseline, config.max_latency_ratio);
+                failed |= print_comparison(&comparison);
+                report.baseline_comparison = Some(comparison);
+            }
+            Err(err) => {
+                eprintln!("baseline check failed: {err}");
+                failed = true;
+            }
+        }
+    }
 
     let json = match serde_json::to_string_pretty(&report) {
         Ok(json) => json,
@@ -191,8 +299,6 @@ fn main() -> ExitCode {
         println!("{json}");
     }
 
-    let mut failed = false;
-
     if config.fail_on_errors && !report.errors.is_empty() {
         eprintln!(
             "corpus scan recorded {} parse/HTML errors",
@@ -215,36 +321,38 @@ fn main() -> ExitCode {
         failed = true;
     }
 
-    if let Some(baseline_path) = &config.baseline {
-        match fs::read_to_string(baseline_path)
-            .map_err(|e| format!("read {}: {e}", baseline_path.display()))
-            .and_then(|raw| {
-                serde_json::from_str::<CorpusReport>(&raw)
-                    .map_err(|e| format!("parse {}: {e}", baseline_path.display()))
-            }) {
-            Ok(baseline) => {
-                let regressions =
-                    compare_against_baseline(&report, &baseline, config.max_latency_ratio);
-                if !regressions.is_empty() {
-                    eprintln!("corpus baseline regressions detected:");
-                    for regression in regressions {
-                        eprintln!("  - {regression}");
-                    }
-                    failed = true;
-                }
-            }
-            Err(err) => {
-                eprintln!("baseline check failed: {err}");
-                failed = true;
-            }
-        }
-    }
-
     if failed {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
     }
+}
+
+fn load_baseline(path: &Path) -> Result<CorpusReport, String> {
+    let raw = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    serde_json::from_str(&raw).map_err(|e| format!("parse {}: {e}", path.display()))
+}
+
+/// Prints each outcome under its own heading and returns whether any failed.
+fn print_comparison(comparison: &BaselineComparison) -> bool {
+    for (heading, lines) in [
+        (
+            "MarkDev reads the same documents differently than the baseline:",
+            &comparison.regressions,
+        ),
+        (
+            "not compared, so not a MarkDev regression; record a new baseline if the change is meant:",
+            &comparison.not_compared,
+        ),
+    ] {
+        if !lines.is_empty() {
+            eprintln!("{heading}");
+            for line in lines {
+                eprintln!("  - {line}");
+            }
+        }
+    }
+    *comparison != BaselineComparison::default()
 }
 
 fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, String> {
@@ -300,6 +408,12 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, String>
 
     if roots.is_empty() {
         return Err(format!("at least one root is required\n\n{}", usage()));
+    }
+    // Roots are matched to the baseline by name, so a repeated one would be
+    // judged against the wrong documents.
+    let mut names = BTreeSet::new();
+    if let Some(root) = roots.iter().find(|r| !names.insert(r.name.as_str())) {
+        return Err(format!("duplicate root name: {}", root.name));
     }
 
     Ok(Config {
@@ -399,10 +513,10 @@ fn run_corpus(roots: &[RootSpec]) -> Result<CorpusReport, String> {
 
         let mut root_summary = RootSummary {
             name: root.name.clone(),
-            files: 0,
-            bytes: 0,
-            lines: 0,
+            ..Default::default()
         };
+        let mut content_hash = ContentHash::new();
+        let before = count_values(&report.summary);
 
         for file in files {
             let rel = file
@@ -414,6 +528,9 @@ fn run_corpus(roots: &[RootSpec]) -> Result<CorpusReport, String> {
                 fs::read_to_string(&file).map_err(|e| format!("read {}: {e}", file.display()))?;
             let bytes = content.len();
             let lines = content.lines().count();
+
+            content_hash.field(rel.as_bytes());
+            content_hash.field(content.as_bytes());
 
             root_summary.files += 1;
             root_summary.bytes += bytes;
@@ -563,6 +680,12 @@ fn run_corpus(roots: &[RootSpec]) -> Result<CorpusReport, String> {
             });
         }
 
+        root_summary.content_hash = Some(content_hash.finish());
+        root_summary.counts = count_values(&report.summary)
+            .into_iter()
+            .zip(before)
+            .map(|((label, after), (_, before))| (label.to_string(), after - before))
+            .collect();
         report.roots.push(root_summary);
     }
 
@@ -586,6 +709,34 @@ fn run_corpus(roots: &[RootSpec]) -> Result<CorpusReport, String> {
     report.slowest_files = file_timings;
 
     Ok(report)
+}
+
+fn count_values(summary: &CorpusSummary) -> Vec<(&'static str, usize)> {
+    GATED_COUNTS
+        .iter()
+        .map(|count| (count.label, (count.read)(summary)))
+        .collect()
+}
+
+/// 64-bit FNV-1a over length-prefixed fields. It has to give the same answer on
+/// every platform and toolchain, which the standard library's hasher does not
+/// promise; it tells corpora apart and is not a security measure.
+struct ContentHash(u64);
+
+impl ContentHash {
+    fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+
+    fn field(&mut self, bytes: &[u8]) {
+        for byte in (bytes.len() as u64).to_le_bytes().iter().chain(bytes) {
+            self.0 = (self.0 ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+
+    fn finish(self) -> String {
+        format!("{:016x}", self.0)
+    }
 }
 
 fn mermaid_error_category(err: &MermaidError) -> &'static str {
@@ -748,77 +899,51 @@ fn compare_against_baseline(
     actual: &CorpusReport,
     baseline: &CorpusReport,
     max_latency_ratio: f64,
-) -> Vec<String> {
+) -> BaselineComparison {
     let mut regressions = Vec::new();
+    let mut not_compared = Vec::new();
     let a = &actual.summary;
     let b = &baseline.summary;
+    // A build without syntect highlights fewer languages, whatever the parser does.
+    let same_highlighter = a.fallback_syntect_enabled == b.fallback_syntect_enabled;
 
-    if a.obsidian.parse_errors > b.obsidian.parse_errors {
-        regressions.push(format!(
-            "obsidian.parse_errors increased: {} > {}",
-            a.obsidian.parse_errors, b.obsidian.parse_errors
-        ));
+    for base in &baseline.roots {
+        if !actual.roots.iter().any(|root| root.name == base.name) {
+            not_compared.push(format!("{}: in the baseline but not scanned", base.name));
+        }
     }
-    if a.obsidian.html_errors > b.obsidian.html_errors {
-        regressions.push(format!(
-            "obsidian.html_errors increased: {} > {}",
-            a.obsidian.html_errors, b.obsidian.html_errors
-        ));
+    for root in &actual.roots {
+        match baseline.roots.iter().find(|base| base.name == root.name) {
+            None => not_compared.push(format!("{}: not in the baseline", root.name)),
+            Some(base) if base.content_hash.is_none() => {
+                not_compared.push(format!("{}: the baseline has no content hash", root.name));
+            }
+            Some(base) if base.content_hash != root.content_hash => not_compared.push(format!(
+                "{}: its documents changed ({} files, {} bytes; baseline {} files, {} bytes)",
+                root.name, root.files, root.bytes, base.files, base.bytes
+            )),
+            Some(base) => {
+                compare_root(
+                    root,
+                    base,
+                    same_highlighter,
+                    &mut regressions,
+                    &mut not_compared,
+                );
+            }
+        }
     }
-    if a.strict_gfm.parse_errors > b.strict_gfm.parse_errors {
-        regressions.push(format!(
-            "strict_gfm.parse_errors increased: {} > {}",
-            a.strict_gfm.parse_errors, b.strict_gfm.parse_errors
-        ));
-    }
-    if a.strict_gfm.html_errors > b.strict_gfm.html_errors {
-        regressions.push(format!(
-            "strict_gfm.html_errors increased: {} > {}",
-            a.strict_gfm.html_errors, b.strict_gfm.html_errors
-        ));
-    }
-    if a.strict_gfm.inline_math_spans > b.strict_gfm.inline_math_spans {
-        regressions.push(format!(
-            "strict_gfm.inline_math_spans increased: {} > {}",
-            a.strict_gfm.inline_math_spans, b.strict_gfm.inline_math_spans
-        ));
-    }
-    if a.strict_gfm.display_math_blocks > b.strict_gfm.display_math_blocks {
-        regressions.push(format!(
-            "strict_gfm.display_math_blocks increased: {} > {}",
-            a.strict_gfm.display_math_blocks, b.strict_gfm.display_math_blocks
-        ));
-    }
-    if a.obsidian.inline_math_spans > b.obsidian.inline_math_spans {
-        regressions.push(format!(
-            "obsidian.inline_math_spans increased: {} > {}",
-            a.obsidian.inline_math_spans, b.obsidian.inline_math_spans
-        ));
-    }
-    if a.obsidian.tag_spans > b.obsidian.tag_spans {
-        regressions.push(format!(
-            "obsidian.tag_spans increased: {} > {}",
-            a.obsidian.tag_spans, b.obsidian.tag_spans
-        ));
-    }
-    if a.fallback_syntect_enabled == b.fallback_syntect_enabled
-        && a.code_blocks.unhighlighted > b.code_blocks.unhighlighted
-    {
-        regressions.push(format!(
-            "code_blocks.unhighlighted increased: {} > {} ({:?})",
-            a.code_blocks.unhighlighted,
-            b.code_blocks.unhighlighted,
-            a.code_blocks.unhighlighted_by_language
-        ));
-    }
-    if a.mermaid.fallback_banners > b.mermaid.fallback_banners {
-        regressions.push(format!(
-            "mermaid.fallback_banners increased: {} > {} ({:?})",
-            a.mermaid.fallback_banners, b.mermaid.fallback_banners, a.mermaid.fallbacks_by_error
+    if !same_highlighter {
+        not_compared.push(format!(
+            "{UNHIGHLIGHTED}: fallback-syntect is {} here and {} in the baseline",
+            a.fallback_syntect_enabled, b.fallback_syntect_enabled
         ));
     }
 
-    if max_latency_ratio > 0.0 {
+    // The totals cover every root, so they compare only when every root did.
+    if max_latency_ratio > 0.0 && !not_compared.is_empty() {
+        not_compared.push("latency: the two scans did not do the same work".to_string());
+    } else if max_latency_ratio > 0.0 {
         for (label, cur, base) in [
             (
                 "obsidian.total_parse_ms",
@@ -852,7 +977,40 @@ fn compare_against_baseline(
         }
     }
 
-    regressions
+    BaselineComparison {
+        regressions,
+        not_compared,
+    }
+}
+
+/// Compares two scans of the same documents.
+fn compare_root(
+    root: &RootSummary,
+    base: &RootSummary,
+    same_highlighter: bool,
+    regressions: &mut Vec<String>,
+    not_compared: &mut Vec<String>,
+) {
+    for GatedCount { label, rule, .. } in GATED_COUNTS {
+        if *label == UNHIGHLIGHTED && !same_highlighter {
+            continue;
+        }
+        let (Some(&now), Some(&then)) = (root.counts.get(*label), base.counts.get(*label)) else {
+            not_compared.push(format!("{}: the baseline has no {label}", root.name));
+            continue;
+        };
+        let regressed = match rule {
+            CountRule::NoIncrease => now > then,
+            CountRule::Unchanged => now != then,
+        };
+        if regressed {
+            let change = if now > then { "increased" } else { "decreased" };
+            regressions.push(format!(
+                "{}: {label} {change}: {now}, baseline {then}",
+                root.name
+            ));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -908,16 +1066,216 @@ mod tests {
         assert_eq!(report.summary.code_blocks.unhighlighted, 0);
     }
 
+    fn scan(roots: &[(&str, &TempDir)]) -> CorpusReport {
+        let specs: Vec<RootSpec> = roots
+            .iter()
+            .map(|(name, dir)| RootSpec {
+                name: name.to_string(),
+                path: dir.0.clone(),
+            })
+            .collect();
+        let mut report = run_corpus(&specs).unwrap();
+        // The clock decides these; the tests that judge latency set them.
+        for mode in [&mut report.summary.obsidian, &mut report.summary.strict_gfm] {
+            mode.total_parse_ms = 0.0;
+            mode.total_html_ms = 0.0;
+        }
+        report
+    }
+
+    fn vault(label: &str) -> TempDir {
+        let dir = TempDir::new(label);
+        fs::write(
+            dir.0.join("note.md"),
+            "# Note\n\nUse $x + 1$ and #first-tag and #second-tag.\n",
+        )
+        .unwrap();
+        dir
+    }
+
+    #[test]
+    fn an_unchanged_scan_passes() {
+        let dir = vault("unchanged");
+        let baseline = scan(&[("docs", &dir)]);
+        assert_eq!(baseline.roots[0].counts["obsidian.tag_spans"], 2);
+        assert_eq!(baseline.roots[0].counts["obsidian.inline_math_spans"], 1);
+
+        let comparison = compare_against_baseline(&scan(&[("docs", &dir)]), &baseline, 2.0);
+        assert_eq!(comparison, BaselineComparison::default());
+        assert!(!print_comparison(&comparison));
+    }
+
     #[test]
     fn baseline_comparison_detects_count_and_latency_regressions() {
-        let mut baseline = CorpusReport::default();
+        let dir = vault("regressions");
+        let mut baseline = scan(&[("docs", &dir)]);
         baseline.summary.obsidian.total_parse_ms = 100.0;
         let mut actual = baseline.clone();
-        actual.summary.strict_gfm.inline_math_spans = 1;
+        actual.roots[0]
+            .counts
+            .insert("strict_gfm.inline_math_spans".into(), 1);
         actual.summary.obsidian.total_parse_ms = 400.0;
 
-        let regressions = compare_against_baseline(&actual, &baseline, 2.0);
-        assert_eq!(regressions.len(), 2, "{regressions:?}");
+        let comparison = compare_against_baseline(&actual, &baseline, 2.0);
+        assert_eq!(comparison.regressions.len(), 2, "{comparison:?}");
+        assert_eq!(comparison.not_compared, Vec::<String>::new());
+        assert!(print_comparison(&comparison));
+    }
+
+    /// Losing a real tag used to pass, because only a rise was checked.
+    #[test]
+    fn the_same_documents_must_give_the_same_syntax_counts() {
+        let dir = vault("exact");
+        let baseline = scan(&[("docs", &dir)]);
+        for (tags, change) in [(1, "decreased: 1"), (3, "increased: 3")] {
+            let mut actual = baseline.clone();
+            actual.roots[0]
+                .counts
+                .insert("obsidian.tag_spans".into(), tags);
+            let comparison = compare_against_baseline(&actual, &baseline, 2.0);
+            assert_eq!(
+                comparison.regressions,
+                [format!("docs: obsidian.tag_spans {change}, baseline 2")]
+            );
+            assert_eq!(comparison.not_compared, Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    fn fewer_faults_are_not_a_regression() {
+        let dir = vault("faults");
+        let actual = scan(&[("docs", &dir)]);
+        let mut baseline = actual.clone();
+        for label in ["mermaid.fallback_banners", UNHIGHLIGHTED] {
+            baseline.roots[0].counts.insert(label.into(), 5);
+        }
+        assert_eq!(
+            compare_against_baseline(&actual, &baseline, 2.0),
+            BaselineComparison::default()
+        );
+    }
+
+    /// The scheduled scan failed every day this way: MarkDev's own notes gained
+    /// tags, and the check blamed the parser.
+    #[test]
+    fn edited_documents_are_reported_as_changed_and_not_as_a_regression() {
+        let dir = vault("edited");
+        let baseline = scan(&[("docs", &dir)]);
+        fs::write(dir.0.join("starter.md"), "A #new-tag and $y$.\n").unwrap();
+
+        let comparison = compare_against_baseline(&scan(&[("docs", &dir)]), &baseline, 2.0);
+        assert_eq!(comparison.regressions, Vec::<String>::new());
+        assert_eq!(comparison.not_compared.len(), 2, "{comparison:?}");
+        assert!(comparison.not_compared[0].starts_with("docs: its documents changed (2 files"));
+        assert!(comparison.not_compared[1].starts_with("latency: "));
+        assert!(print_comparison(&comparison), "not compared is not a pass");
+    }
+
+    #[test]
+    fn a_changed_root_does_not_hide_a_regression_in_another() {
+        let (changed, steady) = (vault("changed"), vault("steady"));
+        let mut baseline = scan(&[("changed", &changed), ("steady", &steady)]);
+        baseline.roots[1]
+            .counts
+            .insert("obsidian.tag_spans".into(), 7);
+        fs::write(changed.0.join("more.md"), "#more\n").unwrap();
+
+        let actual = scan(&[("changed", &changed), ("steady", &steady)]);
+        let comparison = compare_against_baseline(&actual, &baseline, 0.0);
+        assert_eq!(
+            comparison.regressions,
+            ["steady: obsidian.tag_spans decreased: 2, baseline 7"]
+        );
+        assert_eq!(comparison.not_compared.len(), 1, "{comparison:?}");
+    }
+
+    #[test]
+    fn whatever_cannot_be_compared_is_named() {
+        let dir = vault("coverage");
+        let actual = scan(&[("docs", &dir)]);
+        let not_compared = |baseline: &CorpusReport| {
+            let comparison = compare_against_baseline(&actual, baseline, 0.0);
+            assert_eq!(comparison.regressions, Vec::<String>::new());
+            comparison.not_compared
+        };
+
+        let mut renamed = actual.clone();
+        renamed.roots[0].name = "old".into();
+        assert_eq!(
+            not_compared(&renamed),
+            [
+                "old: in the baseline but not scanned",
+                "docs: not in the baseline"
+            ]
+        );
+
+        let mut no_hash = actual.clone();
+        no_hash.roots[0].content_hash = None;
+        assert_eq!(
+            not_compared(&no_hash),
+            ["docs: the baseline has no content hash"]
+        );
+
+        let mut no_count = actual.clone();
+        no_count.roots[0].counts.remove("obsidian.tag_spans");
+        assert_eq!(
+            not_compared(&no_count),
+            ["docs: the baseline has no obsidian.tag_spans"]
+        );
+
+        let mut other_build = actual.clone();
+        other_build.summary.fallback_syntect_enabled ^= true;
+        other_build.roots[0].counts.insert(UNHIGHLIGHTED.into(), 9);
+        assert_eq!(not_compared(&other_build).len(), 1);
+    }
+
+    #[test]
+    fn the_content_hash_covers_names_text_and_where_each_ends() {
+        let hash = |fields: &[&str]| {
+            let mut hash = ContentHash::new();
+            for field in fields {
+                hash.field(field.as_bytes());
+            }
+            hash.finish()
+        };
+        assert_eq!(hash(&[]), "cbf29ce484222325");
+        assert_ne!(hash(&["ab", "c"]), hash(&["a", "bc"]));
+
+        let dir = vault("hash");
+        let before = scan(&[("docs", &dir)]);
+        fs::rename(dir.0.join("note.md"), dir.0.join("renamed.md")).unwrap();
+        let after = scan(&[("docs", &dir)]);
+        assert_ne!(before.roots[0].content_hash, after.roots[0].content_hash);
+    }
+
+    /// Adding a root to the workflow or a count to the gate needs a new baseline.
+    #[test]
+    fn the_tracked_baseline_covers_every_root_and_count_the_workflow_scans() {
+        let baseline: CorpusReport =
+            serde_json::from_str(include_str!("../../../../tools/corpus/baseline.json")).unwrap();
+        let workflow = include_str!("../../../../.github/workflows/corpus.yml");
+        let scanned: Vec<&str> = workflow
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("--root ")?.split_once('='))
+            .map(|(name, _)| name)
+            .collect();
+        let recorded: Vec<&str> = baseline.roots.iter().map(|r| r.name.as_str()).collect();
+        assert!(!scanned.is_empty());
+        assert_eq!(recorded, scanned);
+
+        assert!(baseline.summary.fallback_syntect_enabled);
+        assert!(workflow.contains("--features fallback-syntect"));
+        for root in &baseline.roots {
+            assert!(root.content_hash.is_some(), "{}", root.name);
+            for count in GATED_COUNTS {
+                assert!(
+                    root.counts.contains_key(count.label),
+                    "{} {}",
+                    root.name,
+                    count.label
+                );
+            }
+        }
     }
 
     #[test]
@@ -998,19 +1356,26 @@ mod tests {
 
     #[test]
     fn baseline_comparison_detects_mermaid_fallback_regression() {
-        let mut baseline = CorpusReport::default();
-        baseline.summary.mermaid.fallback_banners = 2;
+        let dir = vault("fallbacks");
+        let mut baseline = scan(&[("docs", &dir)]);
         let mut actual = baseline.clone();
-        actual.summary.mermaid.fallback_banners = 3;
-        actual
-            .summary
-            .mermaid
-            .fallbacks_by_error
-            .insert("parse".into(), 3);
+        for (report, banners) in [(&mut baseline, 2), (&mut actual, 3)] {
+            report.roots[0]
+                .counts
+                .insert("mermaid.fallback_banners".into(), banners);
+        }
 
-        let regressions = compare_against_baseline(&actual, &baseline, 2.5);
-        assert_eq!(regressions.len(), 1, "{regressions:?}");
-        assert!(regressions[0].contains("mermaid.fallback_banners increased: 3 > 2"));
+        let comparison = compare_against_baseline(&actual, &baseline, 2.5);
+        assert_eq!(
+            comparison.regressions,
+            ["docs: mermaid.fallback_banners increased: 3, baseline 2"]
+        );
+    }
+
+    #[test]
+    fn parse_args_refuses_a_repeated_root_name() {
+        let args = ["docs=/tmp/a", "docs=/tmp/b"].map(String::from);
+        assert_eq!(parse_args(args).unwrap_err(), "duplicate root name: docs");
     }
 
     #[test]
