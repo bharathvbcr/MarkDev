@@ -129,12 +129,13 @@ fn nested_wikilinks_scale_linearly() {
     let turn = Turn::take();
     let nested = |n: usize| format!("{}{}", "![[".repeat(n), "]]".repeat(n));
     let (small, large) = (nested(5_000), nested(20_000));
-    let parse = |source: &str| {
-        black_box(pulldown_cmark::Parser::new_ext(source, options()).count());
-    };
     let timings = turn.time_millis(
         if cfg!(debug_assertions) { 5 } else { 15 },
-        [Box::new(|| parse(&small)), Box::new(|| parse(&large))],
+        [&small, &large].map(|source| {
+            Box::new(move || {
+                black_box(pulldown_cmark::Parser::new_ext(source, options()).count());
+            }) as timing::Body<'_>
+        }),
     );
     // An unoptimised parser measures 4x here too, so it needs no more than 10x.
     assert_scales_linearly(
