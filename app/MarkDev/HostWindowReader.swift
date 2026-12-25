@@ -58,16 +58,7 @@ struct HostWindowReader: NSViewRepresentable {
         var surface: DocumentSurface?
         var onWindowChange: ((NSWindow?) -> Void)?
         private weak var observedWindow: NSWindow?
-        private var screenObservers: [any NSObjectProtocol] = []
-
-        isolated deinit {
-            // The observer tokens belong to this main-actor view. An isolated
-            // destructor keeps teardown on that actor even if the final
-            // reference is released elsewhere.
-            for observer in screenObservers {
-                NotificationCenter.default.removeObserver(observer)
-            }
-        }
+        private var screenObservers: [NotificationObservation] = []
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
@@ -103,7 +94,7 @@ struct HostWindowReader: NSViewRepresentable {
             for name in [NSWindow.didChangeScreenNotification,
                          NSWindow.didChangeScreenProfileNotification]
             {
-                screenObservers.append(
+                screenObservers.append(NotificationObservation(
                     center.addObserver(forName: name, object: window, queue: .main) {
                         [weak self] _ in
                         MainActor.assumeIsolated {
@@ -114,9 +105,9 @@ struct HostWindowReader: NSViewRepresentable {
                             else { return }
                             self.onWindowChange?(eventWindow)
                         }
-                    })
+                    }))
             }
-            screenObservers.append(
+            screenObservers.append(NotificationObservation(
                 center.addObserver(
                     forName: NSApplication.didChangeScreenParametersNotification,
                     object: nil,
@@ -128,13 +119,10 @@ struct HostWindowReader: NSViewRepresentable {
                         else { return }
                         self.onWindowChange?(observedWindow)
                     }
-                })
+                }))
         }
 
         func stopObservingWindow() {
-            for observer in screenObservers {
-                NotificationCenter.default.removeObserver(observer)
-            }
             screenObservers.removeAll(keepingCapacity: true)
             observedWindow = nil
         }

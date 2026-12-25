@@ -61,13 +61,9 @@ public final class DocumentSurface {
     /// window is asked about, and settled by ``hasClosed`` when it goes.
     private var hasBeenShown = false
     private var hasClosed = false
-    private var closeObserver: (any NSObjectProtocol)?
+    private var closeObserver: NotificationObservation?
 
     public init() {}
-
-    isolated deinit {
-        if let closeObserver { NotificationCenter.default.removeObserver(closeObserver) }
-    }
 
     /// Records the window this surface is hosted in, or `nil` on leaving one.
     public func attach(_ window: NSWindow?) {
@@ -75,17 +71,17 @@ public final class DocumentSurface {
             noteVisibility()
             return
         }
-        if let closeObserver { NotificationCenter.default.removeObserver(closeObserver) }
         closeObserver = nil
         self.window = window
 
         if let window {
             hasClosed = false
-            closeObserver = NotificationCenter.default.addObserver(
-                forName: NSWindow.willCloseNotification, object: window, queue: .main
-            ) { [weak self] _ in
-                MainActor.assumeIsolated { self?.hasClosed = true }
-            }
+            closeObserver = NotificationObservation(
+                NotificationCenter.default.addObserver(
+                    forName: NSWindow.willCloseNotification, object: window, queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.hasClosed = true }
+                })
         }
         noteVisibility()
     }
