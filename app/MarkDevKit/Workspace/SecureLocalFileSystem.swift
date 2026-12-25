@@ -905,7 +905,7 @@ final class SecureLocalDirectoryHandle: @unchecked Sendable {
 
     /// What `O_UNIQUE` does, for a system without it. Closes `opened` if it
     /// has another name.
-    private func requireUniqueRegularLink(_ opened: Int32) throws {
+    func requireUniqueRegularLink(_ opened: Int32) throws {
         var status = stat()
         let outcome = InterruptedSyscall.run(
             cancellationCheck: { false },

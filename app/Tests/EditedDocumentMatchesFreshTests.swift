@@ -77,6 +77,27 @@ final class EditedDocumentMatchesFreshTests: XCTestCase {
         }
     }
 
+    /// Gives both views the height of their text where either has none.
+    ///
+    /// On macOS 15 a view outside a window loses its height when it is edited.
+    /// `EditorScrollingTests` holds the view a reader types in to keeping it.
+    private func restoreLostHeights(_ views: [MarkdownTextView]) {
+        guard views.contains(where: { $0.frame.height == 0 }) else { return }
+        for view in views {
+            var bottom: CGFloat = 0
+            view.textLayoutManager?.enumerateTextLayoutFragments(
+                from: view.textLayoutManager?.documentRange.location, options: .ensuresLayout
+            ) { fragment in
+                bottom = max(bottom, fragment.layoutFragmentFrame.maxY)
+                return true
+            }
+            XCTAssertGreaterThan(bottom, 0, "no text was laid out")
+            view.setFrameSize(NSSize(
+                width: view.frame.width,
+                height: (bottom + 2 * view.textContainerInset.height).rounded(.up)))
+        }
+    }
+
     @discardableResult
     private func bitmap(of view: MarkdownTextView) -> NSBitmapImageRep? {
         let size = view.bounds.size
@@ -250,8 +271,9 @@ final class EditedDocumentMatchesFreshTests: XCTestCase {
             break
         }
         if pixels {
-            XCTAssertEqual(view.bounds.size, fresh.bounds.size, message, file: file, line: line)
             waitForPictures(in: [view, fresh])
+            restoreLostHeights([view, fresh])
+            XCTAssertEqual(view.bounds.size, fresh.bounds.size, message, file: file, line: line)
             if let where_ = difference(between: bitmap(of: view), and: bitmap(of: fresh)) {
                 XCTFail(
                     """
