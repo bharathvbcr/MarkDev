@@ -14,6 +14,7 @@
 
 use std::hint::black_box;
 
+use markdev::md::{options_for, SyntaxExtensions};
 use markdev::parse_checked;
 
 mod timing;
@@ -117,6 +118,29 @@ fn parse_scales_linearly_not_quadratically() {
         }),
     );
     assert_scales_linearly("[perf] parse", timings, SCALING_CEILING);
+}
+
+/// RUSTSEC-2026-0433: before 0.13.6, pulldown-cmark scanned the innermost
+/// `![[ … ]]` again for every one around it, so nesting cost its square.
+#[test]
+fn nested_wikilinks_parse_in_linear_time() {
+    let turn = Turn::take();
+    let nested = |depth: usize| format!("{}{}", "![[".repeat(depth), "]]".repeat(depth));
+    let small = nested(5_000);
+    let large = nested(20_000);
+
+    let timings = turn.time_millis(
+        if cfg!(debug_assertions) { 5 } else { 15 },
+        [&small, &large].map(|source| {
+            Box::new(move || {
+                let options = options_for(SyntaxExtensions::obsidian_vault());
+                black_box(pulldown_cmark::Parser::new_ext(source, options).count());
+            }) as timing::Body<'_>
+        }),
+    );
+    assert_scales_linearly("[perf] nested wikilinks", timings, SCALING_CEILING);
+    // The production entry point must also finish (Ok or a cap error).
+    let _ = black_box(parse_checked(&large));
 }
 
 /// A note dense with `\(…\)` formulae and `==highlights==` that cross inline
