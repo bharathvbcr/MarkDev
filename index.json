@@ -542,6 +542,61 @@
       "status": "no_baseline",
       "suite": "corpus_ecosystem",
       "timestamp": "2026-12-24T16:29:35Z"
+    },
+    {
+      "commit": "afe1f9e12418415b2732f20ff68c430b7e51a022",
+      "conformance": null,
+      "corpus": {
+        "code_blocks": {
+          "highlighted": 261,
+          "total_fenced_non_text": 261,
+          "unhighlighted": 0
+        },
+        "errors": 0,
+        "files_scanned": 264,
+        "mermaid": {
+          "fallback_banners": 0,
+          "fallbacks_by_error": {},
+          "rendered_by_kind": {
+            "class": 1,
+            "flowchart": 43,
+            "sequence": 10
+          },
+          "rendered_svgs": 54,
+          "total_blocks": 54,
+          "unsupported_diagrams": 0
+        },
+        "roots": [
+          "MarkDev",
+          "GitPulse",
+          "DevType"
+        ],
+        "total_bytes": 4644732,
+        "total_lines": 56564
+      },
+      "metrics": {
+        "obsidian_html": {
+          "mean_ms": 341.1,
+          "median_ms": 341.1
+        },
+        "obsidian_parse": {
+          "mean_ms": 97.19,
+          "median_ms": 97.19
+        },
+        "strict_gfm_html": {
+          "mean_ms": 85.85,
+          "median_ms": 85.85
+        },
+        "strict_gfm_parse": {
+          "mean_ms": 70.99,
+          "median_ms": 70.99
+        }
+      },
+      "path": "snapshots/ubuntu-latest/20261225T152206Z_afe1f9e12418_corpus_ecosystem.json",
+      "runner": "ubuntu-latest",
+      "status": "pass",
+      "suite": "corpus_ecosystem",
+      "timestamp": "2026-12-25T15:22:06Z"
     }
   ],
   "schema_version": 1
