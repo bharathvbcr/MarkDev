@@ -1226,6 +1226,8 @@ class ProjectVersionTests(unittest.TestCase):
         if body is not None:
             self.assertRegex(body, r"(?m)^\s*runs-on:\s*macos-15\s*$")
             self.assertIn("test-without-building", body)
+            # xcodebuild refuses to run an .xctestrun without one.
+            self.assertRegex(body, r"(?m)^\s*-destination 'platform=macOS")
             self.assertIn("LSMinimumSystemVersion", body)
 
     def test_release_workflow_isolates_signing_and_notarization_secrets(self):

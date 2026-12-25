@@ -263,7 +263,8 @@ jobs:
           set -euo pipefail
           xctestrun=$(find build/DerivedData/Debug/Build/Products -maxdepth 1 -name '*.xctestrun' | head -n 1)
           test -n "$xctestrun"
-          xcodebuild test-without-building -xctestrun "$xctestrun"
+          xcodebuild test-without-building -xctestrun "$xctestrun" \
+            -destination 'platform=macOS,arch=arm64'
       - name: Verify macOS 15 Deployment Floor, Weak Links, and CLI
         run: |
           set -euo pipefail
