@@ -372,7 +372,8 @@ final class SecureLocalFileSystemTests: XCTestCase {
                     source,
                     handle.descriptor,
                     target,
-                    UInt32(RENAME_SWAP | RENAME_NOFOLLOW_ANY | RENAME_RESOLVE_BENEATH))
+                    KernelFileFlags.rename(
+                        UInt32(RENAME_SWAP | RENAME_NOFOLLOW_ANY | RENAME_RESOLVE_BENEATH)))
             }
         }
         XCTAssertEqual(result, 0)

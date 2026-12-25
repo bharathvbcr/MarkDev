@@ -1972,7 +1972,8 @@ final class RecoveryJournalTests: XCTestCase {
                     sourceName,
                     handle.descriptor,
                     destinationName,
-                    UInt32(RENAME_SWAP | RENAME_NOFOLLOW_ANY | RENAME_RESOLVE_BENEATH))
+                    KernelFileFlags.rename(
+                        UInt32(RENAME_SWAP | RENAME_NOFOLLOW_ANY | RENAME_RESOLVE_BENEATH)))
             }
         }
         guard result == 0 else {
