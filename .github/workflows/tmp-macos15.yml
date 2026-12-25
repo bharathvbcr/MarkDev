@@ -1,15 +1,56 @@
-# Temporary: runs only the macOS 15 job, on products from an earlier run.
+# Temporary: builds the tests and runs them on macOS 15, without the rest of CI.
 name: Temporary macOS 15 check
 on:
   push:
     branches: [claude/merge-all-prs-xdu27b]
 permissions:
   contents: read
-  actions: read
+concurrency:
+  group: tmp-macos15
+  cancel-in-progress: true
 jobs:
+  macos-app:
+    name: macOS App (Debug Tests + Universal Release, xcode-27)
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master
+        with:
+          toolchain: 1.100.0
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Install pinned tools
+        run: bash tools/ci/install-pinned-tools.sh all
+      - name: Select pinned Xcode
+        run: bash tools/ci/select-pinned-xcode.sh
+      - name: Verify Xcode Toolchain
+        run: just verify-toolchain
+      - name: Build Test Products for macOS 15 Compatibility Run
+        run: just build-tests-for-macos15
+      - name: Upload Test Products for macOS 15
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: macos15-test-products
+          path: build/DerivedData/Debug/Build/Products
+          retention-days: 1
+      - name: Run the changed areas' tests here too
+        run: |
+          set -euo pipefail
+          xctestrun=$(find build/DerivedData/Debug/Build/Products -maxdepth 1 -name '*.xctestrun' | head -n 1)
+          xcodebuild test-without-building -xctestrun "$xctestrun" \
+            -destination 'platform=macOS,arch=arm64' \
+            -only-testing:MarkDevKitTests/SecureLocalFileSystemTests \
+            -only-testing:MarkDevKitTests/RecoveryJournalTests \
+            -only-testing:MarkDevKitTests/DiagnosticsHistoryTests \
+            -only-testing:MarkDevKitTests/DiagnosticsRegressionTests \
+            -only-testing:MarkDevKitTests/DocumentSurfaceTests \
+            -only-testing:MarkDevKitTests/WorkspaceTests
   macos-15-compat:
     name: macOS 15 Sequoia Compatibility Tests
     runs-on: macos-15
+    needs: macos-app
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -19,16 +60,7 @@ jobs:
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: macos15-test-products
-          run-id: 51692324190
-          github-token: ${{ github.token }}
           path: build/DerivedData/Debug/Build/Products
-      - name: Download Release App
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: macos15-release-app
-          run-id: 51692324190
-          github-token: ${{ github.token }}
-          path: build/DerivedData/Release/Build/Products/Release/MarkDev.app
       - name: Run Unit Tests on macOS 15
         run: |
           set -euo pipefail
@@ -36,15 +68,3 @@ jobs:
           test -n "$xctestrun"
           xcodebuild test-without-building -xctestrun "$xctestrun" \
             -destination 'platform=macOS,arch=arm64'
-      - name: Verify macOS 15 Deployment Floor, Weak Links, and CLI
-        if: always()
-        run: |
-          set -euo pipefail
-          app=build/DerivedData/Release/Build/Products/Release/MarkDev.app
-          min_os=$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$app/Contents/Info.plist")
-          test "$min_os" = "15.0"
-          vtool -show-build "$app/Contents/MacOS/MarkDev" | grep -q "minos 15.0"
-          otool -L "$app/Contents/Frameworks/MarkDevKit.framework/Versions/A/MarkDevKit" | awk '/FoundationModels/ { if (tolower($0) !~ /weak/) exit 1 }'
-          ! otool -L "$app/Contents/PlugIns/MarkDevQuickLook.appex/Contents/MacOS/MarkDevQuickLook" | grep -q "FoundationModels"
-          chmod +x "$app/Contents/Resources/markdev"
-          "$app/Contents/Resources/markdev" --version
