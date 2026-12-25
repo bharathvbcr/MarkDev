@@ -415,6 +415,20 @@ sys.exit(7 if action == "crash" else 0)
 """
 
 
+# Copies prepared runs to where `compare` looks for them.
+FAKE_CONTROL = """\
+import pathlib, shutil, sys
+log, action, source, output = sys.argv[1:]
+with open(log, "a") as stream:
+    stream.write("control\\n")
+pathlib.Path(output).mkdir(exist_ok=True)
+for path in sorted(pathlib.Path(source).glob("*.json")):
+    if action != "incomplete" or path.name != "previous-3.json":
+        shutil.copy(path, output)
+sys.exit(7 if action == "crash" else 0)
+"""
+
+
 class RepeatTests(unittest.TestCase):
     """`compare --repeat-command`: a regression fails only when it shows twice."""
 
@@ -432,6 +446,30 @@ class RepeatTests(unittest.TestCase):
         self.fake.write_text(FAKE_BENCHMARK, encoding="utf-8")
         self.log = self.tmp / "benchmark-runs"
         self.repeat_path = self.tmp / "repeat.json"
+        self.control_args: list[object] = []
+
+    def control(
+        self, current: list[dict], previous: list[dict], action: str = "succeed", **changes
+    ) -> None:
+        """Make the next `gate` able to measure these three runs of each commit."""
+        source = self.tmp / "control-source"
+        source.mkdir(exist_ok=True)
+        for side, runs in (("current", current), ("previous", previous)):
+            self.assertEqual(len(runs), 3)
+            for i, scenarios in enumerate(runs, 1):
+                snapshot = json.loads(self.cli.collect(scenarios).read_text())
+                self.cli.count -= 1
+                snapshot["commit"] = "previous1"
+                if side == "current":
+                    snapshot["commit"] = f"commit{self.cli.count + 1:06d}"  # what `gate` collects
+                else:
+                    snapshot.update(changes)
+                (source / f"{side}-{i}.json").write_text(json.dumps(snapshot), encoding="utf-8")
+        script = self.tmp / "fake_control.py"
+        script.write_text(FAKE_CONTROL, encoding="utf-8")
+        output = self.tmp / "control"
+        command = [sys.executable, script, self.log, action, source, output]
+        self.control_args = ["--control-command", shlex.join(map(str, command)), "--control-dir", output]
 
     def record(self, **scenarios: list[float]) -> None:
         self.assertEqual(self.cli.append(self.cli.collect(scenarios)), 0)
@@ -455,6 +493,7 @@ class RepeatTests(unittest.TestCase):
             "--json-out", report, "--markdown-out", markdown,
             "--repeat-command", shlex.join(map(str, command)),
             "--repeat-candidate", self.repeat_path, "--repeat-timeout", timeout,
+            *self.control_args,
         ]
         if self.cli.history.exists():
             args += ["--perf-data-dir", self.cli.history]
@@ -656,6 +695,99 @@ class RepeatTests(unittest.TestCase):
                 )
                 self.assertEqual(code, 2)
                 self.assertTrue(candidate.is_file())
+
+    # --- the previous commit on the same machine --------------------------
+
+    def test_a_slow_machine_is_told_from_slower_code(self) -> None:
+        self.history(s=self.USUAL)
+        slow, usual = {"s": self.SLOWER}, {"s": self.USUAL}
+        slower_still = {"s": [sample * 1.2 for sample in self.SLOWER]}
+        for name, current, previous, expected in (
+            ("both commits are slow", [slow] * 3, [slow] * 3, 0),
+            ("only this commit is slow", [slow] * 3, [usual] * 3, 1),
+            ("both are, and this one is slower still", [slower_still] * 3, [slow] * 3, 1),
+            ("a slow spell hit one run of this commit", [slower_still, slow, slow], [slow] * 3, 0),
+            ("a slow spell hid behind two runs of the other", [slow] * 3, [slow, slow, usual], 1),
+        ):
+            with self.subTest(name):
+                self.control(current, previous)
+                code, report, markdown, stdout = self.gate(slow, slow)
+                self.assertEqual(code, expected)
+                settled = report["repeat"]
+                self.assertEqual(settled["verdict"], "regression" if expected else "slow_machine")
+                self.assertEqual(settled["confirmed"], ["s"] if expected else [])
+                self.assertEqual("::warning::" in stdout, expected == 0)
+                self.assertIn("REGRESSION CONFIRMED" if expected else "SLOW MACHINE", markdown)
+
+    def test_control_runs_only_for_a_confirmed_regression(self) -> None:
+        self.history(s=self.USUAL)
+        slow, usual = {"s": self.SLOWER}, {"s": self.USUAL}
+        for first, repeat, runs in ((usual, slow, 0), (slow, usual, 1), (slow, slow, 2)):
+            with self.subTest(runs=runs):
+                self.log.unlink(missing_ok=True)
+                self.control([slow] * 3, [slow] * 3)
+                self.assertEqual(self.gate(first, repeat)[0], 0)
+                self.assertEqual(self.runs(), runs)
+
+    def test_one_slower_metric_fails_whatever_the_machine_did_to_the_others(self) -> None:
+        self.history(a=self.USUAL, b=self.USUAL)
+        both = {"a": self.SLOWER, "b": self.SLOWER}
+        self.control([both] * 3, [{"a": self.SLOWER, "b": self.USUAL}] * 3)
+        code, report, _, _ = self.gate(both, both)
+        self.assertEqual((code, report["repeat"]["confirmed"]), (1, ["b"]))
+
+    def test_cumulative_drift_is_not_excused_by_the_previous_commit(self) -> None:
+        for i in range(4):
+            self.record(s=[4.0 * 1.03**i] * 5)
+        drifted, before = {"s": [4.0 * 1.03**4] * 5}, {"s": [4.0 * 1.03**3] * 5}
+        self.control([drifted] * 3, [before] * 3)
+        code, report, markdown, _ = self.gate(drifted, drifted)
+        self.assertEqual((code, report["repeat"]["confirmed"]), (1, ["s"]))
+        self.assertIn("Drift over many commits", markdown)
+
+    def test_control_cannot_excuse_a_metric_that_was_not_measured(self) -> None:
+        self.history(a=self.USUAL, b=self.USUAL)
+        slow = {"a": self.SLOWER, "b": self.USUAL}
+        self.control([slow] * 3, [slow] * 3)
+        code, report, _, _ = self.gate(slow, {"a": self.SLOWER})
+        self.assertEqual((code, report["repeat"]["verdict"]), (3, "not_measured"))
+
+    def test_regression_stands_when_the_control_proves_nothing(self) -> None:
+        self.history(s=self.USUAL)
+        slow = {"s": self.SLOWER}
+        for name, previous, options in (
+            ("crashed after writing", slow, {"action": "crash"}),
+            ("a run is missing", slow, {"action": "incomplete"}),
+            ("another runner", slow, {"runner": "macos-26"}),
+            ("the same commit twice", slow, {"commit": "filled in below"}),
+            ("the metric is absent", {"t": self.SLOWER}, {}),
+            ("the metric is unmeasured", {"s": self.ZEROS}, {}),
+        ):
+            with self.subTest(name):
+                if "commit" in options:
+                    options = {"commit": f"commit{self.cli.count + 1:06d}"}
+                self.control([slow] * 3, [previous] * 3, **options)
+                code, report, markdown, stdout = self.gate(slow, slow)
+                self.assertEqual((code, report["repeat"]["confirmed"]), (1, ["s"]))
+                self.assertTrue(report["repeat"]["control"]["error"])
+                self.assertIn("the regression stands", markdown)
+                self.assertIn("::warning::", stdout)
+
+    def test_incomplete_control_arguments_are_refused(self) -> None:
+        self.history(s=self.USUAL)
+        candidate = self.cli.collect({"s": self.USUAL})
+        repeat = ["--repeat-command", "true", "--repeat-candidate", self.repeat_path]
+        for extra in (
+            [*repeat, "--control-command", "true"],
+            [*repeat, "--control-dir", self.tmp],
+            [*repeat, "--control-command", "", "--control-dir", self.tmp],
+            ["--control-command", "true", "--control-dir", self.tmp],
+        ):
+            with self.subTest(extra):
+                code = self.cli.run(
+                    "compare", "--candidate", candidate, "--perf-data-dir", self.cli.history, *extra
+                )
+                self.assertEqual(code, 2)
 
     # --- what reaches the history ----------------------------------------
 

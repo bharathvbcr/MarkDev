@@ -17,6 +17,10 @@ history (the last 10 of them), and generates a static HTML trend dashboard.
 With `--repeat-command`, a comparison that would exit 1 measures once more first
 and exits 1 only if the same metric regressed in both runs. The codes above then
 describe the two runs together, and 2 also covers a repeat that did not run.
+
+With `--control-command` too, a regression that the repeat confirmed is measured
+against the previous commit on the same machine, in alternation. It is dropped
+only if the previous commit is as slow there; if that cannot be shown, it stands.
 """
 
 from __future__ import annotations
@@ -58,6 +62,11 @@ CORPUS_SIZE_TOLERANCE = 0.02
 
 # A repeat takes seconds, or a few minutes if it has to be rebuilt first.
 REPEAT_TIMEOUT_SECONDS = 600.0
+# The control has to build the previous commit from scratch first.
+CONTROL_TIMEOUT_SECONDS = 1500.0
+# Unchanged code varied by up to 45% between two runs of one Intel job (run
+# 51471134691), so one run of each commit cannot settle anything.
+CONTROL_ROUNDS = 3
 
 EXIT_PASS = 0
 EXIT_REGRESSION = 1
@@ -80,6 +89,11 @@ VERDICTS = {
     "not_confirmed": (
         EXIT_PASS,
         "REGRESSION NOT CONFIRMED: slower in only one of two runs",
+    ),
+    # Only a comparison with the previous commit can end in this one.
+    "slow_machine": (
+        EXIT_PASS,
+        "REGRESSION NOT CONFIRMED: the previous commit is as slow on this machine",
     ),
 }
 ROW_BADGES = {
@@ -751,6 +765,7 @@ def compare_snapshot(
         "status_counts": {status: statuses.count(status) for status in ROW_BADGES},
         "baseline_source": "+".join(sorted(sources)) or "none",
         "window_size": max(row["baseline_runs"] for row in comparisons),
+        "step_threshold_pct": step_regression_pct,
         "has_regression": verdict == "regression",
         "regressions": [row for row in comparisons if row["status"] == "regression"],
         "comparisons": comparisons,
@@ -790,9 +805,115 @@ def settle_with_repeat(first: dict[str, Any], repeat: dict[str, Any]) -> dict[st
         "confirmed": confirmed,
         "not_confirmed": [name for name in flagged if name not in confirmed],
         "unmeasured": unmeasured,
+        "no_baseline": [name for name in names if "no_baseline" in statuses[name]],
         "error": None,
         "report": repeat,
     }
+
+
+def compare_with_control(
+    name: str,
+    current: list[dict[str, Any]],
+    previous: list[dict[str, Any]],
+    threshold_pct: float,
+) -> dict[str, Any]:
+    """Whether `name` is slower than the previous commit, both on this machine.
+
+    The runs alternated, so a slow spell reaches both commits, and the best run of
+    each is the one it disturbed least. As against the recorded baseline, slower
+    code must raise the typical sample by the threshold and the fastest by half.
+    """
+
+    def best(snapshots: list[dict[str, Any]], key: str) -> float:
+        values = [_duration(snap["metrics"].get(name, {}).get(key)) for snap in snapshots]
+        if None in values:
+            raise ValueError(f"the control did not measure {key} of {name!r} in every run")
+        return min(value for value in values if value is not None)
+
+    medians = best(current, "median_ms"), best(previous, "median_ms")
+    median_delta = _excess_pct(*medians)
+    fastest_delta = _excess_pct(best(current, "min_ms"), best(previous, "min_ms"))
+    slower = median_delta >= threshold_pct and fastest_delta >= threshold_pct / 2
+    return {
+        "metric": name,
+        "slower": slower,
+        "current_ms": medians[0],
+        "previous_ms": medians[1],
+        "delta_pct": round(median_delta, 2),
+        "fastest_delta_pct": round(fastest_delta, 2),
+    }
+
+
+def _drift_only(name: str, reports: list[dict[str, Any]]) -> bool:
+    """Whether `name` crept up over many commits rather than slowing down in one."""
+    deltas = [row["delta_window_pct"] for row in _compared_runs(name, reports)]
+    return all(
+        delta is not None and delta < report["step_threshold_pct"]
+        for delta, report in zip(deltas, reports)
+    )
+
+
+def settle_with_control(
+    first: dict[str, Any],
+    settled: dict[str, Any],
+    current: list[dict[str, Any]],
+    previous: list[dict[str, Any]],
+    threshold_pct: float,
+) -> dict[str, Any]:
+    """Drop the confirmed regressions that the previous commit shows as well.
+
+    Nothing else is excused. Cumulative drift stands, because one commit adds too
+    little of it to show here, and so does a metric that was not measured or that
+    has no baseline.
+    """
+    drifted = [
+        name for name in settled["confirmed"] if _drift_only(name, [first, settled["report"]])
+    ]
+    rows = [
+        compare_with_control(name, current, previous, threshold_pct)
+        for name in settled["confirmed"]
+        if name not in drifted
+    ]
+    confirmed = sorted(drifted + [row["metric"] for row in rows if row["slower"]])
+    if confirmed:
+        verdict = "regression"
+    elif settled["unmeasured"]:
+        verdict = "not_measured"
+    elif settled["no_baseline"]:
+        verdict = "no_baseline"
+    else:
+        verdict = "slow_machine"
+    return {
+        **settled,
+        "verdict": verdict,
+        "confirmed": confirmed,
+        "control": {"previous_commit": previous[0]["commit"], "error": None, "drifted": drifted, "comparisons": rows},
+    }
+
+
+def measure_control(
+    command: list[str], directory: Path, timeout: float, first: dict[str, Any]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Run `command`, then return its runs of this commit and of the previous one."""
+    groups = {
+        side: [directory / f"{side}-{i}.json" for i in range(1, CONTROL_ROUNDS + 1)]
+        for side in ("current", "previous")
+    }
+    for path in (path for paths in groups.values() for path in paths):
+        path.unlink(missing_ok=True)
+    subprocess.run(command, check=True, timeout=timeout)
+    current, previous = ([read_json(path) for path in paths] for paths in groups.values())
+    for snap in (*current, *previous):
+        validate_snapshot(snap)
+        for field in ("suite", "runner"):
+            if snap[field] != first[field]:
+                raise ValueError(f"the control measured {field} {snap[field]!r}, not {first[field]!r}")
+    if {snap["commit"] for snap in current} != {first["commit"]}:
+        raise ValueError("the control did not measure this commit")
+    commits = {snap["commit"] for snap in previous}
+    if len(commits) != 1 or first["commit"] in commits:
+        raise ValueError("the control did not measure one earlier commit")
+    return current, previous
 
 
 def measure_repeat(
@@ -914,6 +1035,45 @@ def repeat_warning(first: dict[str, Any], settled: dict[str, Any]) -> str | None
     return f"slower in only one of two benchmark runs, so not confirmed: {', '.join(details)}"
 
 
+def control_warning(settled: dict[str, Any]) -> str | None:
+    """What to say about slowdowns that the previous commit showed as well."""
+    control = settled.get("control")
+    if not control:
+        return None
+    if control["error"]:
+        return f"could not compare with the previous commit, so the regression stands: {control['error']}"
+    details = [
+        f"`{row['metric']}` ({_format_pct(row['delta_pct'])} against the previous commit)"
+        for row in control["comparisons"]
+        if not row["slower"]
+    ]
+    if not details:
+        return None
+    return f"slower than the baseline, but so is the previous commit on this machine: {', '.join(details)}"
+
+
+def _format_control(control: dict[str, Any]) -> list[str]:
+    lines = ["", "#### Previous commit on this machine", ""]
+    if control["error"]:
+        return [*lines, f"Could not be compared, so the regression stands: {control['error']}"]
+    lines += [
+        f"Best of {CONTROL_ROUNDS} alternating runs each, against `{control['previous_commit']}`.",
+        "",
+        "| Metric | Previous commit | This commit | Difference | Fastest Sample | Outcome |",
+        "| --- | ---: | ---: | ---: | ---: | --- |",
+    ]
+    lines += [
+        f"| `{row['metric']}` | {_format_ms(row['previous_ms'])} | {_format_ms(row['current_ms'])} "
+        f"| {_format_pct(row['delta_pct'])} | {_format_pct(row['fastest_delta_pct'])} "
+        f"| {'REGRESSION CONFIRMED' if row['slower'] else 'SLOW MACHINE'} |"
+        for row in control["comparisons"]
+    ]
+    if control["drifted"]:
+        names = ", ".join(f"`{name}`" for name in control["drifted"])
+        lines += ["", f"Drift over many commits, which this cannot clear: {names}"]
+    return lines
+
+
 def format_repeated_markdown(first: dict[str, Any], settled: dict[str, Any]) -> str:
     """The outcome of a repeated benchmark, followed by both runs in full."""
     lines = [
@@ -926,7 +1086,12 @@ def format_repeated_markdown(first: dict[str, Any], settled: dict[str, Any]) -> 
         lines.append(f"- Why: {settled['error']}")
     if settled["unmeasured"]:
         lines.append(f"- Not measured in both runs: {', '.join(f'`{n}`' for n in settled['unmeasured'])}")
-    flagged = sorted(settled["confirmed"] + settled["not_confirmed"])
+    control = settled.get("control")
+    # What the two runs agreed on, which the control may have dropped since.
+    twice = settled["confirmed"]
+    if control and not control["error"]:
+        twice = control["drifted"] + [row["metric"] for row in control["comparisons"]]
+    flagged = sorted(twice + settled["not_confirmed"])
     if flagged:
         lines += [
             "",
@@ -937,8 +1102,12 @@ def format_repeated_markdown(first: dict[str, Any], settled: dict[str, Any]) -> 
             rows = _compared_runs(name, [first, repeat])
             baseline = next(row["baseline_ms"] for row in rows if row["status"] == "regression")
             runs = [f"{_format_ms(r['candidate_ms'])} ({_format_pct(r['delta_window_pct'])})" for r in rows]
-            outcome = "REGRESSION CONFIRMED" if name in settled["confirmed"] else "NOT CONFIRMED"
+            outcome = "NOT CONFIRMED"
+            if name in twice:
+                outcome = "REGRESSION CONFIRMED" if name in settled["confirmed"] else "SLOW MACHINE"
             lines.append(f"| `{name}` | {_format_ms(baseline)} | {runs[0]} | {runs[1]} | {outcome} |")
+    if control:
+        lines += _format_control(control)
     lines += ["", "#### First run", "", format_comparison_markdown(first)]
     if repeat:
         lines += ["#### Repeat", "", format_comparison_markdown(repeat)]
@@ -1118,6 +1287,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_cmp.add_argument("--repeat-candidate", type=Path, default=None)
     p_cmp.add_argument("--repeat-timeout", type=_positive_float, default=REPEAT_TIMEOUT_SECONDS)
+    p_cmp.add_argument(
+        "--control-command",
+        type=shlex.split,
+        default=None,
+        help="on a confirmed regression, run this once to measure this commit and the previous "
+        "one in alternation; it must write current-N.json and previous-N.json to --control-dir",
+    )
+    p_cmp.add_argument("--control-dir", type=Path, default=None)
+    p_cmp.add_argument("--control-timeout", type=_positive_float, default=CONTROL_TIMEOUT_SECONDS)
 
     p_app = sub.add_parser("append", help="Append validated snapshot to perf-data directory")
     p_app.add_argument("--perf-data-dir", type=Path, required=True)
@@ -1152,6 +1330,10 @@ def _run_compare(args: argparse.Namespace) -> int:
         raise ValueError("--repeat-command and --repeat-candidate need each other")
     if args.repeat_candidate and args.repeat_candidate.resolve() == args.candidate.resolve():
         raise ValueError("the repeat must not overwrite the run it is checking")
+    if (args.control_command is None) != (args.control_dir is None) or args.control_command == []:
+        raise ValueError("--control-command and --control-dir need each other")
+    if args.control_command and not args.repeat_command:
+        raise ValueError("--control-command needs --repeat-command")
 
     candidate = read_json(args.candidate)
     validate_snapshot(candidate)
@@ -1202,8 +1384,21 @@ def _run_compare(args: argparse.Namespace) -> int:
             }
         verdict = settled["verdict"]
         write_report({**report, "repeat": settled}, format_repeated_markdown(report, settled))
-        warning = repeat_warning(report, settled)
-        if warning:
+        warnings = [repeat_warning(report, settled)]
+        if verdict == "regression" and args.control_command:
+            print("the repeat confirmed it; measuring the previous commit on this machine", flush=True)
+            try:
+                runs = measure_control(
+                    args.control_command, args.control_dir, args.control_timeout, candidate
+                )
+                settled = settle_with_control(report, settled, *runs, args.step_threshold_pct)
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+                # The regression was found and confirmed; only a clean control may drop it.
+                settled = {**settled, "control": {"error": f"{type(error).__name__}: {error}"}}
+            verdict = settled["verdict"]
+            write_report({**report, "repeat": settled}, format_repeated_markdown(report, settled))
+            warnings.append(control_warning(settled))
+        for warning in filter(None, warnings):
             print(f"::warning::{warning}", flush=True)
 
     return VERDICTS[verdict][0] if args.fail_on_regression else EXIT_PASS
