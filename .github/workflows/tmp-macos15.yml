@@ -1,0 +1,50 @@
+# Temporary: runs only the macOS 15 job, on products from an earlier run.
+name: Temporary macOS 15 check
+on:
+  push:
+    branches: [claude/merge-all-prs-xdu27b]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  macos-15-compat:
+    name: macOS 15 Sequoia Compatibility Tests
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Download Test Products
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: macos15-test-products
+          run-id: 51692324190
+          github-token: ${{ github.token }}
+          path: build/DerivedData/Debug/Build/Products
+      - name: Download Release App
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: macos15-release-app
+          run-id: 51692324190
+          github-token: ${{ github.token }}
+          path: build/DerivedData/Release/Build/Products/Release/MarkDev.app
+      - name: Run Unit Tests on macOS 15
+        run: |
+          set -euo pipefail
+          xctestrun=$(find build/DerivedData/Debug/Build/Products -maxdepth 1 -name '*.xctestrun' | head -n 1)
+          test -n "$xctestrun"
+          xcodebuild test-without-building -xctestrun "$xctestrun" \
+            -destination 'platform=macOS,arch=arm64'
+      - name: Verify macOS 15 Deployment Floor, Weak Links, and CLI
+        if: always()
+        run: |
+          set -euo pipefail
+          app=build/DerivedData/Release/Build/Products/Release/MarkDev.app
+          min_os=$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$app/Contents/Info.plist")
+          test "$min_os" = "15.0"
+          vtool -show-build "$app/Contents/MacOS/MarkDev" | grep -q "minos 15.0"
+          otool -L "$app/Contents/Frameworks/MarkDevKit.framework/Versions/A/MarkDevKit" | awk '/FoundationModels/ { if (tolower($0) !~ /weak/) exit 1 }'
+          ! otool -L "$app/Contents/PlugIns/MarkDevQuickLook.appex/Contents/MacOS/MarkDevQuickLook" | grep -q "FoundationModels"
+          chmod +x "$app/Contents/Resources/markdev"
+          "$app/Contents/Resources/markdev" --version
