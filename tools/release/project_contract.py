@@ -1115,12 +1115,12 @@ class ProjectVersionTests(unittest.TestCase):
         self.assertIn("actions/create-github-app-token@", tag_body)
         self.assertIn("git tag -a", tag_body)
 
-        pages_yml = Path(".github/workflows/pages.yml").read_text(encoding="utf-8")
-        self.assertIn("tools/release/release_metadata.py render-site", pages_yml)
+        website_yml = Path(".github/workflows/website.yml").read_text(encoding="utf-8")
+        self.assertIn("tools/release/release_metadata.py render-site", website_yml)
         self.assertLess(
-            pages_yml.index("tools/release/release_metadata.py render-site"),
-            pages_yml.index("tools/docs/check_site.py"),
-            "Pages build must bake website/release.json into website/index.html before check_site.py",
+            website_yml.index("tools/release/release_metadata.py render-site"),
+            website_yml.index("tools/docs/check_site.py"),
+            "the website check must bake website/release.json into website/index.html before check_site.py",
         )
 
     def test_release_manifest_minimum_macos_is_the_release_floor(self):
@@ -1226,6 +1226,8 @@ class ProjectVersionTests(unittest.TestCase):
         if body is not None:
             self.assertRegex(body, r"(?m)^\s*runs-on:\s*macos-15\s*$")
             self.assertIn("test-without-building", body)
+            # xcodebuild refuses to run an .xctestrun without one.
+            self.assertRegex(body, r"(?m)^\s*-destination 'platform=macOS")
             self.assertIn("LSMinimumSystemVersion", body)
 
     def test_release_workflow_isolates_signing_and_notarization_secrets(self):

@@ -650,12 +650,12 @@ class WorkflowAndDocsContractTests(unittest.TestCase):
     def test_release_workflows_isolate_write_permissions_and_app_tokens(self):
         release_yml = (REPO / ".github/workflows/release.yml").read_text(encoding="utf-8")
         prep_yml = (REPO / ".github/workflows/release-prep.yml").read_text(encoding="utf-8")
-        pages_yml = (REPO / ".github/workflows/pages.yml").read_text(encoding="utf-8")
+        website_yml = (REPO / ".github/workflows/website.yml").read_text(encoding="utf-8")
 
         for name, content in (
             ("release.yml", release_yml),
             ("release-prep.yml", prep_yml),
-            ("pages.yml", pages_yml),
+            ("website.yml", website_yml),
         ):
             with self.subTest(workflow=name):
                 checkouts = content.count("uses: actions/checkout@")
@@ -667,7 +667,7 @@ class WorkflowAndDocsContractTests(unittest.TestCase):
         self.assertNotIn("contents: write", stage_match.group("body"))
         self.assertIn("actions/create-github-app-token@", prep_yml)
         self.assertIn("actions/create-github-app-token@", release_yml)
-        self.assertIn("tools/release/release_metadata.py render-site", pages_yml)
+        self.assertIn("tools/release/release_metadata.py render-site", website_yml)
 
     def test_tag_release_fires_only_for_this_repositorys_release_next_branch(self):
         prep_yml = (REPO / ".github/workflows/release-prep.yml").read_text(encoding="utf-8")

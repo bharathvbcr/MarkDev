@@ -206,6 +206,31 @@ final class EditorScrollingTests: XCTestCase {
             "the viewport is showing \(harness.scrollY)pt of space the document no longer occupies")
     }
 
+    func testTypingInALongDocumentKeepsItsHeight() {
+        // On macOS 15 a view outside a window loses its height after an edit.
+        // The one a reader types in must not: it could no longer be scrolled.
+        let view = editor(longMarkdown())
+        let harness = Harness(view)
+        let before = harness.documentHeight
+        XCTAssertGreaterThan(before, harness.viewportHeight * 2)
+
+        for offset in [0, 200, (view.string as NSString).length / 2] {
+            view.setSelectedRange(NSRange(location: offset, length: 0))
+            view.insertText("x", replacementRange: view.selectedRange())
+            view.flushPendingParse()
+            harness.window.layoutIfNeeded()
+            harness.window.displayIfNeeded()
+            XCTAssertGreaterThan(
+                harness.documentHeight, before * 0.8, "after typing at \(offset)")
+            harness.settle()
+            // Not equal: until all of it is laid out the height is an estimate.
+            XCTAssertGreaterThan(
+                harness.documentHeight, before * 0.8, "settled, typed at \(offset)")
+        }
+        harness.scrollToEnd()
+        XCTAssertGreaterThan(harness.scrollY, before / 2, "the end must still be reachable")
+    }
+
     func testDeletingMostOfADocumentDoesNotStrandTheViewport() {
         // The same shrink, reached by editing rather than by replacement —
         // select-all-and-delete, or undoing a large paste.

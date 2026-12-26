@@ -163,6 +163,21 @@ class WorkflowPermissionContractTests(unittest.TestCase):
         # ci.yml runs once per push to main, not also on its own trigger.
         self.assertEqual(triggers(self.workflows["ci.yml"]), {"pull_request", "workflow_call"})
 
+    def test_no_workflow_publishes_to_github_pages(self):
+        # markdev.vbcr.dev is not served by GitHub Pages, so a deploy job fails on every push.
+        for name, workflow in self.workflows.items():
+            scopes = [declared(workflow), *(declared(job) for job in workflow["jobs"].values())]
+            steps = [step.get("uses", "") for job in workflow["jobs"].values() for step in job.get("steps", [])]
+            with self.subTest(name):
+                self.assertFalse([scope for scope in scopes if scope and scope.get("pages") == "write"])
+                self.assertFalse([uses for uses in steps if "-pages" in uses.split("@")[0]])
+        self.assertEqual(triggers(self.workflows["website.yml"]), {"push", "workflow_dispatch"})
+
+    def test_release_prep_never_starts_from_a_push(self):
+        prep = self.workflows["release-prep.yml"]
+        self.assertEqual(triggers(prep), {"pull_request", "workflow_dispatch"})
+        self.assertEqual(prep["jobs"]["prepare-release-pr"]["if"], "github.event_name == 'workflow_dispatch'")
+
     def test_a_caller_never_shares_its_concurrency_group_with_ci(self):
         # A called workflow sees its caller's github.workflow. Two equal groups in
         # one run would make the call cancel, or wait for, the run it is part of.

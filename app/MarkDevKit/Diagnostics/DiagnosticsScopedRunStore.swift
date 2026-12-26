@@ -2075,7 +2075,7 @@ enum DiagnosticsScopedRunStore {
                     parentDescriptor,
                     namePointer,
                     &status,
-                    AT_SYMLINK_NOFOLLOW | AT_RESOLVE_BENEATH)
+                    KernelFileFlags.status(AT_SYMLINK_NOFOLLOW | AT_RESOLVE_BENEATH))
             }
         }
         if result == 0 { return status }
