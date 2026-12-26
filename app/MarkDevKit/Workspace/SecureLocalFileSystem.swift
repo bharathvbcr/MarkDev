@@ -881,7 +881,7 @@ final class SecureLocalDirectoryHandle: @unchecked Sendable {
         try validateNameLimit(component)
         precondition(accessMode == O_RDONLY || accessMode == O_RDWR)
         var flags = accessMode | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_RESOLVE_BENEATH
-        if requireUniqueLink { flags |= O_UNIQUE }
+        if requireUniqueLink, KernelFileFlags.opensOnlyUniqueLinks { flags |= O_UNIQUE }
         do {
             let opened = try requireSystemCall(
                 .openTarget,

@@ -2198,7 +2198,7 @@ final class SecureLocalFileSystemTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: alias, encoding: .utf8), "before")
     }
 
-    /// The check that stands in for `O_UNIQUE` where `open` ignores it, called
+    /// The check that stands in for `O_UNIQUE` before macOS 26, called
     /// directly so that it is tested on every macOS version.
     func testAnOpenedHardLinkIsRefusedByItsLinkCount() throws {
         let note = directory.appendingPathComponent("Note.md")

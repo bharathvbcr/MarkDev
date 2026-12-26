@@ -16,10 +16,12 @@ import Darwin
 /// ``FileComponent`` is: such a name has no way out of its directory. They
 /// are a second lock on newer systems, not the only one.
 ///
-/// `openat` ignores `O_UNIQUE` there instead, so a caller that needs a file
-/// with one link has to count them. See ``opensOnlyUniqueLinks``.
+/// `openat` cannot be relied on for `O_UNIQUE` there: macOS 15.8 refuses a file
+/// with a second link, but with `EACCES`, as if it were not readable. A caller
+/// that must tell the two apart counts the links. See ``opensOnlyUniqueLinks``.
 enum KernelFileFlags {
-    /// Whether `O_UNIQUE` refuses a file that has another hard link.
+    /// Whether `O_UNIQUE` refuses a file that has another hard link, and says
+    /// so with `ENOTCAPABLE`.
     static var opensOnlyUniqueLinks: Bool {
         if #available(macOS 26.0, *) { true } else { false }
     }

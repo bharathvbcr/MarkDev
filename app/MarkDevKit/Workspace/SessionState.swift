@@ -225,6 +225,9 @@ private enum SessionCanonical {
             BoundedRegularFileReader.hasLocalFileAuthority(url),
             !url.path.unicodeScalars.contains(where: { $0.value == 0 })
         else { return nil }
+        // macOS 15 cuts a longer path off at this length while standardizing it,
+        // which would turn it into the path of some other file.
+        guard url.path.utf8.count < Int(PATH_MAX) else { return url.absoluteString }
         return url.standardizedFileURL.absoluteString
     }
 }
