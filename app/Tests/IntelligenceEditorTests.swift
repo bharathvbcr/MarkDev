@@ -65,7 +65,8 @@ final class IntelligencePanelTests: XCTestCase {
     }
 
     func testTheInspectorPanelLaysOut() {
-        let assistant = DocumentAssistant(service: IntelligenceService())
+        let service = IntelligenceService()
+        let assistant = DocumentAssistant(service: service)
         let view = MarkdownTextView.make()
         view.setMarkdown("We was ready.")
         assistant.attach(to: view)
@@ -83,7 +84,14 @@ final class IntelligencePanelTests: XCTestCase {
                 harness: HarnessAssistant(),
                 engine: binding,
                 onReveal: { _ in }))
-        XCTAssertGreaterThan(size.height, 100, "an issue row and both sections must be laid out")
+        if service.state.isReady {
+            XCTAssertGreaterThan(
+                size.height, 100, "an issue row and both sections must be laid out")
+        } else {
+            // One card saying why instead, and the shortest reason, on macOS 15,
+            // makes a panel of 99 points.
+            XCTAssertGreaterThan(size.height, 60, "the reason must be laid out")
+        }
     }
 }
 

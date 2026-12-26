@@ -196,54 +196,53 @@ extension HiddenRanges {
             protected.insert(integersIn: range.location..<(range.location + range.length))
         }
 
-        // Rendered blocks and table rows hide entirely, not just their delimiters.
-        let tableRows: [NSRange] = document.blocks.enumerated().compactMap { index, block in
-            guard (block.kind == .tableRow || block.kind == .tableHead) && !revealed.contains(index) else {
-                return nil
-            }
-            return block.range
-        }
-        let frontmatter: [NSRange] = document.blocks.enumerated().compactMap { index, block in
-            guard block.kind == .frontmatter, !revealed.contains(index) else { return nil }
-            return block.range
-        }
-        let comments: [NSRange]
-        if let text {
-            comments = Self.inlineHTMLComments(in: document, revealed: revealed, text: text)
-        } else {
-            comments = []
-        }
+        // Table rows and frontmatter hide entirely, not just their delimiters.
         // A `> [!note]-` callout folds to its title line until the caret
         // enters it, as Obsidian's does. Clicking its title strip flips it
         // (`calloutToggles`), which is also how reading mode unfolds one.
-        let folded: [NSRange]
+        var replaced: [NSRange] = []
+        for index in document.collapsibleBlocks where !revealed.contains(index) {
+            let block = document.blocks[index]
+            if block.kind != .callout {
+                replaced.append(block.range)
+            } else if let text,
+                let body = Self.foldedCalloutBody(of: block, text: text, toggles: calloutToggles)
+            {
+                replaced.append(body)
+            }
+        }
         if let text {
-            folded = Self.foldedCalloutBodies(
-                in: document, revealed: revealed, text: text, toggles: calloutToggles)
-        } else {
-            folded = []
+            replaced += Self.inlineHTMLComments(in: document, revealed: revealed, text: text)
         }
         // The caret is passed only while reveal follows it. Reading mode
         // keeps a table drawn with the caret sitting in it; the blank lines
         // between its rows are not a block, so the range check is the only
         // thing that sees a caret parked on one of them.
         let caret = RevealPolicy.revealFollowsCaret(effectiveMode) ? selection : nil
-        let replaced =
-            rendered.collapsedRanges(
-                revealed: revealed, selection: caret, excludingLocations: failedBlockToggles)
-            + tableRows + frontmatter + comments + folded
+        replaced += rendered.collapsedRanges(
+            revealed: revealed, selection: caret, excludingLocations: failedBlockToggles)
 
-        let hideable = document.markers.lazy
-            .filter { !revealed.contains($0.block) }
-            .map(\.range)
-            .filter { candidate in
-                candidate.length > 0
-                    && !protected.intersects(
-                        integersIn: candidate.location..<(candidate.location + candidate.length))
+        // The caret reveals a handful of blocks, so a marker is looked up only
+        // if its block is between the first and the last of them.
+        let firstRevealed = revealed.min() ?? Int.max
+        let lastRevealed = revealed.max() ?? Int.min
+        var hideable: [NSRange] = []
+        hideable.reserveCapacity(document.markers.count)
+        for marker in document.markers {
+            let block = marker.block
+            if block >= firstRevealed, block <= lastRevealed, revealed.contains(block) { continue }
+            let range = marker.range
+            if range.length <= 0 { continue }
+            if !protected.isEmpty,
+                protected.intersects(integersIn: range.location..<(range.location + range.length))
+            {
+                continue
             }
+            hideable.append(range)
+        }
 
         self.init(
-            merging: Array(hideable) + replaced,
+            ascending: Self.ascending(hideable), and: Self.ascending(replaced),
             // Only the explicit read-only surface may make an authored blank
             // separator non-clickable. An unfocused live editor borrows
             // reading reveal policy, but it must restore an ordinary line as
@@ -251,32 +250,26 @@ extension HiddenRanges {
             compactsReplacedBlockSeparators: mode == .reading)
     }
 
-    /// The body of every folded callout the caret is not in: from the end of
-    /// its title line to its last character, so the callout draws as one
-    /// labelled line and the text after it keeps its own line.
-    static func foldedCalloutBodies(
-        in document: ParsedDocument, revealed: Set<Int>, text: NSString,
-        toggles: Set<Int> = []
-    ) -> [NSRange] {
-        document.blocks.enumerated().compactMap { index, block -> NSRange? in
-            let fold = block.calloutFold ?? .fixed
-            let folded =
-                fold != .fixed && (fold == .collapsed) != toggles.contains(block.range.location)
-            guard block.kind == .callout, folded,
-                !revealed.contains(index),
-                block.range.location >= 0, block.range.length > 0,
-                NSMaxRange(block.range) <= text.length
-            else { return nil }
-            let header = text.lineRange(for: NSRange(location: block.range.location, length: 0))
-            let start = NSMaxRange(HiddenRanges.contentRange(of: header, in: text))
-            var end = NSMaxRange(block.range)
-            while end > start {
-                let character = text.character(at: end - 1)
-                guard character == 0x0A || character == 0x0D else { break }
-                end -= 1
-            }
-            return end > start ? NSRange(location: start, length: end - start) : nil
+    /// The body of `callout` if it is folded: from the end of its title line to
+    /// its last character, so the callout draws as one labelled line and the
+    /// text after it keeps its own line.
+    private static func foldedCalloutBody(
+        of callout: BlockDescriptor, text: NSString, toggles: Set<Int>
+    ) -> NSRange? {
+        let range = callout.range
+        let fold = callout.calloutFold ?? .fixed
+        guard fold != .fixed, (fold == .collapsed) != toggles.contains(range.location),
+            range.location >= 0, range.length > 0, NSMaxRange(range) <= text.length
+        else { return nil }
+        let header = text.lineRange(for: NSRange(location: range.location, length: 0))
+        let start = NSMaxRange(HiddenRanges.contentRange(of: header, in: text))
+        var end = NSMaxRange(range)
+        while end > start {
+            let character = text.character(at: end - 1)
+            guard character == 0x0A || character == 0x0D else { break }
+            end -= 1
         }
+        return end > start ? NSRange(location: start, length: end - start) : nil
     }
 
     /// Inline `<!-- … -->` spans, hidden the same way a comment *block* is.
@@ -286,11 +279,12 @@ extension HiddenRanges {
     private static func inlineHTMLComments(
         in document: ParsedDocument, revealed: Set<Int>, text: NSString
     ) -> [NSRange] {
-        document.spans.compactMap { span -> NSRange? in
-            guard span.kind == .inlineHTML, span.range.length > 0,
+        document.inlineHTMLSpans.compactMap { span -> NSRange? in
+            guard span.range.length > 0,
                 span.range.location + span.range.length <= text.length
             else { return nil }
-            if let block = innermostBlock(containing: span.range, in: document),
+            if !revealed.isEmpty,
+                let block = innermostBlock(containing: span.range, in: document),
                 revealed.contains(block)
             {
                 return nil
@@ -303,12 +297,8 @@ extension HiddenRanges {
     private static func innermostBlock(containing range: NSRange, in document: ParsedDocument)
         -> Int?
     {
-        document.blocks.enumerated()
-            .filter {
-                NSIntersectionRange($0.element.range, range).length > 0
-                    || NSLocationInRange(range.location, $0.element.range)
-            }
-            .min { $0.element.range.length < $1.element.range.length }?
-            .offset
+        document.blockIndices(overlapping: range)
+            .filter { NSIntersectionRange(document.blocks[$0].range, range).length > 0 }
+            .min { document.blocks[$0].range.length < document.blocks[$1].range.length }
     }
 }

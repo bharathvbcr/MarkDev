@@ -1071,9 +1071,15 @@ public struct SystemDiagnosticBarrierClock: DiagnosticBarrierClock {
     }
 
     public func sleep(until deadline: DiagnosticDeadline) async throws {
-        let now = uptimeNanoseconds()
-        guard deadline.uptimeNanoseconds > now else { return }
-        try await Task.sleep(nanoseconds: deadline.uptimeNanoseconds - now)
+        // An hour at a time: given a sleep too long for a signed count of
+        // nanoseconds, macOS 15 returns from it at once.
+        let longestSleep: UInt64 = 3_600_000_000_000
+        var now = uptimeNanoseconds()
+        while deadline.uptimeNanoseconds > now {
+            try await Task.sleep(
+                nanoseconds: min(deadline.uptimeNanoseconds - now, longestSleep))
+            now = uptimeNanoseconds()
+        }
     }
 }
 

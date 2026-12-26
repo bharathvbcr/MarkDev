@@ -60,6 +60,11 @@ public struct ParsedDocument: Sendable, Equatable {
     /// per parse so styling does not re-filter `blocks` on every pass.
     public let listBlocks: [BlockDescriptor]
 
+    /// Indices into ``blocks`` of those that can hide more than their markers:
+    /// table rows, frontmatter and foldable callouts, in document order. Built
+    /// once per parse because ``HiddenRanges`` asks on every keystroke and fold.
+    let collapsibleBlocks: [Int]
+
     /// Top-level blocks (those no other block contains), sorted by start offset
     /// and disjoint. Precomputed once per parse so `applyBlockSpacing` slices
     /// only blocks intersecting `scope` in O(log N + K) time.
@@ -81,6 +86,9 @@ public struct ParsedDocument: Sendable, Equatable {
     /// index with the parse avoids filtering every emphasis/link/code span in
     /// a large document just to find the usually tiny formula set.
     public let inlineMathSpans: [StyleSpan]
+
+    /// Inline HTML in document order, the only spans that can be a comment.
+    let inlineHTMLSpans: [StyleSpan]
 
     /// `prefixMaxEnd[i]` is the maximum end of `markers[0..<i]`.
     ///
@@ -130,14 +138,21 @@ public struct ParsedDocument: Sendable, Equatable {
         var heads: [BlockDescriptor] = []
         var codeBlocks: [BlockDescriptor] = []
         var listBlocks: [BlockDescriptor] = []
-        for block in blocks {
+        var collapsible: [Int] = []
+        for (index, block) in blocks.enumerated() {
             switch block.kind {
             case .table:
                 tables.append(block)
             case .tableHead:
                 heads.append(block)
+                collapsible.append(index)
+            case .tableRow:
+                collapsible.append(index)
+            case .callout:
+                if (block.calloutFold ?? .fixed) != .fixed { collapsible.append(index) }
             case .codeBlock, .mermaidBlock, .mathBlock, .frontmatter:
                 codeBlocks.append(block)
+                if block.kind == .frontmatter { collapsible.append(index) }
             case .list, .listItem:
                 listBlocks.append(block)
             default:
@@ -148,10 +163,12 @@ public struct ParsedDocument: Sendable, Equatable {
         self.tableHeads = heads
         self.codeBlocks = codeBlocks
         self.listBlocks = listBlocks
+        self.collapsibleBlocks = collapsible
         self.topLevelBlocks = Self.computeTopLevelBlocks(blocks)
         self.blockPrefixMaxEnd = Self.prefixMaximumEnds(blocks)
         self.taskMarkerSpans = spans.filter { $0.kind == .taskMarker }
         self.inlineMathSpans = spans.filter { $0.kind == .inlineMath }
+        self.inlineHTMLSpans = spans.filter { $0.kind == .inlineHTML }
 
         self.markerPrefixMaxEnd = Self.prefixMaximumEnds(markers)
         self.spanPrefixMaxEnd = Self.prefixMaximumEnds(spans)

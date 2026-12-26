@@ -535,7 +535,7 @@ struct SecureFileSyscalls: @unchecked Sendable {
         createAt: { Darwin.openat($0, $1, $2, $3) },
         mkdirAt: { Darwin.mkdirat($0, $1, $2) },
         fstat: { Darwin.fstat($0, $1) },
-        fstatAt: { Darwin.fstatat($0, $1, $2, $3) },
+        fstatAt: { Darwin.fstatat($0, $1, $2, KernelFileFlags.status($3)) },
         ftruncate: { Darwin.ftruncate($0, $1) },
         lseek: { Darwin.lseek($0, $1, $2) },
         pread: { Darwin.pread($0, $1, $2, $3) },
@@ -546,7 +546,7 @@ struct SecureFileSyscalls: @unchecked Sendable {
         fchown: { Darwin.fchown($0, $1, $2) },
         fchflags: { Darwin.fchflags($0, $1) },
         fsync: { Darwin.fsync($0) },
-        renameAtX: { Darwin.renameatx_np($0, $1, $2, $3, $4) },
+        renameAtX: { Darwin.renameatx_np($0, $1, $2, $3, KernelFileFlags.rename($4)) },
         close: { Darwin.close($0) },
         fcntlGetPath: { Darwin.fcntl($0, F_GETPATH, $1) },
         fpathconf: { Darwin.fpathconf($0, $1) })
@@ -881,9 +881,9 @@ final class SecureLocalDirectoryHandle: @unchecked Sendable {
         try validateNameLimit(component)
         precondition(accessMode == O_RDONLY || accessMode == O_RDWR)
         var flags = accessMode | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_RESOLVE_BENEATH
-        if requireUniqueLink { flags |= O_UNIQUE }
+        if requireUniqueLink, KernelFileFlags.opensOnlyUniqueLinks { flags |= O_UNIQUE }
         do {
-            return try requireSystemCall(
+            let opened = try requireSystemCall(
                 .openTarget,
                 cancellationCheck: cancellationCheck,
                 succeeds: { $0 >= 0 }
@@ -892,11 +892,38 @@ final class SecureLocalDirectoryHandle: @unchecked Sendable {
                     syscalls.openAt(descriptor, $0, flags)
                 }
             }
+            if requireUniqueLink, !KernelFileFlags.opensOnlyUniqueLinks {
+                try requireUniqueRegularLink(opened)
+            }
+            return opened
         } catch SecureLocalFileError.operation(.openTarget, let code)
             where requireUniqueLink && code == ENOTCAPABLE
         {
             throw SecureLocalFileError.hardLinkedEntry
         }
+    }
+
+    /// What `O_UNIQUE` does, for a system without it. Closes `opened` if it
+    /// has another name.
+    func requireUniqueRegularLink(_ opened: Int32) throws {
+        var status = stat()
+        let outcome = InterruptedSyscall.run(
+            cancellationCheck: { false },
+            succeeds: { $0 == 0 }
+        ) {
+            Darwin.fstat(opened, &status)
+        }
+        // Whatever is not a regular file is refused by the caller, as such.
+        if case .success = outcome,
+            status.st_mode & S_IFMT != S_IFREG || status.st_nlink <= 1
+        {
+            return
+        }
+        _ = syscalls.close(opened)
+        if case .failure(let code) = outcome {
+            throw SecureLocalFileError.operation(.openTarget, errno: code)
+        }
+        throw SecureLocalFileError.hardLinkedEntry
     }
 
     /// Opens or creates one private, fixed-name child through the same

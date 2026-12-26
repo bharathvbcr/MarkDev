@@ -1,7 +1,7 @@
 # MarkDev product website
 
 A standalone static product site: `index.html`, `404.html`, `styles.css`,
-`site.js`, `favicon.svg`, and GitHub Pages / discovery metadata (`CNAME`,
+`site.js`, `favicon.svg`, and host / discovery metadata (`CNAME`,
 `robots.txt`, `sitemap.xml`, `llms.txt`). It is separate from MarkDev.app and
 requires no framework, package install, external fonts, analytics, or build step.
 
@@ -24,7 +24,7 @@ just check-docs
 
 This runs the Python static site checker and existing Rust documentation
 contracts. The site checker also runs through `just check`, `just ci-core`, and
-the GitHub Pages deployment workflow. The checker validates local assets,
+the website workflow. The checker validates local assets,
 fragments, semantic landmarks, unique IDs, repository documentation
 destinations, and canonical host consistency across `CNAME`, `robots.txt`,
 `sitemap.xml`, `llms.txt`, `404.html`, and HTML canonical/Open Graph metadata.
@@ -76,7 +76,7 @@ copy of the documentation. New guide destinations become publicly available
 when the corresponding repository changes are published. Review link targets
 against the final branch before publishing this site.
 
-When a release is published, `.github/workflows/release.yml` updates `release-manifest.json`, `website/release.json`, `website/index.html`, and `docs/releases/README.md`. During the GitHub Pages build (`.github/workflows/pages.yml`), `python3 tools/release/release_metadata.py render-site` bakes `website/release.json` directly into `website/index.html` before `tools/docs/check_site.py` runs, keeping the download notes functional without JavaScript. Do not describe a source version as a downloadable release.
+When a release is published, `.github/workflows/release.yml` updates `release-manifest.json`, `website/release.json`, `website/index.html`, and `docs/releases/README.md`. In the website workflow (`.github/workflows/website.yml`), `python3 tools/release/release_metadata.py render-site` bakes `website/release.json` directly into `website/index.html` before `tools/docs/check_site.py` runs, keeping the download notes functional without JavaScript. Do not describe a source version as a downloadable release.
 
 The header pairs the Folded `M↓` mark (`favicon.svg`, generated via `just brand`)
 with the MarkDev wordmark. Native app, document, and standalone brand geometry
@@ -84,32 +84,25 @@ remains owned by `MarkDevLogo.swift`.
 
 ## Publishing
 
-The site is published to GitHub Pages at <https://markdev.vbcr.dev/> from the
-`website/` directory by [`.github/workflows/pages.yml`](../.github/workflows/pages.yml).
-On every push to `main` (and on manual `workflow_dispatch`), the workflow runs
-`python3 tools/docs/check_site.py` and deploys `website/` to the `github-pages`
-environment.
+This repository checks the site but does not publish it. On every push to `main`
+(and on manual `workflow_dispatch`),
+[`.github/workflows/website.yml`](../.github/workflows/website.yml) runs the
+static site checker, the accessibility tests, and the live verifier's own tests.
 
-### Domain and DNS configuration
-
-- **Custom domain file:** `website/CNAME` binds the Pages deployment to
-  `markdev.vbcr.dev`.
-- **DNS record:** Configure a `CNAME` record for `markdev.vbcr.dev` pointing to
-  `bharathvbcr.github.io`.
-- **Repository settings:** In GitHub repository settings under **Pages**, set
-  the source to **GitHub Actions**, confirm the custom domain is
-  `markdev.vbcr.dev`, and enable **Enforce HTTPS**.
+<https://markdev.vbcr.dev/> is served by Firebase Hosting from outside this
+repository, so a change to `website/` does not reach that address by itself.
+GitHub Pages is not enabled. `website/CNAME` records the canonical host, which
+`check_site.py` compares with the other metadata files.
 
 Preserve relative asset paths in `index.html` (`styles.css`, `site.js`) so
 `just website` local preview continues to work unchanged. Publish linked
 repository documentation before or alongside site updates.
 
-### Deployment verification
+### Live site verification
 
-After every deployment (and on a daily schedule), `.github/workflows/pages.yml`
-runs `python3 tools/docs/verify_live_site.py` to confirm that the live domain
-still serves MarkDev over HTTPS and fails clearly if DNS or Pages routing drifts.
-You can also run the verifier or manual `curl` checks locally:
+`tools/docs/verify_live_site.py` checks whether the live domain serves the
+contents of `website/`. It is run by hand, and it fails while the domain serves
+a different build of the site:
 
 ```sh
 python3 tools/docs/verify_live_site.py --retries 1
@@ -124,7 +117,7 @@ curl -i http://markdev.vbcr.dev/
 curl -i https://markdev.vbcr.dev/markdev
 ```
 
-Confirm that:
+When the domain serves `website/`:
 
 - `https://markdev.vbcr.dev/` returns HTTP 200 with the static MarkDev page.
 - `/robots.txt`, `/sitemap.xml`, and `/llms.txt` return HTTP 200 and reference

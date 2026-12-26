@@ -372,7 +372,8 @@ final class SecureLocalFileSystemTests: XCTestCase {
                     source,
                     handle.descriptor,
                     target,
-                    UInt32(RENAME_SWAP | RENAME_NOFOLLOW_ANY | RENAME_RESOLVE_BENEATH))
+                    KernelFileFlags.rename(
+                        UInt32(RENAME_SWAP | RENAME_NOFOLLOW_ANY | RENAME_RESOLVE_BENEATH)))
             }
         }
         XCTAssertEqual(result, 0)
@@ -2195,6 +2196,28 @@ final class SecureLocalFileSystemTests: XCTestCase {
         }
         XCTAssertEqual(try String(contentsOf: destination, encoding: .utf8), "before")
         XCTAssertEqual(try String(contentsOf: alias, encoding: .utf8), "before")
+    }
+
+    /// The check that stands in for `O_UNIQUE` before macOS 26, called
+    /// directly so that it is tested on every macOS version.
+    func testAnOpenedHardLinkIsRefusedByItsLinkCount() throws {
+        let note = directory.appendingPathComponent("Note.md")
+        try Data("text".utf8).write(to: note)
+        let handle = try handle()
+        let descriptor = Darwin.open(note.path, O_RDONLY | O_CLOEXEC)
+        XCTAssertGreaterThanOrEqual(descriptor, 0)
+        XCTAssertNoThrow(try handle.requireUniqueRegularLink(descriptor))
+        XCTAssertNotEqual(fcntl(descriptor, F_GETFD), -1, "an accepted file stays open")
+
+        try FileManager.default.linkItem(
+            at: note, to: directory.appendingPathComponent("Alias.md"))
+        // Closes the descriptor as it refuses.
+        XCTAssertThrowsError(try handle.requireUniqueRegularLink(descriptor)) { error in
+            XCTAssertEqual(error as? SecureLocalFileError, .hardLinkedEntry)
+        }
+        XCTAssertThrowsError(try handle.version(of: FileComponent("Note.md"))) { error in
+            XCTAssertEqual(error as? SecureLocalFileError, .hardLinkedEntry)
+        }
     }
 
     func testSymlinkFifoAndDirectoryTargetsAreRefused() throws {
