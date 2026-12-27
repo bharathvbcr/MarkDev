@@ -1,4 +1,4 @@
-"""Unit tests for tools/perf/export_gate.py."""
+"""Unit tests for tools/perf/budget_gate.py."""
 
 from __future__ import annotations
 
@@ -15,10 +15,10 @@ import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import export_gate
+import budget_gate
 import trend_store
 
-BUDGETS = trend_store.read_json(export_gate.BASELINES)["benchmarks"]
+BUDGETS = trend_store.read_json(budget_gate.BASELINES)["benchmarks"]
 
 # CPU median, CPU p95 and fastest wall-clock run, in ms, of the four stages that
 # moved between two Intel jobs of one commit: 160902677570 failed, 160846430200
@@ -123,7 +123,7 @@ class GateCase(unittest.TestCase):
         ]
         stdout = io.StringIO()
         with contextlib.redirect_stdout(stdout):
-            code = export_gate.main(
+            code = budget_gate.main(
                 [
                     "--records", str(self.records), "--commit", "head",
                     "--control-dir", str(self.control_dir), "--control-timeout", str(timeout),
@@ -221,7 +221,7 @@ class VerdictTests(GateCase):
             (2, "wall_fastest", (80.0, 98.0, 86.0)),
             (None, "wall_median", MADE_UP_SLOW_PARSE_MS),
         ):
-            tolerance = export_gate.TOLERANCE_PCT[limit]
+            tolerance = budget_gate.TOLERANCE_PCT[limit]
             for over, expected in ((tolerance - 0.1, 0), (tolerance + 0.1, 1)):
                 with self.subTest(limit=limit, over=over):
                     if index is None:

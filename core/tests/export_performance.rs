@@ -18,7 +18,7 @@
 //!
 //! With `MARKDEV_PERF_RECORD_DIR` set, a Release run records what each stage
 //! measured, and any budget it broke, instead of failing on it.
-//! `tools/perf/export_gate.py` then judges the records against the previous
+//! `tools/perf/budget_gate.py` then judges the records against the previous
 //! commit on the same machine (`just test-core-perf`).
 
 use std::collections::BTreeMap;
@@ -120,7 +120,7 @@ const QUICK_STAGE_RUNS: usize = if cfg!(debug_assertions) {
     2 * TAIL_SAMPLES
 };
 
-/// What one Release stage measured, as `tools/perf/export_gate.py` reads it.
+/// What one Release stage measured, as `tools/perf/budget_gate.py` reads it.
 fn stage_record(stage: &str, commit: &str, budget: &BenchmarkBudget, timing: &Timing) -> Value {
     let limits = json!({
         "median_ms": budget.release_budget_ms,
@@ -136,7 +136,7 @@ fn stage_record(stage: &str, commit: &str, budget: &BenchmarkBudget, timing: &Ti
 }
 
 /// Times `stages` in alternation and holds each to its budget, or records them
-/// for `tools/perf/export_gate.py` to judge.
+/// for `tools/perf/budget_gate.py` to judge.
 fn assert_stage_budgets<const N: usize>(
     turn: &Turn,
     rounds: usize,

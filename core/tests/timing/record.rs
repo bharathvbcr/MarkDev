@@ -1,5 +1,5 @@
 //! What a Release timing gate records, instead of failing, for
-//! `tools/perf/export_gate.py` to judge. Both timing test binaries write the same
+//! `tools/perf/budget_gate.py` to judge. Both timing test binaries write the same
 //! record.
 
 use std::fs;

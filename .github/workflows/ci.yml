@@ -34,7 +34,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          # The previous commit too, which `just export-perf-control` and
+          # The previous commit too, which `just core-perf-control` and
           # `just bench-core-control` measure.
           fetch-depth: 2
           persist-credentials: false

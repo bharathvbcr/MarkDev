@@ -52,7 +52,7 @@ EXPORT_LIMITS = ("cpu_median", "wall_fastest", "cpu_p95")
 NEVER_EXCUSED = "samples"
 # This commit fails if it is this many percent slower than the previous one in
 # the statistic that broke. Fifteen comparisons of identical code through
-# `just export-perf-control` (2026-12-27, Apple silicon at load 15 to 55, 285
+# `just core-perf-control` (2026-12-27, Apple silicon at load 15 to 55, 285
 # stage results each) exceeded Criterion's 10% step in 5% of medians, 4% of
 # fastest runs and 9% of p95s, which would fail unchanged code far too often.
 # These leave 0.7%, 0.7% and 1.8%; the largest were +22%, +16% and +56%. Intel

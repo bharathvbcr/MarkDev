@@ -133,9 +133,9 @@ median at 53.609ms and its fastest run at 51.082ms).
 
 `just test-core-perf` records what each Release stage of `export_performance.rs`,
 and the full parse of `performance.rs`, measured instead of failing on a broken
-budget. With none broken, that is the end. Otherwise `just export-perf-control`
+budget. With none broken, that is the end. Otherwise `just core-perf-control`
 times this commit and the previous one on the same machine, three runs each, in
-alternation, and `tools/perf/export_gate.py` judges every broken limit: an export
+alternation, and `tools/perf/budget_gate.py` judges every broken limit: an export
 stage's CPU median, CPU 95th percentile and fastest wall-clock run, or the
 parse's wall-clock median.
 

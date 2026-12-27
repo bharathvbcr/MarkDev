@@ -14,7 +14,7 @@
 //!
 //! With `MARKDEV_PERF_RECORD_DIR` set, a Release run records the parse time, and
 //! whether it missed the frame, instead of failing on it.
-//! `tools/perf/export_gate.py` then judges the record against the previous commit
+//! `tools/perf/budget_gate.py` then judges the record against the previous commit
 //! on the same machine (`just test-core-perf`). The scaling gates fail at once.
 
 use std::fs;
@@ -40,7 +40,7 @@ fn frame_breach(median: f64) -> Option<String> {
         .then(|| format!("release parse took {median:.2}ms, over one 60fps frame"))
 }
 
-/// What the parse gate measured, as `tools/perf/export_gate.py` reads it.
+/// What the parse gate measured, as `tools/perf/budget_gate.py` reads it.
 fn parse_record(commit: &str, timing: &Timing) -> Value {
     let breaches = frame_breach(timing.wall.median).map(|why| ("wall_median", why));
     let limits = json!({ "frame_ms": RELEASE_FRAME_MS });

@@ -454,13 +454,13 @@ test-core-perf:
     set -euo pipefail
     commit=$(git rev-parse HEAD)
     host_target=$(rustc -vV | awk -F': ' '/^host:/ {print $2}')
-    records=$PWD/build/perf/export-records
+    records=$PWD/build/perf/core-records
     rm -rf "$records"
     (cd core && MARKDEV_PERF_RECORD_DIR="$records" MARKDEV_PERF_COMMIT="$commit" \
         cargo test --locked --release --target "$host_target" --test performance --test export_performance -- --nocapture)
-    python3 tools/perf/export_gate.py --commit "$commit" --records "$records" \
-        --control-dir build/perf/export-control \
-        --control-command "just export-perf-control $commit build/perf/export-control"
+    python3 tools/perf/budget_gate.py --commit "$commit" --records "$records" \
+        --control-dir build/perf/core-control \
+        --control-command "just core-perf-control $commit build/perf/core-control"
 
 # `test-core-perf` runs this only after a stage broke a budget. COMMIT must be
 # checked out, with its first parent fetched. The parent's sources are timed by
@@ -468,14 +468,14 @@ test-core-perf:
 # comparison. It gets its own source and target directories.
 #
 # Alternate the timed stages with the previous commit's, into DIRECTORY
-export-perf-control $COMMIT $DIRECTORY:
+core-perf-control $COMMIT $DIRECTORY:
     #!/usr/bin/env zsh
     set -euo pipefail
     test "$(git rev-parse HEAD)" = "$(git rev-parse "$COMMIT^{commit}")"
     previous=$(git rev-parse --verify "$COMMIT^1")
     host_target=$(rustc -vV | awk -F': ' '/^host:/ {print $2}')
     root=$PWD
-    source=$root/build/perf/export-control-source
+    source=$root/build/perf/core-control-source
     target=$root/build/perf/control-target
     rm -rf "$source"
     mkdir -p "$source"
