@@ -167,15 +167,14 @@ fn each_documented_gate_is_the_one_the_suite_enforces() {
     }
 }
 
-/// A row must never claim a gate tighter than the assertion behind it.
+/// Each row's number must be the number its suite enforces.
 ///
-/// This is the direction that actually hurts. A doc claiming a *looser* gate
-/// than reality is merely modest; one claiming a tighter gate invites a reader
-/// to rely on a guarantee nothing produces. Both of the Swift rows were wrong
-/// in exactly that direction before this file existed — 2.0ms documented
-/// against 16.6ms enforced, and 16.6ms documented against 50ms enforced.
+/// A tighter figure in the doc invites a reader to rely on a guarantee nothing
+/// produces: both of the Swift rows did before this file existed — 2.0ms
+/// documented against 16.6ms enforced, and 16.6ms documented against 50ms
+/// enforced. A looser one means the gate changed and the doc did not.
 #[test]
-fn no_row_claims_a_tighter_gate_than_is_enforced() {
+fn each_row_states_the_number_that_is_enforced() {
     let doc = read("docs/performance.md");
 
     // (subsystem, documented ms, enforced ms) — the enforced figure is read
@@ -185,7 +184,7 @@ fn no_row_claims_a_tighter_gate_than_is_enforced() {
             "Markdown Parser",
             16.6,
             "core/tests/performance.rs",
-            "median < ",
+            "const RELEASE_FRAME_MS: f64 = ",
         ),
         (
             "Editor Keystroke",
@@ -222,9 +221,9 @@ fn no_row_claims_a_tighter_gate_than_is_enforced() {
         };
 
         assert!(
-            *documented_ms <= enforced_ms + f64::EPSILON,
+            (documented_ms - enforced_ms).abs() < 1e-9,
             "{subsystem}: the table documents a {documented_ms}ms gate while the suite \
-             enforces {enforced_ms}ms — a reader would rely on a bound nothing produces"
+             enforces {enforced_ms}ms"
         );
     }
 }
