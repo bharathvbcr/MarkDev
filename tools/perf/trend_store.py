@@ -55,7 +55,9 @@ MIN_RUNS_FOR_SPREAD = 3
 # regression fails there; anything smaller is reported. Three Intel jobs on
 # 2026-12-24 (runs 51467748240, 51471134691 and 51516313002) measured the same
 # parser and highlighter code 9% to 65% slower than the pinned runs, and the
-# repeat on the same machine often agreed. Budgets and tests still fail there.
+# repeat on the same machine often agreed. Budgets and tests still fail there, a
+# timing budget of `just test-core-perf` only after its own comparison with the
+# previous commit.
 GROSS_ONLY_RUNNERS = frozenset({"macos-26-intel"})
 # Corpus totals are only comparable while the corpus stays about the same size.
 CORPUS_SIZE_TOLERANCE = 0.02
