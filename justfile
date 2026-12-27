@@ -484,10 +484,12 @@ export-perf-control $COMMIT $DIRECTORY:
     rm -rf "$source/core/tests/timing"
     cp -R core/tests/timing core/tests/export_performance.rs core/tests/perf_baselines.json "$source/core/tests/"
     run=(cargo test --locked --release --target "$host_target" --test export_performance)
+    # Absolute before any `cd`: cargo and the tests run in each side's core/.
+    records=${DIRECTORY:a}
     measure() {
         local side=$1 commit=$2 round=$3 core=$4
         shift 4
-        (cd "$core" && env "$@" MARKDEV_PERF_RECORD_DIR="${DIRECTORY:a}/$side-$round" MARKDEV_PERF_COMMIT="$commit" \
+        (cd "$core" && env "$@" MARKDEV_PERF_RECORD_DIR="$records/$side-$round" MARKDEV_PERF_COMMIT="$commit" \
             $run -- --nocapture)
     }
     (cd "$source/core" && CARGO_TARGET_DIR="$target" $run --no-run)
