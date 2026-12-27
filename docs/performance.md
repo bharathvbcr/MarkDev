@@ -118,10 +118,47 @@ A stage that is slow on every tenth call therefore always fails. If each call ha
 a 10% chance of being slow, one run of the suite catches it with a probability of
 61% at 20 samples and 78% at 40.
 
-The gates still fail when a runner stays slow for as long as a stage is being
-sampled, because that looks the same as slow code. It happened in two logged
-Intel CI jobs, where even the fastest of seven samples was over the median budget
-for some stages.
+The sampling alone cannot tell a runner that stays slow for as long as a stage is
+being sampled from slow code. The parse gate and the scaling gates fail there, and
+so does a plain `cargo test --release`. It happened in two logged Intel CI jobs,
+where even the fastest of seven samples was over the median budget for some
+stages.
+
+### A broken export budget
+
+`just ci-core` goes one step further for the export budgets, since an Intel job
+on 2026-12-27 broke four of them on a commit that had passed on Intel an hour
+before. `just test-core-perf` records what each Release stage of
+`export_performance.rs` measured instead of failing on a broken budget. With none
+broken, that is the end. Otherwise `just export-perf-control` times this commit
+and the previous one on the same machine, three runs each, in alternation, and
+`tools/perf/export_gate.py` judges every broken limit: the CPU median, the CPU
+95th percentile, and the fastest wall-clock run.
+
+| In the three runs | Verdict |
+|---|---|
+| This commit breaks the limit fewer than two times | passes with a warning |
+| Both commits break it at least two times, and this commit's best run is within the tolerance of the previous one's | passes with a warning |
+| Anything else | fails |
+
+The previous commit has to break the same limit, so a change that takes a stage
+over budget on an ordinary machine still fails. This commit must also stay within
+15% of it in the median and the fastest run, and 25% in the 95th percentile.
+Those come from fifteen comparisons of identical code on a busy Apple silicon
+Mac, where unchanged stages exceeded the 10% step of section 5 in 4% to 9% of
+results. The spread on Intel runners has not been measured.
+
+"Previous" is the first parent, its sources timed by this checkout's tests and
+budgets. Every broken budget stands if it cannot be compared: it does not
+compile against these tests, a run fails or records less than every stage, or the
+whole comparison takes over 15 minutes. A limit that breaks only in the
+comparison runs of a stage that kept its budgets in the first run is reported,
+and passes, because the first run is the gate. Every other test fails the job at
+once, as before.
+
+It lets two things through on a machine where the previous commit is over budget
+too: a slowdown smaller than the tolerance, and one in an earlier commit than the
+last.
 
 > [!TIP]
 > For Swift tests, inspect the printed `worst` latency alongside the asserted fastest latency. A large divergence on an otherwise idle machine can indicate first-keystroke cache misses or allocation spikes. For Rust, compare the wall-clock and CPU figures: a wide gap between them means the machine was busy.
@@ -184,7 +221,8 @@ for more: three jobs on 2026-12-24 (runs 51467748240, 51471134691 and 5151631300
 measured the same parser and highlighter code 9% to 65% slower than the pinned runs,
 and each failed. So a slowdown that affects only Intel, stays under three times and
 fits the section 1 budgets is a line in the job summary, not a failure. The tests and
-budgets still fail on Intel, and the full comparison still fails on `macos-26`.
+budgets still fail on Intel (an export budget only after the comparison in section
+3), and the full comparison still fails on `macos-26`.
 
 ### The repeat
 

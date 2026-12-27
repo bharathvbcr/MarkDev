@@ -180,14 +180,22 @@ class VerdictTests(GateCase):
         self.assertEqual(code, 1)
         self.assertIn("more slower than the previous one", out)
 
-    def test_the_tolerance_is_exclusive(self) -> None:
-        tolerance = export_gate.TOLERANCE_PCT["cpu_median"]
-        for over, expected in ((tolerance - 0.1, 0), (tolerance + 0.1, 1)):
-            with self.subTest(over=over):
-                ours = {MATH: (86.0 * (1 + over / 100), 98.0, 60.0)}
-                shutil.rmtree(self.records, ignore_errors=True)
-                self.rounds([ours] * 3, [{MATH: (86.0, 98.0, 60.0)}] * 3)
-                self.assertEqual(self.gate(ours)[0], expected)
+    def test_each_statistic_has_its_own_tolerance(self) -> None:
+        # (median, p95, fastest) of a previous commit that is over one budget only.
+        for index, limit, theirs in (
+            (0, "cpu_median", (86.0, 98.0, 60.0)),
+            (1, "cpu_p95", (60.0, 110.0, 50.0)),
+            (2, "wall_fastest", (80.0, 98.0, 86.0)),
+        ):
+            tolerance = export_gate.TOLERANCE_PCT[limit]
+            for over, expected in ((tolerance - 0.1, 0), (tolerance + 0.1, 1)):
+                with self.subTest(limit=limit, over=over):
+                    ours = list(theirs)
+                    ours[index] *= 1 + over / 100
+                    numbers = {MATH: tuple(ours)}
+                    shutil.rmtree(self.records, ignore_errors=True)
+                    self.rounds([numbers] * 3, [{MATH: theirs}] * 3)
+                    self.assertEqual(self.gate(numbers)[0], expected)
 
     def test_another_limit_that_recurs_in_a_broken_stage_is_judged_too(self) -> None:
         first = {UTF8: (9.6, 30.0, 6.8)}

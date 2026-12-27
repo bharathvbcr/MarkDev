@@ -43,13 +43,14 @@ LIMITS = {
 # Too few samples is a fault in the harness, which the previous commit is timed
 # by as well, so no comparison can excuse it.
 NEVER_EXCUSED = "samples"
-# How much slower than the previous commit a stage may be and still be excused.
-# See docs/performance.md, section 5, for the measured spread behind these.
-TOLERANCE_PCT = {
-    "cpu_median": trend_store.DEFAULT_STEP_REGRESSION_PCT,
-    "wall_fastest": trend_store.DEFAULT_STEP_REGRESSION_PCT,
-    "cpu_p95": trend_store.DEFAULT_STEP_REGRESSION_PCT,
-}
+# This commit fails if it is this many percent slower than the previous one in
+# the statistic that broke. Fifteen comparisons of identical code through
+# `just export-perf-control` (2026-12-27, Apple silicon at load 15 to 55, 285
+# stage results each) exceeded Criterion's 10% step in 5% of medians, 4% of
+# fastest runs and 9% of p95s, which would fail unchanged code far too often.
+# These leave 0.7%, 0.7% and 1.8%; the largest were +22%, +16% and +56%. Intel
+# CI runners may spread differently.
+TOLERANCE_PCT = {"cpu_median": 15.0, "wall_fastest": 15.0, "cpu_p95": 25.0}
 # A from-scratch Release build of the previous commit and six runs.
 CONTROL_TIMEOUT_SECONDS = 900.0
 BASELINES = Path(__file__).resolve().parents[2] / "core/tests/perf_baselines.json"
