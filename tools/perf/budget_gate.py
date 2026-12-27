@@ -67,7 +67,7 @@ TOLERANCE_PCT = {
     "cpu_p95": 25.0,
     "wall_median": 25.0,
 }
-# A from-scratch Release build of the previous commit and six runs.
+# A from-scratch Release build of the previous commit and six rounds of tests.
 CONTROL_TIMEOUT_SECONDS = 900.0
 BASELINES = Path(__file__).resolve().parents[2] / "core/tests/perf_baselines.json"
 

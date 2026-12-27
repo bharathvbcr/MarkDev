@@ -156,8 +156,8 @@ a tolerance of it:
 | Full parse, wall-clock median | 25% |
 
 These come from comparisons of identical code on a busy Apple silicon Mac.
-Fifteen of the export stages exceeded the 10% step of section 5 in 4% to 9% of
-results. Of 41 of the parse, two were 15% apart or more, one 20% or more, and the
+In fifteen comparisons of the export stages, their results exceeded the 10% step
+of section 5 in 4% to 9% of cases. Of 41 comparisons of the parse, two were 15% apart or more, one 20% or more, and the
 widest 21%. The spread on Intel runners has not been measured.
 
 No failing Intel job has timed the parse, because `export_performance` failed
