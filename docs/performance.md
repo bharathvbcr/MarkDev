@@ -120,7 +120,7 @@ a 10% chance of being slow, one run of the suite catches it with a probability o
 
 The sampling alone cannot tell a runner that stays slow for as long as a stage is
 being sampled from slow code. The parse gate and the scaling gates fail there, and
-so does a plain `cargo test --release`. It happened in two logged Intel CI jobs,
+so does a plain `cargo test --locked --release`. It happened in two logged Intel CI jobs,
 where even the fastest of seven samples was over the median budget for some
 stages.
 
