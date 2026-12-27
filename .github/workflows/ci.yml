@@ -24,7 +24,7 @@ jobs:
         runner: [macos-26, macos-26-intel]
     runs-on: ${{ matrix.runner }}
     # Slow Intel runners need an estimated 36 to 38 minutes; most jobs take 18 to 30.
-    # A broken export budget adds a build and six test runs, cut off at 15 minutes.
+    # A broken timing budget adds a build and six test runs, cut off at 15 minutes.
     # A confirmed benchmark slowdown adds a build and six runs, up to 25 minutes.
     timeout-minutes: 80
     # One name per runner: matrix jobs would overwrite each other's shared output.

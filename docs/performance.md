@@ -94,7 +94,7 @@ just test-app MarkDevKitTests/EditorPerformanceTests
 The Rust and Swift gates deliberately use different sampling rules, and neither
 rule should be generalized to the whole suite:
 
-- `core/tests/performance.rs` asserts the **median** wall-clock time of seven full-parse samples. Its two scaling gates time 4x the input against the original size, in alternation, and compare the **fastest CPU time** of each.
+- `core/tests/performance.rs` holds the **median** wall-clock time of seven full-parse samples to one 16.6ms frame. Its scaling gates time 4x the input against the original size, in alternation, and compare the **fastest CPU time** of each.
 - `core/tests/export_performance.rs` times each Release stage 20 times, or 40 for the quicker ones, and holds the **median** and the **95th percentile** of CPU time to the budgets in `core/tests/perf_baselines.json`. The **fastest wall-clock** run must meet the median budget too. Its highlighting scaling gate uses the same rule as the two above.
 - `EditorPerformanceTests` asserts the **fastest** of several deterministic Swift samples and prints the worst sample. Background contention can add latency, so the fastest sample is used as the closest estimate of code cost for those debug-only gates.
 
@@ -119,21 +119,25 @@ a 10% chance of being slow, one run of the suite catches it with a probability o
 61% at 20 samples and 78% at 40.
 
 The sampling alone cannot tell a runner that stays slow for as long as a stage is
-being sampled from slow code. The parse gate and the scaling gates fail there, and
-so does a plain `cargo test --locked --release`. It happened in two logged Intel CI jobs,
-where even the fastest of seven samples was over the median budget for some
-stages.
+being sampled from slow code. The scaling gates fail there, and so does a plain
+`cargo test --locked --release`. It happened in two logged Intel CI jobs, where
+even the fastest of seven samples was over the median budget for some stages.
 
-### A broken export budget
+### A broken timing budget
 
-`just ci-core` goes one step further for the export budgets, since an Intel job
-on 2026-12-27 broke four of them on a commit that had passed on Intel an hour
-before. `just test-core-perf` records what each Release stage of
-`export_performance.rs` measured instead of failing on a broken budget. With none
-broken, that is the end. Otherwise `just export-perf-control` times this commit
-and the previous one on the same machine, three runs each, in alternation, and
-`tools/perf/export_gate.py` judges every broken limit: the CPU median, the CPU
-95th percentile, and the fastest wall-clock run.
+`just ci-core` goes one step further for the export budgets and the parse frame.
+One commit passed on Intel on 2026-12-27 and then failed there twice: one job
+broke four export limits, and job 161113349411 broke one, the CPU 95th
+percentile of the math-heavy document export (118.564ms of 106ms, with its CPU
+median at 53.609ms and its fastest run at 51.082ms).
+
+`just test-core-perf` records what each Release stage of `export_performance.rs`,
+and the full parse of `performance.rs`, measured instead of failing on a broken
+budget. With none broken, that is the end. Otherwise `just export-perf-control`
+times this commit and the previous one on the same machine, three runs each, in
+alternation, and `tools/perf/export_gate.py` judges every broken limit: an export
+stage's CPU median, CPU 95th percentile and fastest wall-clock run, or the
+parse's wall-clock median.
 
 | In the three runs | Verdict |
 |---|---|
@@ -143,15 +147,28 @@ and the previous one on the same machine, three runs each, in alternation, and
 
 The previous commit has to break the same limit, so a change that takes a stage
 over budget on an ordinary machine still fails. This commit must also stay within
-15% of it in the median and the fastest run, and 25% in the 95th percentile.
-Those come from fifteen comparisons of identical code on a busy Apple silicon
-Mac, where unchanged stages exceeded the 10% step of section 5 in 4% to 9% of
-results. The spread on Intel runners has not been measured.
+a tolerance of it:
+
+| Statistic | Tolerance |
+|---|---|
+| Export stage, CPU median and fastest run | 15% |
+| Export stage, CPU 95th percentile | 25% |
+| Full parse, wall-clock median | 25% |
+
+These come from comparisons of identical code on a busy Apple silicon Mac.
+Fifteen of the export stages exceeded the 10% step of section 5 in 4% to 9% of
+results. Of 41 of the parse, two were 15% apart or more, one 20% or more, and the
+widest 21%. The spread on Intel runners has not been measured.
+
+No failing Intel job has timed the parse, because `export_performance` failed
+first and cargo stops there. The last one that passed read 13.78ms of the 16.6ms
+frame.
 
 "Previous" is the first parent, its sources timed by this checkout's tests and
-budgets. Every broken budget stands if it cannot be compared: it does not
-compile against these tests, a run fails or records less than every stage, or the
-whole comparison takes over 15 minutes. A limit that breaks only in the
+budgets; of `performance.rs` only the parse test runs there. Every broken budget
+stands if it cannot be compared: it does not compile against these tests, a run
+fails or records less than every stage, or the whole comparison takes over 15
+minutes. A limit that breaks only in the
 comparison runs of a stage that kept its budgets in the first run is reported,
 and passes, because the first run is the gate. Every other test fails the job at
 once, as before.
@@ -221,8 +238,8 @@ for more: three jobs on 2026-12-24 (runs 51467748240, 51471134691 and 5151631300
 measured the same parser and highlighter code 9% to 65% slower than the pinned runs,
 and each failed. So a slowdown that affects only Intel, stays under three times and
 fits the section 1 budgets is a line in the job summary, not a failure. The tests and
-budgets still fail on Intel (an export budget only after the comparison in section
-3), and the full comparison still fails on `macos-26`.
+budgets still fail on Intel (a timing budget of section 3 only after the comparison
+there), and the full comparison still fails on `macos-26`.
 
 ### The repeat
 
