@@ -441,8 +441,60 @@ ci-core-intel: verify-core-toolchain test-release-native ci-core-shared
 ci-core-shared: verify-core-toolchain check-palette check-site fmt-check lint-core test-core test-core-features build-core
     python3 tools/docs/sync_contracts.py --check
     python3 -m unittest discover -s tools/perf -p 'test_*.py' -v
-    host_target=$(rustc -vV | awk -F': ' '/^host:/ {print $2}') && cd core && cargo test --locked --release --target "$host_target" --test performance --test export_performance -- --nocapture
+    just test-core-perf
     cd core && cargo bench --locked --bench pipeline_stages
+
+# The export-stage budgets are recorded here and judged afterwards: a stage that
+# breaks one is compared with the previous commit on this machine before it fails
+# (docs/performance.md, section 5). Every other test fails the cargo command.
+#
+# The Release timing gates
+test-core-perf:
+    #!/usr/bin/env zsh
+    set -euo pipefail
+    commit=$(git rev-parse HEAD)
+    host_target=$(rustc -vV | awk -F': ' '/^host:/ {print $2}')
+    records=$PWD/build/perf/export-records
+    rm -rf "$records"
+    (cd core && MARKDEV_PERF_RECORD_DIR="$records" MARKDEV_PERF_COMMIT="$commit" \
+        cargo test --locked --release --target "$host_target" --test performance --test export_performance -- --nocapture)
+    python3 tools/perf/export_gate.py --commit "$commit" --records "$records" \
+        --control-dir build/perf/export-control \
+        --control-command "just export-perf-control $commit build/perf/export-control"
+
+# `test-core-perf` runs this only after a stage broke a budget. COMMIT must be
+# checked out, with its first parent fetched. The parent's sources are timed by
+# this checkout's tests and budgets, so a change to the tests does not stop the
+# comparison. It gets its own source and target directories.
+#
+# Alternate the export stages with the previous commit's, into DIRECTORY
+export-perf-control $COMMIT $DIRECTORY:
+    #!/usr/bin/env zsh
+    set -euo pipefail
+    test "$(git rev-parse HEAD)" = "$(git rev-parse "$COMMIT^{commit}")"
+    previous=$(git rev-parse --verify "$COMMIT^1")
+    host_target=$(rustc -vV | awk -F': ' '/^host:/ {print $2}')
+    root=$PWD
+    source=$root/build/perf/export-control-source
+    target=$root/build/perf/control-target
+    rm -rf "$source"
+    mkdir -p "$source"
+    # -m: a commit's own file times can look older than a cached build of it.
+    git archive "$previous" core | tar -xm -C "$source"
+    rm -rf "$source/core/tests/timing"
+    cp -R core/tests/timing core/tests/export_performance.rs core/tests/perf_baselines.json "$source/core/tests/"
+    run=(cargo test --locked --release --target "$host_target" --test export_performance)
+    measure() {
+        local side=$1 commit=$2 round=$3 core=$4
+        shift 4
+        (cd "$core" && env "$@" MARKDEV_PERF_RECORD_DIR="${DIRECTORY:a}/$side-$round" MARKDEV_PERF_COMMIT="$commit" \
+            $run -- --nocapture)
+    }
+    (cd "$source/core" && CARGO_TARGET_DIR="$target" $run --no-run)
+    for round in 1 2 3; do
+        measure previous "$previous" "$round" "$source/core" CARGO_TARGET_DIR="$target"
+        measure current "$COMMIT" "$round" "$root/core"
+    done
 
 verify-core-toolchain:
     #!/usr/bin/env zsh

@@ -16,7 +16,9 @@
 //! CPU time is not immune to the host of a virtual machine, which can take the
 //! processor away without the guest noticing. A budget gate tolerates that for
 //! one run in twenty; if it lasts for as long as the gate samples, the gate
-//! fails.
+//! fails. `just test-core-perf` does not take that as final for an export
+//! budget: it times the previous commit on the same machine before failing
+//! (docs/performance.md, section 3).
 
 use std::array;
 use std::cell::Cell;
