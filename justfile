@@ -446,7 +446,7 @@ ci-core-shared: verify-core-toolchain check-palette check-site fmt-check lint-co
 
 # The export-stage budgets are recorded here and judged afterwards: a stage that
 # breaks one is compared with the previous commit on this machine before it fails
-# (docs/performance.md, section 5). Every other test fails the cargo command.
+# (docs/performance.md, section 3). Every other test fails the cargo command.
 #
 # The Release timing gates
 test-core-perf:
