@@ -20,6 +20,10 @@
 //! budget: it times the previous commit on the same machine before failing
 //! (docs/performance.md, section 3).
 
+mod record;
+
+pub use record::{record, Recorder};
+
 use std::array;
 use std::cell::Cell;
 use std::fmt;

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Judge the export-stage budgets that `just test-core-perf` recorded.
+"""Judge the timing budgets that `just test-core-perf` recorded.
 
-A Release run of `core/tests/export_performance.rs` records each stage instead of
-failing on a broken budget. With no broken budget there is nothing more to do.
+A Release run of `core/tests/export_performance.rs` records each export stage
+instead of failing on a broken budget, and `core/tests/performance.rs` does the
+same for its full parse. With no broken budget there is nothing more to do.
 Otherwise the control command times this commit and the previous one on this
 machine, in alternation, and each stage that broke a budget is judged limit by
 limit:
@@ -39,7 +40,13 @@ LIMITS = {
     "cpu_median": ("cpu", "median", "median_ms"),
     "wall_fastest": ("wall", "fastest", "median_ms"),
     "cpu_p95": ("cpu", "p95", "p95_ms"),
+    "wall_median": ("wall", "median", "frame_ms"),
 }
+# The full parse of `performance.rs`, which the baselines do not list: it is held
+# to one frame on the wall clock, and every stage they do list to the other three.
+PARSE_STAGE = "full_parse_10k_lines"
+PARSE_LIMITS = ("wall_median",)
+EXPORT_LIMITS = ("cpu_median", "wall_fastest", "cpu_p95")
 # Too few samples is a fault in the harness, which the previous commit is timed
 # by as well, so no comparison can excuse it.
 NEVER_EXCUSED = "samples"
@@ -50,7 +57,16 @@ NEVER_EXCUSED = "samples"
 # fastest runs and 9% of p95s, which would fail unchanged code far too often.
 # These leave 0.7%, 0.7% and 1.8%; the largest were +22%, +16% and +56%. Intel
 # CI runners may spread differently.
-TOLERANCE_PCT = {"cpu_median": 15.0, "wall_fastest": 15.0, "cpu_p95": 25.0}
+#
+# The parse's wall median is of 7 samples. In 41 such comparisons of identical
+# code (the same day and Mac, load 18 to 48) it was 9% apart at the 95th
+# percentile and 21% at most; 15% would have failed 2 of them and 20% one.
+TOLERANCE_PCT = {
+    "cpu_median": 15.0,
+    "wall_fastest": 15.0,
+    "cpu_p95": 25.0,
+    "wall_median": 25.0,
+}
 # A from-scratch Release build of the previous commit and six runs.
 CONTROL_TIMEOUT_SECONDS = 900.0
 BASELINES = Path(__file__).resolve().parents[2] / "core/tests/perf_baselines.json"
@@ -60,6 +76,11 @@ Records = dict[str, dict[str, Any]]
 
 def _broken(record: dict[str, Any]) -> set[str]:
     return {breach["limit"] for breach in record["breaches"]}
+
+
+def _limits(stage: str) -> tuple[str, ...]:
+    """The limits `stage` is held to. Its record has no say in this."""
+    return PARSE_LIMITS if stage == PARSE_STAGE else EXPORT_LIMITS
 
 
 def _value(record: dict[str, Any], limit: str) -> float:
@@ -78,16 +99,18 @@ def read_records(directory: Path, stages: set[str], commit: str | None = None) -
         record = trend_store.read_json(path)
         stage = record["stage"]
         if stage not in stages:
-            raise ValueError(f"{path}: {stage!r} is not a stage in the baselines")
+            raise ValueError(f"{path}: {stage!r} is not an expected stage")
         if stage in records:
             raise ValueError(f"{path}: {stage!r} is recorded twice")
         if not isinstance(record["commit"], str) or not record["commit"]:
             raise ValueError(f"{path}: no commit")
-        unknown = _broken(record) - {*LIMITS, NEVER_EXCUSED}
+        # Only the export stages need a sample count of their own.
+        allowed = set(_limits(stage)) | ({NEVER_EXCUSED} if stage != PARSE_STAGE else set())
+        unknown = _broken(record) - allowed
         if unknown:
-            raise ValueError(f"{path}: unknown limits {sorted(unknown)}")
-        for limit, (_, _, budget) in LIMITS.items():
-            values = _value(record, limit), record["limits"][budget]
+            raise ValueError(f"{path}: {stage!r} has no limits {sorted(unknown)}")
+        for limit in _limits(stage):
+            values = _value(record, limit), record["limits"][LIMITS[limit][2]]
             if None in [trend_store._duration(value) for value in values]:
                 raise ValueError(f"{path}: {limit} is not a duration: {values}")
         records[stage] = record
@@ -109,7 +132,7 @@ def judge(first: Records, current: list[Records], previous: list[Records]) -> tu
     most = rounds // 2 + 1
     for stage in sorted(first):
         first_broke = _broken(first[stage])
-        for limit in LIMITS:
+        for limit in _limits(stage):
             again, before = (
                 sum(limit in _broken(run[stage]) for run in runs) for runs in (current, previous)
             )
@@ -179,7 +202,7 @@ def measure(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Judge the recorded export-stage budgets")
+    parser = argparse.ArgumentParser(description="Judge the recorded timing budgets")
     parser.add_argument("--records", type=Path, required=True)
     parser.add_argument("--commit", required=True)
     parser.add_argument(
@@ -197,24 +220,24 @@ def main(argv: list[str] | None = None) -> int:
 
     errors = (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
     try:
-        stages = set(trend_store.read_json(args.baselines)["benchmarks"])
+        stages = {*trend_store.read_json(args.baselines)["benchmarks"], PARSE_STAGE}
         first = read_records(args.records, stages, args.commit)
     except errors as error:
-        print(f"::error::export budgets could not be judged: {type(error).__name__}: {error}")
+        print(f"::error::timing budgets could not be judged: {type(error).__name__}: {error}")
         return trend_store.EXIT_COULD_NOT_RUN
 
     breaches = [
         f"`{stage}`: {breach['why']}" for stage, record in sorted(first.items()) for breach in record["breaches"]
     ]
     if not breaches:
-        print(f"export budgets: all {len(first)} stages kept them")
+        print(f"timing budgets: all {len(first)} stages kept them")
         return trend_store.EXIT_PASS
     if any(NEVER_EXCUSED in _broken(record) for record in first.values()):
         for breach in breaches:
             print(f"::error::{breach}")
         return trend_store.EXIT_REGRESSION
 
-    print("\n".join([f"export budgets broken: {len(breaches)}", *breaches]))
+    print("\n".join([f"timing budgets broken: {len(breaches)}", *breaches]))
     print("timing the previous commit on this machine", flush=True)
     try:
         runs = measure(args.control_command, args.control_dir, args.control_timeout, stages, args.commit)

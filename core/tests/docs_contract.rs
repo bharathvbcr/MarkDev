@@ -70,7 +70,7 @@ const GATES: &[Gate] = &[
         subsystem: "Markdown Parser",
         documented: Some("`< 16.6ms` (Release)"),
         enforced_in: "core/tests/performance.rs",
-        assertion: "median < 16.6",
+        assertion: "const RELEASE_FRAME_MS: f64 = 16.6;",
     },
     Gate {
         subsystem: "Incremental Shift",

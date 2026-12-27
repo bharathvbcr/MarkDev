@@ -444,8 +444,8 @@ ci-core-shared: verify-core-toolchain check-palette check-site fmt-check lint-co
     just test-core-perf
     cd core && cargo bench --locked --bench pipeline_stages
 
-# The export-stage budgets are recorded here and judged afterwards: a stage that
-# breaks one is compared with the previous commit on this machine before it fails
+# The export-stage and parse-frame budgets are recorded here and judged
+# afterwards: a stage that breaks one is compared with the previous commit on this machine before it fails
 # (docs/performance.md, section 3). Every other test fails the cargo command.
 #
 # The Release timing gates
@@ -467,7 +467,7 @@ test-core-perf:
 # this checkout's tests and budgets, so a change to the tests does not stop the
 # comparison. It gets its own source and target directories.
 #
-# Alternate the export stages with the previous commit's, into DIRECTORY
+# Alternate the timed stages with the previous commit's, into DIRECTORY
 export-perf-control $COMMIT $DIRECTORY:
     #!/usr/bin/env zsh
     set -euo pipefail
@@ -482,17 +482,20 @@ export-perf-control $COMMIT $DIRECTORY:
     # -m: a commit's own file times can look older than a cached build of it.
     git archive "$previous" core | tar -xm -C "$source"
     rm -rf "$source/core/tests/timing"
-    cp -R core/tests/timing core/tests/export_performance.rs core/tests/perf_baselines.json "$source/core/tests/"
-    run=(cargo test --locked --release --target "$host_target" --test export_performance)
+    cp -R core/tests/timing core/tests/export_performance.rs core/tests/performance.rs core/tests/perf_baselines.json "$source/core/tests/"
+    run=(cargo test --locked --release --target "$host_target")
     # Absolute before any `cd`: cargo and the tests run in each side's core/.
     records=${DIRECTORY:a}
     measure() {
         local side=$1 commit=$2 round=$3 core=$4
         shift 4
-        (cd "$core" && env "$@" MARKDEV_PERF_RECORD_DIR="$records/$side-$round" MARKDEV_PERF_COMMIT="$commit" \
-            $run -- --nocapture)
+        export MARKDEV_PERF_RECORD_DIR="$records/$side-$round" MARKDEV_PERF_COMMIT="$commit"
+        (cd "$core" && env "$@" $run --test export_performance -- --nocapture)
+        # The parse gate alone: the scaling gates beside it are not judged here.
+        # A name that matches nothing records nothing, which the judge refuses.
+        (cd "$core" && env "$@" $run --test performance -- --exact full_parse_of_ten_thousand_lines_fits_in_a_frame --nocapture)
     }
-    (cd "$source/core" && CARGO_TARGET_DIR="$target" $run --no-run)
+    (cd "$source/core" && CARGO_TARGET_DIR="$target" $run --test export_performance --test performance --no-run)
     for round in 1 2 3; do
         measure previous "$previous" "$round" "$source/core" CARGO_TARGET_DIR="$target"
         measure current "$COMMIT" "$round" "$root/core"

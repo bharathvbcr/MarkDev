@@ -22,9 +22,6 @@
 //! commit on the same machine (`just test-core-perf`).
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::Write;
-use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use markdev::highlight::{highlight_bytes_checked, highlight_checked};
@@ -36,7 +33,8 @@ use serde_json::{json, Value};
 mod timing;
 
 use timing::{
-    assert_scales_linearly, replay, undisturbed, Body, Run, Spread, Timing, Turn, TAIL_SAMPLES,
+    assert_scales_linearly, record, replay, undisturbed, Body, Recorder, Run, Timing, Turn,
+    TAIL_SAMPLES,
 };
 
 #[derive(Debug, Deserialize)]
@@ -124,41 +122,17 @@ const QUICK_STAGE_RUNS: usize = if cfg!(debug_assertions) {
 
 /// What one Release stage measured, as `tools/perf/export_gate.py` reads it.
 fn stage_record(stage: &str, commit: &str, budget: &BenchmarkBudget, timing: &Timing) -> Value {
-    let spread = |s: Spread| json!({"fastest": s.fastest, "median": s.median, "p95": s.p95, "worst": s.worst});
-    let breaches: Vec<Value> = budget
-        .release_breaches(timing)
-        .into_iter()
-        .map(|(limit, why)| json!({"limit": limit, "why": why}))
-        .collect();
-    json!({
-        "stage": stage,
-        "commit": commit,
-        "samples": timing.samples,
-        "wall": spread(timing.wall),
-        "cpu": spread(timing.cpu),
-        "limits": {
-            "median_ms": budget.release_budget_ms,
-            "p95_ms": budget.release_p95_budget_ms,
-        },
-        "breaches": breaches,
-    })
-}
-
-/// Where this run records its stages instead of judging them, if asked to. A
-/// Debug run judges its own ceiling and records nothing.
-fn record_dir() -> Option<PathBuf> {
-    std::env::var_os("MARKDEV_PERF_RECORD_DIR")
-        .filter(|dir| !dir.is_empty() && !cfg!(debug_assertions))
-        .map(PathBuf::from)
-}
-
-/// Writes `record` as `<dir>/<stage>.json`, never over an earlier one.
-fn write_record(dir: &Path, stage: &str, record: &Value) {
-    let path = dir.join(format!("{stage}.json"));
-    fs::create_dir_all(dir)
-        .and_then(|()| fs::File::create_new(&path))
-        .and_then(|mut file| writeln!(file, "{record:#}"))
-        .unwrap_or_else(|error| panic!("could not record {}: {error}", path.display()));
+    let limits = json!({
+        "median_ms": budget.release_budget_ms,
+        "p95_ms": budget.release_p95_budget_ms,
+    });
+    record(
+        stage,
+        commit,
+        timing,
+        limits,
+        budget.release_breaches(timing),
+    )
 }
 
 /// Times `stages` in alternation and holds each to its budget, or records them
@@ -170,11 +144,7 @@ fn assert_stage_budgets<const N: usize>(
 ) -> [Timing; N] {
     let names = stages.each_ref().map(|(name, _)| *name);
     let timings = turn.time_millis(rounds, stages.map(|(_, body)| body));
-    let records = record_dir().map(|dir| {
-        let commit = std::env::var("MARKDEV_PERF_COMMIT")
-            .expect("MARKDEV_PERF_RECORD_DIR needs MARKDEV_PERF_COMMIT");
-        (dir, commit)
-    });
+    let recorder = Recorder::from_env();
     let mut breaches = Vec::new();
     for (name, timing) in names.iter().zip(&timings) {
         let budget = baselines()
@@ -195,9 +165,9 @@ fn assert_stage_budgets<const N: usize>(
         let baseline = budget.baseline_ms;
         println!("[export-perf] {name}: {timing} (baseline: {baseline:.3}ms, {limits})");
         let breach = breach.map(|why| format!("{name}: {why} ({timing})"));
-        match &records {
-            Some((dir, commit)) => {
-                write_record(dir, name, &stage_record(name, commit, budget, timing));
+        match &recorder {
+            Some(recorder) => {
+                recorder.write(name, &stage_record(name, &recorder.commit, budget, timing));
                 if let Some(breach) = breach {
                     println!("[export-perf] recorded for the judge: {breach}");
                 }

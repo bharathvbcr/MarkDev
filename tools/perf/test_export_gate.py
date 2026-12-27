@@ -36,6 +36,12 @@ USUAL_MACHINE = {
     "highlight_100_blocks_11_langs_utf16": (9.292, 11.082, 7.258),
 }
 UTF8 = "highlight_100_blocks_11_langs_utf8"
+PARSE = "full_parse_10k_lines"
+# The wall median of the full parse on job 160846430200, which passed. The failed
+# job stopped before the parse was timed, so every time over the 16.6 ms frame
+# below is made up.
+REAL_PARSE_MS = 13.78
+MADE_UP_SLOW_PARSE_MS = 17.2
 MATH = "html_render_document_10k_math_heavy"
 
 
@@ -57,10 +63,27 @@ def _record(stage: str, commit: str, numbers: tuple[float, float, float] | None 
     }
 
 
+def _parse_record(commit: str, median: float = 8.3) -> dict:
+    """What `performance.rs` writes for the full parse."""
+    spread = {"fastest": median, "median": median, "p95": median, "worst": median}
+    over = [{"limit": "wall_median", "why": "wall_median broken"}] if median >= 16.6 else []
+    return {
+        "stage": PARSE,
+        "commit": commit,
+        "samples": 7,
+        "wall": spread,
+        "cpu": spread,
+        "limits": {"frame_ms": 16.6},
+        "breaches": over,
+    }
+
+
 def _write(directory: Path, commit: str, numbers: dict) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     for stage in BUDGETS:
         (directory / f"{stage}.json").write_text(json.dumps(_record(stage, commit, numbers.get(stage))))
+    parse = _parse_record(commit, numbers[PARSE]) if PARSE in numbers else _parse_record(commit)
+    (directory / f"{PARSE}.json").write_text(json.dumps(parse))
 
 
 # Copies the prepared rounds to where the gate looks for them.
@@ -117,6 +140,16 @@ class GateCase(unittest.TestCase):
 
 
 class VerdictTests(GateCase):
+    def test_a_p95_breach_from_a_failed_job_that_does_not_come_back(self) -> None:
+        # Job 161113349411, on the commit that had passed: one limit of one
+        # stage, CPU p95 118.564 ms of 106. The comparison rounds are made up.
+        first = {MATH: (53.609, 118.564, 51.082)}
+        self.rounds([USUAL_MACHINE] * 3, [USUAL_MACHINE] * 3)
+        code, out = self.gate(first)
+        [warning] = self.lines(out, "warning")
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"`{MATH}` cpu_p95: first run 118.564 ms", warning)
+
     def test_budgets_that_hold_pass_without_a_comparison(self) -> None:
         code, out = self.gate(USUAL_MACHINE)
         self.assertEqual((code, self.control_runs(), self.lines(out, "warning")), (0, 0, []))
@@ -186,15 +219,19 @@ class VerdictTests(GateCase):
             (0, "cpu_median", (86.0, 98.0, 60.0)),
             (1, "cpu_p95", (60.0, 110.0, 50.0)),
             (2, "wall_fastest", (80.0, 98.0, 86.0)),
+            (None, "wall_median", MADE_UP_SLOW_PARSE_MS),
         ):
             tolerance = export_gate.TOLERANCE_PCT[limit]
             for over, expected in ((tolerance - 0.1, 0), (tolerance + 0.1, 1)):
                 with self.subTest(limit=limit, over=over):
-                    ours = list(theirs)
-                    ours[index] *= 1 + over / 100
-                    numbers = {MATH: tuple(ours)}
+                    if index is None:
+                        numbers, before = {PARSE: theirs * (1 + over / 100)}, {PARSE: theirs}
+                    else:
+                        ours = list(theirs)
+                        ours[index] *= 1 + over / 100
+                        numbers, before = {MATH: tuple(ours)}, {MATH: theirs}
                     shutil.rmtree(self.records, ignore_errors=True)
-                    self.rounds([numbers] * 3, [{MATH: theirs}] * 3)
+                    self.rounds([numbers] * 3, [before] * 3)
                     self.assertEqual(self.gate(numbers)[0], expected)
 
     def test_another_limit_that_recurs_in_a_broken_stage_is_judged_too(self) -> None:
@@ -223,6 +260,119 @@ class VerdictTests(GateCase):
         code, out = self.gate({})
         self.assertEqual((code, self.control_runs()), (1, 0))
         self.assertIn("p95 needs 20 samples", out)
+
+
+class ParseTests(GateCase):
+    """The full parse is judged by the same rules, on its wall-clock median."""
+
+    def test_the_parse_time_of_the_job_that_passed_needs_no_comparison(self) -> None:
+        code, out = self.gate({PARSE: REAL_PARSE_MS})
+        self.assertEqual((code, self.control_runs()), (0, 0), out)
+        self.assertIn(f"all {len(BUDGETS) + 1} stages", out)
+
+    def test_both_commits_over_a_frame_pass_with_a_warning(self) -> None:
+        slow = {PARSE: MADE_UP_SLOW_PARSE_MS}
+        self.rounds([slow] * 3, [slow] * 3)
+        code, out = self.gate(slow)
+        self.assertEqual((code, self.control_runs(), self.lines(out, "error")), (0, 1, []), out)
+        [warning] = self.lines(out, "warning")
+        self.assertIn(f"`{PARSE}` wall_median", warning)
+        self.assertIn("budget 16.6 ms; broken in 3 of 3 runs of this commit and 3 of the previous", warning)
+
+    def test_only_this_commit_over_a_frame_fails(self) -> None:
+        slow = {PARSE: MADE_UP_SLOW_PARSE_MS}
+        self.rounds([slow] * 3, [{PARSE: REAL_PARSE_MS}] * 3)
+        code, out = self.gate(slow)
+        [error] = self.lines(out, "error")
+        self.assertEqual(code, 1)
+        self.assertIn("the previous commit keeps this budget here", error)
+
+    def test_a_parse_breach_that_does_not_come_back_passes_with_a_warning(self) -> None:
+        self.rounds([{PARSE: REAL_PARSE_MS}] * 3, [{PARSE: REAL_PARSE_MS}] * 3)
+        code, out = self.gate({PARSE: MADE_UP_SLOW_PARSE_MS})
+        self.assertEqual((code, len(self.lines(out, "warning"))), (0, 1), out)
+        self.assertIn("Not broken again", out)
+
+
+def _without(record: dict, key: str, inner: str | None = None) -> str:
+    if inner is None:
+        del record[key]
+    else:
+        record[key] = {k: v for k, v in record[key].items() if k != inner}
+    return json.dumps(record)
+
+
+def _breaking(record: dict, limit: str) -> str:
+    return json.dumps({**record, "breaches": [{"limit": limit, "why": ""}]})
+
+
+# Records the judge must refuse, by the stage they stand in for.
+UNUSABLE = {
+    "parse truncated": (PARSE, '{"stage": '),
+    "parse without breaches": (PARSE, _without(_parse_record("head"), "breaches")),
+    "parse without a median": (PARSE, _without(_parse_record("head"), "wall", "median")),
+    "parse of no time": (PARSE, json.dumps(_parse_record("head", 0.0))),
+    "parse without its limit": (PARSE, _without(_parse_record("head"), "limits", "frame_ms")),
+    "parse breaking an export limit": (PARSE, _breaking(_parse_record("head"), "cpu_p95")),
+    "parse short of samples": (PARSE, _breaking(_parse_record("head"), "samples")),
+    "export without its p95 limit": (MATH, _without(_record(MATH, "head"), "limits", "p95_ms")),
+    "export breaking the parse limit": (MATH, _breaking(_record(MATH, "head"), "wall_median")),
+}
+
+
+class UnusableRecordTests(GateCase):
+    """An unusable record exits 2 wherever it turns up, and never passes."""
+
+    def test_in_the_first_run(self) -> None:
+        for name, (stage, text) in UNUSABLE.items():
+            with self.subTest(name):
+                _write(self.records, "head", {})
+                (self.records / f"{stage}.json").write_text(text)
+                code, out = self.gate({})
+                self.assertEqual((code, self.control_runs()), (2, 0), out)
+
+    def test_a_parse_record_missing_or_twice_in_the_first_run(self) -> None:
+        _write(self.records, "head", {})
+        shutil.copy(self.records / f"{PARSE}.json", self.records / "zz-copy.json")
+        self.assertIn("recorded twice", self.gate({})[1])
+        (self.records / "zz-copy.json").unlink()
+        (self.records / f"{PARSE}.json").unlink()
+        code, out = self.gate({})
+        self.assertEqual((code, self.control_runs()), (2, 0))
+        self.assertIn(f"no record of {PARSE}", out)
+
+    def test_a_filter_that_matches_no_parse_test_cannot_pass(self) -> None:
+        # `cargo test --exact` of a renamed test runs nothing and exits 0: the
+        # control succeeds, with every export record and no parse record.
+        slow = {PARSE: MADE_UP_SLOW_PARSE_MS}
+        self.rounds([slow] * 3, [slow] * 3)
+        for path in self.prepared.glob(f"*/{PARSE}.json"):
+            path.unlink()
+        code, out = self.gate(slow)
+        self.assertEqual((code, self.control_runs()), (2, 1), out)
+        self.assertIn(f"no record of {PARSE}", out)
+        self.assertIn(f"::error::`{PARSE}`: wall_median broken", out)
+
+    def test_in_every_comparison_round(self) -> None:
+        slow = {PARSE: MADE_UP_SLOW_PARSE_MS}
+        rounds = [f"{side}-{i}" for side in ("current", "previous") for i in (1, 2, 3)]
+        for round_name in rounds:
+            for name, (stage, text) in {**UNUSABLE, "parse missing": (PARSE, None), "parse twice": (PARSE, "")}.items():
+                with self.subTest(f"{round_name}: {name}"):
+                    shutil.rmtree(self.prepared, ignore_errors=True)
+                    shutil.rmtree(self.control_dir, ignore_errors=True)
+                    self.rounds([slow] * 3, [slow] * 3)
+                    path = self.prepared / round_name / f"{stage}.json"
+                    if text is None:
+                        path.unlink()
+                    elif text == "":
+                        shutil.copy(path, path.with_name("zz-copy.json"))
+                    else:
+                        commit = "head" if round_name.startswith("current") else "before"
+                        path.write_text(text.replace('"head"', f'"{commit}"'))
+                    code, out = self.gate(slow)
+                    self.assertEqual(code, 2, out)
+                    self.assertIn("every broken budget stands", out)
 
 
 class CouldNotRunTests(GateCase):
