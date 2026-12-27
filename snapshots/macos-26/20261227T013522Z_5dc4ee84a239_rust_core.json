@@ -1,0 +1,104 @@
+{
+  "commit": "5dc4ee84a2395d440aa9c8fcd0a27094657f396f",
+  "conformance": {
+    "commonmark_0_31_2": {
+      "pass": 508,
+      "policy_deviation": 144,
+      "total": 652,
+      "xfail": 0
+    },
+    "commonmark_gfm_obsidian": {
+      "by_suite": {
+        "commonmark": {
+          "pass": 3,
+          "xfail": 2
+        },
+        "gfm": {
+          "pass": 8,
+          "xfail": 1
+        },
+        "obsidian": {
+          "pass": 7,
+          "xfail": 1
+        }
+      },
+      "pass": 18,
+      "total": 22,
+      "xfail": 4
+    },
+    "gfm_0_29": {
+      "pass": 506,
+      "policy_deviation": 166,
+      "total": 672,
+      "xfail": 0
+    },
+    "mermaid": {
+      "divergences": 1,
+      "html_supported": 6,
+      "native_supported": 7,
+      "security_cases": 2,
+      "total_diagrams": 10
+    }
+  },
+  "metrics": {
+    "stage1_parse": {
+      "max_ms": 5.404656,
+      "mean_ms": 5.192269,
+      "median_ms": 5.131458,
+      "min_ms": 5.102366,
+      "p95_ms": 5.371812,
+      "sample_count": 30,
+      "std_dev_ms": 0.101962
+    },
+    "stage2_incremental": {
+      "max_ms": 0.000316,
+      "mean_ms": 0.000265,
+      "median_ms": 0.000267,
+      "min_ms": 0.000249,
+      "p95_ms": 0.00028,
+      "sample_count": 30,
+      "std_dev_ms": 1.5e-05
+    },
+    "stage3_html": {
+      "max_ms": 1.864524,
+      "mean_ms": 1.799974,
+      "median_ms": 1.793637,
+      "min_ms": 1.786957,
+      "p95_ms": 1.8358,
+      "sample_count": 30,
+      "std_dev_ms": 0.017185
+    },
+    "stage4_highlight": {
+      "max_ms": 0.179816,
+      "mean_ms": 0.164303,
+      "median_ms": 0.162512,
+      "min_ms": 0.152578,
+      "p95_ms": 0.179564,
+      "sample_count": 30,
+      "std_dev_ms": 0.009672
+    },
+    "stage5_mermaid": {
+      "max_ms": 0.12173,
+      "mean_ms": 0.117431,
+      "median_ms": 0.117307,
+      "min_ms": 0.1111,
+      "p95_ms": 0.11959,
+      "sample_count": 30,
+      "std_dev_ms": 0.0017
+    }
+  },
+  "runner": "macos-26",
+  "schema_version": 1,
+  "suite": "rust_core",
+  "timestamp": "2026-12-27T01:35:22Z",
+  "verdict": {
+    "metrics": {
+      "stage1_parse": "ok",
+      "stage2_incremental": "ok",
+      "stage3_html": "ok",
+      "stage4_highlight": "ok",
+      "stage5_mermaid": "ok"
+    },
+    "status": "pass"
+  }
+}

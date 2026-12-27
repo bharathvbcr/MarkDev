@@ -1,0 +1,162 @@
+{
+  "abi_version": 5,
+  "commit": "5dc4ee84a2395d440aa9c8fcd0a27094657f396f",
+  "configuration": "Release",
+  "metrics": {
+    "caret_movement_10k_lines": {
+      "max_ms": 2.771974,
+      "mean_ms": 0.306899,
+      "median_ms": 0.056028,
+      "min_ms": 0.048041,
+      "p95_ms": 2.771974,
+      "sample_count": 11,
+      "std_dev_ms": 0.817649
+    },
+    "first_keystroke_10k_lines": {
+      "max_ms": 17.527938,
+      "mean_ms": 12.615585,
+      "median_ms": 11.996984,
+      "min_ms": 8.874059,
+      "p95_ms": 17.527938,
+      "sample_count": 5,
+      "std_dev_ms": 3.163134
+    },
+    "focus_transition_10k_lines": {
+      "max_ms": 1.474977,
+      "mean_ms": 0.779894,
+      "median_ms": 0.615001,
+      "min_ms": 0.50199,
+      "p95_ms": 1.474977,
+      "sample_count": 9,
+      "std_dev_ms": 0.376315
+    },
+    "keystroke_10k_lines": {
+      "max_ms": 61.046958,
+      "mean_ms": 19.054678,
+      "median_ms": 14.73999,
+      "min_ms": 11.104941,
+      "p95_ms": 61.046958,
+      "sample_count": 9,
+      "std_dev_ms": 15.885269
+    },
+    "keystroke_table_heavy_10k_lines": {
+      "max_ms": 25.829077,
+      "mean_ms": 19.298136,
+      "median_ms": 19.047022,
+      "min_ms": 14.588952,
+      "p95_ms": 25.829077,
+      "ratio": 1.6383,
+      "sample_count": 8,
+      "std_dev_ms": 3.437801
+    },
+    "live_resize_10k_tables_and_math": {
+      "max_ms": 11.303902,
+      "mean_ms": 8.344838,
+      "median_ms": 7.889032,
+      "min_ms": 6.255984,
+      "p95_ms": 11.303902,
+      "sample_count": 7,
+      "std_dev_ms": 1.906385
+    },
+    "open_rich_10k_lines": {
+      "max_ms": 509.28998,
+      "mean_ms": 460.390687,
+      "median_ms": 438.395023,
+      "min_ms": 433.487058,
+      "p95_ms": 509.28998,
+      "ratio": 5.6864,
+      "sample_count": 3,
+      "std_dev_ms": 42.419072
+    },
+    "open_table_heavy_10k_lines": {
+      "max_ms": 317.014098,
+      "mean_ms": 287.503997,
+      "median_ms": 296.242952,
+      "min_ms": 249.254942,
+      "p95_ms": 317.014098,
+      "ratio": 5.558,
+      "sample_count": 3,
+      "std_dev_ms": 34.714591
+    },
+    "parse_10k_lines": {
+      "max_ms": 12.578011,
+      "mean_ms": 6.805221,
+      "median_ms": 6.003976,
+      "min_ms": 4.428983,
+      "p95_ms": 12.578011,
+      "sample_count": 9,
+      "std_dev_ms": 2.596557
+    },
+    "prose_keystroke_10k_lines": {
+      "max_ms": 27.983069,
+      "mean_ms": 18.275566,
+      "median_ms": 17.637968,
+      "min_ms": 14.194012,
+      "p95_ms": 27.983069,
+      "sample_count": 9,
+      "std_dev_ms": 4.386177
+    },
+    "scoped_styler_scaling_4x": {
+      "max_ms": 0.100696,
+      "mean_ms": 0.070421,
+      "median_ms": 0.06575,
+      "min_ms": 0.060052,
+      "p95_ms": 0.100696,
+      "ratio": 1.0059,
+      "sample_count": 7,
+      "std_dev_ms": 0.014035
+    },
+    "source_mode_keystroke_tables": {
+      "max_ms": 11.381984,
+      "mean_ms": 8.787462,
+      "median_ms": 8.383155,
+      "min_ms": 5.768061,
+      "p95_ms": 11.381984,
+      "ratio": 1.3398,
+      "sample_count": 7,
+      "std_dev_ms": 1.912406
+    },
+    "warm_decision_400_formulas": {
+      "max_ms": 0.032375,
+      "mean_ms": 0.027126,
+      "median_ms": 0.026214,
+      "min_ms": 0.024765,
+      "p95_ms": 0.032375,
+      "sample_count": 7,
+      "std_dev_ms": 0.002519
+    },
+    "warm_decision_scaling_4x": {
+      "max_ms": 11.211991,
+      "mean_ms": 10.160995,
+      "median_ms": 9.974957,
+      "min_ms": 8.754015,
+      "p95_ms": 11.211991,
+      "ratio": 3.6353,
+      "sample_count": 5,
+      "std_dev_ms": 1.001234
+    }
+  },
+  "runner": "xcode-27",
+  "schema_version": 1,
+  "suite": "swift_release",
+  "timestamp": "2026-12-27T05:25:15Z",
+  "verdict": {
+    "metrics": {
+      "caret_movement_10k_lines": "no_baseline",
+      "first_keystroke_10k_lines": "no_baseline",
+      "focus_transition_10k_lines": "no_baseline",
+      "keystroke_10k_lines": "no_baseline",
+      "keystroke_table_heavy_10k_lines": "no_baseline",
+      "live_resize_10k_tables_and_math": "no_baseline",
+      "open_rich_10k_lines": "no_baseline",
+      "open_table_heavy_10k_lines": "no_baseline",
+      "parse_10k_lines": "no_baseline",
+      "prose_keystroke_10k_lines": "no_baseline",
+      "scoped_styler_scaling_4x": "no_baseline",
+      "source_mode_keystroke_tables": "no_baseline",
+      "warm_decision_400_formulas": "no_baseline",
+      "warm_decision_scaling_4x": "no_baseline"
+    },
+    "status": "no_baseline"
+  }
+}
