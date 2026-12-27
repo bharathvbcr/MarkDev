@@ -292,7 +292,7 @@ public struct WorkspaceRestoreReport: Equatable, Sendable {
     }
 }
 
-/// What ``Workspace/apply(text:in:)`` did with an edit.
+/// What ``Workspace/apply(text:in:to:)`` did with an edit.
 ///
 /// Exists because the `Bool` it replaces could not tell a caller whether a
 /// refusal cost the reader anything. Both "no document is open" and "this edit
@@ -1944,7 +1944,7 @@ public final class Workspace {
     ///
     /// The `Bool` folds four outcomes into two, which is enough for a caller
     /// that only needs to know whether the model moved. A caller that has to
-    /// *tell the reader something* wants ``apply(text:in:)`` instead: refusing
+    /// *tell the reader something* wants ``apply(text:in:to:)`` instead: refusing
     /// an oversized edit and having no document open are both `false` here,
     /// and only one of them costs somebody their paste.
     @discardableResult
@@ -1953,8 +1953,14 @@ public final class Workspace {
     }
 
     /// Updates the text of the document shown in `pane`, saying what happened.
+    ///
+    /// An editor names the `document` it is showing: a tab switch reaches the
+    /// model before it reaches the view, and an edit reported in between
+    /// belongs to the file that was on screen.
     @discardableResult
-    public func apply(text: String, in pane: PaneID) -> TextUpdateOutcome {
+    public func apply(
+        text: String, in pane: PaneID, to document: OpenDocument.ID? = nil
+    ) -> TextUpdateOutcome {
         switch MarkdownReadLimits.cappedDocumentByteCount(text) {
         case .accepted:
             break
@@ -1979,10 +1985,9 @@ public final class Workspace {
         case .invalidLimit:
             preconditionFailure("the canonical document limit must be finite")
         }
-        guard let state = panes[pane], let current = state.current else { return .noDocument }
-        guard let index = state.documents.firstIndex(where: { $0.id == current.id }) else {
-            return .noDocument
-        }
+        guard let state = panes[pane], let target = document ?? state.current?.id,
+            let index = state.documents.firstIndex(where: { $0.id == target })
+        else { return .noDocument }
         guard state.documents[index].text != text else { return .unchanged }
 
         var document = state.documents[index]
