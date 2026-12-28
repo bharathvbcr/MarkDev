@@ -287,9 +287,14 @@ test-app $TEST_FILTER="": build-core-debug generate
 # against shipping Release MarkDevKit and universal libmarkdev.a.
 bench-app-release OUTPUT="build/perf/swift-bench.json": verify-toolchain build-core generate
     python3 tools/release/project_contract.py -v
-    xcodebuild -project MarkDev.xcodeproj -scheme MarkDevBench -configuration Release {{ locked_package_flags }} -skipPackagePluginValidation -derivedDataPath build/DerivedData/Release build
+    just build-app-bench
     mkdir -p "$(dirname "{{ OUTPUT }}")"
     build/DerivedData/Release/Build/Products/Release/MarkDevBench --output "{{ OUTPUT }}"
+
+# The one way MarkDevBench is built, for this commit and for the previous one
+# that `bench-app-control` compares it with.
+build-app-bench:
+    xcodebuild -project MarkDev.xcodeproj -scheme MarkDevBench -configuration Release {{ locked_package_flags }} -skipPackagePluginValidation -derivedDataPath build/DerivedData/Release build
 
 # The Swift counterpart of `bench-core-repeat`. Builds nothing: it runs the
 # MarkDevBench that `bench-app-release` built.
@@ -303,6 +308,69 @@ bench-app-repeat $RUNNER $COMMIT $OUTPUT:
     build/DerivedData/Release/Build/Products/Release/MarkDevBench --output "$raw"
     python3 tools/perf/trend_store.py collect-swift --input "$raw" \
         --runner "$RUNNER" --commit "$COMMIT" --output "$OUTPUT"
+
+# The Swift counterpart of `bench-core-control`. COMMIT must be checked out, with
+# its first parent fetched, and `bench-app-release` must have built its
+# MarkDevBench. The parent is built by this justfile's recipes from its own
+# sources, in its own directory, so it has its own core archive and derived data.
+# The two must hold the same benchmark: app/MarkDevBench, and the MarkDevBench
+# entries of project.yml (the rest of that file, such as the version, is part of
+# what is measured).
+#
+# Alternate this commit's Swift benchmarks with the previous commit's, into DIRECTORY
+bench-app-control $RUNNER $COMMIT $DIRECTORY:
+    #!/usr/bin/env zsh
+    set -euo pipefail
+    test "$(git rev-parse HEAD)" = "$(git rev-parse "$COMMIT^{commit}")"
+    previous=$(git rev-parse --verify "$COMMIT^1")
+    if ! git diff --quiet "$previous" "$COMMIT" -- app/MarkDevBench; then
+        echo "error: the benchmark itself changed since $previous, so the two cannot be compared" >&2
+        exit 1
+    fi
+    # The MarkDevBench lines under `targets:` and `schemes:`, without comments.
+    bench_entries() {
+        git show "$1:project.yml" | awk '
+            /^[^ #]/ { section = $1 }
+            /^  [^ #]/ { name = $1 }
+            (section == "targets:" || section == "schemes:") && name == "MarkDevBench:" && !/^ *#/ && NF
+        '
+    }
+    before=$(bench_entries "$previous")
+    after=$(bench_entries "$COMMIT")
+    if [[ -z "$after" || "$before" != "$after" ]]; then
+        echo "error: MarkDevBench in project.yml changed since $previous, or was not found" >&2
+        exit 1
+    fi
+    root=$PWD
+    product=build/DerivedData/Release/Build/Products/Release/MarkDevBench
+    source=$root/build/perf/app-control-source
+    if [[ ! -x $product ]]; then
+        echo "error: $product is missing; bench-app-release builds it" >&2
+        exit 1
+    fi
+    rm -rf "$source"
+    mkdir -p "$source" "$DIRECTORY"
+    # -m: a commit's own file times can look older than a cached build of it.
+    git archive "$previous" | tar -xm -C "$source"
+    # The packages this build fetched, so that the same pins are not fetched again.
+    packages=build/DerivedData/Release/SourcePackages
+    if [[ -d $packages ]]; then
+        mkdir -p "$source/build/DerivedData/Release"
+        cp -R "$packages" "$source/build/DerivedData/Release/"
+    fi
+    env -u CARGO_TARGET_DIR just --justfile "$root/justfile" --working-directory "$source" build-core generate build-app-bench
+    measure() {
+        local side=$1 commit=$2 round=$3 bench=$4
+        local raw=$DIRECTORY/raw-$side-$round.json
+        rm -f "$raw"
+        "$bench" --output "$raw"
+        python3 tools/perf/trend_store.py collect-swift --input "$raw" \
+            --runner "$RUNNER" --commit "$commit" --output "$DIRECTORY/$side-$round.json"
+    }
+    for round in 1 2 3; do
+        measure previous "$previous" "$round" "$source/$product"
+        measure current "$COMMIT" "$round" "$root/$product"
+    done
 
 # Build the test bundle with Xcode 27 so a macOS 15 runner can execute
 # `xcodebuild test-without-building` and verify runtime compatibility on Sequoia.

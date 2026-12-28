@@ -159,10 +159,16 @@ jobs:
       ${{ !cancelled() &&
       needs.rust-checks.outputs.checked_macos_26 == 'true' &&
       needs.rust-checks.outputs.checked_macos_26_intel == 'true' }}
-    timeout-minutes: 60
+    # Jobs without a comparison have taken 30 to 35 minutes. A confirmed Swift
+    # slowdown adds a build of the previous commit and six benchmark runs, cut off
+    # at 35 minutes: the Universal Release build here took 14, and the benchmark
+    # step, with its own build, 1.5.
+    timeout-minutes: 80
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          # The previous commit too, which `just bench-app-control` measures.
+          fetch-depth: 2
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master
         with:
@@ -206,6 +212,9 @@ jobs:
             --json-out build/perf/swift-xcode-27-compare.json \
             --repeat-candidate build/perf/swift-xcode-27-repeat.json \
             --repeat-command "just bench-app-repeat xcode-27 ${{ github.sha }} build/perf/swift-xcode-27-repeat.json" \
+            --control-dir build/perf/app-control \
+            --control-command "just bench-app-control xcode-27 ${{ github.sha }} build/perf/app-control" \
+            --control-timeout 2100 \
             --fail-on-regression || status=$?
           if [ -f build/perf/swift-xcode-27-summary.md ]; then
             cat build/perf/swift-xcode-27-summary.md >> "$GITHUB_STEP_SUMMARY"
@@ -228,6 +237,7 @@ jobs:
             build/perf/swift-xcode-27-summary.md
             build/perf/swift-xcode-27-repeat.json
             build/perf/swift-bench-repeat.json
+            build/perf/app-control
       - name: Upload Test Products for macOS 15
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
