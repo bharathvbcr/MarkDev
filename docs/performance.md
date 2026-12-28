@@ -276,8 +276,9 @@ after a confirmed regression.
 
 `prose_keystroke_10k_lines` shows why Swift needs it. Unchanged app code measured
 14 to 16ms in two `xcode-27` processes and 23 to 39ms in three others, two of them
-in one job, while that job's other editor timings were normal. Where the level
-comes from is not known.
+in one job. In one of the three, the other editor timings were as usual; in the job
+with two, opening a large table was slow as well. Where the level comes from is not
+known.
 
 ### What the repeat cannot tell
 
