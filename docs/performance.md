@@ -254,21 +254,30 @@ repeat that did not finish, still fails the job.
 
 A repeat clears a slow spell that has ended, not a machine that stays slow: three
 Intel jobs on 2026-12-24 measured unchanged code up to 65% slower. So when the repeat
-confirms a Rust regression, `just bench-core-control` builds the previous commit on
-that machine and runs both commits three times, in alternation. The regression counts
-only if this commit's best run is also slower than the previous commit's best: by 10%
-in the median and 5% in the fastest sample. Otherwise the job passes with a warning
-that names the metric.
+confirms a regression, CI builds the previous commit on that machine and runs both
+commits three times, in alternation: `just bench-core-control` for the Rust stages,
+`just bench-app-control` for the Swift editor. The regression counts only if this
+commit's best run is also slower than the previous commit's best: by 10% in the
+median and 5% in the fastest sample. Otherwise the job passes with a warning that
+names the metric.
 
 It fails safe. The regression stands if the previous commit cannot be built or
-measured, if `core/benches` changed between the two, or if it is cumulative drift,
-which one commit adds too little of to show. "Previous" is the first parent, which for
-a pull request or a merge is `main` without the change. After a direct push of several
+measured, if the benchmark changed between the two, or if it is cumulative drift,
+which one commit adds too little of to show. The benchmark is `core/benches` for
+Rust, and `app/MarkDevBench` with the `MarkDevBench` entries of `project.yml` for
+Swift. The rest of `project.yml` is built into each side as that commit has it, so a
+slower build setting is a slowdown like any other. "Previous" is the first parent,
+which for a pull request or a merge is `main` without the change. After a direct push of several
 commits it is only the last one's parent, so a slowdown in an earlier one just warns.
 
 So a slowdown fails the change that brings it in, and no longer every later run on
 `main`; from then on it is a warning. The check costs a build and six runs, only
-after a confirmed regression. The Swift benchmarks have no such check.
+after a confirmed regression.
+
+`prose_keystroke_10k_lines` shows why Swift needs it. Unchanged app code measured
+14 to 16ms in two `xcode-27` processes and 23 to 39ms in three others, two of them
+in one job, while that job's other editor timings were normal. Where the level
+comes from is not known.
 
 ### What the repeat cannot tell
 
