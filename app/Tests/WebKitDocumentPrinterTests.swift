@@ -98,6 +98,65 @@ final class WebKitDocumentPrinterTests: XCTestCase {
         XCTAssertEqual(leftovers, ["census.pdf"], "the staging file must not survive")
     }
 
+    /// Multi-line MathML environments (aligned equations with numbering,
+    /// piecewise cases, bordered arrays, and negated operators) render cleanly
+    /// through WebKit into a non-empty PDF carrying the equation text and
+    /// generated equation numbers.
+    func testExportedPDFRendersMultiLineMathMLWithEquationNumbering() async throws {
+        let markdown = """
+            # MathML Print Conformance
+
+            $$
+            \\begin{align}
+            a + b &= c \\\\[0.5em]
+            g + h &= k
+            \\end{align}
+            $$
+
+            $$
+            f(x) = \\begin{cases}
+            x^2 & x \\ge 0 \\\\
+            -x & x < 0
+            \\end{cases}
+            $$
+
+            $$
+            \\begin{array}{|l:r|}
+            \\hline
+            p & q \\\\
+            \\hdashline
+            r & s \\\\
+            \\hline
+            \\end{array}
+            $$
+
+            $$
+            u \\not{=} v
+            $$
+            """
+        let html = try renderedHTML(markdown)
+        XCTAssertTrue(html.contains("<math"), "expected MathML markup in rendered HTML")
+        XCTAssertTrue(html.contains("menv-with-eqn"), "expected numbered align table class")
+        XCTAssertTrue(html.contains("mop-negated"), "expected negated operator class")
+
+        let destination = scratch.appendingPathComponent("mathml.pdf")
+        let outcome = await export(WebKitDocumentPrinter(), html: html, to: destination)
+        try XCTUnwrap(outcome, "the export did not end").get()
+
+        let document = try XCTUnwrap(PDFDocument(url: destination), "no readable PDF was written")
+        XCTAssertGreaterThan(document.pageCount, 0)
+        let text = try XCTUnwrap(document.string)
+        XCTAssertFalse(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, "blank PDF")
+        XCTAssertTrue(text.contains("MathML Print Conformance"), text)
+        XCTAssertTrue(text.contains("a") && text.contains("c"), "expected rendered equation text: \(text)")
+        XCTAssertTrue(text.contains("(1)"), "expected first equation number in PDF text: \(text)")
+        XCTAssertTrue(text.contains("(2)"), "expected second equation number in PDF text: \(text)")
+        XCTAssertFalse(
+            text.contains("(3)"), "expected spacer row not to increment equation number: \(text)")
+        let leftovers = try FileManager.default.contentsOfDirectory(atPath: scratch.path)
+        XCTAssertEqual(leftovers, ["mathml.pdf"], "the staging file must not survive")
+    }
+
     /// A print that wrote nothing is a failure, not an export. Before this was
     /// checked, a destination the print system could not write to came back
     /// as success and the studio announced a PDF that did not exist.
