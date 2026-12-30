@@ -734,6 +734,214 @@ fn math_inside_code_is_never_typeset() {
     assert!(body.contains("\\(y\\)"));
 }
 
+#[cfg(feature = "mathml")]
+fn extract_embedded_style(html: &str) -> &str {
+    let start = html
+        .find("<style>")
+        .expect("document should contain <style>")
+        + "<style>".len();
+    let end = start
+        + html[start..]
+            .find("</style>")
+            .expect("document should close </style>");
+    &html[start..end]
+}
+
+#[cfg(feature = "mathml")]
+fn extract_mathml_classes(html: &str) -> std::collections::BTreeSet<String> {
+    let mut classes = std::collections::BTreeSet::new();
+    let mut rest = html;
+    while let Some(math_start) = rest.find("<math") {
+        let after_start = &rest[math_start..];
+        let math_end = after_start
+            .find("</math>")
+            .expect("every <math> element should close");
+        let mut snippet = &after_start[..math_end];
+        while let Some(attr) = snippet.find("class=\"") {
+            let after_attr = &snippet[attr + "class=\"".len()..];
+            let close = after_attr
+                .find('"')
+                .expect("class attribute should have closing quote");
+            for token in after_attr[..close].split_ascii_whitespace() {
+                if !token.is_empty() {
+                    classes.insert(token.to_string());
+                }
+            }
+            snippet = &after_attr[close + 1..];
+        }
+        rest = &after_start[math_end + "</math>".len()..];
+    }
+    classes
+}
+
+#[cfg(feature = "mathml")]
+fn stylesheet_defines_class_selector(css: &str, class_name: &str) -> bool {
+    let needle = format!(".{class_name}");
+    let mut offset = 0;
+    while let Some(found) = css[offset..].find(&needle) {
+        let after = offset + found + needle.len();
+        let next_byte = css.as_bytes().get(after).copied();
+        let is_ident_continuation =
+            next_byte.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if !is_ident_continuation {
+            return true;
+        }
+        offset = after;
+    }
+    false
+}
+
+#[cfg(feature = "mathml")]
+#[test]
+fn mathml_environment_classes_are_all_styled_in_embedded_stylesheet() {
+    let corpus = r#"
+$$
+\begin{align}
+a + b &= c \\[0.5em]
+g + h &= k
+\end{align}
+$$
+
+$$
+\begin{align*}
+x &= 1 \\
+y &= 2
+\end{align*}
+$$
+
+$$
+f(x) = \begin{cases}
+x^2 & x \ge 0 \\
+-x & x < 0
+\end{cases}
+$$
+
+$$
+\begin{array}{:|l|c:r::}
+\hline
+1 & 2 & 3 \\
+\hdashline
+4 & 5 & 6 \\
+\hline
+\end{array}
+$$
+
+$$
+\begin{equation}
+E = mc^2
+\end{equation}
+$$
+
+$$
+\begin{gather}
+p + q = r \\
+s + t = u
+\end{gather}
+$$
+
+$$
+\begin{multline}
+a + b + c + d + \\
+e + f + g
+\end{multline}
+$$
+
+$$
+\begin{matrix}
+1 & 2 \\
+3 & 4
+\end{matrix}
+\quad
+\begin{pmatrix*}[r]
+-1 & 2 \\
+3 & -4
+\end{pmatrix*}
+$$
+
+$$
+x \not{=} y \quad a \shortmid b \smallsmile c \nshortparallel d
+$$
+"#;
+
+    let html = render_document(corpus, "MathML Conformance").unwrap();
+    let body = main_of(&html);
+    assert!(
+        !body.contains("math-source"),
+        "every formula in the MathML conformance corpus must typeset without falling back to source; body:\n{body}"
+    );
+
+    let style = extract_embedded_style(&html);
+    let emitted_classes = extract_mathml_classes(body);
+    assert!(
+        !emitted_classes.is_empty(),
+        "corpus must emit MathML environment classes"
+    );
+
+    for expected in [
+        "menv-align",
+        "menv-alignlike",
+        "menv-with-eqn",
+        "menv-nonumber",
+        "menv-cases",
+        "menv-cells-left",
+        "menv-cells-right",
+        "menv-arraylike",
+        "menv-multline",
+        "menv-left-solid",
+        "menv-right-solid",
+        "menv-left-dashed",
+        "menv-right-dashed",
+        "menv-hline",
+        "menv-hdashline",
+        "menv-border-only",
+        "cell-left",
+        "cell-right",
+        "mop-negated",
+        "small",
+    ] {
+        assert!(
+            emitted_classes.contains(expected),
+            "conformance corpus did not emit expected MathML class `{expected}`; emitted: {emitted_classes:?}"
+        );
+    }
+
+    let missing: Vec<&str> = emitted_classes
+        .iter()
+        .map(String::as_str)
+        .filter(|cls| !stylesheet_defines_class_selector(style, cls))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "emitted MathML classes lack stylesheet rules: {missing:?}"
+    );
+
+    assert!(
+        !style.contains("@namespace"),
+        "embedded stylesheet must not contain late @namespace declarations"
+    );
+    assert!(
+        !style.contains("@font-face"),
+        "embedded stylesheet must not contain @font-face rules"
+    );
+    assert!(
+        !style.contains("url("),
+        "embedded stylesheet must not reference external URLs"
+    );
+    assert!(
+        !style.contains("rgba(0, 0, 0") && !style.contains("rgb(0, 0, 0"),
+        "MathML negation styles must use currentColor rather than hardcoded black gradients"
+    );
+    assert!(
+        style.contains("math .mop-negated") && style.contains("currentColor"),
+        "expected theme-aware math .mop-negated rule using currentColor"
+    );
+    assert!(
+        style.contains("counter-reset: eq-number")
+            && style.contains("counter-increment: eq-number"),
+        "expected eq-number counter scoping and increment rules"
+    );
+}
+
 #[cfg(not(feature = "mathml"))]
 #[test]
 fn without_mathml_formulas_stay_as_source() {
@@ -746,6 +954,9 @@ fn without_mathml_formulas_stay_as_source() {
     assert!(body.contains(
         "<span class=\"math math-inline math-source\" aria-label=\"y\" data-latex=\"y\" role=\"math\">y</span>"
     ));
+    assert!(!html.contains("menv-align"));
+    assert!(!html.contains("mop-negated"));
+    assert!(!html.contains("eq-number"));
 }
 
 // MARK: - Link bases

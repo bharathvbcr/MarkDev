@@ -8,12 +8,23 @@ use crate::{palette, ExportTheme, PrintMargins, PrintPaperSize};
 /// Base export component rules included at compile time.
 const DOCUMENT_RULES_CSS: &str = include_str!("styles/export.css");
 
-/// Component rules for `prefers-contrast: more`; the tokens are the
+/// MathML Core environment, alignment, divider, counter, and negation rules
+/// included only when `mathml` typesetting is enabled.
+#[cfg(feature = "mathml")]
+const MATHML_RULES_CSS: &str = include_str!("styles/mathml.css");
+
+/// Component rules inside `@media (prefers-contrast: more)`; the tokens are the
 /// high-contrast palettes generated from [`palette::ThemePalette`].
-const DOCUMENT_HIGH_CONTRAST_RULES_CSS: &str = "@media (prefers-contrast: more) {
-  a:focus-visible, summary:focus-visible, input:focus-visible, button:focus-visible, [tabindex]:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+const DOCUMENT_HIGH_CONTRAST_RULES_CSS: &str = "  a:focus-visible, summary:focus-visible, input:focus-visible, button:focus-visible, [tabindex]:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
   .callout, .tag, pre, .mermaid-diagram, th, td { border-width: 1.5px; }
-}
+";
+
+/// MathML rules inside `@media (prefers-contrast: more)`.
+#[cfg(feature = "mathml")]
+const MATHML_HIGH_CONTRAST_RULES_CSS: &str = "  mtd.menv-left-solid, mtd.menv-left-dashed { border-left-width: 0.09em; }
+  mtd.menv-right-solid, mtd.menv-right-dashed { border-right-width: 0.09em; }
+  mtr.menv-hline, mtr.menv-hdashline { border-top-width: 0.09em; }
+  math .mop-negated { background: linear-gradient(to top left, transparent 0%, transparent calc(50% - 1.1px), currentColor 50%, transparent calc(50% + 1.1px), transparent 100%); }
 ";
 
 /// Component rules inside `@media (forced-colors: active)`, after its system
@@ -31,6 +42,12 @@ const DOCUMENT_FORCED_COLORS_RULES_CSS: &str = "  mark { color: MarkText; }
   .mermaid-svg .md-label, .mermaid-svg .md-label-muted, .mermaid-svg .md-edge-label, .mermaid-svg .md-er-name, .mermaid-svg .md-er-type, .mermaid-svg .md-subgraph-title { fill: CanvasText; }
 ";
 
+/// MathML rules inside `@media (forced-colors: active)`.
+#[cfg(feature = "mathml")]
+const MATHML_FORCED_COLORS_RULES_CSS: &str = "  mtable, mtd.menv-left-solid, mtd.menv-right-solid, mtd.menv-left-dashed, mtd.menv-right-dashed, mtr.menv-hline, mtr.menv-hdashline { border-color: CanvasText; }
+  math .mop-negated { forced-color-adjust: none; background: linear-gradient(to top left, transparent 0%, transparent calc(50% - 1.1px), CanvasText 50%, transparent calc(50% + 1.1px), transparent 100%); }
+";
+
 const DOCUMENT_PRINT_RULES_CSS: &str = r#"  body { max-width: none; padding: 0; }
   .anchor, .footnote-backref { display: none; }
   .mermaid-source { display: none; }
@@ -38,12 +55,19 @@ const DOCUMENT_PRINT_RULES_CSS: &str = r#"  body { max-width: none; padding: 0; 
   .footnote-reference a, .footnote-reference a:not(:hover) { text-decoration: underline; }
   .svg-viewer { background: var(--bg); }
   .table-wrap { overflow: visible; }
+  .math-display { overflow: visible; break-inside: avoid; }
   table { width: 100%; }
   a[href^="http"]::after { content: " (" attr(href) ")"; font-size: .85em; color: var(--muted); overflow-wrap: anywhere; }
   pre { white-space: pre-wrap; }
   pre, blockquote, table, img, figure { break-inside: avoid; }
   h1, h2, h3, h4, h5, h6 { break-after: avoid; }
 "#;
+
+/// MathML rules inside `@media print`.
+#[cfg(feature = "mathml")]
+const MATHML_PRINT_RULES_CSS: &str = "  mtable, mtr { break-inside: avoid; }
+  math .mop-negated { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+";
 
 /// Plain CSS that works in every current browser engine (Safari, Chrome,
 /// Edge, Firefox) without script, fonts, or network access. All color tokens
@@ -56,7 +80,7 @@ const DOCUMENT_PRINT_RULES_CSS: &str = r#"  body { max-width: none; padding: 0; 
 /// preferences.
 pub(crate) fn document_middle() -> &'static str {
     static DOCUMENT_MIDDLE: LazyLock<String> = LazyLock::new(|| {
-        let mut css = String::with_capacity(16 * 1024);
+        let mut css = String::with_capacity(20 * 1024);
         css.push_str("</title>\n<style>\n:root {\n  color-scheme: light dark;\n  ");
         palette::ThemePalette::LIGHT.write_css_vars(&mut css);
         css.push_str(
@@ -77,20 +101,30 @@ pub(crate) fn document_middle() -> &'static str {
         palette::ThemePalette::HIGH_CONTRAST_DARK.write_css_vars(&mut css);
         css.push_str("\n  }\n}\n");
         css.push_str(DOCUMENT_RULES_CSS);
+        #[cfg(feature = "mathml")]
+        css.push_str(MATHML_RULES_CSS);
         css.push_str(&format!(
             ".svg-viewer {{ display: flex; justify-content: center; padding: 1.25rem; border: 1px solid var(--border); border-radius: 10px; background: {}; }}\n",
             palette::ThemePalette::LIGHT.bg
         ));
+        css.push_str("@media (prefers-contrast: more) {\n");
         css.push_str(DOCUMENT_HIGH_CONTRAST_RULES_CSS);
+        #[cfg(feature = "mathml")]
+        css.push_str(MATHML_HIGH_CONTRAST_RULES_CSS);
+        css.push_str("}\n");
         css.push_str("@media (forced-colors: active) {\n  :root {\n    ");
         css.push_str(palette::ThemePalette::forced_colors_css_vars());
         css.push_str("\n  }\n");
         css.push_str(DOCUMENT_FORCED_COLORS_RULES_CSS);
+        #[cfg(feature = "mathml")]
+        css.push_str(MATHML_FORCED_COLORS_RULES_CSS);
         css.push_str("}\n");
         css.push_str("@media print {\n  :root { color-scheme: light; ");
         palette::ThemePalette::PRINT.write_css_vars(&mut css);
         css.push_str(" font-size: 11pt; }\n");
         css.push_str(DOCUMENT_PRINT_RULES_CSS);
+        #[cfg(feature = "mathml")]
+        css.push_str(MATHML_PRINT_RULES_CSS);
         css.push_str("}\n</style>\n");
         css
     });
@@ -213,5 +247,38 @@ mod tests {
         );
         assert!(dark.contains("--task-in-progress:"));
         assert!(dark.contains("@page { size: A4; margin: 0.4in; }"));
+    }
+
+    #[cfg(feature = "mathml")]
+    #[test]
+    fn stylesheet_embeds_mathml_module_after_document_rules_and_before_overrides() {
+        let middle = document_middle();
+        let doc_pos = middle
+            .find(DOCUMENT_RULES_CSS)
+            .expect("base document rules missing");
+        let math_pos = middle
+            .find(super::MATHML_RULES_CSS)
+            .expect("MathML rules missing");
+        let hc_pos = middle
+            .find(super::DOCUMENT_HIGH_CONTRAST_RULES_CSS)
+            .expect("high-contrast rules missing");
+        let print_pos = middle
+            .find("@media print")
+            .expect("print media block missing");
+        assert!(doc_pos < math_pos && math_pos < hc_pos && hc_pos < print_pos);
+        assert!(middle.contains(super::MATHML_HIGH_CONTRAST_RULES_CSS));
+        assert!(middle.contains(super::MATHML_FORCED_COLORS_RULES_CSS));
+        assert!(middle.contains(super::MATHML_PRINT_RULES_CSS));
+        assert!(!super::MATHML_RULES_CSS.contains("@namespace"));
+        assert!(!super::MATHML_RULES_CSS.contains("@font-face"));
+    }
+
+    #[cfg(not(feature = "mathml"))]
+    #[test]
+    fn stylesheet_omits_mathml_module_when_feature_disabled() {
+        let middle = document_middle();
+        assert!(!middle.contains("menv-align"));
+        assert!(!middle.contains("mop-negated"));
+        assert!(!middle.contains("eq-number"));
     }
 }

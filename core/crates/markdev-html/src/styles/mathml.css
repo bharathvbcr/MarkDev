@@ -1,0 +1,36 @@
+/* MathML Core environment, alignment, divider, numbering, and negation rules
+ * for pulldown-latex output. Selectors stay unprefixed because this module is
+ * embedded after :root, and all rules remain offline and theme-aware. */
+main { counter-reset: eq-number; }
+.math-display { position: relative; padding-inline: 2.75em; }
+math mtd { padding-left: 0; padding-right: 0; }
+mo.small { font-size: 70%; }
+mtable { border-color: currentColor; border-spacing: 0; border-collapse: collapse; }
+mtr:last-child > mtd:empty:only-child { display: none; }
+mtr:last-child:has(> mtd:empty)::after { display: none; }
+mtable.menv-alignlike > mtr > mtd:nth-child(odd),
+mtable.menv-cells-right > mtr > mtd,
+mtable.menv-multline > mtr > mtd:last-child,
+mtd.cell-right { text-align: right; text-align: -webkit-right; text-align: -moz-right; }
+mtable.menv-alignlike > mtr > mtd:nth-child(even),
+mtable.menv-cells-left > mtr > mtd,
+mtable.menv-multline > mtr > mtd:first-child,
+mtd.cell-left { text-align: left; }
+mtable.menv-multline > mtr > mtd { width: 100%; }
+mtable.menv-align > mtr > mtd:nth-child(2n + 3) { padding-left: 1em; }
+mtable.menv-cases > mtr > mtd:first-child { padding-right: 1em; }
+mtable.menv-arraylike > mtr > mtd { padding-left: 0.4em; padding-right: 0.4em; }
+mtable.menv-matrix > mtr > mtd:first-child { padding-left: 0; }
+mtable.menv-matrix > mtr > mtd:last-child { padding-right: 0; }
+mtable.menv-with-eqn > mtr:not(:has(> mtd.menv-nonumber)) { counter-increment: eq-number; }
+mtable.menv-with-eqn > mtr:not(:has(> mtd.menv-nonumber))::after { position: absolute; right: 0; padding: 0 0.4em; content: "(" counter(eq-number) ")"; }
+math .mop-negated { background: linear-gradient(to top left, transparent 0%, transparent calc(50% - 0.8px), currentColor 50%, transparent calc(50% + 0.8px), transparent 100%); }
+mtd.menv-left-solid { border-left: 0.06em solid currentColor; }
+mtd.menv-right-solid { border-right: 0.06em solid currentColor; }
+mtd.menv-left-dashed { border-left: 0.06em dashed currentColor; }
+mtd.menv-right-dashed { border-right: 0.06em dashed currentColor; }
+mtr.menv-hline { border-top: 0.06em solid currentColor; }
+mtr.menv-hdashline { border-top: 0.06em dashed currentColor; }
+mtr.menv-hline > mtd.menv-nonumber:only-child,
+mtr.menv-hdashline > mtd.menv-nonumber:only-child { padding-top: 0.1em; padding-bottom: 0; }
+mtd.menv-border-only:empty { width: 0.1em; padding: 0; margin: 0; }
