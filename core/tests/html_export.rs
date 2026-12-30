@@ -1719,3 +1719,130 @@ fn file_access_confinement_blocks_file_urls_and_csp_file_sources() {
         "backslash network-path URLs remain blocked even under Unrestricted: {unrestricted}"
     );
 }
+
+#[test]
+fn wikilink_and_embed_url_policy_and_confinement_hold_across_exports_and_site() {
+    use markdev::html::site::{export_site, SiteExportOptions};
+    use markdev::html::{render_fragment, DialectPolicy, FileAccess, LinkBase, SyntaxExtensions};
+
+    let scratch = Scratch::new("wikilink-security");
+    scratch.write("Sibling.md", b"# Sibling\n");
+    scratch.write(
+        "nested/Attack.md",
+        concat!(
+            "# Attack\n\n",
+            "[[\\\\evil.com/x]]\n\n",
+            "[[/\\evil.com/x]]\n\n",
+            "[[\\/evil.com/x]]\n\n",
+            "[[\x01/\\evil.com/x]]\n\n",
+            "![[\\\\evil.com/x]]\n\n",
+            "![[/\\evil.com/x]]\n\n",
+            "![[\x01/\\evil.com/x]]\n\n",
+            "![[\\\\evil.com/tracker.png]]\n\n",
+            "[[/etc/passwd|abs]]\n\n",
+            "[[../../../etc/passwd|esc]]\n\n",
+            "![[/etc/passwd.png]]\n\n",
+            "![[../../../etc/passwd.png]]\n\n",
+            "[escape](../../../etc/passwd.md)\n\n",
+            "[[../Sibling|sibling]]\n\n",
+            "[[../UnresolvedSibling|unresolved-sibling]]\n\n",
+            "[[Missing Note]]\n\n",
+            "[[#Attack]]\n",
+        )
+        .as_bytes(),
+    );
+
+    let nested_dir = scratch.0.join("nested");
+    let source = std::fs::read_to_string(nested_dir.join("Attack.md")).unwrap();
+
+    // 1. Confined FileAccess::Vault and FileAccess::None with LinkBase::FileUrl.
+    for confined in [FileAccess::Vault, FileAccess::None] {
+        let opts = ExportOptions {
+            asset_base: Some(&nested_dir),
+            vault_root: (confined == FileAccess::Vault).then_some(scratch.0.as_path()),
+            link_base: LinkBase::FileUrl,
+            file_access: confined,
+            dialect_policy: DialectPolicy::Explicit(SyntaxExtensions::obsidian_vault()),
+            ..Default::default()
+        };
+        let doc = render_document_with_options(&source, "Attack", &opts).expect("confined doc");
+        assert!(
+            !doc.contains("file://"),
+            "confined {confined:?} with LinkBase::FileUrl must never emit file://: {doc}"
+        );
+        assert!(
+            !doc.contains("href=\"\\\\evil.com")
+                && !doc.contains("href=\"/\\evil.com")
+                && !doc.contains("href=\"\\/evil.com")
+                && !doc.contains("src=\"\\\\evil.com"),
+            "backslash/control network paths must not appear in href/src: {doc}"
+        );
+        assert!(
+            !doc.contains("etc/passwd"),
+            "unresolved absolute and escaping paths must be confined under {confined:?}: {doc}"
+        );
+        assert!(
+            doc.contains("href=\"Missing%20Note.md\""),
+            "in-folder unresolved wikilinks must remain intact: {doc}"
+        );
+        assert!(
+            doc.contains("href=\"#attack\""),
+            "fragment wikilinks must remain intact: {doc}"
+        );
+        if confined == FileAccess::Vault {
+            assert!(
+                doc.contains("href=\"../Sibling.md\""),
+                "resolved in-vault parent wikilink must remain relative: {doc}"
+            );
+            assert!(
+                doc.contains("href=\"../UnresolvedSibling.md\""),
+                "unresolved in-vault parent wikilink must remain relative: {doc}"
+            );
+        } else {
+            assert!(
+                !doc.contains("../Sibling.md") && !doc.contains("../UnresolvedSibling.md"),
+                "FileAccess::None must reject parent traversal escaping base: {doc}"
+            );
+        }
+
+        let frag = render_fragment(&source, &opts).expect("confined frag");
+        assert!(!frag.html.contains("file://"));
+        assert!(!frag.html.contains("etc/passwd"));
+    }
+
+    // 2. export_site (uses FileAccess::Vault and LinkBase::Directory).
+    let out_dir = scratch.0.join("_site");
+    let site_opts = SiteExportOptions {
+        dialect_policy: DialectPolicy::Explicit(SyntaxExtensions::obsidian_vault()),
+        ..Default::default()
+    };
+    export_site(&scratch.0, &out_dir, &site_opts).expect("site export");
+    let site_html = std::fs::read_to_string(out_dir.join("nested/Attack.html")).unwrap();
+    assert!(
+        !site_html.contains("file://"),
+        "export_site must not emit file:// URLs: {site_html}"
+    );
+    assert!(
+        !site_html.contains("etc/passwd"),
+        "export_site must not emit escaping or absolute unresolved paths: {site_html}"
+    );
+    assert!(
+        !site_html.contains("href=\"\\\\evil.com")
+            && !site_html.contains("href=\"/\\evil.com")
+            && !site_html.contains("href=\"\\/evil.com")
+            && !site_html.contains("src=\"\\\\evil.com"),
+        "export_site must block backslash/control wikilinks and embeds: {site_html}"
+    );
+    assert!(
+        site_html.contains("href=\"../Sibling.html\""),
+        "export_site must preserve valid in-vault parent wikilink: {site_html}"
+    );
+    assert!(
+        site_html.contains("href=\"../UnresolvedSibling.html\""),
+        "export_site must preserve valid unresolved in-vault parent wikilink: {site_html}"
+    );
+    assert!(
+        site_html.contains("href=\"Missing%20Note.html\""),
+        "export_site must preserve in-vault unresolved wikilink: {site_html}"
+    );
+}
