@@ -15,6 +15,11 @@
 //! ```sh
 //! cargo test --locked --release --test export_performance -- --nocapture
 //! ```
+//!
+//! With `MARKDEV_PERF_RECORD_DIR` set, a Release run records what each stage
+//! measured, and any budget it broke, instead of failing on it.
+//! `tools/perf/budget_gate.py` then judges the records against the previous
+//! commit on the same machine (`just test-core-perf`).
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -23,10 +28,14 @@ use markdev::highlight::{highlight_bytes_checked, highlight_checked};
 use markdev::html::mermaid::{render_mermaid_svg, DiagramKind};
 use markdev::html::{render_document, render_fragment, ExportOptions};
 use serde::Deserialize;
+use serde_json::{json, Value};
 
 mod timing;
 
-use timing::{assert_scales_linearly, replay, undisturbed, Body, Run, Timing, Turn, TAIL_SAMPLES};
+use timing::{
+    assert_scales_linearly, record, replay, undisturbed, Body, Recorder, Run, Timing, Turn,
+    TAIL_SAMPLES,
+};
 
 #[derive(Debug, Deserialize)]
 struct PerfBaselines {
@@ -53,30 +62,39 @@ fn baselines() -> &'static PerfBaselines {
 
 impl BenchmarkBudget {
     /// Why `timing` breaks the shipping budget, if it does.
+    fn release_breach(&self, timing: &Timing) -> Option<String> {
+        self.release_breaches(timing)
+            .into_iter()
+            .next()
+            .map(|(_, why)| why)
+    }
+
+    /// Every shipping limit that `timing` breaks, by the name the records use.
     ///
     /// The CPU median catches a stage that works longer, and the CPU p95 one
     /// that sometimes does. Neither sees a stage that waits, so the fastest run
     /// on the wall clock is held to the median budget as well: a wait in every
     /// run lengthens that one too, while a busy machine rarely disturbs them
     /// all. A p95 of fewer than [`TAIL_SAMPLES`] samples is only the worst one,
-    /// so it is refused.
-    fn release_breach(&self, timing: &Timing) -> Option<String> {
+    /// so it is refused, and nothing else is judged.
+    fn release_breaches(&self, timing: &Timing) -> Vec<(&'static str, String)> {
         let (median_max, p95_max) = (self.release_budget_ms, self.release_p95_budget_ms);
         if timing.samples < TAIL_SAMPLES {
-            Some(format!("p95 needs {TAIL_SAMPLES} samples"))
-        } else if timing.cpu.median >= median_max {
-            Some(format!(
-                "CPU median over the median budget of {median_max:.1}ms"
-            ))
-        } else if timing.wall.fastest >= median_max {
-            Some(format!(
-                "every run over the median budget of {median_max:.1}ms"
-            ))
-        } else if timing.cpu.p95 >= p95_max {
-            Some(format!("CPU p95 over the p95 budget of {p95_max:.1}ms"))
-        } else {
-            None
+            return vec![("samples", format!("p95 needs {TAIL_SAMPLES} samples"))];
         }
+        let median = (timing.cpu.median >= median_max).then(|| {
+            let why = format!("CPU median over the median budget of {median_max:.1}ms");
+            ("cpu_median", why)
+        });
+        let every_run = (timing.wall.fastest >= median_max).then(|| {
+            let why = format!("every run over the median budget of {median_max:.1}ms");
+            ("wall_fastest", why)
+        });
+        let p95 = (timing.cpu.p95 >= p95_max).then(|| {
+            let why = format!("CPU p95 over the p95 budget of {p95_max:.1}ms");
+            ("cpu_p95", why)
+        });
+        [median, every_run, p95].into_iter().flatten().collect()
     }
 
     /// Debug runs each stage once, against a ceiling for pathological cost.
@@ -102,7 +120,23 @@ const QUICK_STAGE_RUNS: usize = if cfg!(debug_assertions) {
     2 * TAIL_SAMPLES
 };
 
-/// Times `stages` in alternation and holds each to its budget.
+/// What one Release stage measured, as `tools/perf/budget_gate.py` reads it.
+fn stage_record(stage: &str, commit: &str, budget: &BenchmarkBudget, timing: &Timing) -> Value {
+    let limits = json!({
+        "median_ms": budget.release_budget_ms,
+        "p95_ms": budget.release_p95_budget_ms,
+    });
+    record(
+        stage,
+        commit,
+        timing,
+        limits,
+        budget.release_breaches(timing),
+    )
+}
+
+/// Times `stages` in alternation and holds each to its budget, or records them
+/// for `tools/perf/budget_gate.py` to judge.
 fn assert_stage_budgets<const N: usize>(
     turn: &Turn,
     rounds: usize,
@@ -110,6 +144,7 @@ fn assert_stage_budgets<const N: usize>(
 ) -> [Timing; N] {
     let names = stages.each_ref().map(|(name, _)| *name);
     let timings = turn.time_millis(rounds, stages.map(|(_, body)| body));
+    let recorder = Recorder::from_env();
     let mut breaches = Vec::new();
     for (name, timing) in names.iter().zip(&timings) {
         let budget = baselines()
@@ -129,7 +164,16 @@ fn assert_stage_budgets<const N: usize>(
         };
         let baseline = budget.baseline_ms;
         println!("[export-perf] {name}: {timing} (baseline: {baseline:.3}ms, {limits})");
-        breaches.extend(breach.map(|why| format!("{name}: {why} ({timing})")));
+        let breach = breach.map(|why| format!("{name}: {why} ({timing})"));
+        match &recorder {
+            Some(recorder) => {
+                recorder.write(name, &stage_record(name, &recorder.commit, budget, timing));
+                if let Some(breach) = breach {
+                    println!("[export-perf] recorded for the judge: {breach}");
+                }
+            }
+            None => breaches.extend(breach),
+        }
     }
     assert!(breaches.is_empty(), "{}", breaches.join("\n"));
     timings
@@ -786,4 +830,31 @@ fn a_uniform_slowdown_breaks_every_median_budget() {
             assert!(waiting.starts_with("every run over"), "{name}: {waiting:?}");
         }
     }
+}
+
+/// CI job 160902677570 broke the p95 budget of UTF-8 highlighting alone. Another
+/// run may break the median budget as well, and the judge must still see the p95.
+#[test]
+fn a_record_names_every_limit_that_broke() {
+    let name = "highlight_100_blocks_11_langs_utf8";
+    let budget = budget(name);
+    let mut runs = vec![undisturbed(18.0); TAIL_SAMPLES];
+    runs[..2].fill(undisturbed(49.766));
+    let [timing] = replay([runs]);
+    let record = stage_record(name, "abc", budget, &timing);
+    let limits: Vec<&str> = record["breaches"]
+        .as_array()
+        .expect("breaches is a list")
+        .iter()
+        .filter_map(|breach| breach["limit"].as_str())
+        .collect();
+    assert_eq!(limits, ["cpu_median", "wall_fastest", "cpu_p95"]);
+    assert_eq!(
+        budget.release_breach(&timing).as_deref(),
+        record["breaches"][0]["why"].as_str(),
+    );
+    assert_eq!(
+        (&record["stage"], &record["commit"], &record["cpu"]["p95"]),
+        (&json!(name), &json!("abc"), &json!(timing.cpu.p95)),
+    );
 }

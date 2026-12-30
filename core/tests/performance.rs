@@ -11,15 +11,47 @@
 //! The budget is one 60fps frame (16.6ms) for a full parse of a large
 //! document. Incremental reparse will make the common case far cheaper, but
 //! the full parse still runs on open and must not stall the window.
+//!
+//! With `MARKDEV_PERF_RECORD_DIR` set, a Release run records the parse time, and
+//! whether it missed the frame, instead of failing on it.
+//! `tools/perf/budget_gate.py` then judges the record against the previous commit
+//! on the same machine (`just test-core-perf`). The scaling gates fail at once.
 
+use std::fs;
 use std::hint::black_box;
 
 use markdev::md::{options_for, SyntaxExtensions};
 use markdev::parse_checked;
+use serde_json::{json, Value};
 
 mod timing;
 
-use timing::{assert_scales_linearly, Turn};
+use timing::{assert_scales_linearly, record, replay, timing_of, Recorder, Run, Timing, Turn};
+
+/// One 60fps frame. `docs_contract.rs` reads this line.
+const RELEASE_FRAME_MS: f64 = 16.6;
+
+/// The parse gate's name in the records, which the judge expects.
+const PARSE_STAGE: &str = "full_parse_10k_lines";
+
+/// Why a Release parse with this wall-clock median misses its frame, if it does.
+fn frame_breach(median: f64) -> Option<String> {
+    (median >= RELEASE_FRAME_MS)
+        .then(|| format!("release parse took {median:.2}ms, over one 60fps frame"))
+}
+
+/// What the parse gate measured, as `tools/perf/budget_gate.py` reads it.
+fn parse_record(commit: &str, timing: &Timing) -> Value {
+    let breaches = frame_breach(timing.wall.median).map(|why| ("wall_median", why));
+    let limits = json!({ "frame_ms": RELEASE_FRAME_MS });
+    record(
+        PARSE_STAGE,
+        commit,
+        timing,
+        limits,
+        breaches.into_iter().collect(),
+    )
+}
 
 /// A document shaped like real writing rather than one repeated line, since
 /// headings, code fences, and inline spans all cost differently.
@@ -81,12 +113,69 @@ fn full_parse_of_ten_thousand_lines_fits_in_a_frame() {
             median < 500.0,
             "debug parse took {median:.2}ms — suspiciously slow even for debug"
         );
-    } else {
-        assert!(
-            median < 16.6,
-            "release parse took {median:.2}ms, over one 60fps frame"
-        );
+    } else if let Some(recorder) = Recorder::from_env() {
+        recorder.write(PARSE_STAGE, &parse_record(&recorder.commit, &timing));
+        if let Some(why) = frame_breach(median) {
+            println!("[perf] recorded for the judge: {why}");
+        }
+    } else if let Some(why) = frame_breach(median) {
+        panic!("{why}");
     }
+}
+
+/// 13.78ms is what CI job 160846430200 logged, on Intel, and passed with. The
+/// jobs that failed stopped before this gate ran, so the late parse is made up:
+/// 17.2ms on the wall, only 5ms of it working.
+#[test]
+fn a_parse_record_names_the_frame_it_missed() {
+    let run = |cpu, held_up| vec![Run { cpu, held_up }; 7];
+    for (runs, broken) in [
+        (run(13.78, 0.0), vec![]),
+        (run(5.0, 12.2), vec!["wall_median"]),
+    ] {
+        let [timing] = replay([runs]);
+        let record = parse_record("abc", &timing);
+        let limits: Vec<&str> = record["breaches"]
+            .as_array()
+            .expect("breaches is a list")
+            .iter()
+            .filter_map(|breach| breach["limit"].as_str())
+            .collect();
+        assert_eq!(limits, broken, "{timing}");
+        assert_eq!(
+            (&record["stage"], &record["commit"], &record["limits"]),
+            (
+                &json!(PARSE_STAGE),
+                &json!("abc"),
+                &json!({"frame_ms": 16.6})
+            ),
+        );
+        assert_eq!(record["wall"]["median"], json!(timing.wall.median));
+    }
+}
+
+#[test]
+fn a_whole_frame_is_one_too_many() {
+    assert_eq!(frame_breach(16.599), None);
+    assert_eq!(
+        frame_breach(16.6).as_deref(),
+        Some("release parse took 16.60ms, over one 60fps frame"),
+    );
+}
+
+/// A second record of one stage would hide the first from the judge.
+#[test]
+fn a_record_is_never_written_over_another() {
+    let dir = std::env::temp_dir().join(format!("markdev-perf-record-{}", std::process::id()));
+    let recorder = Recorder::new(dir.clone(), "abc".to_string());
+    let first = parse_record("abc", &timing_of(&[1.0; 7]));
+    recorder.write(PARSE_STAGE, &first);
+    let again = std::panic::catch_unwind(|| recorder.write(PARSE_STAGE, &json!({})));
+    let kept = fs::read_to_string(dir.join(format!("{PARSE_STAGE}.json")));
+    fs::remove_dir_all(&dir).expect("remove the scratch records");
+    assert!(again.is_err(), "the second write went through");
+    let kept: Value = serde_json::from_str(&kept.expect("the first record")).expect("JSON");
+    assert_eq!(kept, first);
 }
 
 /// The most that 4x the input may cost, for every scaling gate here.

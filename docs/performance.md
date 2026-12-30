@@ -94,7 +94,7 @@ just test-app MarkDevKitTests/EditorPerformanceTests
 The Rust and Swift gates deliberately use different sampling rules, and neither
 rule should be generalized to the whole suite:
 
-- `core/tests/performance.rs` asserts the **median** wall-clock time of seven full-parse samples. Its two scaling gates time 4x the input against the original size, in alternation, and compare the **fastest CPU time** of each.
+- `core/tests/performance.rs` holds the **median** wall-clock time of seven full-parse samples to one 16.6ms frame. Its scaling gates time 4x the input against the original size, in alternation, and compare the **fastest CPU time** of each.
 - `core/tests/export_performance.rs` times each Release stage 20 times, or 40 for the quicker ones, and holds the **median** and the **95th percentile** of CPU time to the budgets in `core/tests/perf_baselines.json`. The **fastest wall-clock** run must meet the median budget too. Its highlighting scaling gate uses the same rule as the two above.
 - `EditorPerformanceTests` asserts the **fastest** of several deterministic Swift samples and prints the worst sample. Background contention can add latency, so the fastest sample is used as the closest estimate of code cost for those debug-only gates.
 
@@ -118,10 +118,64 @@ A stage that is slow on every tenth call therefore always fails. If each call ha
 a 10% chance of being slow, one run of the suite catches it with a probability of
 61% at 20 samples and 78% at 40.
 
-The gates still fail when a runner stays slow for as long as a stage is being
-sampled, because that looks the same as slow code. It happened in two logged
-Intel CI jobs, where even the fastest of seven samples was over the median budget
-for some stages.
+The sampling alone cannot tell a runner that stays slow for as long as a stage is
+being sampled from slow code. The scaling gates fail there, and so does a plain
+`cargo test --locked --release`. It happened in two logged Intel CI jobs, where
+even the fastest of seven samples was over the median budget for some stages.
+
+### A broken timing budget
+
+`just ci-core` goes one step further for the export budgets and the parse frame.
+One commit passed on Intel on 2026-12-27 and then failed there twice: one job
+broke four export limits, and job 161113349411 broke one, the CPU 95th
+percentile of the math-heavy document export (118.564ms of 106ms, with its CPU
+median at 53.609ms and its fastest run at 51.082ms).
+
+`just test-core-perf` records what each Release stage of `export_performance.rs`,
+and the full parse of `performance.rs`, measured instead of failing on a broken
+budget. With none broken, that is the end. Otherwise `just core-perf-control`
+times this commit and the previous one on the same machine, three runs each, in
+alternation, and `tools/perf/budget_gate.py` judges every broken limit: an export
+stage's CPU median, CPU 95th percentile and fastest wall-clock run, or the
+parse's wall-clock median.
+
+| In the three runs | Verdict |
+|---|---|
+| This commit breaks the limit fewer than two times | passes with a warning |
+| Both commits break it at least two times, and this commit's best run is within the tolerance of the previous one's | passes with a warning |
+| Anything else | fails |
+
+The previous commit has to break the same limit, so a change that takes a stage
+over budget on an ordinary machine still fails. This commit must also stay within
+a tolerance of it:
+
+| Statistic | Tolerance |
+|---|---|
+| Export stage, CPU median and fastest run | 15% |
+| Export stage, CPU 95th percentile | 25% |
+| Full parse, wall-clock median | 25% |
+
+These come from comparisons of identical code on a busy Apple silicon Mac.
+In fifteen comparisons of the export stages, their results exceeded the 10% step
+of section 5 in 4% to 9% of cases. Of 41 comparisons of the parse, two were 15% apart or more, one 20% or more, and the
+widest 21%. The spread on Intel runners has not been measured.
+
+No failing Intel job has timed the parse, because `export_performance` failed
+first and cargo stops there. The last one that passed read 13.78ms of the 16.6ms
+frame.
+
+"Previous" is the first parent, its sources timed by this checkout's tests and
+budgets; of `performance.rs` only the parse test runs there. Every broken budget
+stands if it cannot be compared: it does not compile against these tests, a run
+fails or records less than every stage, or the whole comparison takes over 15
+minutes. A limit that breaks only in the
+comparison runs of a stage that kept its budgets in the first run is reported,
+and passes, because the first run is the gate. Every other test fails the job at
+once, as before.
+
+It lets two things through on a machine where the previous commit is over budget
+too: a slowdown smaller than the tolerance, and one in an earlier commit than the
+last.
 
 > [!TIP]
 > For Swift tests, inspect the printed `worst` latency alongside the asserted fastest latency. A large divergence on an otherwise idle machine can indicate first-keystroke cache misses or allocation spikes. For Rust, compare the wall-clock and CPU figures: a wide gap between them means the machine was busy.
@@ -184,7 +238,8 @@ for more: three jobs on 2026-12-24 (runs 51467748240, 51471134691 and 5151631300
 measured the same parser and highlighter code 9% to 65% slower than the pinned runs,
 and each failed. So a slowdown that affects only Intel, stays under three times and
 fits the section 1 budgets is a line in the job summary, not a failure. The tests and
-budgets still fail on Intel, and the full comparison still fails on `macos-26`.
+budgets still fail on Intel (a timing budget of section 3 only after the comparison
+there), and the full comparison still fails on `macos-26`.
 
 ### The repeat
 
@@ -199,21 +254,31 @@ repeat that did not finish, still fails the job.
 
 A repeat clears a slow spell that has ended, not a machine that stays slow: three
 Intel jobs on 2026-12-24 measured unchanged code up to 65% slower. So when the repeat
-confirms a Rust regression, `just bench-core-control` builds the previous commit on
-that machine and runs both commits three times, in alternation. The regression counts
-only if this commit's best run is also slower than the previous commit's best: by 10%
-in the median and 5% in the fastest sample. Otherwise the job passes with a warning
-that names the metric.
+confirms a regression, CI builds the previous commit on that machine and runs both
+commits three times, in alternation: `just bench-core-control` for the Rust stages,
+`just bench-app-control` for the Swift editor. The regression counts only if this
+commit's best run is also slower than the previous commit's best: by 10% in the
+median and 5% in the fastest sample. Otherwise the job passes with a warning that
+names the metric.
 
 It fails safe. The regression stands if the previous commit cannot be built or
-measured, if `core/benches` changed between the two, or if it is cumulative drift,
-which one commit adds too little of to show. "Previous" is the first parent, which for
-a pull request or a merge is `main` without the change. After a direct push of several
+measured, if the benchmark changed between the two, or if it is cumulative drift,
+which one commit adds too little of to show. The benchmark is `core/benches` for
+Rust, and `app/MarkDevBench` with the `MarkDevBench` entries of `project.yml` for
+Swift. The rest of `project.yml` is built into each side as that commit has it, so a
+slower build setting is a slowdown like any other. "Previous" is the first parent,
+which for a pull request or a merge is `main` without the change. After a direct push of several
 commits it is only the last one's parent, so a slowdown in an earlier one just warns.
 
 So a slowdown fails the change that brings it in, and no longer every later run on
 `main`; from then on it is a warning. The check costs a build and six runs, only
-after a confirmed regression. The Swift benchmarks have no such check.
+after a confirmed regression.
+
+`prose_keystroke_10k_lines` shows why Swift needs it. Unchanged app code measured
+14 to 16ms in two `xcode-27` processes and 23 to 39ms in three others, two of them
+in one job. In one of the three, the other editor timings were as usual; in the job
+with two, opening a large table was slow as well. Where the level comes from is not
+known.
 
 ### What the repeat cannot tell
 
