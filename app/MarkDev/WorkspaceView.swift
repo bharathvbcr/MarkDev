@@ -1466,13 +1466,17 @@ struct WorkspaceView: View {
                         // the editor to the pre-edit text on the next update
                         // pass, so without this the reader watches a paste
                         // disappear with nothing said.
-                        if let refusal = workspace.apply(text: $0, in: pane).readerMessage {
+                        if let refusal = workspace.apply(
+                            text: $0, in: pane, to: document?.id
+                        ).readerMessage {
                             errorMessage = refusal
                         }
                         if pane == workspace.focusedPane { enqueueEditorUpdate(in: pane) }
                         scheduleAutosave()
                     }
                 ),
+                documentID: document?.id,
+                openDocumentIDs: Set(state.documents.map(\.id)),
                 mode: state.mode,
                 theme: typography.resolvedTheme,
                 prefetchOwner: ContentPrefetcher.Owner(id: pane.id),
