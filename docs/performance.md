@@ -157,7 +157,7 @@ A metric's baseline is its last ten usable runs: the measured runs pinned in
 |---|---|---|
 | `OK` | Compared, and not 10% slower than the baseline | passes |
 | `SLOWER, UNCONFIRMED` | At least 10% slower, but within what a busy runner produces | passes, reported |
-| `NO BASELINE` | Nothing trustworthy to compare with, so nothing was checked | passes with a warning |
+| `NO BASELINE` | Nothing trustworthy to compare with, so nothing was checked | fails for contracted suites (`rust_core`, `swift_release`); warns for corpus until history accumulates |
 | `REGRESSION` | Slower by more than runner noise explains | repeats the benchmark once, and fails if that confirms it |
 | `NOT MEASURED`, `MISSING` | The benchmark recorded no duration, or left the metric out | fails |
 
@@ -166,7 +166,10 @@ median baseline run, beyond the spread between baseline runs, and its fastest
 sample moved too. A busy machine delays some samples; slower code delays all of
 them. The run's own scatter never counts in its favour, and a median three times
 the baseline fails regardless. The fastest-sample check is skipped for a metric
-that records none, such as the corpus totals.
+that records none, such as the corpus totals. Both the repository corpus in
+`.github/workflows/ci.yml` and the multi-repo ecosystem corpus in
+`.github/workflows/corpus.yml` run `trend_store.py compare --fail-on-regression`
+against their rolling 10-commit windows.
 
 Hosted runners are shared, which limits what one run can show. Judging each of
 the 17 recorded jobs by the others, with identical code, wrongly fails three:
@@ -178,13 +181,13 @@ with the figures doubled fails every job.
 The spread is measured once three baseline runs exist, and assumed to be 15%
 before that.
 
-On `macos-26-intel` only a median three times the baseline fails, in both runs;
-anything smaller is reported as `SLOWER, UNCONFIRMED`. Those machines are too uneven
-for more: three jobs on 2026-12-24 (runs 51467748240, 51471134691 and 51516313002)
-measured the same parser and highlighter code 9% to 65% slower than the pinned runs,
-and each failed. So a slowdown that affects only Intel, stays under three times and
-fits the section 1 budgets is a line in the job summary, not a failure. The tests and
-budgets still fail on Intel, and the full comparison still fails on `macos-26`.
+On `macos-26-intel`, sub-3x Rust step regressions are verified on the same
+machine against `HEAD~1` via `just bench-core-control` before failing CI; if
+the previous commit is equally slow on that machine, the job passes with a
+warning (`SLOW MACHINE`). When no same-machine control command is available
+(such as corpus-only comparisons), `macos-26-intel` reports sub-3x slowdowns as
+`SLOWER, UNCONFIRMED` while still failing immediately at three times the
+baseline (`GROSS_REGRESSION_PCT`).
 
 ### The repeat
 

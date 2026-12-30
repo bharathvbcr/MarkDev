@@ -67,7 +67,7 @@ fn prose_document(lines: usize) -> String {
 }
 
 fn html_export_fixture(sections: usize) -> String {
-    let mut out = String::with_capacity(sections * 512);
+    let mut out = String::with_capacity(sections * 512 + 1024);
     for i in 0..sections {
         out.push_str(&format!(
             "## Section {i}\n\n\
@@ -82,6 +82,22 @@ fn html_export_fixture(sections: usize) -> String {
              ```\n\n"
         ));
     }
+    out.push_str(
+        "## Rich Export Constructs\n\n\
+         Inline math $E = mc^2$ and $\\alpha + \\beta = \\gamma$ with a footnote reference[^bench1] \
+         and a second note[^bench2].\n\n\
+         $$\n\
+         \\sum_{k=1}^{n} k = \\frac{n(n + 1)}{2}\n\
+         $$\n\n\
+         ```mermaid\n\
+         flowchart TD\n\
+           A[Parse] --> B{Rich?}\n\
+           B -->|Yes| C[Render SVG & MathML]\n\
+           B -->|No| D[Emit HTML]\n\
+         ```\n\n\
+         [^bench1]: Footnote verifying reference links and definition rendering during HTML export.\n\
+         [^bench2]: Second footnote exercising back-reference ordering and sanitization.\n",
+    );
     out
 }
 

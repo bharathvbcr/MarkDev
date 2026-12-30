@@ -65,12 +65,34 @@
         "strict_gfm.parse_errors": 0,
         "strict_gfm.tag_spans": 0
       }
+    },
+    {
+      "name": "MermaidFixtures",
+      "files": 1,
+      "bytes": 673,
+      "lines": 34,
+      "content_hash": "13e5269634499aa3",
+      "counts": {
+        "code_blocks.unhighlighted": 0,
+        "mermaid.fallback_banners": 0,
+        "mermaid.unsupported_diagrams": 0,
+        "obsidian.display_math_blocks": 0,
+        "obsidian.html_errors": 0,
+        "obsidian.inline_math_spans": 0,
+        "obsidian.parse_errors": 0,
+        "obsidian.tag_spans": 0,
+        "strict_gfm.display_math_blocks": 0,
+        "strict_gfm.html_errors": 0,
+        "strict_gfm.inline_math_spans": 0,
+        "strict_gfm.parse_errors": 0,
+        "strict_gfm.tag_spans": 0
+      }
     }
   ],
   "summary": {
-    "files_scanned": 264,
-    "total_bytes": 4644732,
-    "total_lines": 56564,
+    "files_scanned": 265,
+    "total_bytes": 4645405,
+    "total_lines": 56598,
     "fallback_syntect_enabled": true,
     "obsidian": {
       "parse_errors": 0,
@@ -197,14 +219,17 @@
       }
     },
     "mermaid": {
-      "total_blocks": 54,
-      "rendered_svgs": 54,
+      "total_blocks": 57,
+      "rendered_svgs": 57,
       "unsupported_diagrams": 0,
       "fallback_banners": 0,
       "rendered_by_kind": {
         "class": 1,
+        "er": 1,
         "flowchart": 43,
-        "sequence": 10
+        "gantt": 1,
+        "sequence": 10,
+        "state": 1
       },
       "fallbacks_by_error": {}
     }

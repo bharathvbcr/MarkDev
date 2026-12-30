@@ -51,12 +51,13 @@ GROSS_REGRESSION_PCT = 200.0
 # same thirteen runs spread by 9-30% of the median across the five Rust stages.
 ASSUMED_RUN_SPREAD = 0.15
 MIN_RUNS_FOR_SPREAD = 3
-# Runners too uneven to tell a slowdown from a slow machine. Only a gross
-# regression fails there; anything smaller is reported. Three Intel jobs on
-# 2026-12-24 (runs 51467748240, 51471134691 and 51516313002) measured the same
-# parser and highlighter code 9% to 65% slower than the pinned runs, and the
-# repeat on the same machine often agreed. Budgets and tests still fail there.
-GROSS_ONLY_RUNNERS = frozenset({"macos-26-intel"})
+# Runners where sub-3x slowdowns are never failed, even with a control run.
+GROSS_ONLY_RUNNERS: frozenset[str] = frozenset()
+# Runners too noisy for a single-machine rolling comparison alone: sub-3x
+# regressions fail only after same-machine alternating control verification
+# against HEAD~1 (`--control-command`). Without a control command, only a gross
+# regression (>= GROSS_REGRESSION_PCT, 3x slower) fails.
+CONTROL_VERIFIED_RUNNERS = frozenset({"macos-26-intel"})
 # Corpus totals are only comparable while the corpus stays about the same size.
 CORPUS_SIZE_TOLERANCE = 0.02
 
@@ -681,10 +682,12 @@ def compare_snapshot(
     cumulative_drift_pct: float = DEFAULT_CUMULATIVE_DRIFT_PCT,
     alpha_z: float = DEFAULT_ALPHA_Z,
     window: int = DEFAULT_WINDOW,
+    gross_only: bool | None = None,
 ) -> dict[str, Any]:
     """Compare a candidate against pinned measured runs followed by recorded history."""
     validate_snapshot(candidate)
     suite, runner = candidate["suite"], candidate["runner"]
+    effective_gross_only = runner in GROSS_ONLY_RUNNERS if gross_only is None else gross_only
 
     contract: dict[str, Any] = {}
     if pinned_baseline is not None and suite in SUITE_CONTRACT_KEYS:
@@ -729,7 +732,7 @@ def compare_snapshot(
             row.update(
                 _judge(
                     metric, runs, step_regression_pct, cumulative_drift_pct, alpha_z,
-                    gross_only=runner in GROSS_ONLY_RUNNERS,
+                    gross_only=effective_gross_only,
                 )
             )
         else:
@@ -1343,6 +1346,10 @@ def _run_compare(args: argparse.Namespace) -> int:
     )
     pinned = read_json(args.baseline) if args.baseline else None
 
+    gross_only = candidate["runner"] in GROSS_ONLY_RUNNERS or (
+        candidate["runner"] in CONTROL_VERIFIED_RUNNERS and args.control_command is None
+    )
+
     def compare(snapshot: dict[str, Any]) -> dict[str, Any]:
         return compare_snapshot(
             snapshot,
@@ -1351,6 +1358,7 @@ def _run_compare(args: argparse.Namespace) -> int:
             window=args.window,
             step_regression_pct=args.step_threshold_pct,
             cumulative_drift_pct=args.cumulative_threshold_pct,
+            gross_only=gross_only,
         )
 
     def write_report(report: dict[str, Any], markdown: str) -> None:

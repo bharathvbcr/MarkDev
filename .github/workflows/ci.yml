@@ -120,9 +120,35 @@ jobs:
           if [ -f "build/perf/rust-${{ matrix.runner }}-summary.md" ]; then
             cat "build/perf/rust-${{ matrix.runner }}-summary.md" >> "$GITHUB_STEP_SUMMARY"
           fi
-          # 4: nothing failed, but some metrics have no baseline to be judged by.
+          # 4: contracted metrics must have a trustworthy baseline.
           if [ "$status" -eq 4 ]; then
-            echo "::warning::performance is only partly verified: some metrics have no trustworthy baseline (see the job summary)"
+            echo "::error::performance comparison failed: contracted Rust metrics have no trustworthy baseline (see the job summary)"
+          fi
+          exit "$status"
+      - name: Compare corpus against rolling 10-commit baseline window
+        if: always() && !cancelled() && steps.checked.outcome == 'success'
+        run: |
+          if [ ! -d build/perf-data ]; then
+            bash tools/perf/perf_data_branch.sh fetch build/perf-data
+          fi
+          perf_dir=""
+          if [ -d build/perf-data ]; then
+            perf_dir="--perf-data-dir build/perf-data"
+          fi
+          status=0
+          python3 tools/perf/trend_store.py compare \
+            --candidate "build/perf/corpus-${{ matrix.runner }}.json" \
+            $perf_dir \
+            --window 10 \
+            --markdown-out "build/perf/corpus-${{ matrix.runner }}-summary.md" \
+            --json-out "build/perf/corpus-${{ matrix.runner }}-compare.json" \
+            --fail-on-regression || status=$?
+          if [ -f "build/perf/corpus-${{ matrix.runner }}-summary.md" ]; then
+            cat "build/perf/corpus-${{ matrix.runner }}-summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          # 4: corpus size may shift beyond the 2% workload guard when docs change.
+          if [ "$status" -eq 4 ]; then
+            echo "::warning::corpus performance is unverified: no comparable baseline for this corpus size (see the job summary)"
             exit 0
           fi
           exit "$status"
@@ -137,6 +163,8 @@ jobs:
             build/perf/rust-${{ matrix.runner }}-summary.md
             build/perf/corpus-report-${{ matrix.runner }}.json
             build/perf/corpus-${{ matrix.runner }}.json
+            build/perf/corpus-${{ matrix.runner }}-compare.json
+            build/perf/corpus-${{ matrix.runner }}-summary.md
             build/perf/rust-${{ matrix.runner }}-repeat.json
             build/perf/criterion-repeat
             build/perf/control
@@ -208,10 +236,10 @@ jobs:
           if [ -f build/perf/swift-xcode-27-summary.md ]; then
             cat build/perf/swift-xcode-27-summary.md >> "$GITHUB_STEP_SUMMARY"
           fi
-          # 4: nothing failed, but some metrics have no baseline to be judged by.
+          # 4: contracted metrics have no trustworthy baseline to be judged by.
           if [ "$status" -eq 4 ]; then
-            echo "::warning::performance is only partly verified: some metrics have no trustworthy baseline (see the job summary)"
-            exit 0
+            echo "::error::performance comparison failed: contracted Swift metrics have no trustworthy baseline (see the job summary)"
+            exit 4
           fi
           exit "$status"
       - name: Upload Release Swift benchmark artifacts
