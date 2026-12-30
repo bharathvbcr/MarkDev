@@ -1185,10 +1185,12 @@ fn detect_obsidian_vault(
 impl ExportContext {
     fn new(export: &ExportOptions<'_>) -> Self {
         let base = export.asset_base;
+        let policy = ExportSecurityPolicy::from_export_options(export, false);
         let (link_from, file_urls) = match export.link_base {
             LinkBase::NoteFolder => (base.map(absolute_path), false),
             LinkBase::Directory(dir) => (Some(absolute_path(dir)), false),
-            LinkBase::FileUrl => (None, true),
+            LinkBase::FileUrl if policy.allows_file_urls() => (None, true),
+            LinkBase::FileUrl => (base.map(absolute_path), false),
         };
         let vault_root = match (export.vault_root, export.file_access) {
             (Some(root), FileAccess::Vault) => Some(absolute_path(root)),
@@ -1239,7 +1241,7 @@ impl ExportContext {
             file_urls,
             access: export.file_access,
             vault_canonical,
-            policy: ExportSecurityPolicy::from_export_options(export, false),
+            policy,
             extensions,
             copy_assets: export.copy_assets,
             linked_notes: BTreeSet::new(),
@@ -1329,11 +1331,51 @@ impl ExportContext {
     fn href_for(&self, path: &Path) -> String {
         let path = absolute_path(path);
         if self.file_urls {
-            return file_url(&path);
+            return if self.policy.allows_file_urls() {
+                file_url(&path)
+            } else {
+                "#".to_owned()
+            };
         }
         match &self.link_from {
             Some(from) => relative_href(from, &path),
-            None => file_url(&path),
+            None => {
+                if self.policy.allows_file_urls() {
+                    file_url(&path)
+                } else {
+                    "#".to_owned()
+                }
+            }
+        }
+    }
+
+    /// Lexically confines an unresolved target path relative to `base` without
+    /// touching the filesystem.
+    ///
+    /// - [`FileAccess::Unrestricted`]: joins `target` onto `base` as-is.
+    /// - [`FileAccess::Vault`]: rejects absolute targets and any lexically
+    ///   normalized path outside `vault_root`.
+    /// - [`FileAccess::None`]: rejects absolute targets and any lexically
+    ///   normalized path outside `base`.
+    fn confine_unresolved(&self, base: &Path, target: &Path) -> Option<PathBuf> {
+        match self.access {
+            FileAccess::Unrestricted => Some(base.join(target)),
+            FileAccess::Vault => {
+                if target.is_absolute() {
+                    return None;
+                }
+                let root = normalize_lexical(self.vault_root.as_deref()?);
+                let joined = normalize_lexical(&base.join(target));
+                joined.starts_with(&root).then_some(joined)
+            }
+            FileAccess::None => {
+                if target.is_absolute() {
+                    return None;
+                }
+                let root = normalize_lexical(base);
+                let joined = normalize_lexical(&base.join(target));
+                joined.starts_with(&root).then_some(joined)
+            }
         }
     }
 
@@ -1565,6 +1607,52 @@ fn absolute_path(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// Resolves `path` to an absolute path and collapses `.` and `..` components
+/// purely lexically without touching the filesystem.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let abs = absolute_path(path);
+    let mut normalized = PathBuf::new();
+    for component in abs.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(
+                    normalized.components().next_back(),
+                    Some(Component::Normal(_))
+                ) {
+                    normalized.pop();
+                }
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    normalized
+}
+
+/// Whether `path` is absolute or traverses above its starting directory via `..`.
+fn escapes_relative_root(path: &Path) -> bool {
+    if path.is_absolute() {
+        return true;
+    }
+    let mut depth: usize = 0;
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => return true,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if depth == 0 {
+                    return true;
+                }
+                depth -= 1;
+            }
+            Component::Normal(_) => depth += 1,
+        }
+    }
+    false
+}
+
 /// `file:///…` for an absolute path, percent-encoded per component.
 fn file_url(path: &Path) -> String {
     let mut url = String::from("file://");
@@ -1608,6 +1696,11 @@ pub(crate) fn encode_path_component(part: &str) -> String {
             '?' => out.push_str("%3F"),
             '<' => out.push_str("%3C"),
             '>' => out.push_str("%3E"),
+            '\\' => out.push_str("%5C"),
+            c if c.is_ascii_control() => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "%{:02X}", c as u8);
+            }
             _ => out.push(character),
         }
     }
@@ -2635,7 +2728,13 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
             return None;
         }
         let decoded = percent_decode(path)?;
-        let mut href = self.context.note_href(&base.join(decoded));
+        let Some(target) = self.context.confine_unresolved(base, Path::new(&decoded)) else {
+            return Some("#".to_owned());
+        };
+        let mut href = self.context.note_href(&target);
+        if href == "#" {
+            return Some(href);
+        }
         if path.ends_with('/') && !href.ends_with('/') {
             href.push('/');
         }
@@ -2660,10 +2759,12 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
         };
         let mut href = String::new();
         if !page.is_empty() {
-            let lower = page.to_ascii_lowercase();
             // A wikilink is always a note in the vault; never let it smuggle
-            // in a scheme or a protocol-relative host.
-            if lower.contains(':') || page.starts_with("//") {
+            // in a scheme, protocol-relative host, backslash network path, or
+            // control-obfuscated URL.
+            if url_policy::classify_url(page) != url_policy::UrlPolicyClass::DocumentPath
+                || page.contains(':')
+            {
                 return "#".to_owned();
             }
             let resolved = self.base.clone().and_then(|base| {
@@ -2685,15 +2786,34 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                     format!("{page}.md")
                 }
             };
-            let resolved = resolved.or_else(|| {
-                // Not found: still point where it would be, from the page.
-                self.base
-                    .as_ref()
-                    .map(|base| self.context.note_href(&base.join(unresolved())))
-            });
-            match resolved {
-                Some(relative) => href.push_str(&relative),
-                None => {
+            match (resolved, self.base.clone()) {
+                (Some(relative), _) => {
+                    if relative == "#" {
+                        return "#".to_owned();
+                    }
+                    href.push_str(&relative);
+                }
+                (None, Some(base)) => {
+                    // Not found: still point where it would be, confined to the vault/base.
+                    let target_name = unresolved();
+                    let Some(confined) = self
+                        .context
+                        .confine_unresolved(&base, Path::new(&target_name))
+                    else {
+                        return "#".to_owned();
+                    };
+                    let relative = self.context.note_href(&confined);
+                    if relative == "#" {
+                        return "#".to_owned();
+                    }
+                    href.push_str(&relative);
+                }
+                (None, None) => {
+                    if self.context.access != FileAccess::Unrestricted
+                        && escapes_relative_root(Path::new(page))
+                    {
+                        return "#".to_owned();
+                    }
                     for part in page.split('/') {
                         if !href.is_empty() {
                             href.push('/');
@@ -2826,13 +2946,28 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
             }
             (Some(path), Some(_)) => self.context.href_for(path),
             (None, Some(base)) if wiki && safe.as_ref() != "#" => {
-                self.context.href_for(&base.join(destination))
+                let base = base.clone();
+                match self
+                    .context
+                    .confine_unresolved(&base, Path::new(destination))
+                {
+                    Some(confined) => self.context.href_for(&confined),
+                    None => "#".to_owned(),
+                }
             }
-            _ if wiki && safe.as_ref() != "#" => destination
-                .split('/')
-                .map(encode_path_component)
-                .collect::<Vec<_>>()
-                .join("/"),
+            _ if wiki && safe.as_ref() != "#" => {
+                if self.context.access != FileAccess::Unrestricted
+                    && escapes_relative_root(Path::new(destination))
+                {
+                    "#".to_owned()
+                } else {
+                    destination
+                        .split('/')
+                        .map(encode_path_component)
+                        .collect::<Vec<_>>()
+                        .join("/")
+                }
+            }
             _ => self
                 .rebase_relative(safe.as_ref())
                 .unwrap_or_else(|| safe.to_string()),
@@ -3875,10 +4010,11 @@ pub(crate) fn render_svg_wrapper_page(title: &str, sanitized_svg_bytes: &[u8]) -
 #[cfg(test)]
 mod tests {
     use super::{
-        render_document_with_options, render_fragment, BoundedHTMLWriter, ExportOptions,
-        ExportSecurityPolicy, FileAccess,
+        encode_path_component, render_document_with_options, render_fragment, BoundedHTMLWriter,
+        DialectPolicy, ExportOptions, ExportSecurityPolicy, FileAccess, LinkBase, SyntaxExtensions,
     };
     use std::io::Write;
+    use std::path::Path;
 
     /// The CSP for the export a caller describes in flags: `file:` follows
     /// unrestricted file access, exactly as [`ExportSecurityPolicy`] decides it.
@@ -3983,6 +4119,178 @@ mod tests {
         assert!(doc.contains("src=\"file:///etc/passwd\""), "{doc}");
         assert!(doc.contains("img-src 'self' data: file:;"), "{doc}");
         assert!(!doc.contains("evil.com"), "{doc}");
+    }
+
+    #[test]
+    fn encode_path_component_encodes_backslashes_and_ascii_controls() {
+        assert_eq!(encode_path_component(r"a\b"), "a%5Cb");
+        assert_eq!(
+            encode_path_component("a\x00b\x01c\x1fd\x7fe"),
+            "a%00b%01c%1Fd%7Fe"
+        );
+        assert_eq!(encode_path_component("hello world"), "hello%20world");
+    }
+
+    #[test]
+    fn wikilinks_and_embeds_enforce_url_policy_and_encode_unsafe_chars() {
+        let md = concat!(
+            "[[\\\\evil.com/x]]\n\n",
+            "[[/\\evil.com/x]]\n\n",
+            "[[\\/evil.com/x]]\n\n",
+            "[[\x01/\\evil.com/x]]\n\n",
+            "![[\\\\evil.com/x]]\n\n",
+            "![[/\\evil.com/x]]\n\n",
+            "![[\\/evil.com/x]]\n\n",
+            "![[\x01/\\evil.com/x]]\n\n",
+            "![[\\\\evil.com/tracker.png]]\n\n",
+            "![[/\\evil.com/tracker.png]]\n\n",
+            "![[sub\\note]]\n\n",
+            "![[ctrl\x07note]]\n\n",
+            "[[#Heading]]\n\n",
+            "[[#^block-id]]\n",
+        );
+
+        for access in [
+            FileAccess::None,
+            FileAccess::Vault,
+            FileAccess::Unrestricted,
+        ] {
+            let opts = ExportOptions {
+                file_access: access,
+                dialect_policy: DialectPolicy::Explicit(SyntaxExtensions::obsidian_vault()),
+                ..Default::default()
+            };
+            let frag = render_fragment(md, &opts).unwrap();
+            assert!(
+                !frag.html.contains("href=\"\\\\evil.com")
+                    && !frag.html.contains("href=\"/\\evil.com")
+                    && !frag.html.contains("href=\"\\/evil.com")
+                    && !frag.html.contains("src=\"\\\\evil.com")
+                    && !frag.html.contains("src=\"/\\evil.com"),
+                "access={access:?}: {}",
+                frag.html
+            );
+            assert!(
+                frag.html.contains("href=\"sub%5Cnote.md\""),
+                "backslashes inside valid paths must be percent-encoded: {}",
+                frag.html
+            );
+            assert!(
+                frag.html.contains("href=\"ctrl%07note.md\""),
+                "control chars inside valid paths must be percent-encoded: {}",
+                frag.html
+            );
+            assert!(
+                frag.html.contains("href=\"#heading\""),
+                "fragment wikilinks preserved: {}",
+                frag.html
+            );
+            assert!(
+                frag.html.contains("href=\"#^block-id\""),
+                "block-id wikilinks preserved: {}",
+                frag.html
+            );
+        }
+    }
+
+    #[test]
+    fn confined_file_access_blocks_file_urls_and_confines_unresolved_paths() {
+        let vault = Path::new("/tmp/markdev-lexical-vault");
+        let sub = vault.join("sub");
+        let md = concat!(
+            "[[/etc/passwd|abs]]\n\n",
+            "[[../../../etc/passwd|esc]]\n\n",
+            "[[../sibling|in-vault-wiki]]\n\n",
+            "[[Missing Note]]\n\n",
+            "![[/etc/passwd.png]]\n\n",
+            "![[../../../etc/passwd.png]]\n\n",
+            "![[../sibling.png]]\n\n",
+            "[escape](../../../etc/passwd.md)\n\n",
+            "[encoded-abs](%2Fetc%2Fpasswd.md)\n\n",
+            "[in-vault](../sibling.md)\n",
+        );
+
+        // FileAccess::Vault with LinkBase::FileUrl and asset_base inside vault.
+        let vault_opts = ExportOptions {
+            asset_base: Some(&sub),
+            vault_root: Some(vault),
+            link_base: LinkBase::FileUrl,
+            file_access: FileAccess::Vault,
+            dialect_policy: DialectPolicy::Explicit(SyntaxExtensions::obsidian_vault()),
+            ..Default::default()
+        };
+        let vault_doc = render_document_with_options(md, "Vault", &vault_opts).unwrap();
+        assert!(
+            !vault_doc.contains("file://"),
+            "Vault must not emit file:// URLs even with LinkBase::FileUrl: {vault_doc}"
+        );
+        assert!(
+            !vault_doc.contains("etc/passwd"),
+            "Vault must confine unresolved absolute and escaping paths: {vault_doc}"
+        );
+        assert!(
+            vault_doc.contains("href=\"../sibling.md\""),
+            "Vault must preserve valid in-vault parent traversal: {vault_doc}"
+        );
+        assert!(
+            vault_doc.contains("src=\"../sibling.png\""),
+            "Vault must preserve valid in-vault parent embed: {vault_doc}"
+        );
+        assert!(
+            vault_doc.contains("href=\"Missing%20Note.md\""),
+            "Vault must preserve in-vault unresolved wikilink: {vault_doc}"
+        );
+
+        // FileAccess::None with LinkBase::FileUrl and asset_base.
+        let none_opts = ExportOptions {
+            asset_base: Some(&sub),
+            vault_root: None,
+            link_base: LinkBase::FileUrl,
+            file_access: FileAccess::None,
+            dialect_policy: DialectPolicy::Explicit(SyntaxExtensions::obsidian_vault()),
+            ..Default::default()
+        };
+        let none_doc = render_document_with_options(md, "None", &none_opts).unwrap();
+        assert!(
+            !none_doc.contains("file://"),
+            "FileAccess::None must not emit file:// URLs: {none_doc}"
+        );
+        assert!(
+            !none_doc.contains("etc/passwd"),
+            "FileAccess::None must reject absolute and escaping paths: {none_doc}"
+        );
+        assert!(
+            !none_doc.contains("../sibling"),
+            "FileAccess::None must reject parent traversal escaping base: {none_doc}"
+        );
+        assert!(
+            none_doc.contains("href=\"Missing%20Note.md\""),
+            "FileAccess::None must keep in-base unresolved wikilink: {none_doc}"
+        );
+
+        // FileAccess::Vault with LinkBase::FileUrl and NO asset_base: never emits file://,
+        // and wikilinks/embeds still reject absolute or escaping paths.
+        let no_base_opts = ExportOptions {
+            asset_base: None,
+            vault_root: Some(vault),
+            link_base: LinkBase::FileUrl,
+            file_access: FileAccess::Vault,
+            dialect_policy: DialectPolicy::Explicit(SyntaxExtensions::obsidian_vault()),
+            ..Default::default()
+        };
+        let no_base_frag = render_fragment(md, &no_base_opts).unwrap();
+        assert!(
+            !no_base_frag.html.contains("file://"),
+            "{}",
+            no_base_frag.html
+        );
+        assert!(
+            no_base_frag.html.contains("<a href=\"#\">abs</a>")
+                && no_base_frag.html.contains("<a href=\"#\">esc</a>")
+                && no_base_frag.html.contains("<img src=\"#\""),
+            "{}",
+            no_base_frag.html
+        );
     }
 }
 
