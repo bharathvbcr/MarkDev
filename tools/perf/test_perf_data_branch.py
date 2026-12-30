@@ -18,6 +18,43 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import trend_store
 
 COMMIT = "c0ffee" * 6 + "c0ff"
+# The part of project.yml that a comparison of two Swift benchmarks depends on.
+PROJECT = """\
+name: MarkDev
+settings:
+  base:
+    MARKETING_VERSION: "{version}"
+targets:
+  MarkDev:
+    type: application
+  # A comment between targets.
+  MarkDevBench:
+    type: tool
+    settings:
+      SWIFT_OPTIMIZATION_LEVEL: "{bench_setting}"
+schemes:
+  MarkDevBench:
+    build:
+      targets:
+        MarkDevBench: all
+"""
+# Stands in for the recipes that build the previous commit: it logs the call and
+# leaves a benchmark of the previous sources where Xcode would.
+FAKE_BUILD = """\
+import os, pathlib, sys
+with open(os.environ["FAKE_LOG"], "a") as log:
+    log.write("just " + " ".join(sys.argv[1:]) + "\\n")
+if os.environ.get("FAKE_BUILD_FAILS"):
+    sys.exit(65)
+source = pathlib.Path(sys.argv[sys.argv.index("--working-directory") + 1])
+if (source / "app/code.swift").read_text() != "one":
+    sys.exit("the previous build did not get the previous sources")
+bench = source / "build/DerivedData/Release/Build/Products/Release/MarkDevBench"
+bench.parent.mkdir(parents=True)
+run = f'FAKE_IS_PREVIOUS=1 exec "{sys.executable}" "{os.environ["FAKE_BENCH"]}" "$@"'
+bench.write_text(f"#!/bin/sh\\n{run}\\n")
+bench.chmod(0o755)
+"""
 # Plays both benchmarks. $FAKE_MS is how long everything took; $FAKE_STOP makes
 # it stop after one Rust stage, or before the Swift report, with that exit code.
 # $FAKE_PREVIOUS_MS is how long the previous commit takes, from its own directory.
@@ -28,7 +65,7 @@ with open(os.environ["FAKE_LOG"], "a") as log:
 if "--no-run" in sys.argv:
     sys.exit(0)
 ms, stop = float(os.environ["FAKE_MS"]), os.environ.get("FAKE_STOP")
-if "control-source" in os.getcwd():
+if "control-source" in os.getcwd() or os.environ.get("FAKE_IS_PREVIOUS"):
     ms = float(os.environ["FAKE_PREVIOUS_MS"])
 if "--output" in sys.argv:
     if stop is None:
@@ -208,6 +245,7 @@ class WorkflowTests(unittest.TestCase):
     def run_compare_step(
         self, suite: str, first_ms: float, repeat_ms: float, stop: int | None = None,
         previous_ms: float | None = None, benchmark_changed: bool = False,
+        bench_settings_changed: bool = False, build_fails: bool = False,
     ):
         """Run a compare step for real; only the benchmark programs are fake.
 
@@ -237,7 +275,7 @@ class WorkflowTests(unittest.TestCase):
         (tmp / "core").mkdir()
         commit = COMMIT
         if previous_ms is not None:
-            commit = self.commit_twice(tmp, benchmark_changed)
+            commit = self.commit_twice(tmp, benchmark_changed, bench_settings_changed)
         (tmp / "build/perf/spec-results").mkdir(parents=True)
         (tmp / "build/perf/spec-results/gfm-0.29.json").write_text('{"total": 672, "pass": 672}')
         metric = {"mean_ms": first_ms, "median_ms": first_ms, "min_ms": first_ms, "std_dev_ms": 0.1}
@@ -250,11 +288,17 @@ class WorkflowTests(unittest.TestCase):
 
         fake = tmp / "fake_benchmark.py"
         fake.write_text(FAKE_BENCHMARK)
+        build = tmp / "fake_build.py"
+        build.write_text(FAKE_BUILD)
         products = tmp / "build/DerivedData/Release/Build/Products/Release"
         for path, body in {
             tmp / "bin/bash": "exit 0",  # perf_data_branch.sh fetch: no history yet
             tmp / "bin/python3": f'exec "{sys.executable}" "$@"',
-            tmp / "bin/just": f'exec "{shutil.which("just")}" "$@"',
+            # `--justfile` is how the control builds the previous commit.
+            tmp / "bin/just": (
+                f'[ "$1" = --justfile ] && exec "{sys.executable}" "{build}" "$@"\n'
+                f'exec "{shutil.which("just")}" "$@"'
+            ),
             tmp / "bin/cargo": f'exec "{sys.executable}" "{fake}" "$@"',
             products / "MarkDevBench": f'exec "{sys.executable}" "{fake}" "$@"',
         }.items():
@@ -270,6 +314,9 @@ class WorkflowTests(unittest.TestCase):
             env["FAKE_STOP"] = str(stop)
         if previous_ms is not None:
             env["FAKE_PREVIOUS_MS"] = str(previous_ms)
+        env["FAKE_BENCH"] = str(fake)
+        if build_fails:
+            env["FAKE_BUILD_FAILS"] = "1"
         result = subprocess.run(
             ["/bin/bash", "-e", "-c", self.compare_step(suite).replace(COMMIT, commit)],
             cwd=tmp, env=env, capture_output=True, text=True, timeout=120,
@@ -279,8 +326,13 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(json.loads((tmp / f"build/perf/{name}.json").read_text()), first)
         return result, runs, (tmp / "summary").read_text(), tmp / f"build/perf/{name}"
 
-    def commit_twice(self, repository: Path, benchmark_changed: bool) -> str:
-        """Make two commits that differ in code, or in the benchmark; return the second."""
+    def commit_twice(
+        self, repository: Path, benchmark_changed: bool, bench_settings_changed: bool = False
+    ) -> str:
+        """Make two commits that differ in code, or in a benchmark; return the second.
+
+        Each commit also moves the app's version, which no comparison may mind.
+        """
 
         def git(*args: str) -> str:
             env = {"PATH": "/usr/bin:/bin", "HOME": str(repository), "GIT_CONFIG_NOSYSTEM": "1"}
@@ -292,10 +344,18 @@ class WorkflowTests(unittest.TestCase):
 
         git("init", "-b", "main")
         (repository / "core/benches").mkdir()
+        (repository / "app/MarkDevBench").mkdir(parents=True)
         for version in ("one", "two"):
             (repository / "core/code.rs").write_text(version)
-            (repository / "core/benches/stages.rs").write_text(version if benchmark_changed else "")
-            git("add", "core")
+            (repository / "app/code.swift").write_text(version)
+            changed = version if benchmark_changed else ""
+            (repository / "core/benches/stages.rs").write_text(changed)
+            (repository / "app/MarkDevBench/MarkDevBench.swift").write_text(changed)
+            bench_setting = version if bench_settings_changed else ""
+            (repository / "project.yml").write_text(
+                PROJECT.format(version=version, bench_setting=bench_setting)
+            )
+            git("add", "core", "app", "project.yml")
             git("commit", "-m", version)
         return git("rev-parse", "HEAD")
 
@@ -327,9 +387,127 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("the benchmark itself changed", result.stderr)
         self.assertIn("the regression stands", summary)
 
-    def test_the_previous_commit_is_checked_out_for_the_rust_step(self) -> None:
-        job = self.workflows["ci.yml"].split("\n  macos-app:\n")[0]
-        self.assertIn("          fetch-depth: 2\n", job)
+    def test_swift_step_tells_a_slow_machine_from_slower_code(self) -> None:
+        for name, previous, expected, outcome in (
+            ("the previous commit is as slow", 15.0, 0, "SLOW MACHINE"),
+            ("only this commit is slow", 10.0, 1, "REGRESSION CONFIRMED"),
+        ):
+            with self.subTest(name):
+                result, runs, summary, prefix = self.run_compare_step(
+                    "swift", 15.0, 15.0, previous_ms=previous
+                )
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                self.assertIn(outcome, summary)
+                self.assertEqual("::warning::" in result.stdout, expected == 0)
+                # The repeat, one build of the previous commit by the recipes that
+                # build this one, then the two commits in alternation.
+                repeat, build, *rounds = runs
+                self.assertRegex(
+                    build,
+                    r"^just --justfile \S+/justfile --working-directory \S+/app-control-source "
+                    r"build-core generate build-app-bench$",
+                )
+                outputs = [line.split("--output ")[1] for line in rounds]
+                self.assertEqual(
+                    outputs,
+                    [
+                        f"build/perf/app-control/raw-{side}-{i}.json"
+                        for i in (1, 2, 3) for side in ("previous", "current")
+                    ],
+                )
+                control = prefix.parent / "app-control"
+                records = {
+                    path.stem: json.loads(path.read_text()) for path in control.glob("[cp]*.json")
+                }
+                self.assertEqual(len(records), 6)
+                head = records["current-1"]["commit"]
+                parent = records["previous-1"]["commit"]
+                self.assertEqual({records[f"current-{i}"]["commit"] for i in (1, 2, 3)}, {head})
+                self.assertEqual({records[f"previous-{i}"]["commit"] for i in (1, 2, 3)}, {parent})
+                self.assertNotEqual(head, parent)
+                settled = json.loads(Path(f"{prefix}-compare.json").read_text())["repeat"]["control"]
+                self.assertEqual(settled["previous_commit"], parent)
+                for row in settled["comparisons"]:
+                    self.assertEqual((row["current_ms"], row["previous_ms"]), (15.0, previous))
+
+    def test_a_swift_comparison_that_cannot_be_trusted_leaves_the_regression(self) -> None:
+        # Refused before anything is built, or failed while building.
+        for name, changes, builds, why in (
+            ("benchmark sources", {"benchmark_changed": True}, 0, "the benchmark itself changed"),
+            ("benchmark target", {"bench_settings_changed": True}, 0, "MarkDevBench in project.yml changed"),
+            ("previous does not build", {"build_fails": True}, 1, "exit status"),
+        ):
+            with self.subTest(name):
+                result, runs, summary, _ = self.run_compare_step(
+                    "swift", 15.0, 15.0, previous_ms=15.0, **changes
+                )
+                self.assertEqual((result.returncode, len(runs)), (1, 1 + builds), result.stderr)
+                self.assertIn(why, result.stderr + summary)
+                self.assertIn("the regression stands", summary)
+
+    def test_the_swift_control_refuses_before_it_builds_anything(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        tmp = Path(directory.name)
+        shutil.copy(REPO / "justfile", tmp)
+        (tmp / "core").mkdir()
+        head = self.commit_twice(tmp, benchmark_changed=False)
+        product = tmp / "build/DerivedData/Release/Build/Products/Release/MarkDevBench"
+
+        def control(commit: str, why: str) -> None:
+            result = subprocess.run(
+                [shutil.which("just"), "bench-app-control", "xcode-27", commit, "build/perf/app-control"],
+                cwd=tmp, capture_output=True, text=True, timeout=60,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(why, result.stderr)
+            self.assertFalse((tmp / "build/perf/app-control-source").exists())
+
+        def commit_all(message: str) -> str:
+            for args in (("add", "project.yml", "app"), ("commit", "-m", message)):
+                subprocess.run(
+                    ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+                    cwd=tmp, check=True, capture_output=True, timeout=60,
+                )
+            return subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=tmp, check=True, capture_output=True,
+                text=True, timeout=60,
+            ).stdout.strip()
+
+        with self.subTest("no benchmark from this commit"):
+            control(head, "MarkDevBench is missing")
+        product.parent.mkdir(parents=True)
+        product.write_text("#!/bin/sh\n")
+        product.chmod(0o755)
+        with self.subTest("another commit is checked out"):
+            control("HEAD^", "recipe")
+        with self.subTest("no MarkDevBench entries to compare"):
+            (tmp / "project.yml").write_text("name: MarkDev\n")
+            commit_all("one")
+            (tmp / "app/code.swift").write_text("three")
+            control(commit_all("two"), "or was not found")
+        with self.subTest("no parent"):
+            shutil.rmtree(tmp / ".git")
+            subprocess.run(["git", "init", "-b", "main"], cwd=tmp, check=True, capture_output=True, timeout=60)
+            control(commit_all("only"), "recipe")
+
+    def test_the_previous_commit_is_checked_out_for_every_comparing_job(self) -> None:
+        jobs = dict(
+            re.findall(r"(?ms)^  ([a-z0-9-]+):\n(.*?)(?=^  [a-z0-9-]+:\n|\Z)", self.workflows["ci.yml"])
+        )
+        comparing = {name for name, body in jobs.items() if "--control-command" in body}
+        self.assertEqual(comparing, {"rust-checks", "macos-app"})
+        for name in comparing:
+            with self.subTest(name):
+                self.assertIn("          fetch-depth: 2\n", jobs[name])
+
+    def test_the_swift_control_fits_inside_its_job(self) -> None:
+        job = self.workflows["ci.yml"].split("\n  macos-app:\n")[1].split("\n  macos-15-compat:")[0]
+        control = float(re.search(r"--control-timeout (\d+)", job)[1])
+        limit = int(re.search(r"(?m)^    timeout-minutes: (\d+)$", job)[1])
+        # Jobs without a comparison have taken 30 to 35 minutes.
+        self.assertLessEqual(35 + control / 60, limit)
+        self.assertIn("            build/perf/app-control\n", job)
 
     def test_compare_steps_repeat_the_benchmark_only_for_a_regression(self) -> None:
         commands = {
@@ -348,7 +526,7 @@ class WorkflowTests(unittest.TestCase):
                     self.assertEqual(runs, [] if name == "clean" else command)
                     # No repository here, so the Rust step cannot measure the previous
                     # commit. It says so, and the regression stands.
-                    no_control = (suite, name) == ("rust", "confirmed")
+                    no_control = name == "confirmed"
                     self.assertEqual("::warning::" in result.stdout, name == "not confirmed" or no_control)
                     self.assertEqual("the regression stands" in summary, no_control)
                     self.assertEqual("REGRESSION" in summary, name != "clean")

@@ -631,6 +631,49 @@ final class AssetIngestionHardeningTests: XCTestCase {
             [filename])
     }
 
+    @MainActor
+    private final class UndoHost: NSObject, NSTextViewDelegate {
+        let manager = UndoManager()
+        func undoManager(for view: NSTextView) -> UndoManager? { manager }
+    }
+
+    /// The reference is taken back out when the picture could not be saved.
+    /// Undoing the paste after that must not take out the text now in its place.
+    func testUndoAfterAFailedPasteKeepsTheTextAroundIt() async throws {
+        let documentDirectory = try temporaryDirectory("UndoAfterCollision")
+        defer { try? FileManager.default.removeItem(at: documentDirectory) }
+        let assets = documentDirectory.appendingPathComponent("assets", isDirectory: true)
+        try FileManager.default.createDirectory(at: assets, withIntermediateDirectories: false)
+        let fixed = try XCTUnwrap(UUID(uuidString: "11111111-2222-3333-4444-555555555555"))
+        try Data("do-not-replace".utf8).write(
+            to: assets.appendingPathComponent(
+                "pasted-image-\(fixed.uuidString.lowercased()).png"))
+
+        let host = UndoHost()
+        let editor = MarkdownTextView.make()
+        editor.delegate = host
+        editor.documentDirectory = documentDirectory
+        editor.documentAssetStore = DocumentAssetStore(makeUUID: { fixed })
+        let source = "Before. " + String(repeating: "Text that must stay. ", count: 20)
+        editor.setMarkdown(source)
+        editor.setSelectedRange(NSRange(location: 8, length: 0))
+        let failed = expectation(description: "exclusive collision reported")
+        editor.onAssetIngestionError = { _ in failed.fulfill() }
+        try installImageOnGeneralPasteboard(png())
+        defer { NSPasteboard.general.clearContents() }
+
+        editor.paste(nil)
+        await fulfillment(of: [failed], timeout: 2)
+        XCTAssertEqual(editor.markdown, source)
+
+        var steps = 0
+        while host.manager.canUndo, steps < 10 {
+            host.manager.undo()
+            steps += 1
+        }
+        XCTAssertEqual(editor.markdown, source)
+    }
+
     func testExistingUserAssetsDirectoryKeepsItsModeAndRejectsSymlinkReplacement() throws {
         let documentDirectory = try temporaryDirectory("AssetsMetadata")
         defer { try? FileManager.default.removeItem(at: documentDirectory) }

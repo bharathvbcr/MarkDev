@@ -287,9 +287,14 @@ test-app $TEST_FILTER="": build-core-debug generate
 # against shipping Release MarkDevKit and universal libmarkdev.a.
 bench-app-release OUTPUT="build/perf/swift-bench.json": verify-toolchain build-core generate
     python3 tools/release/project_contract.py -v
-    xcodebuild -project MarkDev.xcodeproj -scheme MarkDevBench -configuration Release {{ locked_package_flags }} -skipPackagePluginValidation -derivedDataPath build/DerivedData/Release build
+    just build-app-bench
     mkdir -p "$(dirname "{{ OUTPUT }}")"
     build/DerivedData/Release/Build/Products/Release/MarkDevBench --output "{{ OUTPUT }}"
+
+# The one way MarkDevBench is built, for this commit and for the previous one
+# that `bench-app-control` compares it with.
+build-app-bench:
+    xcodebuild -project MarkDev.xcodeproj -scheme MarkDevBench -configuration Release {{ locked_package_flags }} -skipPackagePluginValidation -derivedDataPath build/DerivedData/Release build
 
 # The Swift counterpart of `bench-core-repeat`. Builds nothing: it runs the
 # MarkDevBench that `bench-app-release` built.
@@ -303,6 +308,69 @@ bench-app-repeat $RUNNER $COMMIT $OUTPUT:
     build/DerivedData/Release/Build/Products/Release/MarkDevBench --output "$raw"
     python3 tools/perf/trend_store.py collect-swift --input "$raw" \
         --runner "$RUNNER" --commit "$COMMIT" --output "$OUTPUT"
+
+# The Swift counterpart of `bench-core-control`. COMMIT must be checked out, with
+# its first parent fetched, and `bench-app-release` must have built its
+# MarkDevBench. The parent is built by this justfile's recipes from its own
+# sources, in its own directory, so it has its own core archive and derived data.
+# The two must hold the same benchmark: app/MarkDevBench, and the MarkDevBench
+# entries of project.yml (the rest of that file, such as the version, is part of
+# what is measured).
+#
+# Alternate this commit's Swift benchmarks with the previous commit's, into DIRECTORY
+bench-app-control $RUNNER $COMMIT $DIRECTORY:
+    #!/usr/bin/env zsh
+    set -euo pipefail
+    test "$(git rev-parse HEAD)" = "$(git rev-parse "$COMMIT^{commit}")"
+    previous=$(git rev-parse --verify "$COMMIT^1")
+    if ! git diff --quiet "$previous" "$COMMIT" -- app/MarkDevBench; then
+        echo "error: the benchmark itself changed since $previous, so the two cannot be compared" >&2
+        exit 1
+    fi
+    # The MarkDevBench lines under `targets:` and `schemes:`, without comments.
+    bench_entries() {
+        git show "$1:project.yml" | awk '
+            /^[^ #]/ { section = $1 }
+            /^  [^ #]/ { name = $1 }
+            (section == "targets:" || section == "schemes:") && name == "MarkDevBench:" && !/^ *#/ && NF
+        '
+    }
+    before=$(bench_entries "$previous")
+    after=$(bench_entries "$COMMIT")
+    if [[ -z "$after" || "$before" != "$after" ]]; then
+        echo "error: MarkDevBench in project.yml changed since $previous, or was not found" >&2
+        exit 1
+    fi
+    root=$PWD
+    product=build/DerivedData/Release/Build/Products/Release/MarkDevBench
+    source=$root/build/perf/app-control-source
+    if [[ ! -x $product ]]; then
+        echo "error: $product is missing; bench-app-release builds it" >&2
+        exit 1
+    fi
+    rm -rf "$source"
+    mkdir -p "$source" "$DIRECTORY"
+    # -m: a commit's own file times can look older than a cached build of it.
+    git archive "$previous" | tar -xm -C "$source"
+    # The packages this build fetched, so that the same pins are not fetched again.
+    packages=build/DerivedData/Release/SourcePackages
+    if [[ -d $packages ]]; then
+        mkdir -p "$source/build/DerivedData/Release"
+        cp -R "$packages" "$source/build/DerivedData/Release/"
+    fi
+    env -u CARGO_TARGET_DIR just --justfile "$root/justfile" --working-directory "$source" build-core generate build-app-bench
+    measure() {
+        local side=$1 commit=$2 round=$3 bench=$4
+        local raw=$DIRECTORY/raw-$side-$round.json
+        rm -f "$raw"
+        "$bench" --output "$raw"
+        python3 tools/perf/trend_store.py collect-swift --input "$raw" \
+            --runner "$RUNNER" --commit "$commit" --output "$DIRECTORY/$side-$round.json"
+    }
+    for round in 1 2 3; do
+        measure previous "$previous" "$round" "$source/$product"
+        measure current "$COMMIT" "$round" "$root/$product"
+    done
 
 # Build the test bundle with Xcode 27 so a macOS 15 runner can execute
 # `xcodebuild test-without-building` and verify runtime compatibility on Sequoia.
@@ -441,8 +509,65 @@ ci-core-intel: verify-core-toolchain test-release-native ci-core-shared
 ci-core-shared: verify-core-toolchain check-palette check-site fmt-check lint-core test-core test-core-features build-core
     python3 tools/docs/sync_contracts.py --check
     python3 -m unittest discover -s tools/perf -p 'test_*.py' -v
-    host_target=$(rustc -vV | awk -F': ' '/^host:/ {print $2}') && cd core && cargo test --locked --release --target "$host_target" --test performance --test export_performance -- --nocapture
+    just test-core-perf
     cd core && cargo bench --locked --bench pipeline_stages
+
+# The export-stage and parse-frame budgets are recorded here and judged
+# afterwards: a stage that breaks one is compared with the previous commit on this machine before it fails
+# (docs/performance.md, section 3). Every other test fails the cargo command.
+#
+# The Release timing gates
+test-core-perf:
+    #!/usr/bin/env zsh
+    set -euo pipefail
+    commit=$(git rev-parse HEAD)
+    host_target=$(rustc -vV | awk -F': ' '/^host:/ {print $2}')
+    records=$PWD/build/perf/core-records
+    rm -rf "$records"
+    (cd core && MARKDEV_PERF_RECORD_DIR="$records" MARKDEV_PERF_COMMIT="$commit" \
+        cargo test --locked --release --target "$host_target" --test performance --test export_performance -- --nocapture)
+    python3 tools/perf/budget_gate.py --commit "$commit" --records "$records" \
+        --control-dir build/perf/core-control \
+        --control-command "just core-perf-control $commit build/perf/core-control"
+
+# `test-core-perf` runs this only after a stage broke a budget. COMMIT must be
+# checked out, with its first parent fetched. The parent's sources are timed by
+# this checkout's tests and budgets, so a change to the tests does not stop the
+# comparison. It gets its own source and target directories.
+#
+# Alternate the timed stages with the previous commit's, into DIRECTORY
+core-perf-control $COMMIT $DIRECTORY:
+    #!/usr/bin/env zsh
+    set -euo pipefail
+    test "$(git rev-parse HEAD)" = "$(git rev-parse "$COMMIT^{commit}")"
+    previous=$(git rev-parse --verify "$COMMIT^1")
+    host_target=$(rustc -vV | awk -F': ' '/^host:/ {print $2}')
+    root=$PWD
+    source=$root/build/perf/core-control-source
+    target=$root/build/perf/control-target
+    rm -rf "$source"
+    mkdir -p "$source"
+    # -m: a commit's own file times can look older than a cached build of it.
+    git archive "$previous" core | tar -xm -C "$source"
+    rm -rf "$source/core/tests/timing"
+    cp -R core/tests/timing core/tests/export_performance.rs core/tests/performance.rs core/tests/perf_baselines.json "$source/core/tests/"
+    run=(cargo test --locked --release --target "$host_target")
+    # Absolute before any `cd`: cargo and the tests run in each side's core/.
+    records=${DIRECTORY:a}
+    measure() {
+        local side=$1 commit=$2 round=$3 core=$4
+        shift 4
+        export MARKDEV_PERF_RECORD_DIR="$records/$side-$round" MARKDEV_PERF_COMMIT="$commit"
+        (cd "$core" && env "$@" $run --test export_performance -- --nocapture)
+        # The parse gate alone: the scaling gates beside it are not judged here.
+        # A name that matches nothing records nothing, which the judge refuses.
+        (cd "$core" && env "$@" $run --test performance -- --exact full_parse_of_ten_thousand_lines_fits_in_a_frame --nocapture)
+    }
+    (cd "$source/core" && CARGO_TARGET_DIR="$target" $run --test export_performance --test performance --no-run)
+    for round in 1 2 3; do
+        measure previous "$previous" "$round" "$source/core" CARGO_TARGET_DIR="$target"
+        measure current "$COMMIT" "$round" "$root/core"
+    done
 
 verify-core-toolchain:
     #!/usr/bin/env zsh

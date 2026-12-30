@@ -53,10 +53,12 @@ ASSUMED_RUN_SPREAD = 0.15
 MIN_RUNS_FOR_SPREAD = 3
 # Runners where sub-3x slowdowns are never failed, even with a control run.
 GROSS_ONLY_RUNNERS: frozenset[str] = frozenset()
-# Runners too noisy for a single-machine rolling comparison alone: sub-3x
+# Runners too uneven for a single-machine rolling comparison alone: sub-3x
 # regressions fail only after same-machine alternating control verification
 # against HEAD~1 (`--control-command`). Without a control command, only a gross
-# regression (>= GROSS_REGRESSION_PCT, 3x slower) fails.
+# regression (>= GROSS_REGRESSION_PCT, 3x slower) fails. Budgets and tests still
+# fail there, a timing budget of `just test-core-perf` only after its own
+# comparison with the previous commit.
 CONTROL_VERIFIED_RUNNERS = frozenset({"macos-26-intel"})
 # Corpus totals are only comparable while the corpus stays about the same size.
 CORPUS_SIZE_TOLERANCE = 0.02

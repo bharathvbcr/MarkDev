@@ -573,6 +573,26 @@ class ProjectVersionTests(unittest.TestCase):
                     "a skipped test counts as passed, so macOS must run it",
                 )
 
+    def test_one_line_builds_the_benchmark_for_both_commits(self):
+        # `bench-app-control` compares this commit's MarkDevBench with the
+        # previous commit's, which says nothing unless both were built alike.
+        def dry_run(*arguments):
+            result = subprocess.run(
+                ["just", "--dry-run", *arguments],
+                capture_output=True, text=True, check=True, timeout=60,
+            )
+            return result.stderr
+
+        source = Path("justfile").read_text()
+        builds = [line for line in source.splitlines() if "-scheme MarkDevBench" in line]
+        self.assertEqual(len(builds), 1, "MarkDevBench must be built by one line")
+        self.assertIn("-scheme MarkDevBench -configuration Release", dry_run("build-app-bench"))
+        self.assertIn("just build-app-bench", dry_run("bench-app-release"))
+        self.assertIn(
+            "build-core generate build-app-bench",
+            dry_run("bench-app-control", "xcode-27", "HEAD", "build/perf/app-control"),
+        )
+
     def test_app_jobs_run_on_an_image_that_ships_the_pinned_xcode(self):
         # `just verify-toolchain` pins Xcode 27.x. The `macos-26`
         # images top out at Xcode 26.x, so an app job there fails at Xcode

@@ -1177,9 +1177,18 @@ public final class MarkdownTextView: ScrollingTextView {
 
         pendingAssetInsertion = nil
         isApplyingAssetTextMutation = true
+        defer { isApplyingAssetTextMutation = false }
+        // The pane may have gone to reading mode since the paste, which would
+        // refuse an edit that only takes back what the paste put in.
+        let wasEditable = isEditable
+        if !wasEditable { isEditable = true }
+        defer { if !wasEditable { isEditable = false } }
+        // Announced like any edit, so undo knows of it. Otherwise the paste
+        // stays the last thing in the history, and undoing it removes whatever
+        // text has moved into its place.
+        guard shouldChangeText(in: pending.range, replacementString: "") else { return false }
         storage.replaceCharacters(in: pending.range, with: "")
         didChangeText()
-        isApplyingAssetTextMutation = false
         setSelectedRange(NSRange(location: pending.range.location, length: 0))
         return true
     }
@@ -2871,6 +2880,12 @@ public final class MarkdownTextView: ScrollingTextView {
             case .scoped(let edit): self.reparse(edit: edit)
             case .whole: self.reparse()
             }
+            // What `didChangeText` would have posted. Without it the delegate
+            // never learns of an undo: the document model keeps the text that
+            // was undone, Save writes it, and the next view update pushes it
+            // back over the reader's undo.
+            NotificationCenter.default.post(
+                name: NSText.didChangeNotification, object: self)
         }
     }
 
@@ -2962,6 +2977,10 @@ public final class MarkdownTextView: ScrollingTextView {
         unparsedChange == nil && !isCatchUpScheduled && fallbackRecovery == nil
             && activeParseTask == nil
     }
+
+    /// Whether the catch-up for an undo or redo is still due: until it runs, a
+    /// runloop turn later, the delegate has not been told of the change.
+    var hasUnreportedChange: Bool { unparsedChange != nil }
 
     /// Whether ``storedIssues`` changed during the in-flight edit and the
     /// observers still have to be told.

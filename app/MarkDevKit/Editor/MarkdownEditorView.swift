@@ -14,6 +14,13 @@ import SwiftUI
 /// SwiftUI because that is where Liquid Glass lives. This is the seam.
 public struct MarkdownEditorView: View {
     @Binding public var text: String
+    /// Which document `text` belongs to. Undo history follows it, so a pane
+    /// that shows several documents in turn never replays one's edits onto
+    /// another. Leave it out when the editor only ever shows one.
+    public var documentID: UUID?
+    /// Every document this editor may show again. Undo history is kept for
+    /// these while another is in front, and released for the rest.
+    public var openDocumentIDs: Set<UUID>
     public var mode: EditorMode
     public var theme: EditorTheme
     /// Optional persisted font scale (`0.6...3.0`) synchronized onto the editor.
@@ -65,6 +72,8 @@ public struct MarkdownEditorView: View {
 
     public init(
         text: Binding<String>,
+        documentID: UUID? = nil,
+        openDocumentIDs: Set<UUID> = [],
         mode: EditorMode = .livePreview,
         theme: EditorTheme = .standard,
         fontScale: CGFloat? = nil,
@@ -85,6 +94,8 @@ public struct MarkdownEditorView: View {
         onAssetIngestionError: ((String) -> Void)? = nil
     ) {
         self._text = text
+        self.documentID = documentID
+        self.openDocumentIDs = openDocumentIDs
         self.mode = mode
         self.theme = theme
         self.fontScale = fontScale
@@ -115,6 +126,8 @@ public struct MarkdownEditorView: View {
             }
             Representable(
                 text: $text,
+                documentID: documentID,
+                openDocumentIDs: openDocumentIDs,
                 mode: mode,
                 theme: theme,
                 fontScale: fontScale,
@@ -195,6 +208,8 @@ public struct MarkdownEditorView: View {
 
     private struct Representable: NSViewRepresentable {
         @Binding var text: String
+        var documentID: UUID?
+        var openDocumentIDs: Set<UUID>
         var mode: EditorMode
         var theme: EditorTheme
         var fontScale: CGFloat?
@@ -313,10 +328,31 @@ public struct MarkdownEditorView: View {
             textView.dialectPolicy = dialectPolicy
             textView.documentDirectory = documentDirectory
 
-            // Only push text in when it genuinely differs, or every keystroke
-            // would reset the document and collapse the selection.
-            if context.coordinator.shouldPush(text, currentlyShowing: textView.markdown) {
-                context.coordinator.push(text, into: textView)
+            // Before the push, so the history is the incoming document's by the
+            // time its text arrives.
+            let changedDocument = context.coordinator.show(
+                documentID, text: text, among: openDocumentIDs, in: textView)
+
+            // Within one document, only push text in when it genuinely differs,
+            // or every keystroke would reset the document and collapse the
+            // selection. Another document is always pushed: whatever the view
+            // holds, it is the previous document's.
+            //
+            // An undo the model has not heard about yet makes the *model* the
+            // stale side; pushing then would silently put the undone text back.
+            // That holds only within one document: skipping the push on a switch
+            // would leave the previous document's text to be reported as this
+            // one's.
+            if changedDocument
+                || (!textView.hasUnreportedChange
+                    && context.coordinator.shouldPush(text, currentlyShowing: textView.markdown))
+            {
+                context.coordinator.push(text, into: textView, keepingUndo: changedDocument)
+            }
+            // Edits are written to the document the view shows, so only once it
+            // has taken this one's text.
+            if context.coordinator.refusedText == nil {
+                context.coordinator.text = $text
             }
 
             // Applied once per request. Comparing identities rather than offsets
@@ -330,7 +366,8 @@ public struct MarkdownEditorView: View {
         }
 
         func makeCoordinator() -> MarkdownEditorView.Coordinator {
-            let coordinator = MarkdownEditorView.Coordinator(text: $text, onParse: onParse)
+            let coordinator = MarkdownEditorView.Coordinator(
+                text: $text, documentID: documentID, onParse: onParse)
             coordinator.onFollowWikiLink = onFollowWikiLink
             coordinator.onFollowDocumentLink = onFollowDocumentLink
             coordinator.onMount = onMount
@@ -363,7 +400,7 @@ public struct MarkdownEditorView: View {
 
     @MainActor
     public final class Coordinator: NSObject, NSTextViewDelegate {
-        private let text: Binding<String>
+        fileprivate var text: Binding<String>
         var onParse: ((ParsedDocument) -> Void)?
         var onFollowWikiLink: ((String) -> Void)?
         var onFollowDocumentLink: ((String) -> Void)?
@@ -387,9 +424,15 @@ public struct MarkdownEditorView: View {
         var appliedReveal: UUID?
         weak var textView: MarkdownTextView?
         private var mountToken: EditorSurfaceMountToken?
+        private let undoHistories: DocumentUndoHistories
 
-        init(text: Binding<String>, onParse: ((ParsedDocument) -> Void)?) {
+        init(
+            text: Binding<String>,
+            documentID: UUID? = nil,
+            onParse: ((ParsedDocument) -> Void)?
+        ) {
             self.text = text
+            self.undoHistories = DocumentUndoHistories(documentID: documentID)
             self.onParse = onParse
         }
 
@@ -410,6 +453,34 @@ public struct MarkdownEditorView: View {
             self.textView = nil
         }
 
+        /// Without this, AppKit uses the window's undo manager, which every
+        /// split and every tab in the window would then share.
+        ///
+        /// AppKit replays an undo into a view that is not editable, so reading
+        /// mode gets an empty history. The document's own is there again when
+        /// the pane goes back to editing.
+        public func undoManager(for view: NSTextView) -> UndoManager? {
+            view.isEditable ? undoHistories.current : undoHistories.readOnly
+        }
+
+        /// Makes `documentID` the document whose edits are undone, before its
+        /// text is pushed. Returns whether that is a different document.
+        func show(
+            _ documentID: UUID?,
+            text: String,
+            among open: Set<UUID>,
+            in textView: MarkdownTextView
+        ) -> Bool {
+            undoHistories.keepOnly(open)
+            guard !undoHistories.isShowing(documentID) else { return false }
+            // AppKit folds a run of typing into one undo action. Left open, it
+            // would absorb the first keystrokes in the next document.
+            textView.breakUndoCoalescing()
+            undoHistories.show(documentID, text: text, outgoingText: textView.markdown)
+            undoHistories.keepOnly(open)
+            return true
+        }
+
         /// Whether `text` should be handed to the view.
         ///
         /// Pure, and separate from `updateNSView`, because that method takes a
@@ -428,12 +499,21 @@ public struct MarkdownEditorView: View {
         /// Reported once per distinct document, not once per update pass: the
         /// alert is modal, and a window that re-raises it every time SwiftUI
         /// recomputes cannot be dismissed. `shouldPush` is what stops the
-        /// repeat; this is only ever called past it.
+        /// repeat; only a switch to another document goes past it, once.
+        ///
+        /// Undo history is kept only when `keepingUndo` says `text` is what it
+        /// was recorded against, and the editor really took the text.
         @MainActor
-        func push(_ text: String, into textView: MarkdownTextView) {
+        func push(
+            _ text: String, into textView: MarkdownTextView, keepingUndo: Bool = false
+        ) {
             let selection = textView.selectedRange()
             let accepted = textView.setMarkdown(text)
             recordPush(of: text, accepted: accepted)
+            if !accepted || !keepingUndo {
+                textView.breakUndoCoalescing()
+                undoHistories.discardCurrent()
+            }
             if accepted {
                 let length = (textView.markdown as NSString).length
                 textView.setSelectedRange(
