@@ -79,18 +79,21 @@ jobs:
           workspaces: MarkDev/core
 
       - name: Run markdev-corpus against MarkDev, GitPulse, and DevType
+        id: scan
         working-directory: MarkDev/core
         run: |
           cargo run --locked --release -p markdev-corpus --features fallback-syntect -- \
             --root MarkDev="$GITHUB_WORKSPACE/MarkDev-docs" \
             --root GitPulse="$GITHUB_WORKSPACE/GitPulse" \
             --root DevType="$GITHUB_WORKSPACE/DevType" \
+            --root MermaidFixtures="$GITHUB_WORKSPACE/MarkDev/tools/corpus/fixtures/mermaid" \
             --baseline "$GITHUB_WORKSPACE/MarkDev/tools/corpus/baseline.json" \
             --max-latency-ratio "${{ inputs.max_latency_ratio || '3.0' }}" \
             --output "$GITHUB_WORKSPACE/corpus-report.json" \
             --fail-on-errors
 
       - name: Collect corpus trend snapshot
+        id: collect
         if: always()
         run: |
           if [ -f "$GITHUB_WORKSPACE/corpus-report.json" ]; then
@@ -102,8 +105,38 @@ jobs:
               --output "$GITHUB_WORKSPACE/corpus-snapshot.json"
           fi
 
+      - name: Compare ecosystem corpus against rolling 10-commit baseline window
+        working-directory: MarkDev
+        run: |
+          if [ ! -f "$GITHUB_WORKSPACE/corpus-snapshot.json" ]; then
+            echo "::error::missing corpus snapshot to compare"
+            exit 2
+          fi
+          bash tools/perf/perf_data_branch.sh fetch "$GITHUB_WORKSPACE/perf-data"
+          perf_dir=""
+          if [ -d "$GITHUB_WORKSPACE/perf-data" ]; then
+            perf_dir="--perf-data-dir $GITHUB_WORKSPACE/perf-data"
+          fi
+          status=0
+          python3 tools/perf/trend_store.py compare \
+            --candidate "$GITHUB_WORKSPACE/corpus-snapshot.json" \
+            $perf_dir \
+            --window 10 \
+            --markdown-out "$GITHUB_WORKSPACE/corpus-compare-summary.md" \
+            --json-out "$GITHUB_WORKSPACE/corpus-compare.json" \
+            --fail-on-regression || status=$?
+          if [ -f "$GITHUB_WORKSPACE/corpus-compare-summary.md" ]; then
+            cat "$GITHUB_WORKSPACE/corpus-compare-summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          # 4: corpus size may shift beyond the 2% workload guard when pinned fixtures change.
+          if [ "$status" -eq 4 ]; then
+            echo "::warning::ecosystem corpus performance is unverified: no comparable baseline for this corpus size (see the job summary)"
+            exit 0
+          fi
+          exit "$status"
+
       - name: Append corpus snapshot to perf-data branch
-        if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+        if: always() && !cancelled() && steps.scan.outcome == 'success' && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
         working-directory: MarkDev
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -120,4 +153,6 @@ jobs:
           path: |
             corpus-report.json
             corpus-snapshot.json
+            corpus-compare.json
+            corpus-compare-summary.md
           if-no-files-found: warn

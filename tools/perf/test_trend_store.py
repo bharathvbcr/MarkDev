@@ -1064,22 +1064,69 @@ class TrendStoreTests(unittest.TestCase):
             self.assertIn("69 pass / 2 fallback / 0 unsupported (71 total)", html_body)
             self.assertIn("MarkDev, Portfolio-VBCR", html_body)
 
+    def test_corpus_workload_guard_rejects_mermaid_block_count_shift(self) -> None:
+        # Even when total_bytes changes by < 2%, adding Mermaid diagrams (e.g. 14 -> 17,
+        # +21.4%) changes the rendering workload and must not compare against old baselines.
+        def _corpus_snap(commit: str, total_bytes: int, mermaid_blocks: int, html_ms: float) -> dict:
+            return {
+                "schema_version": 1,
+                "suite": "corpus",
+                "runner": "macos-26",
+                "commit": commit,
+                "timestamp": "2026-12-27T01:35:22Z",
+                "metrics": {
+                    "obsidian_html": {
+                        "mean_ms": html_ms,
+                        "median_ms": html_ms,
+                        "std_dev_ms": 0.0,
+                        "sample_count": 1,
+                    },
+                },
+                "corpus": {
+                    "files_scanned": 51 if mermaid_blocks > 14 else 50,
+                    "total_bytes": total_bytes,
+                    "total_lines": 4000,
+                    "errors": 0,
+                    "mermaid": {
+                        "total_blocks": mermaid_blocks,
+                        "rendered_svgs": mermaid_blocks,
+                        "unsupported_diagrams": 0,
+                        "fallback_banners": 0,
+                    },
+                },
+            }
+
+        history = [_corpus_snap("base0001", 246389, 14, 11.29)]
+        shifted = _corpus_snap("cand0001", 250978, 17, 21.48)
+        same = _corpus_snap("cand0002", 248000, 14, 21.48)
+
+        shifted_report = trend_store.compare_snapshot(shifted, history)
+        self.assertEqual(shifted_report["verdict"], "no_baseline")
+        self.assertEqual(shifted_report["comparisons"][0]["baseline_runs"], 0)
+
+        same_report = trend_store.compare_snapshot(same, history)
+        self.assertEqual(same_report["verdict"], "regression")
+        self.assertEqual(same_report["comparisons"][0]["baseline_runs"], 1)
+
 
 
 class CiWorkflowTests(unittest.TestCase):
     """CI enforces statistical performance trend gates on pull requests."""
 
     def test_pull_request_comparisons_fail_on_regression(self) -> None:
-        workflow = (
-            Path(__file__).resolve().parents[2] / ".github" / "workflows" / "ci.yml"
-        ).read_text(encoding="utf-8")
+        workflows = Path(__file__).resolve().parents[2] / ".github" / "workflows"
+        workflow = (workflows / "ci.yml").read_text(encoding="utf-8")
         compare_steps = workflow.count("trend_store.py compare")
-        self.assertEqual(compare_steps, 2, "expected the Rust and Swift compare steps")
+        self.assertEqual(compare_steps, 3, "expected the Rust, corpus, and Swift compare steps")
         self.assertEqual(
             workflow.count("--fail-on-regression"),
-            2,
-            "both rust-checks and macos-app must pass --fail-on-regression",
+            3,
+            "rust-checks (Rust + corpus) and macos-app must pass --fail-on-regression",
         )
+        self.assertIn("just bench-corpus-repeat", workflow)
+        corpus_workflow = (workflows / "corpus.yml").read_text(encoding="utf-8")
+        self.assertEqual(corpus_workflow.count("trend_store.py compare"), 1)
+        self.assertEqual(corpus_workflow.count("--fail-on-regression"), 1)
 
     def test_a_slower_benchmark_does_not_keep_the_app_from_being_built(self) -> None:
         workflow = (
@@ -1094,6 +1141,7 @@ class CiWorkflowTests(unittest.TestCase):
             steps[marker + 1 :],
             [
                 "- name: Compare against rolling 10-commit baseline window",
+                "- name: Compare corpus against rolling 10-commit baseline window",
                 "- name: Upload Rust benchmark and Criterion artifacts",
             ],
         )
@@ -1192,12 +1240,13 @@ class CiWorkflowTests(unittest.TestCase):
                     # A number outside `baseline.runs` would have no provenance.
                     self.assertLessEqual(set(entry), {"description", "budget_ms", "baseline"})
                     baseline = entry["baseline"]
-                    if baseline["status"] == "awaiting_measurement":
-                        self.assertTrue(baseline["reason"])
-                        self.assertNotIn("runs", baseline)
-                        continue
+                    self.assertEqual(
+                        baseline["status"],
+                        "measured",
+                        f"{section}.{name} must not remain awaiting_measurement",
+                    )
                     self.assertTrue(baseline["evidence"])
-                    self.assertLessEqual(set(baseline["runs"]), allowed)
+                    self.assertEqual(set(baseline["runs"]), allowed)
                     for runner, runs in baseline["runs"].items():
                         # Raises when a run lacks its run ID, commit, date or value.
                         self.assertEqual(len(trend_store._pinned_runs(entry, runner)[0]), len(runs))
@@ -1207,9 +1256,12 @@ class CiWorkflowTests(unittest.TestCase):
         repo_root = Path(__file__).resolve().parents[2]
         manifest = trend_store.read_json(repo_root / "contracts" / "perf" / "baseline.json")
         # The previous pin, 1.85 ms, let the highlighter slow down tenfold unnoticed.
-        # Intel machines are too uneven for a doubling to count; see GROSS_ONLY_RUNNERS.
-        for runner, usual, slower in (("macos-26", 0.185, 2.0), ("macos-26-intel", 0.326, 3.1)):
-            for factor, expected in ((1.0, "ok"), (slower, "regression")):
+        # macos-26-intel is no longer in GROSS_ONLY_RUNNERS, so a 2x slowdown is
+        # flagged for repeat + control verification on both runners.
+        self.assertNotIn("macos-26-intel", trend_store.GROSS_ONLY_RUNNERS)
+        self.assertIn("macos-26-intel", trend_store.CONTROL_VERIFIED_RUNNERS)
+        for runner, usual in (("macos-26", 0.185), ("macos-26-intel", 0.326)):
+            for factor, expected in ((1.0, "ok"), (2.0, "regression")):
                 snapshot = _make_rust_snapshot("c", "2026-12-22T00:00:00Z", 4.0, runner=runner)
                 snapshot["metrics"] = {
                     "stage4_highlight": {
@@ -1221,7 +1273,7 @@ class CiWorkflowTests(unittest.TestCase):
                     report = trend_store.compare_snapshot(snapshot, [], manifest)
                     self.assertEqual(_status(report, "stage4_highlight"), expected)
 
-    def test_real_intel_runs_of_unchanged_code_do_not_fail(self) -> None:
+    def test_real_intel_runs_of_unchanged_code_do_not_fail_without_control_command(self) -> None:
         repo_root = Path(__file__).resolve().parents[2]
         manifest = trend_store.read_json(repo_root / "contracts" / "perf" / "baseline.json")
         # (stage2, stage4) medians and fastest-sample changes, first run then repeat.
@@ -1234,11 +1286,11 @@ class CiWorkflowTests(unittest.TestCase):
         for run_id, attempts in jobs.items():
             for attempt, measured in zip(("first", "repeat"), attempts):
                 with self.subTest(run=run_id, attempt=attempt):
-                    report = self._compare_on("macos-26-intel", manifest, *measured)
+                    report = self._compare_on("macos-26-intel", manifest, *measured, gross_only=True)
                     self.assertFalse(report["has_regression"])
                     self.assertIn(report["verdict"], {"pass", "unconfirmed"})
-        # A slowdown that is let through is still named, with its size and why.
-        report = self._compare_on("macos-26-intel", manifest, *jobs[51516313002][0])
+        # A slowdown that is let through without control verification is still named.
+        report = self._compare_on("macos-26-intel", manifest, *jobs[51516313002][0], gross_only=True)
         reasons = {row["metric"]: row["reason"] for row in report["comparisons"]}
         self.assertIn("+63%, but this runner is too uneven", reasons["stage2_incremental"])
         self.assertIn("+41%, but this runner is too uneven", reasons["stage4_highlight"])
@@ -1251,6 +1303,204 @@ class CiWorkflowTests(unittest.TestCase):
         report = self._compare_on("macos-26", {"rust_stages": limits}, *jobs[51516313002][0])
         self.assertTrue(report["has_regression"])
 
+    def test_intel_sub_3x_regression_uses_control_verification_in_cli(self) -> None:
+        # Sub-3x Intel regressions require same-machine control verification when
+        # --control-command is provided: slow machine -> exit 0, slower code -> exit 1.
+        # Without --control-command, sub-3x stays unconfirmed while >= 3x fails.
+        for name, control_prev_ms, expected_code, expected_verdict in (
+            ("same-machine slow runner clears sub-3x", 15.0, 0, "slow_machine"),
+            ("slower candidate fails sub-3x", 10.0, 1, "regression"),
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                tmp_dir = Path(tmp)
+                baseline_path = tmp_dir / "baseline.json"
+                baseline_path.write_text(
+                    json.dumps(
+                        {"rust_stages": {"stage4_highlight": _measured("macos-26-intel", 10.0, 10.1, 9.9)}}
+                    ),
+                    encoding="utf-8",
+                )
+                candidate = {
+                    "schema_version": 1,
+                    "suite": "rust_core",
+                    "runner": "macos-26-intel",
+                    "commit": "cand0001",
+                    "timestamp": "2026-12-24T00:00:00Z",
+                    "metrics": {
+                        "stage4_highlight": {
+                            "mean_ms": 15.0, "median_ms": 15.0, "min_ms": 14.8,
+                            "std_dev_ms": 0.1, "sample_count": 30,
+                        }
+                    },
+                }
+                prev_snap = {
+                    **candidate,
+                    "commit": "prev0001",
+                    "metrics": {
+                        "stage4_highlight": {
+                            "mean_ms": control_prev_ms, "median_ms": control_prev_ms,
+                            "min_ms": control_prev_ms * 0.98, "std_dev_ms": 0.1, "sample_count": 30,
+                        }
+                    },
+                }
+                cand_path = tmp_dir / "cand.json"
+                repeat_path = tmp_dir / "repeat.json"
+                prev_path = tmp_dir / "prev.json"
+                control_dir = tmp_dir / "control"
+                report_path = tmp_dir / "report.json"
+                cand_path.write_text(json.dumps(candidate), encoding="utf-8")
+                prev_path.write_text(json.dumps(prev_snap), encoding="utf-8")
+
+                repeat_script = tmp_dir / "repeat.py"
+                repeat_script.write_text(
+                    f"import shutil; shutil.copyfile({str(cand_path)!r}, {str(repeat_path)!r})\n",
+                    encoding="utf-8",
+                )
+                control_script = tmp_dir / "control.py"
+                control_script.write_text(
+                    "import pathlib, shutil\n"
+                    f"d = pathlib.Path({str(control_dir)!r}); d.mkdir(parents=True, exist_ok=True)\n"
+                    "for i in range(1, 4):\n"
+                    f"    shutil.copyfile({str(cand_path)!r}, d / f'current-{{i}}.json')\n"
+                    f"    shutil.copyfile({str(prev_path)!r}, d / f'previous-{{i}}.json')\n",
+                    encoding="utf-8",
+                )
+                code = trend_store.main(
+                    [
+                        "compare",
+                        "--candidate", str(cand_path),
+                        "--baseline", str(baseline_path),
+                        "--json-out", str(report_path),
+                        "--repeat-candidate", str(repeat_path),
+                        "--repeat-command", f"{sys.executable} {repeat_script}",
+                        "--control-dir", str(control_dir),
+                        "--control-command", f"{sys.executable} {control_script}",
+                        "--fail-on-regression",
+                    ]
+                )
+                report = json.loads(report_path.read_text(encoding="utf-8"))
+                self.assertEqual(code, expected_code)
+                self.assertEqual(report["repeat"]["verdict"], expected_verdict)
+
+        # Without --control-command: sub-3x is unconfirmed (exit 0), >= 3x fails (exit 1).
+        for factor, expected_code in ((2.0, 0), (3.1, 1)):
+            with self.subTest(no_control_factor=factor), tempfile.TemporaryDirectory() as tmp:
+                tmp_dir = Path(tmp)
+                baseline_path = tmp_dir / "baseline.json"
+                baseline_path.write_text(
+                    json.dumps(
+                        {"rust_stages": {"stage4_highlight": _measured("macos-26-intel", 10.0, 10.1, 9.9)}}
+                    ),
+                    encoding="utf-8",
+                )
+                cand_path = tmp_dir / "cand.json"
+                cand_path.write_text(
+                    json.dumps(
+                        {
+                            "schema_version": 1,
+                            "suite": "rust_core",
+                            "runner": "macos-26-intel",
+                            "commit": "cand0002",
+                            "timestamp": "2026-12-24T00:00:00Z",
+                            "metrics": {
+                                "stage4_highlight": {
+                                    "mean_ms": 10.0 * factor, "median_ms": 10.0 * factor,
+                                    "min_ms": 9.8 * factor, "std_dev_ms": 0.1, "sample_count": 30,
+                                }
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                code = trend_store.main(
+                    [
+                        "compare",
+                        "--candidate", str(cand_path),
+                        "--baseline", str(baseline_path),
+                        "--fail-on-regression",
+                    ]
+                )
+                self.assertEqual(code, expected_code)
+
+    def test_intel_control_failure_leaves_sub_3x_unconfirmed_but_fails_gross(self) -> None:
+        # When --control-command fails (e.g. bench-core-control refuses because
+        # core/benches changed), a CONTROL_VERIFIED_RUNNERS runner has no control
+        # verification: sub-3x slowdowns must stay unconfirmed (exit 0), while
+        # gross (>= 3x) regressions still fail (exit 1). Non-control-verified
+        # runners like macos-26 still fail safe on sub-3x when control fails.
+        cases = (
+            ("intel sub-3x control error", "macos-26-intel", 1.5, 0, "unconfirmed", []),
+            ("intel gross >=3x control error", "macos-26-intel", 3.1, 1, "regression", ["stage4_highlight"]),
+            ("arm64 sub-3x control error fails safe", "macos-26", 1.5, 1, "regression", ["stage4_highlight"]),
+        )
+        for name, runner, factor, expected_code, expected_verdict, expected_confirmed in cases:
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                tmp_dir = Path(tmp)
+                baseline_path = tmp_dir / "baseline.json"
+                baseline_path.write_text(
+                    json.dumps(
+                        {"rust_stages": {"stage4_highlight": _measured(runner, 10.0, 10.1, 9.9)}}
+                    ),
+                    encoding="utf-8",
+                )
+                candidate = {
+                    "schema_version": 1,
+                    "suite": "rust_core",
+                    "runner": runner,
+                    "commit": "cand0003",
+                    "timestamp": "2026-12-24T00:00:00Z",
+                    "metrics": {
+                        "stage4_highlight": {
+                            "mean_ms": 10.0 * factor, "median_ms": 10.0 * factor,
+                            "min_ms": 9.8 * factor, "std_dev_ms": 0.1, "sample_count": 30,
+                        }
+                    },
+                }
+                cand_path = tmp_dir / "cand.json"
+                repeat_path = tmp_dir / "repeat.json"
+                control_dir = tmp_dir / "control"
+                report_path = tmp_dir / "report.json"
+                md_path = tmp_dir / "summary.md"
+                cand_path.write_text(json.dumps(candidate), encoding="utf-8")
+
+                repeat_script = tmp_dir / "repeat.py"
+                repeat_script.write_text(
+                    f"import shutil; shutil.copyfile({str(cand_path)!r}, {str(repeat_path)!r})\n",
+                    encoding="utf-8",
+                )
+                failing_control = tmp_dir / "failing_control.py"
+                failing_control.write_text(
+                    "import sys\n"
+                    "print('error: the benchmark itself changed, so the two cannot be compared', file=sys.stderr)\n"
+                    "sys.exit(1)\n",
+                    encoding="utf-8",
+                )
+                code = trend_store.main(
+                    [
+                        "compare",
+                        "--candidate", str(cand_path),
+                        "--baseline", str(baseline_path),
+                        "--json-out", str(report_path),
+                        "--markdown-out", str(md_path),
+                        "--repeat-candidate", str(repeat_path),
+                        "--repeat-command", f"{sys.executable} {repeat_script}",
+                        "--control-dir", str(control_dir),
+                        "--control-command", f"{sys.executable} {failing_control}",
+                        "--fail-on-regression",
+                    ]
+                )
+                report = json.loads(report_path.read_text(encoding="utf-8"))
+                markdown = md_path.read_text(encoding="utf-8")
+                self.assertEqual(code, expected_code)
+                self.assertEqual(report["repeat"]["verdict"], expected_verdict)
+                self.assertEqual(report["repeat"]["confirmed"], expected_confirmed)
+                self.assertIsNotNone(report["repeat"]["control"]["error"])
+                if expected_verdict == "unconfirmed":
+                    self.assertIn("SLOWER, UNCONFIRMED", markdown)
+                    self.assertIn("sub-3x slowdowns", markdown)
+                else:
+                    self.assertIn("the regression stands", markdown)
+
     def test_tripled_intel_benchmark_still_fails(self) -> None:
         repo_root = Path(__file__).resolve().parents[2]
         manifest = trend_store.read_json(repo_root / "contracts" / "perf" / "baseline.json")
@@ -1258,19 +1508,28 @@ class CiWorkflowTests(unittest.TestCase):
             with self.subTest(factor=factor):
                 slower = (factor - 1) * 100
                 report = self._compare_on(
-                    "macos-26-intel", manifest, (0.000317, 0.0), (0.3254 * factor, slower)
+                    "macos-26-intel", manifest, (0.000317, 0.0), (0.3254 * factor, slower),
+                    gross_only=True,
                 )
                 self.assertEqual(_status(report, "stage4_highlight"), expected)
                 self.assertEqual(report["has_regression"], expected == "regression")
 
-    def test_slow_drift_does_not_fail_intel_either(self) -> None:
-        for runner, expected in (("macos-26", "regression"), ("macos-26-intel", "unconfirmed")):
+    def test_slow_drift_does_not_fail_intel_without_control(self) -> None:
+        for runner, gross_only, expected in (
+            ("macos-26", None, "regression"),
+            ("macos-26-intel", True, "unconfirmed"),
+            ("macos-26-intel", False, "regression"),
+        ):
             runs = {"stage4_highlight": _measured(runner, 1.0, 1.06, 1.06, 1.07)}
-            with self.subTest(runner=runner):
-                report = self._compare_on(runner, {"rust_stages": runs}, None, (1.15, 15.0))
+            with self.subTest(runner=runner, gross_only=gross_only):
+                report = self._compare_on(
+                    runner, {"rust_stages": runs}, None, (1.15, 15.0), gross_only=gross_only
+                )
                 self.assertEqual(_status(report, "stage4_highlight"), expected)
 
-    def _compare_on(self, runner: str, manifest: dict, stage2, stage4) -> dict:
+    def _compare_on(
+        self, runner: str, manifest: dict, stage2, stage4, gross_only: bool | None = None
+    ) -> dict:
         """Compare (median, percent change of the fastest sample) for each stage."""
         snapshot = _make_rust_snapshot("c", "2026-12-24T00:00:00Z", 4.0, runner=runner)
         snapshot["metrics"] = {}
@@ -1290,7 +1549,9 @@ class CiWorkflowTests(unittest.TestCase):
             for name, entry in manifest["rust_stages"].items()
             if name in snapshot["metrics"]
         }
-        return trend_store.compare_snapshot(snapshot, [], {"rust_stages": contract})
+        return trend_store.compare_snapshot(
+            snapshot, [], {"rust_stages": contract}, gross_only=gross_only
+        )
 
     def test_baseline_manifest_covers_all_swift_bench_scenarios_and_rich_fixture(self) -> None:
         import re

@@ -217,9 +217,13 @@ class WorkflowTests(unittest.TestCase):
         return script.replace("${{ github.sha }}", COMMIT)
 
     def test_compare_steps_turn_each_exit_code_into_the_right_outcome(self) -> None:
-        # exit code of the comparison -> exit code of the step
-        outcomes = {0: 0, 1: 1, 2: 2, 3: 3, 4: 0}
-        for suite in ("rust", "swift"):
+        # exit code of the comparison -> (exit code of the step, warns_on_4)
+        suite_outcomes = {
+            "rust": ({0: 0, 1: 1, 2: 2, 3: 3, 4: 4}, False),
+            "swift": ({0: 0, 1: 1, 2: 2, 3: 3, 4: 4}, False),
+            "corpus": ({0: 0, 1: 1, 2: 2, 3: 3, 4: 0}, True),
+        }
+        for suite, (outcomes, warns_on_4) in suite_outcomes.items():
             script = self.compare_step(suite)
             for code, expected in outcomes.items():
                 with self.subTest(suite=suite, code=code), tempfile.TemporaryDirectory() as tmp:
@@ -235,7 +239,8 @@ class WorkflowTests(unittest.TestCase):
                         timeout=60,
                     )
                     self.assertEqual(result.returncode, expected, result.stderr)
-                    self.assertEqual("::warning::" in result.stdout, code == 4)
+                    self.assertEqual("::warning::" in result.stdout, code == 4 and warns_on_4)
+                    self.assertEqual("::error::" in result.stdout, code == 4 and not warns_on_4)
 
     def run_compare_step(
         self, suite: str, first_ms: float, repeat_ms: float, stop: int | None = None,

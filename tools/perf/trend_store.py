@@ -51,14 +51,15 @@ GROSS_REGRESSION_PCT = 200.0
 # same thirteen runs spread by 9-30% of the median across the five Rust stages.
 ASSUMED_RUN_SPREAD = 0.15
 MIN_RUNS_FOR_SPREAD = 3
-# Runners too uneven to tell a slowdown from a slow machine. Only a gross
-# regression fails there; anything smaller is reported. Three Intel jobs on
-# 2026-12-24 (runs 51467748240, 51471134691 and 51516313002) measured the same
-# parser and highlighter code 9% to 65% slower than the pinned runs, and the
-# repeat on the same machine often agreed. Budgets and tests still fail there, a
-# timing budget of `just test-core-perf` only after its own comparison with the
-# previous commit.
-GROSS_ONLY_RUNNERS = frozenset({"macos-26-intel"})
+# Runners where sub-3x slowdowns are never failed, even with a control run.
+GROSS_ONLY_RUNNERS: frozenset[str] = frozenset()
+# Runners too uneven for a single-machine rolling comparison alone: sub-3x
+# regressions fail only after same-machine alternating control verification
+# against HEAD~1 (`--control-command`). Without a control command, only a gross
+# regression (>= GROSS_REGRESSION_PCT, 3x slower) fails. Budgets and tests still
+# fail there, a timing budget of `just test-core-perf` only after its own
+# comparison with the previous commit.
+CONTROL_VERIFIED_RUNNERS = frozenset({"macos-26-intel"})
 # Corpus totals are only comparable while the corpus stays about the same size.
 CORPUS_SIZE_TOLERANCE = 0.02
 
@@ -534,13 +535,28 @@ def _pinned_runs(entry: dict[str, Any], runner: str) -> tuple[list[dict[str, Any
     return references, ""
 
 
-def _same_workload(candidate: dict[str, Any], other: dict[str, Any]) -> bool:
-    sizes = [(snap.get("corpus") or {}).get("total_bytes") for snap in (candidate, other)]
-    if sizes[0] == sizes[1]:
-        return True
-    if not all(_duration(size) for size in sizes):
+def _within_corpus_tolerance(candidate_value: Any, other_value: Any) -> bool:
+    if isinstance(candidate_value, bool) or isinstance(other_value, bool):
         return False
-    return abs(sizes[0] - sizes[1]) <= CORPUS_SIZE_TOLERANCE * sizes[1]
+    if candidate_value == other_value:
+        return True
+    if not all(_duration(value) for value in (candidate_value, other_value)):
+        return False
+    return abs(candidate_value - other_value) <= CORPUS_SIZE_TOLERANCE * other_value
+
+
+def _same_workload(candidate: dict[str, Any], other: dict[str, Any]) -> bool:
+    candidate_corpus = candidate.get("corpus") or {}
+    other_corpus = other.get("corpus") or {}
+    if not _within_corpus_tolerance(
+        candidate_corpus.get("total_bytes"), other_corpus.get("total_bytes")
+    ):
+        return False
+    candidate_mermaid = (candidate_corpus.get("mermaid") or {}).get("total_blocks")
+    other_mermaid = (other_corpus.get("mermaid") or {}).get("total_blocks")
+    if candidate_mermaid is not None or other_mermaid is not None:
+        return _within_corpus_tolerance(candidate_mermaid, other_mermaid)
+    return True
 
 
 def _baseline_runs(
@@ -683,10 +699,12 @@ def compare_snapshot(
     cumulative_drift_pct: float = DEFAULT_CUMULATIVE_DRIFT_PCT,
     alpha_z: float = DEFAULT_ALPHA_Z,
     window: int = DEFAULT_WINDOW,
+    gross_only: bool | None = None,
 ) -> dict[str, Any]:
     """Compare a candidate against pinned measured runs followed by recorded history."""
     validate_snapshot(candidate)
     suite, runner = candidate["suite"], candidate["runner"]
+    effective_gross_only = runner in GROSS_ONLY_RUNNERS if gross_only is None else gross_only
 
     contract: dict[str, Any] = {}
     if pinned_baseline is not None and suite in SUITE_CONTRACT_KEYS:
@@ -731,7 +749,7 @@ def compare_snapshot(
             row.update(
                 _judge(
                     metric, runs, step_regression_pct, cumulative_drift_pct, alpha_z,
-                    gross_only=runner in GROSS_ONLY_RUNNERS,
+                    gross_only=effective_gross_only,
                 )
             )
         else:
@@ -1043,6 +1061,11 @@ def control_warning(settled: dict[str, Any]) -> str | None:
     if not control:
         return None
     if control["error"]:
+        if settled["verdict"] == "unconfirmed":
+            return (
+                "could not compare with the previous commit; sub-3x slowdowns on this "
+                f"uneven runner are left unconfirmed: {control['error']}"
+            )
         return f"could not compare with the previous commit, so the regression stands: {control['error']}"
     details = [
         f"`{row['metric']}` ({_format_pct(row['delta_pct'])} against the previous commit)"
@@ -1054,9 +1077,15 @@ def control_warning(settled: dict[str, Any]) -> str | None:
     return f"slower than the baseline, but so is the previous commit on this machine: {', '.join(details)}"
 
 
-def _format_control(control: dict[str, Any]) -> list[str]:
+def _format_control(control: dict[str, Any], *, verdict: str | None = None) -> list[str]:
     lines = ["", "#### Previous commit on this machine", ""]
     if control["error"]:
+        if verdict == "unconfirmed":
+            return [
+                *lines,
+                "Could not be compared; sub-3x slowdowns on this uneven runner are left "
+                f"unconfirmed: {control['error']}",
+            ]
         return [*lines, f"Could not be compared, so the regression stands: {control['error']}"]
     lines += [
         f"Best of {CONTROL_ROUNDS} alternating runs each, against `{control['previous_commit']}`.",
@@ -1090,7 +1119,8 @@ def format_repeated_markdown(first: dict[str, Any], settled: dict[str, Any]) -> 
         lines.append(f"- Not measured in both runs: {', '.join(f'`{n}`' for n in settled['unmeasured'])}")
     control = settled.get("control")
     # What the two runs agreed on, which the control may have dropped since.
-    twice = settled["confirmed"]
+    unconfirmed_control = set((control or {}).get("unconfirmed", []))
+    twice = sorted(set(settled["confirmed"]) | unconfirmed_control)
     if control and not control["error"]:
         twice = control["drifted"] + [row["metric"] for row in control["comparisons"]]
     flagged = sorted(twice + settled["not_confirmed"])
@@ -1106,10 +1136,15 @@ def format_repeated_markdown(first: dict[str, Any], settled: dict[str, Any]) -> 
             runs = [f"{_format_ms(r['candidate_ms'])} ({_format_pct(r['delta_window_pct'])})" for r in rows]
             outcome = "NOT CONFIRMED"
             if name in twice:
-                outcome = "REGRESSION CONFIRMED" if name in settled["confirmed"] else "SLOW MACHINE"
+                if name in settled["confirmed"]:
+                    outcome = "REGRESSION CONFIRMED"
+                elif name in unconfirmed_control:
+                    outcome = "SLOWER, UNCONFIRMED"
+                else:
+                    outcome = "SLOW MACHINE"
             lines.append(f"| `{name}` | {_format_ms(baseline)} | {runs[0]} | {runs[1]} | {outcome} |")
     if control:
-        lines += _format_control(control)
+        lines += _format_control(control, verdict=settled["verdict"])
     lines += ["", "#### First run", "", format_comparison_markdown(first)]
     if repeat:
         lines += ["#### Repeat", "", format_comparison_markdown(repeat)]
@@ -1345,7 +1380,11 @@ def _run_compare(args: argparse.Namespace) -> int:
     )
     pinned = read_json(args.baseline) if args.baseline else None
 
-    def compare(snapshot: dict[str, Any]) -> dict[str, Any]:
+    gross_only = candidate["runner"] in GROSS_ONLY_RUNNERS or (
+        candidate["runner"] in CONTROL_VERIFIED_RUNNERS and args.control_command is None
+    )
+
+    def compare(snapshot: dict[str, Any], *, force_gross_only: bool | None = None) -> dict[str, Any]:
         return compare_snapshot(
             snapshot,
             history,
@@ -1353,6 +1392,7 @@ def _run_compare(args: argparse.Namespace) -> int:
             window=args.window,
             step_regression_pct=args.step_threshold_pct,
             cumulative_drift_pct=args.cumulative_threshold_pct,
+            gross_only=gross_only if force_gross_only is None else force_gross_only,
         )
 
     def write_report(report: dict[str, Any], markdown: str) -> None:
@@ -1395,8 +1435,38 @@ def _run_compare(args: argparse.Namespace) -> int:
                 )
                 settled = settle_with_control(report, settled, *runs, args.step_threshold_pct)
             except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
-                # The regression was found and confirmed; only a clean control may drop it.
-                settled = {**settled, "control": {"error": f"{type(error).__name__}: {error}"}}
+                error_text = f"{type(error).__name__}: {error}"
+                if candidate["runner"] in CONTROL_VERIFIED_RUNNERS:
+                    # Without a working control run, an uneven runner only fails on
+                    # gross (>= 3x) regressions confirmed in both runs; sub-3x
+                    # slowdowns stay unconfirmed.
+                    gross_settled = settle_with_repeat(
+                        compare(candidate, force_gross_only=True),
+                        compare(repeat, force_gross_only=True),
+                    )
+                    gross_confirmed = [
+                        name for name in settled["confirmed"] if name in gross_settled["confirmed"]
+                    ]
+                    unconfirmed_control = [
+                        name for name in settled["confirmed"] if name not in gross_confirmed
+                    ]
+                    if gross_confirmed:
+                        next_verdict = "regression"
+                    elif settled["unmeasured"]:
+                        next_verdict = "not_measured"
+                    elif settled["no_baseline"]:
+                        next_verdict = "no_baseline"
+                    else:
+                        next_verdict = "unconfirmed"
+                    settled = {
+                        **settled,
+                        "verdict": next_verdict,
+                        "confirmed": gross_confirmed,
+                        "control": {"error": error_text, "unconfirmed": unconfirmed_control},
+                    }
+                else:
+                    # The regression was found and confirmed; only a clean control may drop it.
+                    settled = {**settled, "control": {"error": error_text}}
             verdict = settled["verdict"]
             write_report({**report, "repeat": settled}, format_repeated_markdown(report, settled))
             warnings.append(control_warning(settled))

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "description": "Pinned reference performance baseline manifest for offline local runs and generated documentation tables.",
-  "updated_at": "2026-12-21T00:00:00Z",
+  "updated_at": "2026-12-29T00:00:00Z",
   "fixture": {
     "name": "large_document(10_000)",
     "lines": 10000,
@@ -33,7 +33,7 @@
       "readme_label": null,
       "target_budget": "`< 0.5ms`",
       "measurement_target": "10,000 lines single-word edit",
-      "enforced_gate": "*correctness only — no timing gate*",
+      "enforced_gate": "*correctness only \u2014 no timing gate*",
       "enforced_in": "`core/tests/incremental.rs`",
       "historical_sample": "**0.01ms**"
     },
@@ -93,8 +93,66 @@
       "description": "Full release parse of 10,000-line mixed Markdown document including GFM tables and multi-level nested lists",
       "budget_ms": 16.6,
       "baseline": {
-        "status": "awaiting_measurement",
-        "reason": "every CI run so far parsed the fixture from before 3dbfe50, which had no tables or nested lists"
+        "status": "measured",
+        "evidence": "Main CI snapshots recorded on the perf-data branch (30 Criterion samples per run across runs 51471134691, 51599843075, and 52021414519 on macos-26 and macos-26-intel).",
+        "runs": {
+          "macos-26": [
+            {
+              "run_id": 51471134691,
+              "job_id": 159060316111,
+              "commit": "d2b31d99fb8d560b0f574860de6f21a37241bf3b",
+              "measured_at": "2026-12-24T01:53:59Z",
+              "mean_ms": 6.500649,
+              "median_ms": 6.320901,
+              "min_ms": 5.888822
+            },
+            {
+              "run_id": 51599843075,
+              "commit": "afe1f9e12418415b2732f20ff68c430b7e51a022",
+              "measured_at": "2026-12-24T14:42:17Z",
+              "mean_ms": 5.831957,
+              "median_ms": 5.890917,
+              "min_ms": 5.416097
+            },
+            {
+              "run_id": 52021414519,
+              "job_id": 160846429944,
+              "commit": "5dc4ee84a2395d440aa9c8fcd0a27094657f396f",
+              "measured_at": "2026-12-27T01:35:22Z",
+              "mean_ms": 5.192269,
+              "median_ms": 5.131458,
+              "min_ms": 5.102366
+            }
+          ],
+          "macos-26-intel": [
+            {
+              "run_id": 51471134691,
+              "job_id": 159060316815,
+              "commit": "d2b31d99fb8d560b0f574860de6f21a37241bf3b",
+              "measured_at": "2026-12-24T02:11:52Z",
+              "mean_ms": 11.874708,
+              "median_ms": 11.675794,
+              "min_ms": 10.809539
+            },
+            {
+              "run_id": 51599843075,
+              "commit": "afe1f9e12418415b2732f20ff68c430b7e51a022",
+              "measured_at": "2026-12-24T14:40:30Z",
+              "mean_ms": 11.572873,
+              "median_ms": 11.536125,
+              "min_ms": 11.172822
+            },
+            {
+              "run_id": 52021414519,
+              "job_id": 160846430200,
+              "commit": "5dc4ee84a2395d440aa9c8fcd0a27094657f396f",
+              "measured_at": "2026-12-27T02:25:47Z",
+              "mean_ms": 18.071821,
+              "median_ms": 18.249956,
+              "min_ms": 13.635623
+            }
+          ]
+        }
       }
     },
     "stage2_incremental": {
@@ -268,8 +326,66 @@
       "description": "Standalone sanitized HTML document export (multi-section fixture)",
       "budget_ms": 30.0,
       "baseline": {
-        "status": "awaiting_measurement",
-        "reason": "the HTML exporter changed after every CI run that measured it"
+        "status": "measured",
+        "evidence": "Main CI snapshots recorded on the perf-data branch (30 Criterion samples per run across runs 51471134691, 51599843075, and 52021414519 on macos-26 and macos-26-intel).",
+        "runs": {
+          "macos-26": [
+            {
+              "run_id": 51471134691,
+              "job_id": 159060316111,
+              "commit": "d2b31d99fb8d560b0f574860de6f21a37241bf3b",
+              "measured_at": "2026-12-24T01:53:59Z",
+              "mean_ms": 2.629165,
+              "median_ms": 2.291112,
+              "min_ms": 1.978531
+            },
+            {
+              "run_id": 51599843075,
+              "commit": "afe1f9e12418415b2732f20ff68c430b7e51a022",
+              "measured_at": "2026-12-24T14:42:17Z",
+              "mean_ms": 2.066352,
+              "median_ms": 2.024048,
+              "min_ms": 1.927396
+            },
+            {
+              "run_id": 52021414519,
+              "job_id": 160846429944,
+              "commit": "5dc4ee84a2395d440aa9c8fcd0a27094657f396f",
+              "measured_at": "2026-12-27T01:35:22Z",
+              "mean_ms": 1.799974,
+              "median_ms": 1.793637,
+              "min_ms": 1.786957
+            }
+          ],
+          "macos-26-intel": [
+            {
+              "run_id": 51471134691,
+              "job_id": 159060316815,
+              "commit": "d2b31d99fb8d560b0f574860de6f21a37241bf3b",
+              "measured_at": "2026-12-24T02:11:52Z",
+              "mean_ms": 5.036281,
+              "median_ms": 4.982502,
+              "min_ms": 4.762312
+            },
+            {
+              "run_id": 51599843075,
+              "commit": "afe1f9e12418415b2732f20ff68c430b7e51a022",
+              "measured_at": "2026-12-24T14:40:30Z",
+              "mean_ms": 4.323481,
+              "median_ms": 4.302109,
+              "min_ms": 4.227177
+            },
+            {
+              "run_id": 52021414519,
+              "job_id": 160846430200,
+              "commit": "5dc4ee84a2395d440aa9c8fcd0a27094657f396f",
+              "measured_at": "2026-12-27T02:25:47Z",
+              "mean_ms": 7.29455,
+              "median_ms": 7.331078,
+              "min_ms": 5.039455
+            }
+          ]
+        }
       }
     },
     "stage4_highlight": {
@@ -443,8 +559,66 @@
       "description": "Pure-Rust Mermaid SVG layout and sanitization across all 6 HTML-supported diagram types",
       "budget_ms": 16.6,
       "baseline": {
-        "status": "awaiting_measurement",
-        "reason": "the Mermaid renderer changed after every CI run that measured it"
+        "status": "measured",
+        "evidence": "Main CI snapshots recorded on the perf-data branch (30 Criterion samples per run across runs 51471134691, 51599843075, and 52021414519 on macos-26 and macos-26-intel).",
+        "runs": {
+          "macos-26": [
+            {
+              "run_id": 51471134691,
+              "job_id": 159060316111,
+              "commit": "d2b31d99fb8d560b0f574860de6f21a37241bf3b",
+              "measured_at": "2026-12-24T01:53:59Z",
+              "mean_ms": 0.152106,
+              "median_ms": 0.148687,
+              "min_ms": 0.11577
+            },
+            {
+              "run_id": 51599843075,
+              "commit": "afe1f9e12418415b2732f20ff68c430b7e51a022",
+              "measured_at": "2026-12-24T14:42:17Z",
+              "mean_ms": 0.123392,
+              "median_ms": 0.122821,
+              "min_ms": 0.113591
+            },
+            {
+              "run_id": 52021414519,
+              "job_id": 160846429944,
+              "commit": "5dc4ee84a2395d440aa9c8fcd0a27094657f396f",
+              "measured_at": "2026-12-27T01:35:22Z",
+              "mean_ms": 0.117431,
+              "median_ms": 0.117307,
+              "min_ms": 0.1111
+            }
+          ],
+          "macos-26-intel": [
+            {
+              "run_id": 51471134691,
+              "job_id": 159060316815,
+              "commit": "d2b31d99fb8d560b0f574860de6f21a37241bf3b",
+              "measured_at": "2026-12-24T02:11:52Z",
+              "mean_ms": 0.322586,
+              "median_ms": 0.304791,
+              "min_ms": 0.281025
+            },
+            {
+              "run_id": 51599843075,
+              "commit": "afe1f9e12418415b2732f20ff68c430b7e51a022",
+              "measured_at": "2026-12-24T14:40:30Z",
+              "mean_ms": 0.341552,
+              "median_ms": 0.286867,
+              "min_ms": 0.265874
+            },
+            {
+              "run_id": 52021414519,
+              "job_id": 160846430200,
+              "commit": "5dc4ee84a2395d440aa9c8fcd0a27094657f396f",
+              "measured_at": "2026-12-27T02:25:47Z",
+              "mean_ms": 0.402222,
+              "median_ms": 0.375176,
+              "min_ms": 0.299634
+            }
+          ]
+        }
       }
     }
   },
@@ -452,99 +626,281 @@
     "parse_10k_lines": {
       "budget_ms": 16.6,
       "baseline": {
-        "status": "awaiting_measurement",
-        "reason": "no CI run has completed the Release Swift benchmark on xcode-27"
+        "status": "measured",
+        "evidence": "Main CI Release MarkDevBench snapshot recorded on the perf-data branch (run 52021414519, job 160919859364 on xcode-27; trend_store.py uses ASSUMED_RUN_SPREAD until 3+ xcode-27 runs accumulate on perf-data).",
+        "runs": {
+          "xcode-27": [
+            {
+              "run_id": 52021414519,
+              "job_id": 160919859364,
+              "commit": "5dc4ee84a2395d440aa9c8fcd0a27094657f396f",
+              "measured_at": "2026-12-27T05:25:15Z",
+              "mean_ms": 6.805221,
+              "median_ms": 6.003976,
+              "min_ms": 4.428983
+            }
+          ]
+        }
       }
     },
     "warm_decision_400_formulas": {
       "budget_ms": 0.83,
       "baseline": {
-        "status": "awaiting_measurement",
-        "reason": "no CI run has completed the Release Swift benchmark on xcode-27"
+        "status": "measured",
+        "evidence": "Main CI Release MarkDevBench snapshot recorded on the perf-data branch (run 52021414519, job 160919859364 on xcode-27; trend_store.py uses ASSUMED_RUN_SPREAD until 3+ xcode-27 runs accumulate on perf-data).",
+        "runs": {
+          "xcode-27": [
+            {
+              "run_id": 52021414519,
+              "job_id": 160919859364,
+              "commit": "5dc4ee84a2395d440aa9c8fcd0a27094657f396f",
+              "measured_at": "2026-12-27T05:25:15Z",
+              "mean_ms": 0.027126,
+              "median_ms": 0.026214,
+              "min_ms": 0.024765
+            }
+          ]
+        }
       }
     },
     "warm_decision_scaling_4x": {
       "budget_ms": 166.0,
       "baseline": {
-        "status": "awaiting_measurement",
-        "reason": "no CI run has completed the Release Swift benchmark on xcode-27"
+        "status": "measured",
+        "evidence": "Main CI Release MarkDevBench snapshot recorded on the perf-data branch (run 52021414519, job 160919859364 on xcode-27; trend_store.py uses ASSUMED_RUN_SPREAD until 3+ xcode-27 runs accumulate on perf-data).",
+        "runs": {
+          "xcode-27": [
+            {
+              "run_id": 52021414519,
+              "job_id": 160919859364,
+              "commit": "5dc4ee84a2395d440aa9c8fcd0a27094657f396f",
+              "measured_at": "2026-12-27T05:25:15Z",
+              "mean_ms": 10.160995,
+              "median_ms": 9.974957,
+              "min_ms": 8.754015
+            }
+          ]
+        }
       }
     },
     "keystroke_10k_lines": {
       "budget_ms": 16.6,
       "baseline": {
-        "status": "awaiting_measurement",
-        "reason": "no CI run has completed the Release Swift benchmark on xcode-27"
+        "status": "measured",
+        "evidence": "Main CI Release MarkDevBench snapshot recorded on the perf-data branch (run 52021414519, job 160919859364 on xcode-27; trend_store.py uses ASSUMED_RUN_SPREAD until 3+ xcode-27 runs accumulate on perf-data).",
+        "runs": {
+          "xcode-27": [
+            {
+              "run_id": 52021414519,
+              "job_id": 160919859364,
+              "commit": "5dc4ee84a2395d440aa9c8fcd0a27094657f396f",
+              "measured_at": "2026-12-27T05:25:15Z",
+              "mean_ms": 19.054678,
+              "median_ms": 14.73999,
+              "min_ms": 11.104941
+            }
+          ]
+        }
       }
     },
     "first_keystroke_10k_lines": {
       "budget_ms": 16.6,
       "baseline": {
-        "status": "awaiting_measurement",
-        "reason": "no CI run has completed the Release Swift benchmark on xcode-27"
+        "status": "measured",
+        "evidence": "Main CI Release MarkDevBench snapshot recorded on the perf-data branch (run 52021414519, job 160919859364 on xcode-27; trend_store.py uses ASSUMED_RUN_SPREAD until 3+ xcode-27 runs accumulate on perf-data).",
+        "runs": {
+          "xcode-27": [
+            {
+              "run_id": 52021414519,
+              "job_id": 160919859364,
+              "commit": "5dc4ee84a2395d440aa9c8fcd0a27094657f396f",
+              "measured_at": "2026-12-27T05:25:15Z",
+              "mean_ms": 12.615585,
+              "median_ms": 11.996984,
+              "min_ms": 8.874059
+            }
+          ]
+        }
       }
     },
     "open_table_heavy_10k_lines": {
       "budget_ms": 50.0,
       "baseline": {
-        "status": "awaiting_measurement",
-        "reason": "no CI run has completed the Release Swift benchmark on xcode-27"
+        "status": "measured",
+        "evidence": "Main CI Release MarkDevBench snapshot recorded on the perf-data branch (run 52021414519, job 160919859364 on xcode-27; trend_store.py uses ASSUMED_RUN_SPREAD until 3+ xcode-27 runs accumulate on perf-data).",
+        "runs": {
+          "xcode-27": [
+            {
+              "run_id": 52021414519,
+              "job_id": 160919859364,
+              "commit": "5dc4ee84a2395d440aa9c8fcd0a27094657f396f",
+              "measured_at": "2026-12-27T05:25:15Z",
+              "mean_ms": 287.503997,
+              "median_ms": 296.242952,
+              "min_ms": 249.254942
+            }
+          ]
+        }
       }
     },
     "keystroke_table_heavy_10k_lines": {
       "budget_ms": 16.6,
       "baseline": {
-        "status": "awaiting_measurement",
-        "reason": "no CI run has completed the Release Swift benchmark on xcode-27"
+        "status": "measured",
+        "evidence": "Main CI Release MarkDevBench snapshot recorded on the perf-data branch (run 52021414519, job 160919859364 on xcode-27; trend_store.py uses ASSUMED_RUN_SPREAD until 3+ xcode-27 runs accumulate on perf-data).",
+        "runs": {
+          "xcode-27": [
+            {
+              "run_id": 52021414519,
+              "job_id": 160919859364,
+              "commit": "5dc4ee84a2395d440aa9c8fcd0a27094657f396f",
+              "measured_at": "2026-12-27T05:25:15Z",
+              "mean_ms": 19.298136,
+              "median_ms": 19.047022,
+              "min_ms": 14.588952
+            }
+          ]
+        }
       }
     },
     "open_rich_10k_lines": {
       "budget_ms": 50.0,
       "baseline": {
-        "status": "awaiting_measurement",
-        "reason": "no CI run has completed the Release Swift benchmark on xcode-27"
+        "status": "measured",
+        "evidence": "Main CI Release MarkDevBench snapshot recorded on the perf-data branch (run 52021414519, job 160919859364 on xcode-27; trend_store.py uses ASSUMED_RUN_SPREAD until 3+ xcode-27 runs accumulate on perf-data).",
+        "runs": {
+          "xcode-27": [
+            {
+              "run_id": 52021414519,
+              "job_id": 160919859364,
+              "commit": "5dc4ee84a2395d440aa9c8fcd0a27094657f396f",
+              "measured_at": "2026-12-27T05:25:15Z",
+              "mean_ms": 460.390687,
+              "median_ms": 438.395023,
+              "min_ms": 433.487058
+            }
+          ]
+        }
       }
     },
     "prose_keystroke_10k_lines": {
       "budget_ms": 16.6,
       "baseline": {
-        "status": "awaiting_measurement",
-        "reason": "no CI run has completed the Release Swift benchmark on xcode-27"
+        "status": "measured",
+        "evidence": "Main CI Release MarkDevBench snapshot recorded on the perf-data branch (run 52021414519, job 160919859364 on xcode-27; trend_store.py uses ASSUMED_RUN_SPREAD until 3+ xcode-27 runs accumulate on perf-data).",
+        "runs": {
+          "xcode-27": [
+            {
+              "run_id": 52021414519,
+              "job_id": 160919859364,
+              "commit": "5dc4ee84a2395d440aa9c8fcd0a27094657f396f",
+              "measured_at": "2026-12-27T05:25:15Z",
+              "mean_ms": 18.275566,
+              "median_ms": 17.637968,
+              "min_ms": 14.194012
+            }
+          ]
+        }
       }
     },
     "source_mode_keystroke_tables": {
       "budget_ms": 16.6,
       "baseline": {
-        "status": "awaiting_measurement",
-        "reason": "no CI run has completed the Release Swift benchmark on xcode-27"
+        "status": "measured",
+        "evidence": "Main CI Release MarkDevBench snapshot recorded on the perf-data branch (run 52021414519, job 160919859364 on xcode-27; trend_store.py uses ASSUMED_RUN_SPREAD until 3+ xcode-27 runs accumulate on perf-data).",
+        "runs": {
+          "xcode-27": [
+            {
+              "run_id": 52021414519,
+              "job_id": 160919859364,
+              "commit": "5dc4ee84a2395d440aa9c8fcd0a27094657f396f",
+              "measured_at": "2026-12-27T05:25:15Z",
+              "mean_ms": 8.787462,
+              "median_ms": 8.383155,
+              "min_ms": 5.768061
+            }
+          ]
+        }
       }
     },
     "caret_movement_10k_lines": {
       "budget_ms": 16.6,
       "baseline": {
-        "status": "awaiting_measurement",
-        "reason": "no CI run has completed the Release Swift benchmark on xcode-27"
+        "status": "measured",
+        "evidence": "Main CI Release MarkDevBench snapshot recorded on the perf-data branch (run 52021414519, job 160919859364 on xcode-27; trend_store.py uses ASSUMED_RUN_SPREAD until 3+ xcode-27 runs accumulate on perf-data).",
+        "runs": {
+          "xcode-27": [
+            {
+              "run_id": 52021414519,
+              "job_id": 160919859364,
+              "commit": "5dc4ee84a2395d440aa9c8fcd0a27094657f396f",
+              "measured_at": "2026-12-27T05:25:15Z",
+              "mean_ms": 0.306899,
+              "median_ms": 0.056028,
+              "min_ms": 0.048041
+            }
+          ]
+        }
       }
     },
     "focus_transition_10k_lines": {
       "budget_ms": 16.6,
       "baseline": {
-        "status": "awaiting_measurement",
-        "reason": "no CI run has completed the Release Swift benchmark on xcode-27"
+        "status": "measured",
+        "evidence": "Main CI Release MarkDevBench snapshot recorded on the perf-data branch (run 52021414519, job 160919859364 on xcode-27; trend_store.py uses ASSUMED_RUN_SPREAD until 3+ xcode-27 runs accumulate on perf-data).",
+        "runs": {
+          "xcode-27": [
+            {
+              "run_id": 52021414519,
+              "job_id": 160919859364,
+              "commit": "5dc4ee84a2395d440aa9c8fcd0a27094657f396f",
+              "measured_at": "2026-12-27T05:25:15Z",
+              "mean_ms": 0.779894,
+              "median_ms": 0.615001,
+              "min_ms": 0.50199
+            }
+          ]
+        }
       }
     },
     "live_resize_10k_tables_and_math": {
       "budget_ms": 16.6,
       "baseline": {
-        "status": "awaiting_measurement",
-        "reason": "no CI run has completed the Release Swift benchmark on xcode-27"
+        "status": "measured",
+        "evidence": "Main CI Release MarkDevBench snapshot recorded on the perf-data branch (run 52021414519, job 160919859364 on xcode-27; trend_store.py uses ASSUMED_RUN_SPREAD until 3+ xcode-27 runs accumulate on perf-data).",
+        "runs": {
+          "xcode-27": [
+            {
+              "run_id": 52021414519,
+              "job_id": 160919859364,
+              "commit": "5dc4ee84a2395d440aa9c8fcd0a27094657f396f",
+              "measured_at": "2026-12-27T05:25:15Z",
+              "mean_ms": 8.344838,
+              "median_ms": 7.889032,
+              "min_ms": 6.255984
+            }
+          ]
+        }
       }
     },
     "scoped_styler_scaling_4x": {
       "budget_ms": 10.0,
       "baseline": {
-        "status": "awaiting_measurement",
-        "reason": "no CI run has completed the Release Swift benchmark on xcode-27"
+        "status": "measured",
+        "evidence": "Main CI Release MarkDevBench snapshot recorded on the perf-data branch (run 52021414519, job 160919859364 on xcode-27; trend_store.py uses ASSUMED_RUN_SPREAD until 3+ xcode-27 runs accumulate on perf-data).",
+        "runs": {
+          "xcode-27": [
+            {
+              "run_id": 52021414519,
+              "job_id": 160919859364,
+              "commit": "5dc4ee84a2395d440aa9c8fcd0a27094657f396f",
+              "measured_at": "2026-12-27T05:25:15Z",
+              "mean_ms": 0.070421,
+              "median_ms": 0.06575,
+              "min_ms": 0.060052
+            }
+          ]
+        }
       }
     }
   }
