@@ -1377,6 +1377,85 @@ class CiWorkflowTests(unittest.TestCase):
                 )
                 self.assertEqual(code, expected_code)
 
+    def test_intel_control_failure_leaves_sub_3x_unconfirmed_but_fails_gross(self) -> None:
+        # When --control-command fails (e.g. bench-core-control refuses because
+        # core/benches changed), a CONTROL_VERIFIED_RUNNERS runner has no control
+        # verification: sub-3x slowdowns must stay unconfirmed (exit 0), while
+        # gross (>= 3x) regressions still fail (exit 1). Non-control-verified
+        # runners like macos-26 still fail safe on sub-3x when control fails.
+        cases = (
+            ("intel sub-3x control error", "macos-26-intel", 1.5, 0, "unconfirmed", []),
+            ("intel gross >=3x control error", "macos-26-intel", 3.1, 1, "regression", ["stage4_highlight"]),
+            ("arm64 sub-3x control error fails safe", "macos-26", 1.5, 1, "regression", ["stage4_highlight"]),
+        )
+        for name, runner, factor, expected_code, expected_verdict, expected_confirmed in cases:
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                tmp_dir = Path(tmp)
+                baseline_path = tmp_dir / "baseline.json"
+                baseline_path.write_text(
+                    json.dumps(
+                        {"rust_stages": {"stage4_highlight": _measured(runner, 10.0, 10.1, 9.9)}}
+                    ),
+                    encoding="utf-8",
+                )
+                candidate = {
+                    "schema_version": 1,
+                    "suite": "rust_core",
+                    "runner": runner,
+                    "commit": "cand0003",
+                    "timestamp": "2026-12-24T00:00:00Z",
+                    "metrics": {
+                        "stage4_highlight": {
+                            "mean_ms": 10.0 * factor, "median_ms": 10.0 * factor,
+                            "min_ms": 9.8 * factor, "std_dev_ms": 0.1, "sample_count": 30,
+                        }
+                    },
+                }
+                cand_path = tmp_dir / "cand.json"
+                repeat_path = tmp_dir / "repeat.json"
+                control_dir = tmp_dir / "control"
+                report_path = tmp_dir / "report.json"
+                md_path = tmp_dir / "summary.md"
+                cand_path.write_text(json.dumps(candidate), encoding="utf-8")
+
+                repeat_script = tmp_dir / "repeat.py"
+                repeat_script.write_text(
+                    f"import shutil; shutil.copyfile({str(cand_path)!r}, {str(repeat_path)!r})\n",
+                    encoding="utf-8",
+                )
+                failing_control = tmp_dir / "failing_control.py"
+                failing_control.write_text(
+                    "import sys\n"
+                    "print('error: the benchmark itself changed, so the two cannot be compared', file=sys.stderr)\n"
+                    "sys.exit(1)\n",
+                    encoding="utf-8",
+                )
+                code = trend_store.main(
+                    [
+                        "compare",
+                        "--candidate", str(cand_path),
+                        "--baseline", str(baseline_path),
+                        "--json-out", str(report_path),
+                        "--markdown-out", str(md_path),
+                        "--repeat-candidate", str(repeat_path),
+                        "--repeat-command", f"{sys.executable} {repeat_script}",
+                        "--control-dir", str(control_dir),
+                        "--control-command", f"{sys.executable} {failing_control}",
+                        "--fail-on-regression",
+                    ]
+                )
+                report = json.loads(report_path.read_text(encoding="utf-8"))
+                markdown = md_path.read_text(encoding="utf-8")
+                self.assertEqual(code, expected_code)
+                self.assertEqual(report["repeat"]["verdict"], expected_verdict)
+                self.assertEqual(report["repeat"]["confirmed"], expected_confirmed)
+                self.assertIsNotNone(report["repeat"]["control"]["error"])
+                if expected_verdict == "unconfirmed":
+                    self.assertIn("SLOWER, UNCONFIRMED", markdown)
+                    self.assertIn("sub-3x slowdowns", markdown)
+                else:
+                    self.assertIn("the regression stands", markdown)
+
     def test_tripled_intel_benchmark_still_fails(self) -> None:
         repo_root = Path(__file__).resolve().parents[2]
         manifest = trend_store.read_json(repo_root / "contracts" / "perf" / "baseline.json")

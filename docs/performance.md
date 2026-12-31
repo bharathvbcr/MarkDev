@@ -239,11 +239,12 @@ On `macos-26-intel`, sub-3x Rust step regressions are verified on the same
 machine against `HEAD~1` via `just bench-core-control` before failing CI; if
 the previous commit is equally slow on that machine, the job passes with a
 warning (`SLOW MACHINE`). When no same-machine control command is available
-(such as corpus-only comparisons), `macos-26-intel` reports sub-3x slowdowns as
-`SLOWER, UNCONFIRMED` while still failing immediately at three times the
-baseline (`GROSS_REGRESSION_PCT`). The tests and budgets still fail on Intel
-(a timing budget of section 3 only after the comparison there), and the full
-comparison still fails on `macos-26`.
+(such as corpus-only comparisons) or when the control run cannot execute (for
+example, when `core/benches` itself changed in the PR), `macos-26-intel`
+reports sub-3x slowdowns as `SLOWER, UNCONFIRMED` while still failing
+immediately at three times the baseline (`GROSS_REGRESSION_PCT`). The tests and
+budgets still fail on Intel (a timing budget of section 3 only after the
+comparison there), and the full comparison still fails on `macos-26`.
 
 ### The repeat
 
