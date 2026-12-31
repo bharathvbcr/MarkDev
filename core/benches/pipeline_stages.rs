@@ -148,7 +148,10 @@ fn bench_stage2_incremental(c: &mut Criterion) {
 }
 
 fn bench_stage3_html(c: &mut Criterion) {
-    let source = html_export_fixture(60);
+    // 46 boilerplate sections plus the rich-construct section (math, Mermaid,
+    // footnotes) keeps total render work matched to the anchored 60-section
+    // baseline so rolling comparisons do not trip on fixture growth.
+    let source = html_export_fixture(46);
     let mut group = c.benchmark_group("stage3_html");
     group.warm_up_time(Duration::from_millis(500));
     group.measurement_time(Duration::from_secs(2));
