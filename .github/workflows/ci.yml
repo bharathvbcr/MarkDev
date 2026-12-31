@@ -144,6 +144,8 @@ jobs:
             --window 10 \
             --markdown-out "build/perf/corpus-${{ matrix.runner }}-summary.md" \
             --json-out "build/perf/corpus-${{ matrix.runner }}-compare.json" \
+            --repeat-candidate "build/perf/corpus-${{ matrix.runner }}-repeat.json" \
+            --repeat-command "just bench-corpus-repeat ${{ matrix.runner }} ${{ github.sha }} build/perf/corpus-${{ matrix.runner }}-repeat.json" \
             --fail-on-regression || status=$?
           if [ -f "build/perf/corpus-${{ matrix.runner }}-summary.md" ]; then
             cat "build/perf/corpus-${{ matrix.runner }}-summary.md" >> "$GITHUB_STEP_SUMMARY"
@@ -167,6 +169,7 @@ jobs:
             build/perf/corpus-${{ matrix.runner }}.json
             build/perf/corpus-${{ matrix.runner }}-compare.json
             build/perf/corpus-${{ matrix.runner }}-summary.md
+            build/perf/corpus-${{ matrix.runner }}-repeat.json
             build/perf/rust-${{ matrix.runner }}-repeat.json
             build/perf/criterion-repeat
             build/perf/control

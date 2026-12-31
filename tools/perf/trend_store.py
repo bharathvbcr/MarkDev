@@ -535,13 +535,28 @@ def _pinned_runs(entry: dict[str, Any], runner: str) -> tuple[list[dict[str, Any
     return references, ""
 
 
-def _same_workload(candidate: dict[str, Any], other: dict[str, Any]) -> bool:
-    sizes = [(snap.get("corpus") or {}).get("total_bytes") for snap in (candidate, other)]
-    if sizes[0] == sizes[1]:
-        return True
-    if not all(_duration(size) for size in sizes):
+def _within_corpus_tolerance(candidate_value: Any, other_value: Any) -> bool:
+    if isinstance(candidate_value, bool) or isinstance(other_value, bool):
         return False
-    return abs(sizes[0] - sizes[1]) <= CORPUS_SIZE_TOLERANCE * sizes[1]
+    if candidate_value == other_value:
+        return True
+    if not all(_duration(value) for value in (candidate_value, other_value)):
+        return False
+    return abs(candidate_value - other_value) <= CORPUS_SIZE_TOLERANCE * other_value
+
+
+def _same_workload(candidate: dict[str, Any], other: dict[str, Any]) -> bool:
+    candidate_corpus = candidate.get("corpus") or {}
+    other_corpus = other.get("corpus") or {}
+    if not _within_corpus_tolerance(
+        candidate_corpus.get("total_bytes"), other_corpus.get("total_bytes")
+    ):
+        return False
+    candidate_mermaid = (candidate_corpus.get("mermaid") or {}).get("total_blocks")
+    other_mermaid = (other_corpus.get("mermaid") or {}).get("total_blocks")
+    if candidate_mermaid is not None or other_mermaid is not None:
+        return _within_corpus_tolerance(candidate_mermaid, other_mermaid)
+    return True
 
 
 def _baseline_runs(

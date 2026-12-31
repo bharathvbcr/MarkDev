@@ -86,6 +86,23 @@ bench-core-repeat $RUNNER $COMMIT $OUTPUT:
         --spec-results-dir build/perf/spec-results \
         --runner "$RUNNER" --commit "$COMMIT" --output "$OUTPUT"
 
+# Measure the repository corpus again and collect it into OUTPUT
+bench-corpus-repeat $RUNNER $COMMIT $OUTPUT:
+    #!/usr/bin/env zsh
+    set -euo pipefail
+    root=$PWD
+    mkdir -p "$root/build/perf"
+    report="$root/build/perf/corpus-report-${RUNNER}-repeat.json"
+    rm -f "$report"
+    (cd core && cargo run --locked --release -p markdev-corpus -- \
+        --root "MarkDev=$root" \
+        --output "$report" \
+        --fail-on-errors \
+        --fail-on-mermaid-fallbacks)
+    python3 tools/perf/trend_store.py collect-corpus \
+        --input "$report" \
+        --runner "$RUNNER" --commit "$COMMIT" --output "$OUTPUT"
+
 # When the repeat confirms a regression, CI asks whether the code or the machine is
 # slow (docs/performance.md, section 5). COMMIT must be checked out, and its first
 # parent fetched. The parent gets its own source and target directories, so neither

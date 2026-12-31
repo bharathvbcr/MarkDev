@@ -1064,6 +1064,50 @@ class TrendStoreTests(unittest.TestCase):
             self.assertIn("69 pass / 2 fallback / 0 unsupported (71 total)", html_body)
             self.assertIn("MarkDev, Portfolio-VBCR", html_body)
 
+    def test_corpus_workload_guard_rejects_mermaid_block_count_shift(self) -> None:
+        # Even when total_bytes changes by < 2%, adding Mermaid diagrams (e.g. 14 -> 17,
+        # +21.4%) changes the rendering workload and must not compare against old baselines.
+        def _corpus_snap(commit: str, total_bytes: int, mermaid_blocks: int, html_ms: float) -> dict:
+            return {
+                "schema_version": 1,
+                "suite": "corpus",
+                "runner": "macos-26",
+                "commit": commit,
+                "timestamp": "2026-12-27T01:35:22Z",
+                "metrics": {
+                    "obsidian_html": {
+                        "mean_ms": html_ms,
+                        "median_ms": html_ms,
+                        "std_dev_ms": 0.0,
+                        "sample_count": 1,
+                    },
+                },
+                "corpus": {
+                    "files_scanned": 51 if mermaid_blocks > 14 else 50,
+                    "total_bytes": total_bytes,
+                    "total_lines": 4000,
+                    "errors": 0,
+                    "mermaid": {
+                        "total_blocks": mermaid_blocks,
+                        "rendered_svgs": mermaid_blocks,
+                        "unsupported_diagrams": 0,
+                        "fallback_banners": 0,
+                    },
+                },
+            }
+
+        history = [_corpus_snap("base0001", 246389, 14, 11.29)]
+        shifted = _corpus_snap("cand0001", 250978, 17, 21.48)
+        same = _corpus_snap("cand0002", 248000, 14, 21.48)
+
+        shifted_report = trend_store.compare_snapshot(shifted, history)
+        self.assertEqual(shifted_report["verdict"], "no_baseline")
+        self.assertEqual(shifted_report["comparisons"][0]["baseline_runs"], 0)
+
+        same_report = trend_store.compare_snapshot(same, history)
+        self.assertEqual(same_report["verdict"], "regression")
+        self.assertEqual(same_report["comparisons"][0]["baseline_runs"], 1)
+
 
 
 class CiWorkflowTests(unittest.TestCase):
@@ -1079,6 +1123,7 @@ class CiWorkflowTests(unittest.TestCase):
             3,
             "rust-checks (Rust + corpus) and macos-app must pass --fail-on-regression",
         )
+        self.assertIn("just bench-corpus-repeat", workflow)
         corpus_workflow = (workflows / "corpus.yml").read_text(encoding="utf-8")
         self.assertEqual(corpus_workflow.count("trend_store.py compare"), 1)
         self.assertEqual(corpus_workflow.count("--fail-on-regression"), 1)
