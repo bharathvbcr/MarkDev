@@ -1,0 +1,104 @@
+{
+  "commit": "4a2b5552a8c2385bfd08a3e8a10f4a1c7c1f62ef",
+  "conformance": {
+    "commonmark_0_31_2": {
+      "pass": 508,
+      "policy_deviation": 144,
+      "total": 652,
+      "xfail": 0
+    },
+    "commonmark_gfm_obsidian": {
+      "by_suite": {
+        "commonmark": {
+          "pass": 3,
+          "xfail": 2
+        },
+        "gfm": {
+          "pass": 8,
+          "xfail": 1
+        },
+        "obsidian": {
+          "pass": 7,
+          "xfail": 1
+        }
+      },
+      "pass": 18,
+      "total": 22,
+      "xfail": 4
+    },
+    "gfm_0_29": {
+      "pass": 506,
+      "policy_deviation": 166,
+      "total": 672,
+      "xfail": 0
+    },
+    "mermaid": {
+      "divergences": 1,
+      "html_supported": 6,
+      "native_supported": 7,
+      "security_cases": 2,
+      "total_diagrams": 10
+    }
+  },
+  "metrics": {
+    "stage1_parse": {
+      "max_ms": 14.704427,
+      "mean_ms": 13.371147,
+      "median_ms": 13.208512,
+      "min_ms": 12.295292,
+      "p95_ms": 14.549137,
+      "sample_count": 30,
+      "std_dev_ms": 0.597732
+    },
+    "stage2_incremental": {
+      "max_ms": 0.000836,
+      "mean_ms": 0.00056,
+      "median_ms": 0.000538,
+      "min_ms": 0.000457,
+      "p95_ms": 0.000679,
+      "sample_count": 30,
+      "std_dev_ms": 8.4e-05
+    },
+    "stage3_html": {
+      "max_ms": 6.743174,
+      "mean_ms": 5.139346,
+      "median_ms": 4.890928,
+      "min_ms": 4.753381,
+      "p95_ms": 6.705028,
+      "sample_count": 30,
+      "std_dev_ms": 0.542839
+    },
+    "stage4_highlight": {
+      "max_ms": 0.931749,
+      "mean_ms": 0.42142,
+      "median_ms": 0.389128,
+      "min_ms": 0.362536,
+      "p95_ms": 0.526692,
+      "sample_count": 30,
+      "std_dev_ms": 0.103792
+    },
+    "stage5_mermaid": {
+      "max_ms": 0.394498,
+      "mean_ms": 0.310425,
+      "median_ms": 0.304437,
+      "min_ms": 0.294407,
+      "p95_ms": 0.337385,
+      "sample_count": 30,
+      "std_dev_ms": 0.01958
+    }
+  },
+  "runner": "macos-26-intel",
+  "schema_version": 1,
+  "suite": "rust_core",
+  "timestamp": "2026-12-31T00:14:57Z",
+  "verdict": {
+    "metrics": {
+      "stage1_parse": "unconfirmed",
+      "stage2_incremental": "unconfirmed",
+      "stage3_html": "ok",
+      "stage4_highlight": "unconfirmed",
+      "stage5_mermaid": "ok"
+    },
+    "status": "unconfirmed"
+  }
+}
