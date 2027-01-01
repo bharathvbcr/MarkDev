@@ -1039,8 +1039,11 @@ pub unsafe extern "C" fn md_mermaid_render_with_appearance(
     let handle = {
         let mode = crate::html::mermaid::MermaidAppearance::from_u8(appearance)
             .unwrap_or(crate::html::mermaid::MermaidAppearance::Light);
-        match crate::html::mermaid::render_mermaid_standalone_svg(source_str, mode) {
-            Ok((kind, svg)) => {
+        // Never allow a Rust panic to unwind across the extern "C" boundary.
+        match std::panic::catch_unwind(|| {
+            crate::html::mermaid::render_mermaid_standalone_svg(source_str, mode)
+        }) {
+            Ok(Ok((kind, svg))) => {
                 let kind_code = match kind {
                     crate::html::mermaid::DiagramKind::Flowchart => MERMAID_KIND_FLOWCHART,
                     crate::html::mermaid::DiagramKind::Sequence => MERMAID_KIND_SEQUENCE,
@@ -1056,7 +1059,7 @@ pub unsafe extern "C" fn md_mermaid_render_with_appearance(
                     unsupported: false,
                 }
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 let unsupported = matches!(
                     err,
                     crate::html::mermaid::MermaidError::UnsupportedDiagram(_)
@@ -1068,6 +1071,12 @@ pub unsafe extern "C" fn md_mermaid_render_with_appearance(
                     unsupported,
                 }
             }
+            Err(_) => MermaidHandle {
+                svg: Box::new([]),
+                error: b"mermaid rendering panicked".to_vec().into_boxed_slice(),
+                kind: MERMAID_KIND_NONE,
+                unsupported: false,
+            },
         }
     };
 

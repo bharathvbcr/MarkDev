@@ -7,11 +7,12 @@
 //! `done`/`active`/`crit` statuses.
 
 use std::collections::HashMap;
+use std::num::IntErrorKind;
 
 use super::frontend::{preprocess, strip_prefix_ci};
 use super::ir::{GanttExcludes, GanttIr, GanttTask, GanttTaskStatus};
 use super::svg::{clean_label, estimate_text_width, SvgBuilder};
-use super::{MermaidError, MAX_NODES};
+use super::{MermaidError, MAX_GANTT_DURATION_DAYS, MAX_NODES};
 
 pub fn parse(source: &str) -> Result<GanttIr, MermaidError> {
     let pre = preprocess(source)?;
@@ -154,7 +155,7 @@ pub(crate) fn parse_lines(lines: &[String]) -> Result<GanttIr, MermaidError> {
                 continue;
             }
 
-            if let Some(dur) = parse_duration_days(tok) {
+            if let Some(dur) = parse_duration_days(tok)? {
                 working_duration = Some(dur);
                 continue;
             }
@@ -173,22 +174,26 @@ pub(crate) fn parse_lines(lines: &[String]) -> Result<GanttIr, MermaidError> {
         let calendar_dur = if status == GanttTaskStatus::Milestone {
             0
         } else if let Some(explicit_end) = end_day_explicit {
-            (explicit_end - start).max(1)
+            explicit_end.saturating_sub(start).max(1)
         } else {
             let work_days = working_duration.unwrap_or(3).max(1);
             if excludes.has_any() {
                 let end = advance_working_days(start, work_days, &excludes);
-                (end - start).max(1)
+                end.saturating_sub(start).max(1)
             } else {
                 work_days
             }
         };
 
-        let end = start + calendar_dur;
+        let end = start.saturating_add(calendar_dur);
         if let Some(ref task_id) = id {
             task_ends.insert(task_id.clone(), end);
         }
-        last_end = Some(if calendar_dur == 0 { start + 1 } else { end });
+        last_end = Some(if calendar_dur == 0 {
+            start.saturating_add(1)
+        } else {
+            end
+        });
 
         tasks.push(GanttTask {
             id,
@@ -257,23 +262,34 @@ fn next_non_excluded_day(mut day: i64, excludes: &GanttExcludes) -> i64 {
         if !excludes.is_excluded(day) {
             return day;
         }
-        day += 1;
+        let Some(next) = day.checked_add(1) else {
+            return day;
+        };
+        day = next;
     }
     day
 }
 
 fn advance_working_days(start: i64, working_days: i64, excludes: &GanttExcludes) -> i64 {
+    let working_days = working_days.clamp(1, MAX_GANTT_DURATION_DAYS);
+    let max_steps = working_days
+        .saturating_mul(8)
+        .clamp(366, MAX_GANTT_DURATION_DAYS.saturating_mul(8));
     let mut counted = 0i64;
-    let max_steps = (working_days * 8).max(366);
-    for day in start..start + max_steps {
+    let mut day = start;
+    for _ in 0..max_steps {
         if !excludes.is_excluded(day) {
             counted += 1;
             if counted >= working_days {
-                return day + 1;
+                return day.saturating_add(1);
             }
         }
+        let Some(next) = day.checked_add(1) else {
+            return day;
+        };
+        day = next;
     }
-    start + working_days
+    start.saturating_add(working_days)
 }
 
 /// Parses a date token according to the chart's `dateFormat`, with fallback to
@@ -374,7 +390,7 @@ pub(crate) fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 }
 
 fn civil_from_days(z: i64) -> (i64, i64, i64) {
-    let z = z + 719_468;
+    let z = i128::from(z) + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = z - era * 146_097;
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
@@ -383,29 +399,69 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = mp + if mp < 10 { 3 } else { -9 };
-    (y + i64::from(m <= 2), m, d)
+    ((y + i128::from(m <= 2)) as i64, m as i64, d as i64)
 }
 
 fn format_day_label(day: i64, has_real_dates: bool) -> String {
     if !has_real_dates {
-        return format!("Day {}", day + 1);
+        return format!("Day {}", day.saturating_add(1));
     }
     let (_y, m, d) = civil_from_days(day);
     format!("{m:02}-{d:02}")
 }
 
-fn parse_duration_days(s: &str) -> Option<i64> {
+fn parse_duration_days(s: &str) -> Result<Option<i64>, MermaidError> {
     let lower = s.to_ascii_lowercase();
-    if let Some(num) = lower.strip_suffix('d') {
-        return num.parse::<i64>().ok().map(|v| v.max(1));
+    let (num, unit) = if let Some(num) = lower.strip_suffix('d') {
+        (num, 'd')
+    } else if let Some(num) = lower.strip_suffix('w') {
+        (num, 'w')
+    } else if let Some(num) = lower.strip_suffix('h') {
+        (num, 'h')
+    } else {
+        return Ok(None);
+    };
+
+    let value = match num.parse::<i64>() {
+        Ok(v) => v,
+        Err(err) => match err.kind() {
+            IntErrorKind::PosOverflow | IntErrorKind::NegOverflow => {
+                return Err(MermaidError::BudgetExceeded(format!(
+                    "gantt task duration `{s}` exceeds maximum of {MAX_GANTT_DURATION_DAYS} days"
+                )));
+            }
+            _ => return Ok(None),
+        },
+    };
+
+    let days = match unit {
+        'd' => value.max(1),
+        'w' => {
+            let Some(weeks_in_days) = value.checked_mul(7) else {
+                return Err(MermaidError::BudgetExceeded(format!(
+                    "gantt task duration `{s}` exceeds maximum of {MAX_GANTT_DURATION_DAYS} days"
+                )));
+            };
+            weeks_in_days.max(1)
+        }
+        'h' => {
+            let Some(rounded_hours) = value.checked_add(23) else {
+                return Err(MermaidError::BudgetExceeded(format!(
+                    "gantt task duration `{s}` exceeds maximum of {MAX_GANTT_DURATION_DAYS} days"
+                )));
+            };
+            (rounded_hours / 24).max(1)
+        }
+        _ => unreachable!(),
+    };
+
+    if days > MAX_GANTT_DURATION_DAYS {
+        return Err(MermaidError::BudgetExceeded(format!(
+            "gantt task duration `{s}` exceeds maximum of {MAX_GANTT_DURATION_DAYS} days"
+        )));
     }
-    if let Some(num) = lower.strip_suffix('w') {
-        return num.parse::<i64>().ok().map(|v| (v * 7).max(1));
-    }
-    if let Some(num) = lower.strip_suffix('h') {
-        return num.parse::<i64>().ok().map(|v| ((v + 23) / 24).max(1));
-    }
-    None
+
+    Ok(Some(days))
 }
 
 pub fn layout(ir: &GanttIr) -> String {
@@ -414,10 +470,10 @@ pub fn layout(ir: &GanttIr) -> String {
     let min_day = tasks.iter().map(|t| t.start_day).min().unwrap_or(0);
     let max_day = tasks
         .iter()
-        .map(|t| t.start_day + t.duration_days.max(1))
+        .map(|t| t.start_day.saturating_add(t.duration_days.max(1)))
         .max()
-        .unwrap_or(min_day + 1);
-    let span_days = (max_day - min_day).max(1);
+        .unwrap_or(min_day.saturating_add(1));
+    let span_days = max_day.saturating_sub(min_day).max(1);
     let has_real_dates = min_day > 1000;
 
     let label_col_w = tasks
@@ -482,7 +538,7 @@ pub fn layout(ir: &GanttIr) -> String {
         let frac = (t as f64) / (ticks as f64);
         let x = chart_x + frac * chart_w;
         svg.line(x, chart_top, x, chart_top + body_h, "md-gantt-grid");
-        let day = min_day + ((span_days as f64) * frac).round() as i64;
+        let day = min_day.saturating_add(((span_days as f64) * frac).round() as i64);
         let lbl = format_day_label(day, has_real_dates);
         svg.text(x, chart_top - 12.0, &lbl, "middle", "md-edge-label");
     }
@@ -512,7 +568,8 @@ pub fn layout(ir: &GanttIr) -> String {
                 let cy = y + row_h / 2.0;
                 svg.text(pad_x + 8.0, cy, &task.name, "start", "md-er-name");
 
-                let start_frac = ((task.start_day - min_day) as f64) / (span_days as f64);
+                let start_frac =
+                    (task.start_day.saturating_sub(min_day) as f64) / (span_days as f64);
                 let bx = chart_x + start_frac * chart_w;
 
                 if task.status == GanttTaskStatus::Milestone {
@@ -581,5 +638,99 @@ gantt
         assert_eq!(ir.tasks[0].start_day, mar2);
         // Mar 2 (work day 1), Mar 3 (excluded), Mar 4 (work day 2) => 3 calendar days
         assert_eq!(ir.tasks[0].duration_days, 3);
+    }
+
+    #[test]
+    fn parses_valid_and_boundary_durations_and_preserves_task_ids() {
+        assert_eq!(parse_duration_days("0d"), Ok(Some(1)));
+        assert_eq!(parse_duration_days("-5d"), Ok(Some(1)));
+        assert_eq!(parse_duration_days("0w"), Ok(Some(1)));
+        assert_eq!(parse_duration_days("0h"), Ok(Some(1)));
+        assert_eq!(parse_duration_days("3650d"), Ok(Some(3_650)));
+        assert_eq!(parse_duration_days("521w"), Ok(Some(521 * 7)));
+        assert_eq!(parse_duration_days("87600h"), Ok(Some(3_650)));
+        // Non-numeric tokens ending in d/w/h stay task IDs rather than duration errors.
+        assert_eq!(parse_duration_days("build"), Ok(None));
+        assert_eq!(parse_duration_days("review"), Ok(None));
+        assert_eq!(parse_duration_days("auth"), Ok(None));
+        assert_eq!(parse_duration_days("d"), Ok(None));
+    }
+
+    #[test]
+    fn rejects_over_budget_and_overflow_durations() {
+        for tok in [
+            "3651d",
+            "522w",
+            "87601h",
+            "500000000d",
+            "9223372036854775807d",
+            "9223372036854775807w",
+            "9223372036854775807h",
+            "999999999999999999999999999d",
+            "-999999999999999999999999999d",
+            "-9223372036854775808w",
+        ] {
+            assert!(
+                matches!(
+                    parse_duration_days(tok),
+                    Err(MermaidError::BudgetExceeded(_))
+                ),
+                "expected BudgetExceeded for duration token `{tok}`"
+            );
+        }
+
+        let overflow_src = "\
+gantt
+    dateFormat YYYY-MM-DD
+    Task A :a1, 2026-01-01, 999999999999999999999999999d
+";
+        assert!(matches!(
+            parse(overflow_src),
+            Err(MermaidError::BudgetExceeded(_))
+        ));
+    }
+
+    #[test]
+    fn excludes_weekends_and_all_weekdays_finish_in_bounded_time() {
+        let huge_excludes_src = "\
+gantt
+    dateFormat YYYY-MM-DD
+    excludes weekends
+    Task A :a1, 2026-01-01, 500000000d
+";
+        assert!(matches!(
+            parse(huge_excludes_src),
+            Err(MermaidError::BudgetExceeded(_))
+        ));
+
+        let all_weekdays_src = "\
+gantt
+    dateFormat YYYY-MM-DD
+    excludes sun, mon, tue, wed, thu, fri, sat
+    Task A :a1, 2026-01-01, 3650d
+";
+        let svg = render(all_weekdays_src).expect("all-weekdays-excluded chart should render");
+        assert!(svg.starts_with("<svg "));
+
+        let excludes = GanttExcludes {
+            weekdays: [true; 7],
+            ..Default::default()
+        };
+        assert!(excludes.is_excluded(i64::MAX));
+        assert!(excludes.is_excluded(i64::MIN));
+        assert_eq!(next_non_excluded_day(i64::MAX, &excludes), i64::MAX);
+        assert_eq!(advance_working_days(i64::MAX, 10, &excludes), i64::MAX);
+    }
+
+    #[test]
+    fn wide_explicit_date_range_renders_without_overflow() {
+        let src = "\
+gantt
+    dateFormat YYYY-MM-DD
+    Long Span :s1, 0001-01-01, 9999-12-31
+";
+        let svg = render(src).expect("wide explicit date range should render cleanly");
+        assert!(svg.starts_with("<svg "));
+        assert!(svg.ends_with("</svg>"));
     }
 }

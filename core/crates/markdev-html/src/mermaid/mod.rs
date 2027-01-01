@@ -40,6 +40,8 @@ pub(crate) const MAX_NODES: usize = 128;
 pub(crate) const MAX_EDGES: usize = 256;
 /// Maximum bytes of sanitized SVG output per diagram.
 pub(crate) const MAX_SVG_BYTES: usize = 256 * 1024;
+/// Maximum duration in days accepted for a single Gantt task.
+pub(crate) const MAX_GANTT_DURATION_DAYS: i64 = 3_650;
 
 /// Four-state visual appearance for standalone Mermaid SVG rendering, matching
 /// macOS Light, Dark, High-Contrast Light, and High-Contrast Dark modes.
