@@ -349,3 +349,39 @@ fn multibyte_text_at_any_position_never_panics() {
         report.join("\n")
     );
 }
+
+#[test]
+fn extreme_gantt_durations_degrade_cleanly_without_hanging() {
+    let cases = [
+        "gantt\n  dateFormat YYYY-MM-DD\n  Task :a1, 2026-01-01, 9223372036854775807d",
+        "gantt\n  dateFormat YYYY-MM-DD\n  Task :a1, 2026-01-01, 9223372036854775807w",
+        "gantt\n  dateFormat YYYY-MM-DD\n  Task :a1, 2026-01-01, 9223372036854775807h",
+        "gantt\n  dateFormat YYYY-MM-DD\n  Task :a1, 2026-01-01, 999999999999999999999999999d",
+        "gantt\n  dateFormat YYYY-MM-DD\n  excludes weekends\n  Task :a1, 2026-01-01, 500000000d",
+    ];
+
+    let started = std::time::Instant::now();
+    for src in cases {
+        assert!(
+            matches!(
+                render_mermaid_svg(src),
+                Err(MermaidError::BudgetExceeded(_))
+            ),
+            "expected BudgetExceeded for:\n{src}"
+        );
+        let html = render_mermaid_block(src);
+        assert!(
+            html.contains("mermaid-error"),
+            "expected fallback notice for:\n{src}"
+        );
+        assert!(
+            html.contains("<code class=\"language-mermaid\">"),
+            "expected preserved source block for:\n{src}"
+        );
+    }
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "extreme Gantt inputs took {:?}, expected bounded fast rejection",
+        started.elapsed()
+    );
+}

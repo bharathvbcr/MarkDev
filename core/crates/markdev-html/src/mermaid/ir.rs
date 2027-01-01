@@ -313,7 +313,7 @@ pub struct GanttExcludes {
 impl GanttExcludes {
     pub fn is_excluded(&self, day: i64) -> bool {
         // Howard Hinnant civil day 0 = 1970-01-01 (Thursday = 4).
-        let weekday = (day + 4).rem_euclid(7) as usize;
+        let weekday = ((day.rem_euclid(7) + 4) % 7) as usize;
         self.weekdays[weekday] || self.dates.contains(&day)
     }
 

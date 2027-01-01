@@ -290,6 +290,32 @@ fn ffi_mermaid_render_handles_gantt_dark_light_unsupported_and_errors_safely() {
         assert!(err_len > 0);
         md_mermaid_free(handle);
 
+        // Extreme Gantt durations return bounded error handles instead of panicking or hanging.
+        let extreme_gantt_cases: [&[u8]; 4] = [
+            b"gantt\n  dateFormat YYYY-MM-DD\n  Task :a1, 2026-01-01, 9223372036854775807d",
+            b"gantt\n  dateFormat YYYY-MM-DD\n  Task :a1, 2026-01-01, 9223372036854775807w",
+            b"gantt\n  dateFormat YYYY-MM-DD\n  Task :a1, 2026-01-01, 9223372036854775807h",
+            b"gantt\n  dateFormat YYYY-MM-DD\n  excludes weekends\n  Task :a1, 2026-01-01, 500000000d",
+        ];
+        for src in extreme_gantt_cases {
+            let handle = md_mermaid_render_with_appearance(
+                src.as_ptr(),
+                src.len(),
+                MERMAID_APPEARANCE_LIGHT,
+            );
+            assert!(!handle.is_null());
+            assert_eq!(md_mermaid_kind(handle), MERMAID_KIND_NONE);
+            assert!(!md_mermaid_is_unsupported(handle));
+            let mut svg_len = 99usize;
+            assert!(md_mermaid_svg_bytes(handle, &mut svg_len).is_null());
+            assert_eq!(svg_len, 0);
+            let mut err_len = 0usize;
+            let err_ptr = md_mermaid_error_bytes(handle, &mut err_len);
+            assert!(!err_ptr.is_null());
+            assert!(err_len > 0);
+            md_mermaid_free(handle);
+        }
+
         // High-contrast FFI entry point produces distinct sanitized SVGs for light and dark.
         let flow = b"flowchart LR\n  A[Start] --> B[End]";
         for dark in [false, true] {
