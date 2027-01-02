@@ -1382,11 +1382,67 @@ public final class RichContentRenderer {
         return TimedRaster(result: result, draw: clock.now - started)
     }
 
+    /// Resolved `SemanticPalette` Mermaid tokens for the `BeautifulMermaid`
+    /// fallback renderer, shared with WCAG 2.2 contrast tests.
+    struct BeautifulMermaidPalette {
+        let background: NSColor
+        let foreground: NSColor
+        let line: NSColor
+        let accent: NSColor
+        let muted: NSColor
+        let surface: NSColor
+        let border: NSColor
+        let lineWidth: CGFloat?
+
+        nonisolated init(appearance: SemanticPalette.Appearance) {
+            background = SemanticPalette.Tokens.mermaidCanvas.color(for: appearance)
+            foreground = SemanticPalette.Tokens.mermaidText.color(for: appearance)
+            line = SemanticPalette.Tokens.mermaidEdge.color(for: appearance)
+            accent = SemanticPalette.Tokens.mermaidAccentStroke.color(for: appearance)
+            muted = SemanticPalette.Tokens.mermaidMuted.color(for: appearance)
+            surface = SemanticPalette.Tokens.mermaidNodeBg.color(for: appearance)
+            border = SemanticPalette.Tokens.mermaidBorder.color(for: appearance)
+            lineWidth = appearance.isHighContrast ? 2.0 : nil
+        }
+
+        nonisolated var diagramTheme: DiagramTheme {
+            if let lineWidth {
+                return DiagramTheme(
+                    background: background,
+                    foreground: foreground,
+                    line: line,
+                    accent: accent,
+                    muted: muted,
+                    surface: surface,
+                    border: border,
+                    lineWidth: lineWidth)
+            }
+            return DiagramTheme(
+                background: background,
+                foreground: foreground,
+                line: line,
+                accent: accent,
+                muted: muted,
+                surface: surface,
+                border: border)
+        }
+    }
+
+    /// Builds a `BeautifulMermaid` `DiagramTheme` from the generated
+    /// `SemanticPalette` Mermaid tokens so fallback diagrams match the primary
+    /// Rust SVG palette across all four appearances.
+    nonisolated static func beautifulMermaidTheme(
+        for appearance: SemanticPalette.Appearance
+    ) -> DiagramTheme {
+        BeautifulMermaidPalette(appearance: appearance).diagramTheme
+    }
+
     /// Lays out and rasterises a diagram through `BeautifulMermaid`. No cache
     /// access: safe on ``RasterLane``.
     ///
-    /// The zinc presets are the neutral pair; a themed diagram should sit in
-    /// the document, not shout a palette of its own. README mermaid writes
+    /// Colors come from the generated `SemanticPalette` Mermaid tokens so
+    /// fallback diagrams stay aligned with the primary Rust SVG renderer across
+    /// Light, Dark, and Increase Contrast appearances. README mermaid writes
     /// HTML inside labels; the native renderer paints those tags as text.
     /// Sanitize before layout so the picture shows the words GitHub would
     /// have formatted. Packing runs after layout: ELK stacks disconnected LR
@@ -1399,30 +1455,8 @@ public final class RichContentRenderer {
         scale: CGFloat
     ) -> Result<RenderedContent, RenderFailure> {
         do {
-            let theme: DiagramTheme
-            if highContrast {
-                theme = dark
-                    ? DiagramTheme(
-                        background: NSColor(srgbRed: 0.0, green: 0.0, blue: 0.0, alpha: 1),
-                        foreground: NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 1),
-                        line: NSColor(srgbRed: 0.439, green: 0.839, blue: 1.0, alpha: 1),
-                        accent: NSColor(srgbRed: 0.431, green: 0.906, blue: 0.718, alpha: 1),
-                        muted: NSColor(srgbRed: 0.894, green: 0.894, blue: 0.906, alpha: 1),
-                        surface: NSColor(srgbRed: 0.071, green: 0.071, blue: 0.086, alpha: 1),
-                        border: NSColor(srgbRed: 0.831, green: 0.831, blue: 0.847, alpha: 1),
-                        lineWidth: 2.0)
-                    : DiagramTheme(
-                        background: NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 1),
-                        foreground: NSColor(srgbRed: 0.0, green: 0.0, blue: 0.0, alpha: 1),
-                        line: NSColor(srgbRed: 0.0, green: 0.251, blue: 0.659, alpha: 1),
-                        accent: NSColor(srgbRed: 0.0, green: 0.353, blue: 0.196, alpha: 1),
-                        muted: NSColor(srgbRed: 0.149, green: 0.149, blue: 0.149, alpha: 1),
-                        surface: NSColor(srgbRed: 0.949, green: 0.957, blue: 0.969, alpha: 1),
-                        border: NSColor(srgbRed: 0.149, green: 0.149, blue: 0.149, alpha: 1),
-                        lineWidth: 2.0)
-            } else {
-                theme = dark ? .zincDark : .zincLight
-            }
+            let appearance = SemanticPalette.Appearance(dark: dark, highContrast: highContrast)
+            let theme = Self.beautifulMermaidTheme(for: appearance)
             let mermaid = MermaidHTML.sanitized(source)
             let positioned = MermaidSubgraphPack.applied(
                 to: try MermaidRenderer.layout(mermaid))

@@ -162,6 +162,15 @@ class SemanticPaletteGeneratorTests(unittest.TestCase):
                 1,
             )
 
+    def test_render_swift_emits_all_mermaid_tokens(self) -> None:
+        swift_output = gp.render_swift(self.manifest)
+        for _, manifest_key in gp.MERMAID_FIELDS:
+            self.assertIn(f"public static let {manifest_key} = Token(", swift_output)
+            self.assertIn(
+                f"public static let {manifest_key}: NSColor = Tokens.{manifest_key}.dynamicColor",
+                swift_output,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

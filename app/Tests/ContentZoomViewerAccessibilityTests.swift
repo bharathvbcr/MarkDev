@@ -51,11 +51,11 @@ final class ContentZoomViewerAccessibilityTests: XCTestCase {
         let viewer = ContentZoomViewer()
         defer { viewer.dismiss() }
 
-        var dark = false
+        var appearance = SemanticPalette.Appearance.light
         let block = RenderedBlock(kind: .math, source: "\\int_0^1 x^2 \\, dx")
         XCTAssertTrue(
             viewer.present(block, documentDirectory: nil) {
-                (dark ? NSColor.white : NSColor.black, dark)
+                (appearance.isDark ? NSColor.white : NSColor.black, appearance)
             })
 
         let imageView = viewer.imageViewForTesting
@@ -66,7 +66,7 @@ final class ContentZoomViewerAccessibilityTests: XCTestCase {
             "Math equation: \\int_0^1 x^2 \\, dx")
 
         // Flip appearance to exercise swapImage(to:) and verify accessibility persists.
-        dark = true
+        appearance = .dark
         NSApp?.appearance = NSAppearance(named: .darkAqua)
         RunLoop.main.run(until: Date().addingTimeInterval(0.2))
 

@@ -62,7 +62,7 @@ public enum ZoomedContent {
         _ block: RenderedBlock,
         documentDirectory: URL?,
         textColor: NSColor,
-        dark: Bool
+        appearance: SemanticPalette.Appearance
     ) -> Result<RenderedContent, RenderFailure> {
         switch block.kind {
         case .math:
@@ -70,7 +70,11 @@ public enum ZoomedContent {
                 block.source, fontSize: mathFontSize, color: textColor, display: true)
         case .diagram:
             return RichContentRenderer.shared.diagram(
-                block.source, maxWidth: diagramWidth, dark: dark, scale: diagramScale)
+                block.source,
+                maxWidth: diagramWidth,
+                dark: appearance.isDark,
+                highContrast: appearance.isHighContrast,
+                scale: diagramScale)
         case .image(let alt):
             let scalable = RichContentRenderer.shared.isScalable(
                 at: block.source, relativeTo: documentDirectory)
@@ -86,8 +90,13 @@ public enum ZoomedContent {
             return .failure(RenderFailure(reason: "Nothing to open large"))
         case .noteEmbed(let title):
             return RichContentRenderer.shared.noteEmbed(
-                block.source, title: title, relativeTo: documentDirectory, maxWidth: 900,
-                textColor: textColor, dark: dark)
+                block.source,
+                title: title,
+                relativeTo: documentDirectory,
+                maxWidth: 900,
+                textColor: textColor,
+                dark: appearance.isDark,
+                highContrast: appearance.isHighContrast)
         case .htmlFlow(let flow):
             guard flow.images.count == 1, let image = flow.images.first else {
                 return .failure(RenderFailure(reason: "Nothing to open large"))
@@ -104,6 +113,21 @@ public enum ZoomedContent {
                 alt.isEmpty ? failure : RenderFailure(reason: "\(alt) — \(failure.reason)")
             }
         }
+    }
+
+    /// Renders `block` at viewing size.
+    public static func render(
+        _ block: RenderedBlock,
+        documentDirectory: URL?,
+        textColor: NSColor,
+        dark: Bool,
+        highContrast: Bool = false
+    ) -> Result<RenderedContent, RenderFailure> {
+        render(
+            block,
+            documentDirectory: documentDirectory,
+            textColor: textColor,
+            appearance: SemanticPalette.Appearance(dark: dark, highContrast: highContrast))
     }
 
     /// What the window is called.
@@ -367,7 +391,7 @@ public final class ContentZoomViewer {
     /// ``rerenderForCurrentAppearance()`` ask again at flip time; the editor
     /// answers through its own `resolvedInk`, so there is exactly one place
     /// ink meets an appearance.
-    public typealias InkProvider = () -> (textColor: NSColor, dark: Bool)
+    public typealias InkProvider = () -> (textColor: NSColor, appearance: SemanticPalette.Appearance)
 
     /// Opens `block` at viewing size, or reports why it cannot be shown.
     @discardableResult
@@ -375,9 +399,25 @@ public final class ContentZoomViewer {
         _ block: RenderedBlock,
         documentDirectory: URL?,
         textColor: NSColor,
-        dark: Bool
+        appearance: SemanticPalette.Appearance
     ) -> Bool {
-        present(block, documentDirectory: documentDirectory) { (textColor, dark) }
+        present(block, documentDirectory: documentDirectory) { (textColor, appearance) }
+    }
+
+    /// Opens `block` at viewing size, or reports why it cannot be shown.
+    @discardableResult
+    public func present(
+        _ block: RenderedBlock,
+        documentDirectory: URL?,
+        textColor: NSColor,
+        dark: Bool,
+        highContrast: Bool = false
+    ) -> Bool {
+        present(
+            block,
+            documentDirectory: documentDirectory,
+            textColor: textColor,
+            appearance: SemanticPalette.Appearance(dark: dark, highContrast: highContrast))
     }
 
     /// Opens `block` at viewing size, with ink that can be asked again when
@@ -390,9 +430,10 @@ public final class ContentZoomViewer {
     ) -> Bool {
         current = (block, documentDirectory, ink)
         let title = ZoomedContent.title(for: block)
-        let (textColor, dark) = ink()
+        let (textColor, appearance) = ink()
         switch ZoomedContent.render(
-            block, documentDirectory: documentDirectory, textColor: textColor, dark: dark)
+            block, documentDirectory: documentDirectory,
+            textColor: textColor, appearance: appearance)
         {
         case .success(let content):
             show(content, title: title)
@@ -419,10 +460,10 @@ public final class ContentZoomViewer {
     /// and the reader can always close and reopen.
     private func rerenderForCurrentAppearance() {
         guard isPresented, let current else { return }
-        let (textColor, dark) = current.ink()
+        let (textColor, appearance) = current.ink()
         switch ZoomedContent.render(
             current.block, documentDirectory: current.directory,
-            textColor: textColor, dark: dark)
+            textColor: textColor, appearance: appearance)
         {
         case .success(let content) where content.cgImage != nil:
             swapImage(to: content)

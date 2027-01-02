@@ -494,6 +494,118 @@ public enum SemanticPalette {
             highContrastLight: RGBA(r: 0.000000, g: 0.000000, b: 0.000000, a: 0.701961),
             highContrastDark: RGBA(r: 1.000000, g: 1.000000, b: 1.000000, a: 0.721569)
         )
+        public static let mermaidCanvas = Token(
+            name: "mermaidCanvas",
+            light: RGBA(r: 0.980392, g: 0.984314, b: 0.988235, a: 1.000000),
+            dark: RGBA(r: 0.094118, g: 0.094118, b: 0.105882, a: 1.000000),
+            highContrastLight: RGBA(r: 1.000000, g: 1.000000, b: 1.000000, a: 1.000000),
+            highContrastDark: RGBA(r: 0.000000, g: 0.000000, b: 0.000000, a: 1.000000)
+        )
+        public static let mermaidNodeBg = Token(
+            name: "mermaidNodeBg",
+            light: RGBA(r: 1.000000, g: 1.000000, b: 1.000000, a: 1.000000),
+            dark: RGBA(r: 0.152941, g: 0.152941, b: 0.164706, a: 1.000000),
+            highContrastLight: RGBA(r: 1.000000, g: 1.000000, b: 1.000000, a: 1.000000),
+            highContrastDark: RGBA(r: 0.078431, g: 0.078431, b: 0.094118, a: 1.000000)
+        )
+        public static let mermaidNodeStroke = Token(
+            name: "mermaidNodeStroke",
+            light: RGBA(r: 0.035294, g: 0.341176, b: 0.764706, a: 1.000000),
+            dark: RGBA(r: 0.376471, g: 0.772549, b: 1.000000, a: 1.000000),
+            highContrastLight: RGBA(r: 0.000000, g: 0.239216, b: 0.600000, a: 1.000000),
+            highContrastDark: RGBA(r: 0.560784, g: 0.815686, b: 1.000000, a: 1.000000)
+        )
+        public static let mermaidAccentStroke = Token(
+            name: "mermaidAccentStroke",
+            light: RGBA(r: 0.039216, g: 0.400000, b: 0.384314, a: 1.000000),
+            dark: RGBA(r: 0.290196, g: 0.870588, b: 0.666667, a: 1.000000),
+            highContrastLight: RGBA(r: 0.000000, g: 0.301961, b: 0.290196, a: 1.000000),
+            highContrastDark: RGBA(r: 0.447059, g: 0.941176, b: 0.760784, a: 1.000000)
+        )
+        public static let mermaidMutedStroke = Token(
+            name: "mermaidMutedStroke",
+            light: RGBA(r: 0.341176, g: 0.376471, b: 0.415686, a: 1.000000),
+            dark: RGBA(r: 0.631373, g: 0.631373, b: 0.666667, a: 1.000000),
+            highContrastLight: RGBA(r: 0.200000, g: 0.200000, b: 0.219608, a: 1.000000),
+            highContrastDark: RGBA(r: 0.831373, g: 0.831373, b: 0.862745, a: 1.000000)
+        )
+        public static let mermaidBorder = Token(
+            name: "mermaidBorder",
+            light: RGBA(r: 0.431373, g: 0.466667, b: 0.505882, a: 1.000000),
+            dark: RGBA(r: 0.611765, g: 0.639216, b: 0.686275, a: 1.000000),
+            highContrastLight: RGBA(r: 0.200000, g: 0.200000, b: 0.219608, a: 1.000000),
+            highContrastDark: RGBA(r: 0.831373, g: 0.831373, b: 0.862745, a: 1.000000)
+        )
+        public static let mermaidSubtle = Token(
+            name: "mermaidSubtle",
+            light: RGBA(r: 0.952941, g: 0.956863, b: 0.964706, a: 1.000000),
+            dark: RGBA(r: 0.125490, g: 0.125490, b: 0.141176, a: 1.000000),
+            highContrastLight: RGBA(r: 0.941176, g: 0.949020, b: 0.960784, a: 1.000000),
+            highContrastDark: RGBA(r: 0.070588, g: 0.070588, b: 0.086275, a: 1.000000)
+        )
+        public static let mermaidText = Token(
+            name: "mermaidText",
+            light: RGBA(r: 0.121569, g: 0.137255, b: 0.156863, a: 1.000000),
+            dark: RGBA(r: 0.956863, g: 0.956863, b: 0.960784, a: 1.000000),
+            highContrastLight: RGBA(r: 0.000000, g: 0.000000, b: 0.000000, a: 1.000000),
+            highContrastDark: RGBA(r: 1.000000, g: 1.000000, b: 1.000000, a: 1.000000)
+        )
+        public static let mermaidMuted = Token(
+            name: "mermaidMuted",
+            light: RGBA(r: 0.321569, g: 0.352941, b: 0.396078, a: 1.000000),
+            dark: RGBA(r: 0.721569, g: 0.721569, b: 0.760784, a: 1.000000),
+            highContrastLight: RGBA(r: 0.180392, g: 0.203922, b: 0.239216, a: 1.000000),
+            highContrastDark: RGBA(r: 0.862745, g: 0.862745, b: 0.894118, a: 1.000000)
+        )
+        public static let mermaidEdge = Token(
+            name: "mermaidEdge",
+            light: RGBA(r: 0.035294, g: 0.341176, b: 0.764706, a: 1.000000),
+            dark: RGBA(r: 0.376471, g: 0.772549, b: 1.000000, a: 1.000000),
+            highContrastLight: RGBA(r: 0.000000, g: 0.239216, b: 0.600000, a: 1.000000),
+            highContrastDark: RGBA(r: 0.560784, g: 0.815686, b: 1.000000, a: 1.000000)
+        )
+        public static let mermaidEdgeAccent = Token(
+            name: "mermaidEdgeAccent",
+            light: RGBA(r: 0.066667, g: 0.419608, b: 0.188235, a: 1.000000),
+            dark: RGBA(r: 0.290196, g: 0.870588, b: 0.666667, a: 1.000000),
+            highContrastLight: RGBA(r: 0.031373, g: 0.321569, b: 0.133333, a: 1.000000),
+            highContrastDark: RGBA(r: 0.447059, g: 0.941176, b: 0.760784, a: 1.000000)
+        )
+        public static let mermaidNoteBg = Token(
+            name: "mermaidNoteBg",
+            light: RGBA(r: 1.000000, g: 0.972549, b: 0.772549, a: 1.000000),
+            dark: RGBA(r: 0.200000, g: 0.180392, b: 0.109804, a: 1.000000),
+            highContrastLight: RGBA(r: 1.000000, g: 0.952941, b: 0.658824, a: 1.000000),
+            highContrastDark: RGBA(r: 0.164706, g: 0.141176, b: 0.054902, a: 1.000000)
+        )
+        public static let mermaidGanttBg = Token(
+            name: "mermaidGanttBg",
+            light: RGBA(r: 0.964706, g: 0.972549, b: 0.980392, a: 1.000000),
+            dark: RGBA(r: 0.125490, g: 0.125490, b: 0.141176, a: 1.000000),
+            highContrastLight: RGBA(r: 0.956863, g: 0.964706, b: 0.972549, a: 1.000000),
+            highContrastDark: RGBA(r: 0.070588, g: 0.070588, b: 0.086275, a: 1.000000)
+        )
+        public static let mermaidGanttDone = Token(
+            name: "mermaidGanttDone",
+            light: RGBA(r: 0.066667, g: 0.419608, b: 0.188235, a: 1.000000),
+            dark: RGBA(r: 0.290196, g: 0.870588, b: 0.666667, a: 1.000000),
+            highContrastLight: RGBA(r: 0.031373, g: 0.321569, b: 0.133333, a: 1.000000),
+            highContrastDark: RGBA(r: 0.447059, g: 0.941176, b: 0.760784, a: 1.000000)
+        )
+        public static let mermaidGanttActive = Token(
+            name: "mermaidGanttActive",
+            light: RGBA(r: 0.035294, g: 0.341176, b: 0.764706, a: 1.000000),
+            dark: RGBA(r: 0.376471, g: 0.772549, b: 1.000000, a: 1.000000),
+            highContrastLight: RGBA(r: 0.000000, g: 0.239216, b: 0.600000, a: 1.000000),
+            highContrastDark: RGBA(r: 0.560784, g: 0.815686, b: 1.000000, a: 1.000000)
+        )
+        public static let mermaidGanttCrit = Token(
+            name: "mermaidGanttCrit",
+            light: RGBA(r: 0.705882, g: 0.137255, b: 0.094118, a: 1.000000),
+            dark: RGBA(r: 1.000000, g: 0.513725, b: 0.470588, a: 1.000000),
+            highContrastLight: RGBA(r: 0.580392, g: 0.078431, b: 0.047059, a: 1.000000),
+            highContrastDark: RGBA(r: 1.000000, g: 0.635294, b: 0.600000, a: 1.000000)
+        )
     }
 
     public static let page: NSColor = Tokens.page.dynamicColor
@@ -549,6 +661,22 @@ public enum SemanticPalette {
     public static let checkmarkDarkInk: NSColor = Tokens.checkmarkDarkInk.dynamicColor
     public static let chromeOpaqueBorder: NSColor = Tokens.chromeOpaqueBorder.dynamicColor
     public static let chromeMaterialBorder: NSColor = Tokens.chromeMaterialBorder.dynamicColor
+    public static let mermaidCanvas: NSColor = Tokens.mermaidCanvas.dynamicColor
+    public static let mermaidNodeBg: NSColor = Tokens.mermaidNodeBg.dynamicColor
+    public static let mermaidNodeStroke: NSColor = Tokens.mermaidNodeStroke.dynamicColor
+    public static let mermaidAccentStroke: NSColor = Tokens.mermaidAccentStroke.dynamicColor
+    public static let mermaidMutedStroke: NSColor = Tokens.mermaidMutedStroke.dynamicColor
+    public static let mermaidBorder: NSColor = Tokens.mermaidBorder.dynamicColor
+    public static let mermaidSubtle: NSColor = Tokens.mermaidSubtle.dynamicColor
+    public static let mermaidText: NSColor = Tokens.mermaidText.dynamicColor
+    public static let mermaidMuted: NSColor = Tokens.mermaidMuted.dynamicColor
+    public static let mermaidEdge: NSColor = Tokens.mermaidEdge.dynamicColor
+    public static let mermaidEdgeAccent: NSColor = Tokens.mermaidEdgeAccent.dynamicColor
+    public static let mermaidNoteBg: NSColor = Tokens.mermaidNoteBg.dynamicColor
+    public static let mermaidGanttBg: NSColor = Tokens.mermaidGanttBg.dynamicColor
+    public static let mermaidGanttDone: NSColor = Tokens.mermaidGanttDone.dynamicColor
+    public static let mermaidGanttActive: NSColor = Tokens.mermaidGanttActive.dynamicColor
+    public static let mermaidGanttCrit: NSColor = Tokens.mermaidGanttCrit.dynamicColor
 
     /// Computes WCAG 2.2 relative luminance for a resolved sRGB color.
     public static func relativeLuminance(of color: NSColor) -> Double {
