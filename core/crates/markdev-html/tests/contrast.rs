@@ -496,6 +496,10 @@ fn site_chrome_css_has_high_contrast_forced_colors_and_screen_scoped_light_theme
     let chrome_css = styles[1];
 
     assert!(
+        chrome_css.contains(".site-search input::placeholder { color: var(--muted); opacity: 1; }"),
+        "SITE_CHROME_CSS must style .site-search input::placeholder with color: var(--muted) and opacity: 1"
+    );
+    assert!(
         chrome_css.contains("@media (prefers-contrast: more)"),
         "SITE_CHROME_CSS must include @media (prefers-contrast: more)"
     );
@@ -592,11 +596,9 @@ fn standalone_mermaid_svg_palettes_meet_wcag_aa_without_style_tags() {
         &rest[..close]
     }
 
-    for (label, dark) in [
-        ("Standalone SVG Light", false),
-        ("Standalone SVG Dark", true),
-    ] {
-        let themed = apply_standalone_theme(sample_svg, MermaidAppearance::from_flags(dark, false));
+    for appearance in MermaidAppearance::all() {
+        let label = format!("Standalone SVG {appearance:?}");
+        let themed = apply_standalone_theme(sample_svg, appearance);
         assert!(
             !themed.to_ascii_lowercase().contains("<style"),
             "{label}: standalone SVG must remain free of <style> tags for NSImage FFI safety"

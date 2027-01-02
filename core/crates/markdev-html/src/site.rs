@@ -1426,6 +1426,7 @@ const SITE_CHROME_CSS: &str = r#"body.markdev-site { max-width: none; margin: 0;
 .site-brand:focus-visible, .site-nav-link:focus-visible, .site-nav-folder > summary:focus-visible, .site-search input:focus-visible, .site-search-item:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
 .site-search { position: relative; width: min(280px, 50vw); }
 .site-search input { width: 100%; padding: .38rem .7rem; border: 1px solid var(--border); border-radius: 7px; background: var(--subtle); color: var(--text); font: inherit; font-size: .88rem; }
+.site-search input::placeholder { color: var(--muted); opacity: 1; }
 .site-search input:focus { outline: 2px solid var(--link); outline-offset: -1px; background: var(--bg); }
 .site-search-results { position: absolute; top: calc(100% + 6px); right: 0; width: min(380px, 85vw); max-height: 60vh; overflow-y: auto; background: var(--bg); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 12px 32px rgba(0, 0, 0, .14); padding: .35rem; z-index: 30; }
 .site-search-item { display: block; padding: .5rem .65rem; border-radius: 7px; color: var(--text); text-decoration: none; }
