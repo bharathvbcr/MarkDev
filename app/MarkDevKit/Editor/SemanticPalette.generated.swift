@@ -494,6 +494,104 @@ public enum SemanticPalette {
             highContrastLight: RGBA(r: 0.000000, g: 0.000000, b: 0.000000, a: 0.701961),
             highContrastDark: RGBA(r: 1.000000, g: 1.000000, b: 1.000000, a: 0.721569)
         )
+        public static let graphCanvas = Token(
+            name: "graphCanvas",
+            light: RGBA(r: 0.949020, g: 0.949020, b: 0.960784, a: 1.000000),
+            dark: RGBA(r: 0.149020, g: 0.149020, b: 0.160784, a: 1.000000),
+            highContrastLight: RGBA(r: 1.000000, g: 1.000000, b: 1.000000, a: 1.000000),
+            highContrastDark: RGBA(r: 0.078431, g: 0.078431, b: 0.086275, a: 1.000000)
+        )
+        public static let graphNode = Token(
+            name: "graphNode",
+            light: RGBA(r: 0.290196, g: 0.333333, b: 0.407843, a: 1.000000),
+            dark: RGBA(r: 0.627451, g: 0.682353, b: 0.752941, a: 1.000000),
+            highContrastLight: RGBA(r: 0.176471, g: 0.215686, b: 0.282353, a: 1.000000),
+            highContrastDark: RGBA(r: 0.796078, g: 0.835294, b: 0.882353, a: 1.000000)
+        )
+        public static let graphNodeCurrent = Token(
+            name: "graphNodeCurrent",
+            light: RGBA(r: 0.035294, g: 0.341176, b: 0.764706, a: 1.000000),
+            dark: RGBA(r: 0.431373, g: 0.709804, b: 1.000000, a: 1.000000),
+            highContrastLight: RGBA(r: 0.000000, g: 0.239216, b: 0.600000, a: 1.000000),
+            highContrastDark: RGBA(r: 0.580392, g: 0.800000, b: 1.000000, a: 1.000000)
+        )
+        public static let graphNodeDimmed = Token(
+            name: "graphNodeDimmed",
+            light: RGBA(r: 0.419608, g: 0.447059, b: 0.501961, a: 1.000000),
+            dark: RGBA(r: 0.533333, g: 0.564706, b: 0.619608, a: 1.000000),
+            highContrastLight: RGBA(r: 0.294118, g: 0.333333, b: 0.388235, a: 1.000000),
+            highContrastDark: RGBA(r: 0.658824, g: 0.690196, b: 0.745098, a: 1.000000)
+        )
+        public static let graphNodeHighlightStroke = Token(
+            name: "graphNodeHighlightStroke",
+            light: RGBA(r: 0.113725, g: 0.113725, b: 0.121569, a: 1.000000),
+            dark: RGBA(r: 0.956863, g: 0.956863, b: 0.960784, a: 1.000000),
+            highContrastLight: RGBA(r: 0.000000, g: 0.000000, b: 0.000000, a: 1.000000),
+            highContrastDark: RGBA(r: 1.000000, g: 1.000000, b: 1.000000, a: 1.000000)
+        )
+        public static let graphEdge = Token(
+            name: "graphEdge",
+            light: RGBA(r: 0.360784, g: 0.392157, b: 0.439216, a: 1.000000),
+            dark: RGBA(r: 0.564706, g: 0.596078, b: 0.650980, a: 1.000000),
+            highContrastLight: RGBA(r: 0.231373, g: 0.258824, b: 0.301961, a: 1.000000),
+            highContrastDark: RGBA(r: 0.705882, g: 0.737255, b: 0.784314, a: 1.000000)
+        )
+        public static let graphEdgeHighlighted = Token(
+            name: "graphEdgeHighlighted",
+            light: RGBA(r: 0.035294, g: 0.341176, b: 0.764706, a: 1.000000),
+            dark: RGBA(r: 0.431373, g: 0.709804, b: 1.000000, a: 1.000000),
+            highContrastLight: RGBA(r: 0.000000, g: 0.239216, b: 0.600000, a: 1.000000),
+            highContrastDark: RGBA(r: 0.580392, g: 0.800000, b: 1.000000, a: 1.000000)
+        )
+        public static let graphEdgeDimmed = Token(
+            name: "graphEdgeDimmed",
+            light: RGBA(r: 0.419608, g: 0.447059, b: 0.501961, a: 1.000000),
+            dark: RGBA(r: 0.517647, g: 0.549020, b: 0.603922, a: 1.000000),
+            highContrastLight: RGBA(r: 0.294118, g: 0.333333, b: 0.388235, a: 1.000000),
+            highContrastDark: RGBA(r: 0.643137, g: 0.674510, b: 0.721569, a: 1.000000)
+        )
+        public static let graphLabel = Token(
+            name: "graphLabel",
+            light: RGBA(r: 0.113725, g: 0.113725, b: 0.121569, a: 1.000000),
+            dark: RGBA(r: 0.956863, g: 0.956863, b: 0.960784, a: 1.000000),
+            highContrastLight: RGBA(r: 0.000000, g: 0.000000, b: 0.000000, a: 1.000000),
+            highContrastDark: RGBA(r: 1.000000, g: 1.000000, b: 1.000000, a: 1.000000)
+        )
+        public static let graphLabelDimmed = Token(
+            name: "graphLabelDimmed",
+            light: RGBA(r: 0.294118, g: 0.333333, b: 0.388235, a: 1.000000),
+            dark: RGBA(r: 0.705882, g: 0.721569, b: 0.760784, a: 1.000000),
+            highContrastLight: RGBA(r: 0.180392, g: 0.203922, b: 0.239216, a: 1.000000),
+            highContrastDark: RGBA(r: 0.847059, g: 0.862745, b: 0.894118, a: 1.000000)
+        )
+        public static let graphLegend = Token(
+            name: "graphLegend",
+            light: RGBA(r: 0.294118, g: 0.333333, b: 0.388235, a: 1.000000),
+            dark: RGBA(r: 0.705882, g: 0.721569, b: 0.760784, a: 1.000000),
+            highContrastLight: RGBA(r: 0.180392, g: 0.203922, b: 0.239216, a: 1.000000),
+            highContrastDark: RGBA(r: 0.847059, g: 0.862745, b: 0.894118, a: 1.000000)
+        )
+        public static let graphWarning = Token(
+            name: "graphWarning",
+            light: RGBA(r: 0.603922, g: 0.290196, b: 0.000000, a: 1.000000),
+            dark: RGBA(r: 1.000000, g: 0.705882, b: 0.329412, a: 1.000000),
+            highContrastLight: RGBA(r: 0.478431, g: 0.211765, b: 0.000000, a: 1.000000),
+            highContrastDark: RGBA(r: 1.000000, g: 0.784314, b: 0.458824, a: 1.000000)
+        )
+        public static let graphFocusRing = Token(
+            name: "graphFocusRing",
+            light: RGBA(r: 0.035294, g: 0.341176, b: 0.764706, a: 1.000000),
+            dark: RGBA(r: 0.431373, g: 0.709804, b: 1.000000, a: 1.000000),
+            highContrastLight: RGBA(r: 0.000000, g: 0.239216, b: 0.600000, a: 1.000000),
+            highContrastDark: RGBA(r: 0.580392, g: 0.800000, b: 1.000000, a: 1.000000)
+        )
+        public static let graphFocusHalo = Token(
+            name: "graphFocusHalo",
+            light: RGBA(r: 1.000000, g: 1.000000, b: 1.000000, a: 1.000000),
+            dark: RGBA(r: 0.078431, g: 0.078431, b: 0.086275, a: 1.000000),
+            highContrastLight: RGBA(r: 1.000000, g: 1.000000, b: 1.000000, a: 1.000000),
+            highContrastDark: RGBA(r: 0.000000, g: 0.000000, b: 0.000000, a: 1.000000)
+        )
     }
 
     public static let page: NSColor = Tokens.page.dynamicColor
@@ -549,6 +647,20 @@ public enum SemanticPalette {
     public static let checkmarkDarkInk: NSColor = Tokens.checkmarkDarkInk.dynamicColor
     public static let chromeOpaqueBorder: NSColor = Tokens.chromeOpaqueBorder.dynamicColor
     public static let chromeMaterialBorder: NSColor = Tokens.chromeMaterialBorder.dynamicColor
+    public static let graphCanvas: NSColor = Tokens.graphCanvas.dynamicColor
+    public static let graphNode: NSColor = Tokens.graphNode.dynamicColor
+    public static let graphNodeCurrent: NSColor = Tokens.graphNodeCurrent.dynamicColor
+    public static let graphNodeDimmed: NSColor = Tokens.graphNodeDimmed.dynamicColor
+    public static let graphNodeHighlightStroke: NSColor = Tokens.graphNodeHighlightStroke.dynamicColor
+    public static let graphEdge: NSColor = Tokens.graphEdge.dynamicColor
+    public static let graphEdgeHighlighted: NSColor = Tokens.graphEdgeHighlighted.dynamicColor
+    public static let graphEdgeDimmed: NSColor = Tokens.graphEdgeDimmed.dynamicColor
+    public static let graphLabel: NSColor = Tokens.graphLabel.dynamicColor
+    public static let graphLabelDimmed: NSColor = Tokens.graphLabelDimmed.dynamicColor
+    public static let graphLegend: NSColor = Tokens.graphLegend.dynamicColor
+    public static let graphWarning: NSColor = Tokens.graphWarning.dynamicColor
+    public static let graphFocusRing: NSColor = Tokens.graphFocusRing.dynamicColor
+    public static let graphFocusHalo: NSColor = Tokens.graphFocusHalo.dynamicColor
 
     /// Computes WCAG 2.2 relative luminance for a resolved sRGB color.
     public static func relativeLuminance(of color: NSColor) -> Double {

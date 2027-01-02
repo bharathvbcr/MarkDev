@@ -5,6 +5,7 @@
 //  The vault's link structure, drawn.
 //
 
+import AppKit
 import SwiftUI
 
 /// A force-directed picture of the vault's links.
@@ -26,6 +27,7 @@ public struct GraphView: View {
     @State private var selected: String?
     @FocusState private var isCanvasFocused: Bool
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     public init(
         graph: VaultGraph,
@@ -65,7 +67,6 @@ public struct GraphView: View {
             }
             .focusable()
             .focused($isCanvasFocused)
-            .focusEffectDisabled()
             .onChange(of: isCanvasFocused) { _, focused in
                 if focused, selected == nil {
                     selected = GraphKeyboardNavigation.initialSelection(
@@ -74,14 +75,6 @@ public struct GraphView: View {
             }
             .onKeyPress(keys: [.rightArrow, .downArrow, .leftArrow, .upArrow, .return, .space, .escape]) { press in
                 handleKeyPress(press.key)
-            }
-            .overlay {
-                if isCanvasFocused {
-                    RoundedRectangle(cornerRadius: 6)
-                        .stroke(Color.accentColor.opacity(0.7), lineWidth: 2)
-                        .padding(1)
-                        .allowsHitTesting(false)
-                }
             }
             .accessibilityLabel(accessibilitySummary)
             // The nodes themselves, spoken and activatable. A picture with a
@@ -111,13 +104,42 @@ public struct GraphView: View {
         graph.isEmpty ? "Link graph, empty" : "Link graph: \(countSummary)"
     }
 
+    private var paletteAppearance: SemanticPalette.Appearance {
+        Self.paletteAppearance(
+            colorScheme: colorScheme,
+            colorSchemeContrast: colorSchemeContrast)
+    }
+
+    static func paletteAppearance(
+        colorScheme: ColorScheme,
+        colorSchemeContrast: ColorSchemeContrast
+    ) -> SemanticPalette.Appearance {
+        SemanticPalette.Appearance(
+            dark: colorScheme == .dark,
+            highContrast: colorSchemeContrast == .increased)
+    }
+
+    static func focusedNodePath(
+        isCanvasFocused: Bool,
+        selected: String?,
+        current: String?
+    ) -> String? {
+        guard isCanvasFocused else { return nil }
+        return selected ?? current
+    }
+
     // MARK: - Drawing
 
     private func draw(in context: inout GraphicsContext, size: CGSize) {
         guard !graph.isEmpty else { return }
+        let palette = GraphPalette(appearance: paletteAppearance)
         let positions = graph.nodes.map { graph.point(for: $0, in: size) }
         let highlighted = hovered ?? selected ?? current
         let neighbours = neighbourhood(of: highlighted)
+        let focusedNode = Self.focusedNodePath(
+            isCanvasFocused: isCanvasFocused,
+            selected: selected,
+            current: current)
 
         // Edges first, so nodes sit on top of the lines that meet them.
         for edge in graph.edges {
@@ -129,14 +151,26 @@ public struct GraphView: View {
                 highlighted != nil
                 && (graph.nodes[edge.source].path == highlighted
                     || graph.nodes[edge.target].path == highlighted)
+            let isDimmed = highlighted != nil && !touchesHighlight
 
             var path = Path()
             path.move(to: positions[edge.source])
             path.addLine(to: positions[edge.target])
-            context.stroke(
-                path,
-                with: .color(edgeColor(highlighted: touchesHighlight, dimmed: highlighted != nil)),
-                lineWidth: touchesHighlight ? 1.6 : 1)
+            let strokeColor = edgeColor(
+                highlighted: touchesHighlight,
+                dimmed: isDimmed,
+                palette: palette)
+            if isDimmed {
+                context.stroke(
+                    path,
+                    with: .color(strokeColor),
+                    style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+            } else {
+                context.stroke(
+                    path,
+                    with: .color(strokeColor),
+                    lineWidth: touchesHighlight ? 1.6 : 1)
+            }
         }
 
         for (index, node) in graph.nodes.enumerated() {
@@ -152,25 +186,26 @@ public struct GraphView: View {
                 ellipseIn: CGRect(
                     x: point.x - radius, y: point.y - radius,
                     width: radius * 2, height: radius * 2))
-            context.fill(circle, with: .color(nodeColor(node, dimmed: dim)))
-            let isFocusedNode = isCanvasFocused && node.path == selected
-            if isFocusedNode {
-                let ring = Path(
-                    ellipseIn: CGRect(
-                        x: point.x - radius - 4, y: point.y - radius - 4,
-                        width: (radius + 4) * 2, height: (radius + 4) * 2))
-                context.stroke(ring, with: .color(.accentColor), lineWidth: 2.5)
-            }
+            context.fill(circle, with: .color(nodeColor(node, dimmed: dim, palette: palette)))
             if isHighlighted {
-                context.stroke(circle, with: .color(.primary), lineWidth: 2)
+                context.stroke(circle, with: .color(palette.nodeHighlightStroke), lineWidth: 2)
             }
-            if isCanvasFocused, node.path == (selected ?? current) {
-                let focusRadius = radius + 4
+            if node.path == focusedNode {
+                // Single two-color focus indicator (WCAG 2.2 SC 2.4.7 G195/C40,
+                // SC 2.4.13): contrasting inner halo plus outer 2.5pt ring.
+                let haloRadius = radius + 2.5
+                let haloRing = Path(
+                    ellipseIn: CGRect(
+                        x: point.x - haloRadius, y: point.y - haloRadius,
+                        width: haloRadius * 2, height: haloRadius * 2))
+                context.stroke(haloRing, with: .color(palette.focusHalo), lineWidth: 2)
+
+                let focusRadius = radius + 4.5
                 let focusRing = Path(
                     ellipseIn: CGRect(
                         x: point.x - focusRadius, y: point.y - focusRadius,
                         width: focusRadius * 2, height: focusRadius * 2))
-                context.stroke(focusRing, with: .color(.accentColor), lineWidth: 2.5)
+                context.stroke(focusRing, with: .color(palette.focusRing), lineWidth: 2.5)
             }
 
             // Labels only where they can be read. Drawing every name in a
@@ -179,7 +214,7 @@ public struct GraphView: View {
             guard isHighlighted || isNear || node.degree >= labelThreshold else { continue }
             let text = Text(node.displayName)
                 .font(.system(size: 10, weight: isHighlighted ? .semibold : .regular))
-                .foregroundStyle(dim ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.secondary))
+                .foregroundStyle(dim ? palette.labelDimmed : palette.label)
             context.draw(
                 context.resolve(text),
                 at: CGPoint(x: point.x, y: point.y + radius + 8),
@@ -222,14 +257,22 @@ public struct GraphView: View {
         return result
     }
 
-    private func nodeColor(_ node: VaultGraphNode, dimmed: Bool) -> Color {
-        let base: Color = node.path == current ? .accentColor : .secondary
-        return base.opacity(dimmed ? 0.18 : (node.path == current ? 0.95 : 0.65))
+    private func nodeColor(
+        _ node: VaultGraphNode,
+        dimmed: Bool,
+        palette: GraphPalette
+    ) -> Color {
+        if dimmed { return palette.nodeDimmed }
+        return node.path == current ? palette.nodeCurrent : palette.node
     }
 
-    private func edgeColor(highlighted: Bool, dimmed: Bool) -> Color {
-        if highlighted { return .accentColor.opacity(0.75) }
-        return .secondary.opacity(dimmed ? 0.08 : 0.22)
+    private func edgeColor(
+        highlighted: Bool,
+        dimmed: Bool,
+        palette: GraphPalette
+    ) -> Color {
+        if highlighted { return palette.edgeHighlighted }
+        return dimmed ? palette.edgeDimmed : palette.edge
     }
 
     // MARK: - Chrome
@@ -239,6 +282,7 @@ public struct GraphView: View {
         if graph.isEmpty {
             EmptyView()
         } else {
+            let palette = GraphPalette(appearance: paletteAppearance)
             VStack(alignment: .leading, spacing: 2) {
                 Text(countSummary)
                 if graph.truncated {
@@ -246,11 +290,11 @@ public struct GraphView: View {
                     Label(
                         "Showing the best-connected notes",
                         systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(palette.warning)
                 }
             }
             .font(.caption2)
-            .foregroundStyle(.tertiary)
+            .foregroundStyle(palette.legend)
             .padding(GlassTheme.Spacing.snug)
         }
     }
@@ -300,6 +344,44 @@ public struct GraphView: View {
             return .ignored
         }
     }
+}
+
+/// Resolved Vault Graph colors for a single ``SemanticPalette.Appearance``.
+///
+/// Consumes compiled sRGB tokens from ``SemanticPalette.Tokens`` with zero
+/// runtime disk I/O so nodes, edges, labels, legend, and focus rings meet
+/// WCAG 2.2 AA across Light, Dark, and Increase Contrast appearances.
+struct GraphPalette: Sendable, Equatable {
+    let appearance: SemanticPalette.Appearance
+
+    var canvasNSColor: NSColor { SemanticPalette.Tokens.graphCanvas.color(for: appearance) }
+    var nodeNSColor: NSColor { SemanticPalette.Tokens.graphNode.color(for: appearance) }
+    var nodeCurrentNSColor: NSColor { SemanticPalette.Tokens.graphNodeCurrent.color(for: appearance) }
+    var nodeDimmedNSColor: NSColor { SemanticPalette.Tokens.graphNodeDimmed.color(for: appearance) }
+    var nodeHighlightStrokeNSColor: NSColor { SemanticPalette.Tokens.graphNodeHighlightStroke.color(for: appearance) }
+    var edgeNSColor: NSColor { SemanticPalette.Tokens.graphEdge.color(for: appearance) }
+    var edgeHighlightedNSColor: NSColor { SemanticPalette.Tokens.graphEdgeHighlighted.color(for: appearance) }
+    var edgeDimmedNSColor: NSColor { SemanticPalette.Tokens.graphEdgeDimmed.color(for: appearance) }
+    var labelNSColor: NSColor { SemanticPalette.Tokens.graphLabel.color(for: appearance) }
+    var labelDimmedNSColor: NSColor { SemanticPalette.Tokens.graphLabelDimmed.color(for: appearance) }
+    var legendNSColor: NSColor { SemanticPalette.Tokens.graphLegend.color(for: appearance) }
+    var warningNSColor: NSColor { SemanticPalette.Tokens.graphWarning.color(for: appearance) }
+    var focusRingNSColor: NSColor { SemanticPalette.Tokens.graphFocusRing.color(for: appearance) }
+    var focusHaloNSColor: NSColor { SemanticPalette.Tokens.graphFocusHalo.color(for: appearance) }
+
+    var node: Color { Color(nsColor: nodeNSColor) }
+    var nodeCurrent: Color { Color(nsColor: nodeCurrentNSColor) }
+    var nodeDimmed: Color { Color(nsColor: nodeDimmedNSColor) }
+    var nodeHighlightStroke: Color { Color(nsColor: nodeHighlightStrokeNSColor) }
+    var edge: Color { Color(nsColor: edgeNSColor) }
+    var edgeHighlighted: Color { Color(nsColor: edgeHighlightedNSColor) }
+    var edgeDimmed: Color { Color(nsColor: edgeDimmedNSColor) }
+    var label: Color { Color(nsColor: labelNSColor) }
+    var labelDimmed: Color { Color(nsColor: labelDimmedNSColor) }
+    var legend: Color { Color(nsColor: legendNSColor) }
+    var warning: Color { Color(nsColor: warningNSColor) }
+    var focusRing: Color { Color(nsColor: focusRingNSColor) }
+    var focusHalo: Color { Color(nsColor: focusHaloNSColor) }
 }
 
 /// Deterministic keyboard stepping helper for ``GraphView`` node traversal.

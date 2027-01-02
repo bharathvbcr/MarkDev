@@ -113,6 +113,34 @@ class SemanticPaletteGeneratorTests(unittest.TestCase):
             f"Expected highContrastDark mermaidBorder failure, got: {errors}",
         )
 
+    def test_low_contrast_vault_graph_non_text_token_is_rejected(self) -> None:
+        broken = copy.deepcopy(self.manifest)
+        # Light gray edge on light graphCanvas/page falls well below SC 1.4.11 (3:1).
+        broken["appearances"]["light"]["graphEdgeDimmed"] = "#D4D4D8"
+        errors = gp.validate_manifest(broken)
+        self.assertTrue(
+            any("graph-edge-dimmed-on-canvas" in err and "[light]" in err for err in errors),
+            f"Expected light graphEdgeDimmed failure, got: {errors}",
+        )
+
+    def test_low_contrast_vault_graph_text_token_is_rejected(self) -> None:
+        broken = copy.deepcopy(self.manifest)
+        # Low-contrast warning ink on dark graphCanvas falls below SC 1.4.3 (4.5:1).
+        broken["appearances"]["dark"]["graphWarning"] = "#8A5A20"
+        errors = gp.validate_manifest(broken)
+        self.assertTrue(
+            any("graph-warning-on-canvas" in err and "[dark]" in err for err in errors),
+            f"Expected dark graphWarning failure, got: {errors}",
+        )
+
+    def test_vault_graph_tokens_stay_in_swift_and_out_of_rust_mermaid_table(self) -> None:
+        swift_output = gp.render_swift(self.manifest)
+        rust_output = gp.render_rust(self.manifest)
+        self.assertIn("public static let graphNode = Token(", swift_output)
+        self.assertIn("public static let graphFocusRing = Token(", swift_output)
+        self.assertNotIn("graphNode", rust_output)
+        self.assertNotIn("graphFocusRing", rust_output)
+
     def test_check_mode_detects_generated_file_drift(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
