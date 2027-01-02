@@ -360,6 +360,150 @@ final class AccessibleInkContrastTests: XCTestCase {
         }
     }
 
+    /// Collapsed wikilinks must carry a persistent non-color cue (WCAG 2.2
+    /// SC 1.4.1 / Technique G182) distinct from solid-underlined external
+    /// links, with both foreground and underline ink meeting 4.5:1 (7.0:1 in
+    /// High Contrast) across every macOS accent colour and appearance.
+    func testWikiLinksHavePersistentDottedUnderlineDistinctFromExternalLinksWithAccessibleInk() throws {
+        let accents: [(String, NSColor)] = [
+            ("blue", .systemBlue), ("purple", .systemPurple), ("pink", .systemPink),
+            ("red", .systemRed), ("orange", .systemOrange), ("yellow", .systemYellow),
+            ("green", .systemGreen), ("graphite", .systemGray),
+        ]
+        let source = "See [[Target|Vault Note]] and [External](https://example.com)."
+        let parsed = ParsedDocument.parse(source, extensions: .obsidianVault)
+        let hidden = HiddenRanges(
+            document: parsed, selection: NSRange(location: NSNotFound, length: 0), mode: .reading)
+        let nsSource = source as NSString
+        let wikiRange = nsSource.range(of: "Vault Note")
+        let linkRange = nsSource.range(of: "External")
+        XCTAssertNotEqual(wikiRange.location, NSNotFound)
+        XCTAssertNotEqual(linkRange.location, NSNotFound)
+
+        let expectedWikiStyle = NSUnderlineStyle([.single, .patternDot]).rawValue
+        let expectedLinkStyle = NSUnderlineStyle.single.rawValue
+        var failures: [String] = []
+        var measured = 0
+
+        for (name, accent) in accents {
+            var theme = EditorTheme.standard
+            theme.accentColor = accent
+            let storage = NSTextStorage(string: source)
+            MarkdownStyler.apply(document: parsed, hidden: hidden, to: storage, theme: theme)
+
+            let wikiUnderline = try XCTUnwrap(
+                storage.attribute(.underlineStyle, at: wikiRange.location, effectiveRange: nil) as? Int,
+                "\(name): wikilink must carry an underlineStyle")
+            let linkUnderline = try XCTUnwrap(
+                storage.attribute(.underlineStyle, at: linkRange.location, effectiveRange: nil) as? Int,
+                "\(name): external link must carry an underlineStyle")
+            XCTAssertNotEqual(wikiUnderline, 0, "\(name): wikilink underlineStyle must be non-zero")
+            XCTAssertEqual(wikiUnderline, expectedWikiStyle, "\(name): wikilink must use single dotted underline")
+            XCTAssertEqual(linkUnderline, expectedLinkStyle, "\(name): external link must keep solid single underline")
+            XCTAssertNotEqual(
+                wikiUnderline, linkUnderline,
+                "\(name): wikilink underline style must remain distinct from external link underline style")
+
+            let wikiForeground = try XCTUnwrap(
+                storage.attribute(.foregroundColor, at: wikiRange.location, effectiveRange: nil) as? NSColor,
+                "\(name): wikilink must carry a foregroundColor")
+            let wikiUnderlineColor = try XCTUnwrap(
+                storage.attribute(.underlineColor, at: wikiRange.location, effectiveRange: nil) as? NSColor,
+                "\(name): wikilink must carry an underlineColor")
+
+            try SemanticPalette.Appearance.forEach { mode in
+                let appearance = try XCTUnwrap(NSAppearance(named: mode.baseName))
+                let floor = mode.isHighContrast ? 7.0 : 4.5
+                let page = resolve(SemanticPalette.Tokens.page.color(for: mode), appearance).0
+                let (fgInk, fgAlpha) = resolve(wikiForeground, appearance)
+                let (ulInk, ulAlpha) = resolve(wikiUnderlineColor, appearance)
+                XCTAssertEqual(fgAlpha, 1, "\(name), \(mode): wikilink foreground must be opaque")
+                XCTAssertEqual(ulAlpha, 1, "\(name), \(mode): wikilink underline must be opaque")
+
+                for s in Surface.allCases {
+                    let back = surface(s, theme: theme, appearance: appearance, page: page)
+                    measured += 2
+                    let fgRatio = ratio(fgInk, back)
+                    if fgRatio < floor {
+                        failures.append(
+                            "\(name), \(mode), \(s.rawValue) foreground: "
+                                + String(format: "%.2f", fgRatio) + " (needs \(floor))")
+                    }
+                    let ulRatio = ratio(ulInk, back)
+                    if ulRatio < floor {
+                        failures.append(
+                            "\(name), \(mode), \(s.rawValue) underline: "
+                                + String(format: "%.2f", ulRatio) + " (needs \(floor))")
+                    }
+                }
+            }
+        }
+
+        XCTAssertEqual(measured, 8 * 4 * Surface.allCases.count * 2, "harness: all accent × appearance × surface pairs measured")
+        XCTAssertTrue(
+            failures.isEmpty,
+            "\(failures.count) of \(measured) wikilink contrast checks failed:\n"
+                + failures.prefix(60).joined(separator: "\n"))
+    }
+
+    /// Collapsed Markdown table cells reuse `MarkdownStyler` and bake dynamic
+    /// `.underlineColor` into concrete sRGB under the view's appearance.
+    func testCollapsedTableCellsPreserveAndBakeWikiLinkUnderlineAttributes() throws {
+        let markdown = "| Note |\n| --- |\n| [[Target|Vault Note]] |\n"
+        let expectedStyle = NSUnderlineStyle([.single, .patternDot]).rawValue
+
+        try SemanticPalette.Appearance.forEach { mode in
+            let appearance = try XCTUnwrap(NSAppearance(named: mode.baseName))
+            let view = MarkdownTextView.make(theme: .standard)
+            view.dialectPolicy = .obsidianVault
+            view.appearance = appearance
+            view.mode = .reading
+            view.frame = NSRect(x: 0, y: 0, width: 520, height: 900)
+            view.setMarkdown(markdown)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            view.layoutSubtreeIfNeeded()
+            if let manager = view.textLayoutManager {
+                manager.ensureLayout(for: manager.documentRange)
+            }
+
+            let rows = fragments(view).compactMap(\.tableRow)
+            let bodyRow = try XCTUnwrap(rows.dropFirst().first, "\(mode): expected table body row")
+            let cell = try XCTUnwrap(bodyRow.cells.first, "\(mode): expected table body cell")
+            let expectedInk = resolve(EditorTheme.standard.accentTextColor, appearance).0
+
+            var foundDottedUnderline = false
+            for drawnLine in cell.lines {
+                let runs = CTLineGetGlyphRuns(drawnLine.line) as NSArray
+                for case let run as CTRun in runs {
+                    guard let attrs = CTRunGetAttributes(run) as? [NSAttributedString.Key: Any],
+                        let style = attrs[.underlineStyle] as? Int,
+                        style == expectedStyle
+                    else { continue }
+                    let underlineColor = try XCTUnwrap(
+                        attrs[.underlineColor] as? NSColor,
+                        "\(mode): table cell wikilink run must preserve underlineColor")
+                    XCTAssertEqual(
+                        underlineColor.type, .componentBased,
+                        "\(mode): table cell underlineColor must be baked into a concrete color")
+                    XCTAssertEqual(
+                        underlineColor.colorSpace, .sRGB,
+                        "\(mode): table cell underlineColor must be baked into concrete sRGB")
+                    let baked = RGB(
+                        r: Double(underlineColor.redComponent),
+                        g: Double(underlineColor.greenComponent),
+                        b: Double(underlineColor.blueComponent))
+                    XCTAssertEqual(
+                        ratio(baked, expectedInk), 1, accuracy: 0.001,
+                        "\(mode): baked table cell underlineColor must match appearance-resolved accentTextColor")
+                    foundDottedUnderline = true
+                }
+            }
+            XCTAssertTrue(
+                foundDottedUnderline,
+                "\(mode): expected a collapsed table cell run with dotted wikilink underline")
+        }
+    }
+
     // MARK: - Pixels
 
     private func makeView(
