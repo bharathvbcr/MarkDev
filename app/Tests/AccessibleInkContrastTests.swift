@@ -912,4 +912,139 @@ final class AccessibleInkContrastTests: XCTestCase {
         XCTAssertGreaterThan(scanned, 20, "the scan found no animation sites — the path is wrong")
         XCTAssertTrue(ungated.isEmpty, "animation ignores Reduce Motion at: \(ungated.joined(separator: ", "))")
     }
+
+    // MARK: - Semantic status tokens
+
+    /// Every shared semantic status token (and ProofreadingKind tint) meets
+    /// WCAG 2.2 AA across Light, Dark, Increase Contrast Light, and Increase
+    /// Contrast Dark on page, chrome, and tinted surfaces.
+    func testStatusTokensMeetWCAGAAAcrossAllAppearancesAndSurfaces() throws {
+        let fillAlpha = Double(SemanticPalette.statusFillAlpha)
+        var measured = 0
+        var failures: [String] = []
+
+        try SemanticPalette.Appearance.forEach { mode in
+            let appearance = try XCTUnwrap(NSAppearance(named: mode.baseName))
+            XCTAssertEqual(
+                SemanticPalette.Appearance(nsAppearance: appearance), mode,
+                "harness: \(mode) is not what gets measured")
+
+            let chrome = resolve(SemanticPalette.Tokens.chromeSurface.color(for: mode), appearance).0
+            let baseSurfaces: [(String, RGB)] = pages(mode, appearance) + [("chrome", chrome)]
+
+            for tone in GlassTheme.StatusTone.allCases {
+                let (ink, alpha) = resolve(tone.nsColor, appearance)
+                XCTAssertEqual(alpha, 1.0, "\(mode)/\(tone): status ink must be opaque")
+
+                for (surfaceName, base) in baseSurfaces {
+                    let directRatio = ratio(ink, base)
+                    measured += 1
+                    if directRatio < 4.5 {
+                        failures.append(
+                            "\(mode): status .\(tone) on \(surfaceName) = "
+                                + String(format: "%.2f", directRatio) + ":1 (needs 4.5)")
+                    }
+                    XCTAssertGreaterThanOrEqual(
+                        directRatio, 3.0,
+                        "\(mode): status icon/underline .\(tone) on \(surfaceName) below SC 1.4.11 (3.0:1)")
+
+                    let tinted = ink.over(base, alpha: fillAlpha)
+                    let tintedRatio = ratio(ink, tinted)
+                    measured += 1
+                    if tintedRatio < 4.5 {
+                        failures.append(
+                            "\(mode): status .\(tone) on tinted \(surfaceName) = "
+                                + String(format: "%.2f", tintedRatio) + ":1 (needs 4.5)")
+                    }
+                }
+            }
+
+            let proofreadingKinds: [ProofreadingKind] = [.spelling, .grammar, .punctuation]
+            for kind in proofreadingKinds {
+                let (ink, alpha) = resolve(kind.tint, appearance)
+                XCTAssertEqual(alpha, 1.0, "\(mode)/proofreading.\(kind): tint must be opaque")
+                for (surfaceName, base) in baseSurfaces {
+                    let value = ratio(ink, base)
+                    measured += 1
+                    if value < 4.5 {
+                        failures.append(
+                            "\(mode): proofreading .\(kind) on \(surfaceName) = "
+                                + String(format: "%.2f", value) + ":1 (needs 4.5)")
+                    }
+                    XCTAssertGreaterThanOrEqual(
+                        value, 3.0,
+                        "\(mode): proofreading underline .\(kind) on \(surfaceName) below SC 1.4.11 (3.0:1)")
+                }
+            }
+        }
+
+        XCTAssertGreaterThanOrEqual(
+            measured, 132, "harness: expected 4 appearances × (4 tones × 6 surfaces + 3 proofreading × 3 surfaces)")
+        XCTAssertTrue(
+            failures.isEmpty,
+            "\(failures.count) of \(measured) status pairs below WCAG 2.2 AA:\n"
+                + failures.joined(separator: "\n"))
+    }
+
+    /// Native SwiftUI and AppKit status views must use `GlassTheme.StatusTone`
+    /// or `SemanticPalette.status*` tokens rather than raw system status colors,
+    /// which fail WCAG 2.2 AA contrast in Light Mode and on dark chrome surfaces.
+    func testNoRawSystemStatusColorsInNativeViews() throws {
+        let appRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let targets = [
+            appRoot.appendingPathComponent("MarkDev"),
+            appRoot.appendingPathComponent("MarkDevKit"),
+        ]
+        let pattern =
+            #"(?:\bColor\s*\.\s*(?:red|orange|green|yellow)\b|(?<![\w$])\.(?:red|orange|green|yellow)\b|\bNSColor\s*\.\s*system(?:Red|Orange|Green|Yellow)\b|(?<![\w$])\.system(?:Red|Orange|Green|Yellow)\b)"#
+        let regex = try NSRegularExpression(pattern: pattern)
+
+        var scanned = 0
+        var violations: [String] = []
+
+        for target in targets {
+            let enumerator = try XCTUnwrap(FileManager.default.enumerator(
+                at: target, includingPropertiesForKeys: nil))
+            for case let url as URL in enumerator where url.pathExtension == "swift" {
+                scanned += 1
+                let lines = try String(contentsOf: url, encoding: .utf8).components(separatedBy: "\n")
+                var inBlockComment = false
+                for (index, rawLine) in lines.enumerated() {
+                    var line = rawLine
+                    if inBlockComment {
+                        if let closeRange = line.range(of: "*/") {
+                            line = String(line[closeRange.upperBound...])
+                            inBlockComment = false
+                        } else {
+                            continue
+                        }
+                    }
+                    while let openRange = line.range(of: "/*") {
+                        if let closeRange = line.range(of: "*/", range: openRange.upperBound..<line.endIndex) {
+                            line.removeSubrange(openRange.lowerBound..<closeRange.upperBound)
+                        } else {
+                            line = String(line[..<openRange.lowerBound])
+                            inBlockComment = true
+                            break
+                        }
+                    }
+                    if let commentStart = line.range(of: "//") {
+                        line = String(line[..<commentStart.lowerBound])
+                    }
+                    let range = NSRange(line.startIndex..., in: line)
+                    if regex.firstMatch(in: line, range: range) != nil {
+                        violations.append("\(url.lastPathComponent):\(index + 1): \(rawLine.trimmingCharacters(in: .whitespaces))")
+                    }
+                }
+            }
+        }
+
+        XCTAssertGreaterThan(scanned, 50, "the scan found too few Swift files — the path is wrong")
+        XCTAssertTrue(
+            violations.isEmpty,
+            "Raw system status colors found (use GlassTheme.StatusTone or SemanticPalette.status* instead):\n"
+                + violations.joined(separator: "\n"))
+    }
 }

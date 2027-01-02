@@ -373,7 +373,7 @@ public struct SettingsView: View {
     private var exportStatusStyle: Color {
         switch diagnosticsModel.exportState {
         case .failed:
-            .red
+            GlassTheme.StatusTone.error.foreground
         case .idle, .exporting, .succeeded:
             .secondary
         }
@@ -402,7 +402,7 @@ public struct SettingsView: View {
     private var historyExportStatusStyle: Color {
         switch diagnosticsModel.historyExportState {
         case .failed:
-            .red
+            GlassTheme.StatusTone.error.foreground
         case .idle, .exporting, .succeeded:
             .secondary
         }

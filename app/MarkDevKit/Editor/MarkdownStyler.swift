@@ -218,7 +218,7 @@ enum InlineMathTypesetter {
                         .font: sourceFont,
                         .foregroundColor: theme.accentTextColor,
                         .underlineStyle: NSUnderlineStyle([.thick, .patternDot]).rawValue,
-                        .underlineColor: NSColor.systemRed,
+                        .underlineColor: SemanticPalette.statusError,
                         .toolTip: failure.reason,
                         .inlineMathFailure: true,
                     ],

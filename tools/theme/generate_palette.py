@@ -215,6 +215,7 @@ def _swift_rgba_expr(hex_str: str) -> str:
 def render_swift(manifest: dict[str, Any]) -> str:
     appearances = manifest["appearances"]
     callout_fill_alpha = float(manifest.get("callout_fill_alpha", 0.12))
+    status_fill_alpha = float(manifest.get("status_fill_alpha", 0.14))
     swift_tokens = [k for k in appearances["light"].keys() if not k.startswith("mermaid")]
 
     lines: list[str] = [
@@ -341,6 +342,7 @@ def render_swift(manifest: dict[str, Any]) -> str:
         "    }",
         "",
         f"    public static let calloutFillAlpha: CGFloat = {callout_fill_alpha:.6f}",
+        f"    public static let statusFillAlpha: CGFloat = {status_fill_alpha:.6f}",
         "",
         "    public enum Tokens {",
     ]

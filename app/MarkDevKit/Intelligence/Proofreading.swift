@@ -37,9 +37,9 @@ public enum ProofreadingKind: Equatable, Sendable {
     /// colour-blind reader can be asked to tell apart.
     public var tint: NSColor {
         switch self {
-        case .spelling: .systemRed
-        case .grammar: .systemGreen
-        case .punctuation: .systemOrange
+        case .spelling: SemanticPalette.statusError
+        case .grammar: SemanticPalette.statusSuccess
+        case .punctuation: SemanticPalette.statusWarning
         }
     }
 }

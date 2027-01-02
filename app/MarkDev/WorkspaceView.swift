@@ -2967,7 +2967,7 @@ struct WorkspaceView: View {
         }
         .padding(.horizontal, GlassTheme.Spacing.regular)
         .padding(.vertical, 6)
-        .background(.yellow.opacity(0.14))
+        .background(GlassTheme.StatusTone.caution.fill)
     }
 
     /// Keeps the local view while rebasing its guard on the exact bytes now on

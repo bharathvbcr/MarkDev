@@ -246,7 +246,7 @@ public struct GraphView: View {
                     Label(
                         "Showing the best-connected notes",
                         systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(GlassTheme.StatusTone.warning.foreground)
                 }
             }
             .font(.caption2)

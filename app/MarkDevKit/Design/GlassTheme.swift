@@ -5,6 +5,7 @@
 //  Design tokens and glass surfaces for the navigation layer.
 //
 
+import AppKit
 import SwiftUI
 
 /// Shared spacing, radii, and motion for MarkDev's chrome.
@@ -82,6 +83,65 @@ public enum GlassTheme {
     /// vestibular sensitivity this is not a preference but a usability floor.
     public static func motion(_ animation: Animation, reduceMotion: Bool) -> Animation? {
         reduceMotion ? nil : animation
+    }
+
+    // MARK: Semantic Status
+
+    /// Semantic status tones backed by WCAG 2.2 AA verified tokens in ``SemanticPalette``.
+    ///
+    /// Use these helpers instead of raw SwiftUI or AppKit system status colors
+    /// so banners, inline replace diffs, warning icons, and diagnostic captions
+    /// track Light, Dark, and macOS Increase Contrast appearances reliably.
+    public enum StatusTone: CaseIterable, Sendable, Hashable {
+        case error
+        case warning
+        case success
+        case caution
+
+        /// Dynamic AppKit color token from ``SemanticPalette``.
+        public var nsColor: NSColor {
+            switch self {
+            case .error: SemanticPalette.statusError
+            case .warning: SemanticPalette.statusWarning
+            case .success: SemanticPalette.statusSuccess
+            case .caution: SemanticPalette.statusCaution
+            }
+        }
+
+        /// Underlying ``SemanticPalette/Token`` for appearance-specific inspection and testing.
+        public var token: SemanticPalette.Token {
+            switch self {
+            case .error: SemanticPalette.Tokens.statusError
+            case .warning: SemanticPalette.Tokens.statusWarning
+            case .success: SemanticPalette.Tokens.statusSuccess
+            case .caution: SemanticPalette.Tokens.statusCaution
+            }
+        }
+
+        /// Foreground ink for status text, icons, and underlines.
+        public var foreground: Color {
+            Color(nsColor: nsColor)
+        }
+
+        /// Soft tinted surface fill calibrated to preserve 4.5:1 foreground contrast.
+        public var fill: Color {
+            fill(opacity: Double(SemanticPalette.statusFillAlpha))
+        }
+
+        /// Tinted surface fill with a caller-specified opacity.
+        public func fill(opacity: Double) -> Color {
+            foreground.opacity(opacity)
+        }
+
+        /// Subtle border stroke harmonizing with ``foreground`` and ``fill``.
+        public var border: Color {
+            border(opacity: 0.32)
+        }
+
+        /// Border stroke with a caller-specified opacity.
+        public func border(opacity: Double) -> Color {
+            foreground.opacity(opacity)
+        }
     }
 }
 

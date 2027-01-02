@@ -166,7 +166,7 @@ public struct MarkdownEditorView: View {
             HStack(spacing: GlassTheme.Spacing.snug) {
                 Image(systemName: "info.circle")
                     .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(Color(nsColor: .systemOrange))
+                    .foregroundStyle(GlassTheme.StatusTone.warning.foreground)
                     .accessibilityHidden(true)
                 Text(error.fallbackBannerMessage)
                     .font(.callout)
@@ -179,7 +179,7 @@ public struct MarkdownEditorView: View {
                 }
                 .buttonStyle(.plain)
                 .font(.caption.weight(.medium))
-                .foregroundStyle(Color(nsColor: .systemOrange))
+                .foregroundStyle(GlassTheme.StatusTone.warning.foreground)
                 .popover(isPresented: $showingHelp, arrowEdge: .bottom) {
                     VStack(alignment: .leading, spacing: GlassTheme.Spacing.tight) {
                         Text("Plain-Text Fallback Mode")
@@ -196,10 +196,10 @@ public struct MarkdownEditorView: View {
             .padding(.horizontal, GlassTheme.Spacing.regular)
             .padding(.vertical, 6)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color(nsColor: .systemOrange).opacity(0.14))
+            .background(GlassTheme.StatusTone.warning.fill)
             .overlay(alignment: .bottom) {
                 Rectangle()
-                    .fill(Color(nsColor: .systemOrange).opacity(0.32))
+                    .fill(GlassTheme.StatusTone.warning.border)
                     .frame(height: 1)
             }
             .accessibilityElement(children: .contain)
