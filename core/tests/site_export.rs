@@ -1030,6 +1030,451 @@ fn static_site_pages_emit_skip_link_focus_styles_and_accessible_search() {
     assert!(search_js.contains("ArrowUp"));
     assert!(search_js.contains("Enter"));
     assert!(search_js.contains("Escape"));
+    assert!(search_js.contains("\"use strict\";"));
+    assert!(
+        !search_js.contains("resultNodes"),
+        "search.js must not reference undeclared resultNodes"
+    );
+}
+
+fn find_js_runtime() -> PathBuf {
+    use std::process::Command;
+
+    if Command::new("node")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return PathBuf::from("node");
+    }
+
+    let macos_jsc = Path::new(
+        "/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc",
+    );
+    if macos_jsc.is_file() {
+        return macos_jsc.to_path_buf();
+    }
+
+    if Command::new("jsc")
+        .args(["-e", "1"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return PathBuf::from("jsc");
+    }
+
+    panic!("expected `node` or macOS `jsc` to execute exported search.js");
+}
+
+#[test]
+fn static_site_search_script_executes_and_handles_interactions() {
+    use std::process::Command;
+
+    let vault = Scratch::new("site-search-runtime");
+    vault.write(
+        "Home.md",
+        b"# Home\n\nWelcome to the unique_alpha_note landing page.\n",
+    );
+    vault.write(
+        "Guides/Keyboard.md",
+        b"# Keyboard Navigation\n\nUse arrows and enter to navigate trio_match results.\n",
+    );
+    vault.write(
+        "Guides/Shortcuts.md",
+        b"# Shortcuts\n\nEscape dismisses trio_match search results.\n",
+    );
+    vault.write(
+        "Reference/Accessibility.md",
+        b"# Accessibility\n\nStatus announcements for trio_match queries.\n",
+    );
+    for i in 1..=15 {
+        let name = format!("Archive/Note-{i:02}.md");
+        let body = format!(
+            "# Archive Note {i:02}\n\nShared truncation_batch_token entry number {i:02}.\n"
+        );
+        vault.write(&name, body.as_bytes());
+    }
+
+    let out = vault.0.join("_site");
+    let options = SiteExportOptions {
+        navigation: true,
+        search: true,
+        backlinks: false,
+        ..Default::default()
+    };
+    let report = export_site(&vault.0, &out, &options).expect("site export should succeed");
+    assert_eq!(report.pages, 19);
+
+    let search_index_js = read(&out.join("search-index.js"));
+    let search_index_json = read(&out.join("search-index.json"));
+    let search_js = read(&out.join("search.js"));
+
+    let harness = format!(
+        r#"(function () {{
+  "use strict";
+
+  function assert(cond, msg) {{
+    if (!cond) {{
+      throw new Error("Assertion failed: " + msg);
+    }}
+  }}
+
+  function assertEq(actual, expected, msg) {{
+    if (actual !== expected) {{
+      throw new Error(
+        "Assertion failed (" + msg + "): expected " + JSON.stringify(expected) +
+        ", got " + JSON.stringify(actual)
+      );
+    }}
+  }}
+
+  function isThenable(v) {{
+    return v !== null && (typeof v === "object" || typeof v === "function") && typeof v.then === "function";
+  }}
+
+  function makeResolved(value) {{
+    return {{
+      then: function (onFulfilled) {{
+        try {{
+          var next = typeof onFulfilled === "function" ? onFulfilled(value) : value;
+          return isThenable(next) ? next : makeResolved(next);
+        }} catch (err) {{
+          return makeRejected(err);
+        }}
+      }},
+      catch: function () {{
+        return this;
+      }}
+    }};
+  }}
+
+  function makeRejected(reason) {{
+    return {{
+      then: function () {{
+        return this;
+      }},
+      catch: function (onRejected) {{
+        try {{
+          var next = typeof onRejected === "function" ? onRejected(reason) : reason;
+          return isThenable(next) ? next : makeResolved(next);
+        }} catch (err) {{
+          return makeRejected(err);
+        }}
+      }}
+    }};
+  }}
+
+  function createElement(tag) {{
+    var attrs = Object.create(null);
+    var listeners = Object.create(null);
+    var children = [];
+    var el = {{
+      tagName: tag.toUpperCase(),
+      id: "",
+      className: "",
+      textContent: "",
+      value: "",
+      hidden: false,
+      parentNode: null,
+      children: children,
+      clickedCount: 0,
+      blurredCount: 0,
+      scrolledCount: 0,
+      get firstChild() {{
+        return children.length > 0 ? children[0] : null;
+      }},
+      appendChild: function (child) {{
+        child.parentNode = el;
+        children.push(child);
+        return child;
+      }},
+      removeChild: function (child) {{
+        var idx = children.indexOf(child);
+        if (idx !== -1) {{
+          children.splice(idx, 1);
+          child.parentNode = null;
+        }}
+        return child;
+      }},
+      contains: function (target) {{
+        var cur = target;
+        while (cur) {{
+          if (cur === el) return true;
+          cur = cur.parentNode;
+        }}
+        return false;
+      }},
+      setAttribute: function (k, v) {{
+        attrs[k] = String(v);
+        if (k === "id") el.id = String(v);
+      }},
+      getAttribute: function (k) {{
+        return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null;
+      }},
+      addEventListener: function (type, fn) {{
+        if (!listeners[type]) listeners[type] = [];
+        listeners[type].push(fn);
+      }},
+      dispatchEvent: function (type, ev) {{
+        var list = listeners[type] || [];
+        for (var i = 0; i < list.length; i++) {{
+          list[i](ev || {{}});
+        }}
+      }},
+      click: function () {{
+        el.clickedCount += 1;
+      }},
+      blur: function () {{
+        el.blurredCount += 1;
+      }},
+      scrollIntoView: function () {{
+        el.scrolledCount += 1;
+      }}
+    }};
+    return el;
+  }}
+
+  function createEnv(rootPrefix, fetchImpl) {{
+    var input = createElement("input");
+    input.id = "markdev-search-input";
+    input.setAttribute("aria-expanded", "false");
+    input.setAttribute("aria-activedescendant", "");
+
+    var panel = createElement("div");
+    panel.id = "markdev-search-results";
+    panel.hidden = true;
+
+    var status = createElement("div");
+    status.id = "markdev-search-status";
+
+    var body = createElement("body");
+    body.setAttribute("data-site-root", rootPrefix);
+
+    var outside = createElement("div");
+    body.appendChild(outside);
+
+    var docListeners = Object.create(null);
+    var doc = {{
+      body: body,
+      getElementById: function (id) {{
+        if (id === "markdev-search-input") return input;
+        if (id === "markdev-search-results") return panel;
+        if (id === "markdev-search-status") return status;
+        return null;
+      }},
+      createElement: createElement,
+      addEventListener: function (type, fn) {{
+        if (!docListeners[type]) docListeners[type] = [];
+        docListeners[type].push(fn);
+      }},
+      dispatchEvent: function (type, ev) {{
+        var list = docListeners[type] || [];
+        for (var i = 0; i < list.length; i++) {{
+          list[i](ev || {{}});
+        }}
+      }}
+    }};
+
+    return {{
+      window: {{}},
+      document: doc,
+      fetch: fetchImpl,
+      input: input,
+      panel: panel,
+      status: status,
+      outside: outside
+    }};
+  }}
+
+  function dispatchKey(input, key) {{
+    var prevented = false;
+    input.dispatchEvent("keydown", {{
+      key: key,
+      preventDefault: function () {{
+        prevented = true;
+      }}
+    }});
+    return prevented;
+  }}
+
+  // Scenario 1: Preloaded search-index.js + full keyboard, dismissal, truncation, and empty-match flows.
+  (function () {{
+    var fetchCalls = 0;
+    var env = createEnv("../", function () {{
+      fetchCalls += 1;
+      throw new Error("fetch should not be called when window.__MARKDEV_SEARCH_INDEX__ is present");
+    }});
+    var window = env.window;
+    var document = env.document;
+    var fetch = env.fetch;
+
+    {search_index_js}
+    {search_js}
+
+    assert(Array.isArray(window.__MARKDEV_SEARCH_INDEX__), "search-index.js should populate window.__MARKDEV_SEARCH_INDEX__");
+
+    // Single matching query.
+    env.input.value = "unique_alpha_note";
+    env.input.dispatchEvent("input");
+    assertEq(fetchCalls, 0, "preloaded index should avoid fetch");
+    assertEq(env.panel.hidden, false, "panel should unhide on match");
+    assertEq(env.input.getAttribute("aria-expanded"), "true", "aria-expanded should be true");
+    assertEq(env.panel.children.length, 1, "single match should render 1 option");
+    assertEq(env.panel.children[0].getAttribute("role"), "option", "option role");
+    assertEq(env.panel.children[0].getAttribute("href"), "../Home.html", "option href includes site root");
+    assertEq(env.status.textContent, "1 matching note", "single match status");
+
+    // Multi-match query + ArrowDown / ArrowUp wrap-around + Enter + Escape.
+    env.input.value = "trio_match";
+    env.input.dispatchEvent("input");
+    assertEq(env.panel.hidden, false, "panel open for trio_match");
+    assertEq(env.panel.children.length, 3, "trio_match renders 3 options");
+    assertEq(env.status.textContent, "3 matching notes", "3 matches status");
+    assertEq(env.input.getAttribute("aria-activedescendant"), "", "no active option initially");
+
+    // ArrowUp from -1 wraps to last option (index 2).
+    assertEq(dispatchKey(env.input, "ArrowUp"), true, "ArrowUp prevents default");
+    assertEq(env.input.getAttribute("aria-activedescendant"), "markdev-search-option-2", "ArrowUp wraps to last");
+    assertEq(env.panel.children[2].getAttribute("aria-selected"), "true", "option 2 selected");
+
+    // ArrowDown from last option (index 2) wraps to option 0.
+    assertEq(dispatchKey(env.input, "ArrowDown"), true, "ArrowDown prevents default");
+    assertEq(env.input.getAttribute("aria-activedescendant"), "markdev-search-option-0", "ArrowDown wraps to 0");
+    assertEq(env.panel.children[0].getAttribute("aria-selected"), "true", "option 0 selected");
+    assertEq(env.panel.children[2].getAttribute("aria-selected"), "false", "option 2 deselected");
+    assert(env.panel.children[0].scrolledCount >= 1, "active option scrolled into view");
+
+    // ArrowDown advances to option 1, ArrowUp returns to option 0, ArrowUp wraps to option 2.
+    dispatchKey(env.input, "ArrowDown");
+    assertEq(env.input.getAttribute("aria-activedescendant"), "markdev-search-option-1", "ArrowDown to 1");
+    dispatchKey(env.input, "ArrowUp");
+    assertEq(env.input.getAttribute("aria-activedescendant"), "markdev-search-option-0", "ArrowUp to 0");
+    dispatchKey(env.input, "ArrowUp");
+    assertEq(env.input.getAttribute("aria-activedescendant"), "markdev-search-option-2", "ArrowUp wraps 0 -> 2");
+
+    // Enter activates the selected option.
+    assertEq(dispatchKey(env.input, "Enter"), true, "Enter prevents default when option active");
+    assertEq(env.panel.children[2].clickedCount, 1, "Enter clicks active option");
+
+    // Escape closes panel, clears status, resets active descendant, and blurs input.
+    assertEq(dispatchKey(env.input, "Escape"), true, "Escape prevents default while open");
+    assertEq(env.panel.hidden, true, "Escape hides panel");
+    assertEq(env.input.getAttribute("aria-expanded"), "false", "Escape sets aria-expanded=false");
+    assertEq(env.input.getAttribute("aria-activedescendant"), "", "Escape clears aria-activedescendant");
+    assertEq(env.status.textContent, "", "Escape clears status");
+    assertEq(env.input.blurredCount, 1, "Escape blurs input");
+
+    // Re-open and test inside click vs input click vs outside click.
+    env.input.value = "trio_match";
+    env.input.dispatchEvent("input");
+    assertEq(env.panel.hidden, false, "panel re-opened");
+    env.document.dispatchEvent("click", {{ target: env.panel.children[0].children[0] }});
+    assertEq(env.panel.hidden, false, "click inside panel keeps panel open");
+    env.document.dispatchEvent("click", {{ target: env.input }});
+    assertEq(env.panel.hidden, false, "click on input keeps panel open");
+    env.document.dispatchEvent("click", {{ target: env.outside }});
+    assertEq(env.panel.hidden, true, "outside click closes panel");
+    assertEq(env.input.getAttribute("aria-expanded"), "false", "outside click sets aria-expanded=false");
+    assertEq(env.status.textContent, "3 matching notes", "outside click preserves status");
+
+    // 12-result truncation (15 matching notes).
+    env.input.value = "truncation_batch_token";
+    env.input.dispatchEvent("input");
+    assertEq(env.panel.hidden, false, "panel open for truncation query");
+    assertEq(env.panel.children.length, 12, "results truncated to 12 options");
+    assertEq(env.status.textContent, "Showing 12 of 15 matching notes", "truncation announcement");
+
+    // Non-matching query.
+    env.input.value = "no_such_term_xyz_999";
+    env.input.dispatchEvent("input");
+    assertEq(env.panel.hidden, false, "panel open for empty state");
+    assertEq(env.input.getAttribute("aria-expanded"), "true", "aria-expanded true for empty state");
+    assertEq(env.panel.children.length, 1, "empty state renders 1 div");
+    assertEq(env.panel.children[0].className, "site-search-empty", "empty state class");
+    assertEq(env.panel.children[0].textContent, "No matching notes", "empty state text");
+    assertEq(env.status.textContent, "No matching notes", "empty state status");
+
+    // Whitespace query closes panel and clears status.
+    env.input.value = "   ";
+    env.input.dispatchEvent("input");
+    assertEq(env.panel.hidden, true, "whitespace query hides panel");
+    assertEq(env.input.getAttribute("aria-expanded"), "false", "whitespace query sets aria-expanded=false");
+    assertEq(env.status.textContent, "", "whitespace query clears status");
+  }})();
+
+  // Scenario 2: fetch("search-index.json") fallback when window.__MARKDEV_SEARCH_INDEX__ is absent.
+  (function () {{
+    var requestedUrls = [];
+    var indexData = {search_index_json};
+    var env = createEnv("sub/", function (url) {{
+      requestedUrls.push(url);
+      return makeResolved({{
+        ok: true,
+        json: function () {{
+          return makeResolved(indexData);
+        }}
+      }});
+    }});
+    var window = env.window;
+    var document = env.document;
+    var fetch = env.fetch;
+
+    {search_js}
+
+    env.input.value = "unique_alpha_note";
+    env.input.dispatchEvent("input");
+    assertEq(requestedUrls.length, 1, "fetch fallback should be invoked once");
+    assertEq(requestedUrls[0], "sub/search-index.json", "fetch fallback URL");
+    assertEq(env.panel.hidden, false, "fetch fallback unhides panel");
+    assertEq(env.input.getAttribute("aria-expanded"), "true", "fetch fallback sets aria-expanded=true");
+    assertEq(env.panel.children.length, 1, "fetch fallback renders match");
+    assertEq(env.panel.children[0].getAttribute("href"), "sub/Home.html", "fetch fallback href");
+    assertEq(env.status.textContent, "1 matching note", "fetch fallback status");
+  }})();
+
+  // Scenario 3: graceful fetch failure handling when window.__MARKDEV_SEARCH_INDEX__ is absent.
+  (function () {{
+    var requestedUrls = [];
+    var env = createEnv("", function (url) {{
+      requestedUrls.push(url);
+      return makeRejected(new Error("offline"));
+    }});
+    var window = env.window;
+    var document = env.document;
+    var fetch = env.fetch;
+
+    {search_js}
+
+    env.input.value = "unique_alpha_note";
+    env.input.dispatchEvent("input");
+    assertEq(requestedUrls.length, 1, "fetch failure test invoked fetch");
+    assertEq(requestedUrls[0], "search-index.json", "fetch failure URL");
+    assertEq(env.panel.hidden, false, "fetch failure still renders empty state");
+    assertEq(env.input.getAttribute("aria-expanded"), "true", "fetch failure sets aria-expanded=true");
+    assertEq(env.panel.children.length, 1, "fetch failure renders empty div");
+    assertEq(env.panel.children[0].textContent, "No matching notes", "fetch failure empty message");
+    assertEq(env.status.textContent, "No matching notes", "fetch failure status");
+  }})();
+}})();
+"#
+    );
+
+    let script_path = vault.0.join("run_search_test.js");
+    std::fs::write(&script_path, harness.as_bytes()).expect("write JS test harness");
+
+    let runtime = find_js_runtime();
+    let output = Command::new(&runtime)
+        .arg(&script_path)
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run {}: {e}", runtime.display()));
+
+    assert!(
+        output.status.success(),
+        "search.js runtime test failed with {}\nstdout:\n{}\nstderr:\n{}",
+        runtime.display(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]

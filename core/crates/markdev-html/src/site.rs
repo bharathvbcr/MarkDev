@@ -1480,6 +1480,7 @@ const SITE_CHROME_CSS: &str = r#"body.markdev-site { max-width: none; margin: 0;
 "#;
 
 const SITE_SEARCH_JS: &str = r#"(function () {
+  "use strict";
   var input = document.getElementById("markdev-search-input");
   var panel = document.getElementById("markdev-search-results");
   var status = document.getElementById("markdev-search-status");
@@ -1596,7 +1597,6 @@ const SITE_SEARCH_JS: &str = r#"(function () {
         exEl.textContent = e.excerpt;
         a.appendChild(exEl);
       }
-      resultNodes.push(a);
       panel.appendChild(a);
       options.push(a);
     }
