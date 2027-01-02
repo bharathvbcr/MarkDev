@@ -612,17 +612,17 @@ final class AppearanceTests: XCTestCase {
 
         let viewer = ContentZoomViewer()
         defer { viewer.dismiss() }
-        var dark = false
+        var appearance = SemanticPalette.Appearance.light
         XCTAssertTrue(
             viewer.present(
                 RenderedBlock(kind: .math, source: "x + y"),
                 documentDirectory: nil
-            ) { (dark ? NSColor.white : NSColor.black, dark) },
+            ) { (appearance.isDark ? NSColor.white : NSColor.black, appearance) },
             "the formula rendered at viewing size")
         XCTAssertTrue(viewer.isPresented, "harness: the window opened")
         let before = try XCTUnwrap(viewer.shownImageForTesting)
 
-        dark = true
+        appearance = .dark
         NSApp?.appearance = NSAppearance(named: .darkAqua)
         RunLoop.main.run(until: Date().addingTimeInterval(0.2))
         XCTAssertEqual(
@@ -633,11 +633,125 @@ final class AppearanceTests: XCTestCase {
             afterDark === before,
             "the bitmap must have been rendered again for the new appearance")
 
-        dark = false
+        appearance = .light
         NSApp?.appearance = NSAppearance(named: .aqua)
         RunLoop.main.run(until: Date().addingTimeInterval(0.2))
         let afterLight = try XCTUnwrap(viewer.shownImageForTesting)
         XCTAssertFalse(afterLight === afterDark, "and again on flipping back")
+    }
+
+    private func zoomBitmapSignature(_ image: NSImage?) throws -> Data {
+        let image = try XCTUnwrap(image)
+        var rect = CGRect(origin: .zero, size: image.size)
+        let cgImage = try XCTUnwrap(
+            image.cgImage(forProposedRect: &rect, context: nil, hints: nil))
+        return try XCTUnwrap(NSBitmapImageRep(cgImage: cgImage).tiffRepresentation)
+    }
+
+    /// Zoomed Mermaid diagrams and embedded notes must honor Increase Contrast
+    /// on initial render and re-render in place when Increase Contrast toggles.
+    func testZoomViewerPreservesHighContrastForMermaidAndNoteEmbeds() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("markdev-zoom-hc-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try "# Embedded Heading\n\nBody text for high-contrast zoom verification.\n"
+            .write(
+                to: directory.appendingPathComponent("EmbeddedNote.md"),
+                atomically: true,
+                encoding: .utf8)
+
+        let diagramBlock = RenderedBlock(
+            kind: .diagram,
+            source: "flowchart LR\n  A[Start] --> B[End]")
+        let noteBlock = RenderedBlock(
+            kind: .noteEmbed(title: "Embedded Note"),
+            source: "EmbeddedNote")
+
+        var diagramSignatures: [SemanticPalette.Appearance: Data] = [:]
+        var noteSignatures: [SemanticPalette.Appearance: Data] = [:]
+
+        try SemanticPalette.Appearance.forEach { mode in
+            let ink = SemanticPalette.Tokens.text.color(for: mode)
+            let diagram = try ZoomedContent.render(
+                diagramBlock,
+                documentDirectory: directory,
+                textColor: ink,
+                appearance: mode
+            ).get()
+            diagramSignatures[mode] = try zoomBitmapSignature(diagram.image)
+
+            let note = try ZoomedContent.render(
+                noteBlock,
+                documentDirectory: directory,
+                textColor: ink,
+                appearance: mode
+            ).get()
+            noteSignatures[mode] = try zoomBitmapSignature(note.image)
+        }
+
+        XCTAssertNotEqual(
+            diagramSignatures[.light], diagramSignatures[.highContrastLight],
+            "zoomed light Mermaid diagram must differ under Increase Contrast")
+        XCTAssertNotEqual(
+            diagramSignatures[.dark], diagramSignatures[.highContrastDark],
+            "zoomed dark Mermaid diagram must differ under Increase Contrast")
+        XCTAssertNotEqual(
+            noteSignatures[.light], noteSignatures[.highContrastLight],
+            "zoomed light note embed must differ under Increase Contrast")
+        XCTAssertNotEqual(
+            noteSignatures[.dark], noteSignatures[.highContrastDark],
+            "zoomed dark note embed must differ under Increase Contrast")
+
+        // Verify live Increase Contrast toggles re-render an open zoom viewer
+        // in place while keeping VoiceOver metadata intact.
+        let pairs: [(SemanticPalette.Appearance, SemanticPalette.Appearance)] = [
+            (.light, .highContrastLight),
+            (.dark, .highContrastDark),
+        ]
+        for block in [diagramBlock, noteBlock] {
+            for (standard, highContrast) in pairs {
+                let viewer = ContentZoomViewer()
+                defer { viewer.dismiss() }
+                let baseAppearance = try XCTUnwrap(NSAppearance(named: standard.baseName))
+
+                standard.withContrast {
+                    XCTAssertTrue(
+                        viewer.present(block, documentDirectory: directory) {
+                            let mode = SemanticPalette.Appearance(nsAppearance: baseAppearance)
+                            return (SemanticPalette.Tokens.text.color(for: mode), mode)
+                        },
+                        "\(standard): viewer must present \(block.kind)")
+                }
+                let beforeImage = try XCTUnwrap(viewer.shownImageForTesting)
+                let beforeSig = try zoomBitmapSignature(beforeImage)
+                let expectedLabel = viewer.imageViewForTesting.accessibilityLabel()
+
+                highContrast.withContrast {
+                    viewer.scrollViewForTesting?.viewDidChangeEffectiveAppearance()
+                }
+                let afterImage = try XCTUnwrap(viewer.shownImageForTesting)
+                let afterSig = try zoomBitmapSignature(afterImage)
+                XCTAssertFalse(
+                    afterImage === beforeImage,
+                    "\(highContrast): live Increase Contrast toggle must swap bitmap")
+                XCTAssertNotEqual(
+                    afterSig, beforeSig,
+                    "\(highContrast): re-rendered bitmap pixels must reflect Increase Contrast")
+                XCTAssertEqual(
+                    viewer.imageViewForTesting.accessibilityLabel(),
+                    expectedLabel,
+                    "\(highContrast): VoiceOver label must survive live appearance swap")
+
+                standard.withContrast {
+                    viewer.scrollViewForTesting?.viewDidChangeEffectiveAppearance()
+                }
+                let restoredSig = try zoomBitmapSignature(viewer.shownImageForTesting)
+                XCTAssertEqual(
+                    restoredSig, beforeSig,
+                    "\(standard): toggling Increase Contrast off must restore standard bitmap")
+            }
+        }
     }
 
     // MARK: - Contrast floors

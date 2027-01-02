@@ -3868,13 +3868,17 @@ extension MarkdownTextView {
             // a bitmap rendered for one appearance is black-on-dark after
             // the other, which is exactly what the reader would report.
             guard let self else {
-                return (NSColor.labelColor,
-                    NSApp?.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua])
-                        == .darkAqua)
+                if let nsAppearance = NSApp?.effectiveAppearance {
+                    return (
+                        NSColor.labelColor,
+                        SemanticPalette.Appearance(nsAppearance: nsAppearance)
+                    )
+                }
+                return (NSColor.labelColor, .light)
             }
             return (
                 self.resolvedInk,
-                self.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+                SemanticPalette.Appearance(nsAppearance: self.effectiveAppearance)
             )
         }
     }

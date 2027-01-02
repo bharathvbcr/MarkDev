@@ -22,6 +22,7 @@
 //
 
 import AppKit
+import BeautifulMermaid
 import XCTest
 
 @testable import MarkDevKit
@@ -911,5 +912,66 @@ final class AccessibleInkContrastTests: XCTestCase {
         }
         XCTAssertGreaterThan(scanned, 20, "the scan found no animation sites — the path is wrong")
         XCTAssertTrue(ungated.isEmpty, "animation ignores Reduce Motion at: \(ungated.joined(separator: ", "))")
+    }
+
+    // MARK: - BeautifulMermaid fallback DiagramTheme contrast
+
+    /// The `BeautifulMermaid` fallback `DiagramTheme` derives every color from
+    /// the generated `SemanticPalette` Mermaid tokens and must meet WCAG 2.2
+    /// SC 1.4.3 (4.5:1 text), SC 1.4.11 (3:1 non-text), and SC 1.4.6 (7:1
+    /// enhanced text in Increase Contrast mode) across all four appearances.
+    func testBeautifulMermaidFallbackThemeMeetsWCAGContrastAcrossAllAppearances() throws {
+        try SemanticPalette.Appearance.forEach { mode in
+            let appearance = try XCTUnwrap(NSAppearance(named: mode.baseName))
+            let palette = RichContentRenderer.BeautifulMermaidPalette(appearance: mode)
+            let theme = RichContentRenderer.beautifulMermaidTheme(for: mode)
+
+            let expectedBg = resolve(palette.background, appearance).0
+            let themeBg = resolve(theme.background, appearance).0
+            XCTAssertEqual(themeBg.r, expectedBg.r, accuracy: 0.001, "\(mode): theme background r")
+            XCTAssertEqual(themeBg.g, expectedBg.g, accuracy: 0.001, "\(mode): theme background g")
+            XCTAssertEqual(themeBg.b, expectedBg.b, accuracy: 0.001, "\(mode): theme background b")
+            XCTAssertEqual(
+                palette.lineWidth,
+                mode.isHighContrast ? 2.0 : nil,
+                "\(mode): high-contrast fallback diagrams use 2pt stroke width")
+
+            let canvas = resolve(palette.background, appearance).0
+            let surface = resolve(palette.surface, appearance).0
+            let text = resolve(palette.foreground, appearance).0
+            let muted = resolve(palette.muted, appearance).0
+            let line = resolve(palette.line, appearance).0
+            let accent = resolve(palette.accent, appearance).0
+            let border = resolve(palette.border, appearance).0
+
+            let textFloor = mode.isHighContrast ? 7.0 : 4.5
+            let textPairs: [(String, RGB, RGB)] = [
+                ("foreground on background", text, canvas),
+                ("foreground on surface", text, surface),
+                ("muted on background", muted, canvas),
+                ("muted on surface", muted, surface),
+            ]
+            for (label, fg, bg) in textPairs {
+                let measured = ratio(fg, bg)
+                XCTAssertGreaterThanOrEqual(
+                    measured, textFloor,
+                    "\(mode): BeautifulMermaid \(label) = \(String(format: "%.2f", measured)):1 < \(textFloor):1")
+            }
+
+            let nonTextPairs: [(String, RGB, RGB)] = [
+                ("line on background", line, canvas),
+                ("line on surface", line, surface),
+                ("accent on background", accent, canvas),
+                ("accent on surface", accent, surface),
+                ("border on background", border, canvas),
+                ("border on surface", border, surface),
+            ]
+            for (label, fg, bg) in nonTextPairs {
+                let measured = ratio(fg, bg)
+                XCTAssertGreaterThanOrEqual(
+                    measured, 3.0,
+                    "\(mode): BeautifulMermaid \(label) = \(String(format: "%.2f", measured)):1 < 3.0:1")
+            }
+        }
     }
 }

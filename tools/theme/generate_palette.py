@@ -215,7 +215,7 @@ def _swift_rgba_expr(hex_str: str) -> str:
 def render_swift(manifest: dict[str, Any]) -> str:
     appearances = manifest["appearances"]
     callout_fill_alpha = float(manifest.get("callout_fill_alpha", 0.12))
-    swift_tokens = [k for k in appearances["light"].keys() if not k.startswith("mermaid")]
+    swift_tokens = list(appearances["light"].keys())
 
     lines: list[str] = [
         "//",
