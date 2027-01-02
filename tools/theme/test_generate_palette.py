@@ -104,6 +104,14 @@ class SemanticPaletteGeneratorTests(unittest.TestCase):
         errors = [err for err in gp.validate_manifest(system) if "inline-code-on-" in err]
         self.assertEqual(errors, [])
 
+    def test_status_token_below_4_5_on_chrome_and_tint_is_rejected(self) -> None:
+        broken = copy.deepcopy(self.manifest)
+        # Raw macOS systemOrange (#FF9500) fails SC 1.4.3 on light page, chrome, and 14% tint.
+        broken["appearances"]["light"]["statusWarning"] = "#FF9500"
+        failed = {err.split(" (")[0] for err in gp.validate_manifest(broken)}
+        for surface in ("page", "chrome", "tinted-page", "tinted-chrome"):
+            self.assertIn(f"[light] status-warning-on-{surface}", failed)
+
     def test_high_contrast_dark_mermaid_failure_is_rejected(self) -> None:
         broken = copy.deepcopy(self.manifest)
         broken["appearances"]["highContrastDark"]["mermaidBorder"] = "#222226"

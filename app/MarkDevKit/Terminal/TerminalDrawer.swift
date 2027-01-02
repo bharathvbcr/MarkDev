@@ -239,7 +239,7 @@ public struct TerminalDrawer: View {
         if let current = sessions.current, let failure = current.launchFailure {
             HStack(spacing: GlassTheme.Spacing.tight) {
                 Text(failure.reason)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(GlassTheme.StatusTone.error.foreground)
                     .lineLimit(2)
                 Button("Close") { requestClose(current.id) }
                     .controlSize(.mini)
@@ -253,7 +253,10 @@ public struct TerminalDrawer: View {
         } else if let current = sessions.current, let exit = current.exit {
             HStack(spacing: GlassTheme.Spacing.tight) {
                 Text(exit.summary)
-                    .foregroundStyle(exit.isClean ? AnyShapeStyle(.secondary) : AnyShapeStyle(.red))
+                    .foregroundStyle(
+                        exit.isClean
+                            ? AnyShapeStyle(.secondary)
+                            : AnyShapeStyle(GlassTheme.StatusTone.error.foreground))
                 Button("Restart") { requestRestart(current.id) }
                     .controlSize(.mini)
                     .accessibilityIdentifier("terminal.restart.\(current.id.uuidString)")

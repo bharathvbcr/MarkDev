@@ -121,6 +121,7 @@ public enum SemanticPalette {
     }
 
     public static let calloutFillAlpha: CGFloat = 0.120000
+    public static let statusFillAlpha: CGFloat = 0.140000
 
     public enum Tokens {
         public static let page = Token(
@@ -494,6 +495,41 @@ public enum SemanticPalette {
             highContrastLight: RGBA(r: 0.000000, g: 0.000000, b: 0.000000, a: 0.701961),
             highContrastDark: RGBA(r: 1.000000, g: 1.000000, b: 1.000000, a: 0.721569)
         )
+        public static let chromeSurface = Token(
+            name: "chromeSurface",
+            light: RGBA(r: 0.960784, g: 0.960784, b: 0.960784, a: 1.000000),
+            dark: RGBA(r: 0.149020, g: 0.149020, b: 0.156863, a: 1.000000),
+            highContrastLight: RGBA(r: 0.949020, g: 0.949020, b: 0.960784, a: 1.000000),
+            highContrastDark: RGBA(r: 0.109804, g: 0.109804, b: 0.125490, a: 1.000000)
+        )
+        public static let statusError = Token(
+            name: "statusError",
+            light: RGBA(r: 0.705882, g: 0.137255, b: 0.094118, a: 1.000000),
+            dark: RGBA(r: 1.000000, g: 0.513725, b: 0.470588, a: 1.000000),
+            highContrastLight: RGBA(r: 0.580392, g: 0.078431, b: 0.047059, a: 1.000000),
+            highContrastDark: RGBA(r: 1.000000, g: 0.635294, b: 0.600000, a: 1.000000)
+        )
+        public static let statusWarning = Token(
+            name: "statusWarning",
+            light: RGBA(r: 0.603922, g: 0.290196, b: 0.000000, a: 1.000000),
+            dark: RGBA(r: 1.000000, g: 0.705882, b: 0.329412, a: 1.000000),
+            highContrastLight: RGBA(r: 0.478431, g: 0.211765, b: 0.000000, a: 1.000000),
+            highContrastDark: RGBA(r: 1.000000, g: 0.784314, b: 0.458824, a: 1.000000)
+        )
+        public static let statusSuccess = Token(
+            name: "statusSuccess",
+            light: RGBA(r: 0.066667, g: 0.419608, b: 0.188235, a: 1.000000),
+            dark: RGBA(r: 0.368627, g: 0.850980, b: 0.541176, a: 1.000000),
+            highContrastLight: RGBA(r: 0.031373, g: 0.321569, b: 0.133333, a: 1.000000),
+            highContrastDark: RGBA(r: 0.501961, g: 0.921569, b: 0.643137, a: 1.000000)
+        )
+        public static let statusCaution = Token(
+            name: "statusCaution",
+            light: RGBA(r: 0.478431, g: 0.321569, b: 0.000000, a: 1.000000),
+            dark: RGBA(r: 0.960784, g: 0.815686, b: 0.380392, a: 1.000000),
+            highContrastLight: RGBA(r: 0.368627, g: 0.235294, b: 0.000000, a: 1.000000),
+            highContrastDark: RGBA(r: 1.000000, g: 0.878431, b: 0.509804, a: 1.000000)
+        )
     }
 
     public static let page: NSColor = Tokens.page.dynamicColor
@@ -549,6 +585,11 @@ public enum SemanticPalette {
     public static let checkmarkDarkInk: NSColor = Tokens.checkmarkDarkInk.dynamicColor
     public static let chromeOpaqueBorder: NSColor = Tokens.chromeOpaqueBorder.dynamicColor
     public static let chromeMaterialBorder: NSColor = Tokens.chromeMaterialBorder.dynamicColor
+    public static let chromeSurface: NSColor = Tokens.chromeSurface.dynamicColor
+    public static let statusError: NSColor = Tokens.statusError.dynamicColor
+    public static let statusWarning: NSColor = Tokens.statusWarning.dynamicColor
+    public static let statusSuccess: NSColor = Tokens.statusSuccess.dynamicColor
+    public static let statusCaution: NSColor = Tokens.statusCaution.dynamicColor
 
     /// Computes WCAG 2.2 relative luminance for a resolved sRGB color.
     public static func relativeLuminance(of color: NSColor) -> Double {

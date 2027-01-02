@@ -118,7 +118,10 @@ struct HarnessInspectorView: View {
                 // unfinished work as finished.
                 Label(outcome.summary, systemImage: outcome.isComplete ? "checkmark" : "exclamationmark.triangle")
                     .font(.caption2)
-                    .foregroundStyle(outcome.isComplete ? AnyShapeStyle(.secondary) : AnyShapeStyle(Color.orange))
+                    .foregroundStyle(
+                        outcome.isComplete
+                            ? AnyShapeStyle(.secondary)
+                            : AnyShapeStyle(GlassTheme.StatusTone.warning.foreground))
                     .fixedSize(horizontal: false, vertical: true)
                 if truncatedNote {
                     Text(
@@ -167,7 +170,10 @@ struct HarnessInspectorView: View {
                 HStack(alignment: .top, spacing: GlassTheme.Spacing.tight) {
                     Image(systemName: row.symbol)
                         .font(.caption2)
-                        .foregroundStyle(row.isError ? AnyShapeStyle(Color.orange) : AnyShapeStyle(.tertiary))
+                        .foregroundStyle(
+                            row.isError
+                                ? AnyShapeStyle(GlassTheme.StatusTone.warning.foreground)
+                                : AnyShapeStyle(.tertiary))
                         .frame(width: 12)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(row.title)
@@ -328,7 +334,7 @@ private struct HarnessSettingsView: View {
                 if let blocker = settings.runBlocker {
                     Label(blocker, systemImage: "exclamationmark.triangle")
                         .font(.caption2)
-                        .foregroundStyle(Color.orange)
+                        .foregroundStyle(GlassTheme.StatusTone.warning.foreground)
                         .fixedSize(horizontal: false, vertical: true)
                 }
 

@@ -20,7 +20,7 @@ struct CloseReviewSheet: View {
                 HStack(alignment: .top, spacing: 14) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.title2)
-                        .foregroundStyle(.yellow)
+                        .foregroundStyle(GlassTheme.StatusTone.caution.foreground)
                         .accessibilityHidden(true)
 
                     VStack(alignment: .leading, spacing: 7) {

@@ -420,7 +420,7 @@ public struct VaultSearchView: View {
         HStack(alignment: .top, spacing: 6) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.caption)
-                .foregroundStyle(.red)
+                .foregroundStyle(GlassTheme.StatusTone.error.foreground)
             Text(message)
                 .font(.caption2)
                 .foregroundStyle(.primary)
@@ -430,10 +430,10 @@ public struct VaultSearchView: View {
         .padding(GlassTheme.Spacing.tight)
         .background(
             RoundedRectangle(cornerRadius: GlassTheme.Radius.small)
-                .fill(Color.red.opacity(0.10))
+                .fill(GlassTheme.StatusTone.error.fill(opacity: 0.10))
                 .overlay(
                     RoundedRectangle(cornerRadius: GlassTheme.Radius.small)
-                        .strokeBorder(Color.red.opacity(0.25), lineWidth: 1)
+                        .strokeBorder(GlassTheme.StatusTone.error.border(opacity: 0.25), lineWidth: 1)
                 )
         )
     }
@@ -442,7 +442,7 @@ public struct VaultSearchView: View {
         HStack(alignment: .top, spacing: 6) {
             Image(systemName: "checkmark.circle.fill")
                 .font(.caption)
-                .foregroundStyle(.green)
+                .foregroundStyle(GlassTheme.StatusTone.success.foreground)
             Text(message)
                 .font(.caption2)
                 .foregroundStyle(.secondary)
@@ -452,7 +452,7 @@ public struct VaultSearchView: View {
         .padding(GlassTheme.Spacing.tight)
         .background(
             RoundedRectangle(cornerRadius: GlassTheme.Radius.small)
-                .fill(Color.green.opacity(0.08))
+                .fill(GlassTheme.StatusTone.success.fill(opacity: 0.08))
         )
     }
 
@@ -762,16 +762,16 @@ public struct VaultSearchView: View {
         var hit = AttributedString(matched)
         if isReplaceExpanded && !isExcluded, let replacementText = match.replacement {
             hit.strikethroughStyle = .single
-            hit.foregroundColor = .red
-            hit.backgroundColor = Color.red.opacity(0.14)
+            hit.foregroundColor = GlassTheme.StatusTone.error.foreground
+            hit.backgroundColor = GlassTheme.StatusTone.error.fill
             result.append(hit)
 
             if !replacementText.isEmpty {
                 let spacer = AttributedString(" ")
                 result.append(spacer)
                 var rep = AttributedString(replacementText)
-                rep.foregroundColor = .green
-                rep.backgroundColor = Color.green.opacity(0.14)
+                rep.foregroundColor = GlassTheme.StatusTone.success.foreground
+                rep.backgroundColor = GlassTheme.StatusTone.success.fill
                 result.append(rep)
             }
         } else {
