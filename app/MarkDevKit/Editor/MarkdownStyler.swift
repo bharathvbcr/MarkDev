@@ -733,11 +733,15 @@ public enum MarkdownStyler {
                     range: range
                 )
             case .wikiLink:
-                // Distinguished from external links: a wikilink navigates
-                // inside the vault, so it reads as a first-class connection
-                // rather than an outbound jump.
+                // Distinguished from external links (solid single underline)
+                // while keeping a persistent non-color cue (WCAG 2.2 SC 1.4.1 /
+                // G182) once `[[` and `]]` syntax brackets collapse.
                 storage.addAttributes(
-                    [.foregroundColor: theme.accentTextColor, .underlineStyle: 0],
+                    [
+                        .foregroundColor: theme.accentTextColor,
+                        .underlineStyle: NSUnderlineStyle([.single, .patternDot]).rawValue,
+                        .underlineColor: theme.accentTextColor,
+                    ],
                     range: range
                 )
             case .tag:
